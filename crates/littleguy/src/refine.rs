@@ -43,6 +43,14 @@ const TABLES: [&str; 4] = [
     "harvest_agent_refine_policies",
 ];
 
+/// The tables of the overlay log that only append. The heads change at
+/// each move, so they are not here.
+const APPEND_ONLY: [&str; 3] = [
+    "harvest_agent_overlays",
+    "harvest_agent_overlay_activations",
+    "harvest_agent_refine_policies",
+];
+
 /// The operator id of a version that `lg refine propose` stores. The owner
 /// still activates it, so a person decides each change.
 pub const PROPOSER_ID: &str = "lg-refine";
@@ -72,12 +80,14 @@ pub fn path_for(db: &Path) -> PathBuf {
 ///
 /// When the tenant database has no overlay row, the rows of `overlays.db`
 /// beside `db` move into it. The old file then gets the name
-/// [`IMPORTED_FILE`]. The owner can use it to go back.
+/// [`IMPORTED_FILE`]. The owner can use it to go back. A crash after the
+/// copy leaves `overlays.db` in place. The next start finds its rows in the
+/// tenant database, and renames it then.
 ///
 /// # Errors
 ///
 /// Returns an error when the tenant file does not exist or does not open,
-/// or the move fails. A failed move copies no row and keeps the old name.
+/// or the move fails. A failed copy copies no row and keeps the old name.
 fn open_in_tenant(
     db: &Path,
     tenant: &Path,
@@ -92,12 +102,18 @@ fn open_in_tenant(
     if !old.exists() {
         return Ok(store);
     }
-    let moved = import(&old, &connect, validator)
-        .with_context(|| format!("moving {} into the tenant database", old.display()))?;
-    if moved {
-        let imported = old.with_file_name(IMPORTED_FILE);
-        std::fs::rename(&old, &imported).with_context(|| format!("renaming {}", old.display()))?;
+    let moved = import(&old, &connect, validator).with_context(|| {
+        format!(
+            "moving {} into the tenant database. Repair the file or move it away, then start again",
+            old.display()
+        )
+    })?;
+    if moved == Moved::Now {
+        crate::paths::retire(&old, IMPORTED_FILE)?;
         tracing::info!(from = %old.display(), "the overlays moved into the tenant database");
+    } else if moved == Moved::Before {
+        crate::paths::retire(&old, IMPORTED_FILE)?;
+        tracing::info!(from = %old.display(), "an earlier move of the overlays is complete");
     } else {
         tracing::warn!(
             file = %old.display(),
@@ -107,18 +123,44 @@ fn open_in_tenant(
     Ok(store)
 }
 
+/// The outcome of a move of `overlays.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// This call copied the rows.
+    Now,
+    /// An earlier call copied the rows, and a crash stopped the rename.
+    Before,
+    /// The tenant database holds another log. Nothing moved.
+    No,
+}
+
 /// Copies the overlay log of the file at `old` into the database of
-/// `connect`, when that database holds no overlay row. Returns whether it
-/// copied.
+/// `connect`, when that database holds no overlay row.
 fn import(
     old: &Path,
     connect: &SqliteConnector,
     validator: Arc<dyn OverlayValidator>,
-) -> Result<bool> {
-    // The open brings an older file up to the current schema.
-    drop(SqliteOverlayStore::open(old, validator)?);
+) -> Result<Moved> {
     let mut conn = connect()?;
-    Ok(littleguy_stores::import_tables(&mut conn, old, &TABLES)?)
+    if littleguy_stores::tables_empty(&conn, &TABLES)? {
+        // The open adds the tables that an older engine did not make.
+        drop(SqliteOverlayStore::open(old, validator)?);
+        if littleguy_stores::import_tables(&mut conn, old, &TABLES)? {
+            return Ok(Moved::Now);
+        }
+    }
+    // The tenant holds a log, so the daemon does not need `old`. A file
+    // that does not read stays, and the start goes on.
+    Ok(
+        match littleguy_stores::holds_rows(&conn, old, &APPEND_ONLY) {
+            Ok(true) => Moved::Before,
+            Ok(false) => Moved::No,
+            Err(error) => {
+                tracing::warn!(%error, file = %old.display(), "the daemon cannot read this file");
+                Moved::No
+            }
+        },
+    )
 }
 
 /// The outcome of one proposal.
@@ -965,6 +1007,13 @@ pub mod tests {
         let refine = opened(&db, Some(&tenant)).unwrap();
         assert!(!old.exists(), "the old file takes a new name");
         assert!(dir.path().join(IMPORTED_FILE).exists());
+        let wal = dir.path().join(format!("{FILE_NAME}-wal"));
+        assert!(!wal.exists(), "no WAL of the old file stays");
+        // The copy left its frames in the WAL of the tenant.
+        let frames: i64 = keeper
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))
+            .unwrap();
+        assert!(frames > 0, "the copy checkpointed the tenant");
         // The versions, the pointer, the moves and the policy log moved.
         let (pointer, entries) = refine.list().await.unwrap();
         assert_eq!(pointer.active, Some(2));
@@ -979,22 +1028,159 @@ pub mod tests {
         assert_eq!((back.from, back.to, back.head), (2, 1, Some(3)));
         // The guards of the log hold in the tenant database.
         let conn = rusqlite::Connection::open(&tenant).unwrap();
-        for change in [
-            "UPDATE harvest_agent_overlays SET author = 'x'",
-            "DELETE FROM harvest_agent_overlay_heads",
-            "UPDATE harvest_agent_overlay_activations SET actor = 'x'",
-            "UPDATE harvest_agent_refine_policies SET actor = 'x'",
+        for (change, guard) in [
+            (
+                "UPDATE harvest_agent_overlays SET author = 'x'",
+                "append-only",
+            ),
+            (
+                "INSERT OR REPLACE INTO harvest_agent_overlays
+                 SELECT kind, version, x'00', author_kind, author, created_at_ms
+                 FROM harvest_agent_overlays WHERE version = 1",
+                "append-only",
+            ),
+            (
+                "DELETE FROM harvest_agent_overlays WHERE version = 1",
+                "keeps its active version",
+            ),
+            ("DELETE FROM harvest_agent_overlay_heads", "keeps its rows"),
+            (
+                "UPDATE harvest_agent_overlay_activations SET actor = 'x'",
+                "append-only",
+            ),
+            (
+                "INSERT OR REPLACE INTO harvest_agent_overlay_activations
+                 SELECT * FROM harvest_agent_overlay_activations WHERE seq = 1",
+                "append-only",
+            ),
+            (
+                "UPDATE harvest_agent_refine_policies SET actor = 'x'",
+                "append-only",
+            ),
         ] {
-            assert!(conn.execute(change, []).is_err(), "{change} passed");
+            let error = conn.execute(change, []).unwrap_err().to_string();
+            assert!(error.contains(guard), "{change}: {error}");
         }
         drop(conn);
         drop(refine);
 
-        // A later overlays.db stays unread, since the tenant holds a log.
-        drop(opened(&db, None).unwrap());
+        // A crash after the copy leaves overlays.db in place. The next start
+        // finds its rows in the tenant, and renames it. No row doubles.
+        std::fs::copy(dir.path().join(IMPORTED_FILE), &old).unwrap();
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(!old.exists(), "the next start completes the move");
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        assert!(
+            dir.path().join(format!("{IMPORTED_FILE}.2")).exists(),
+            "the rename replaces no file"
+        );
+        assert_eq!(refine.list().await.unwrap().1.len(), 3);
+        drop(refine);
+
+        // A later overlays.db with other rows stays unread.
+        opened(&db, None).unwrap().put(GUIDE, "mark").await.unwrap();
         let refine = opened(&db, Some(&tenant)).unwrap();
         assert!(old.exists(), "a second file stays");
         assert_eq!(refine.list().await.unwrap().1.len(), 3);
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_with_a_log_takes_no_part_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = dir.path().join(FILE_NAME);
+        {
+            let local = opened(&db, None).unwrap();
+            local.put("{}", "mark").await.unwrap();
+            local
+                .store()
+                .set_policy(
+                    ASSISTANT_KIND,
+                    &autumn_harvest_agent::RefinePolicy::default(),
+                    None,
+                    Provenance::operator("mark"),
+                )
+                .await
+                .unwrap();
+        }
+        // The tenant holds another version 1 and no policy row. A start
+        // without overlays.db makes it.
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        std::fs::rename(&old, dir.path().join("aside.db")).unwrap();
+        opened(&db, Some(&tenant))
+            .unwrap()
+            .put(GUIDE, "mark")
+            .await
+            .unwrap();
+        std::fs::rename(dir.path().join("aside.db"), &old).unwrap();
+
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(old.exists(), "the old file keeps its name");
+        assert_eq!(rows(&tenant, "harvest_agent_refine_policies"), 0);
+        let (_, json) = refine.show(1).await.unwrap().unwrap();
+        assert!(json.contains("Answer in one sentence."), "{json}");
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn an_old_file_from_an_older_engine_moves_with_its_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        {
+            let local = opened(&db, None).unwrap();
+            local.put(GUIDE, "mark").await.unwrap();
+            local.activate(1, None, "mark").await.unwrap();
+        }
+        // An older engine had no move log and no policy log.
+        rusqlite::Connection::open(path_for(&db))
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE harvest_agent_overlay_activations;
+                 DROP TABLE harvest_agent_refine_policies;",
+            )
+            .unwrap();
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        let pointer = refine.pointer().await.unwrap();
+        assert_eq!((pointer.active, pointer.head), (Some(1), None));
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn an_overlays_db_that_does_not_read_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        std::fs::write(path_for(&db), "not a database file at all, just text").unwrap();
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let error = format!("{:#}", opened(&db, Some(&tenant)).unwrap_err());
+        assert!(
+            error.contains(FILE_NAME),
+            "the error names the file: {error}"
+        );
+        assert!(
+            error.contains("Repair the file"),
+            "the error says what to do"
+        );
+        assert!(path_for(&db).exists());
+
+        // Beside a tenant with a log, the daemon does not need the file, so
+        // the start goes on and the file stays.
+        let aside = dir.path().join("aside.db");
+        std::fs::rename(path_for(&db), &aside).unwrap();
+        opened(&db, Some(&tenant))
+            .unwrap()
+            .put(GUIDE, "mark")
+            .await
+            .unwrap();
+        std::fs::rename(&aside, path_for(&db)).unwrap();
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert_eq!(refine.list().await.unwrap().1.len(), 1);
+        assert!(path_for(&db).exists());
         drop(keeper);
     }
 
@@ -1025,10 +1211,14 @@ pub mod tests {
         drop(conn);
         let tenant = dir.path().join("mark.db");
         let keeper = keeper(&tenant);
-        let error = opened(&db, Some(&tenant)).unwrap_err();
+        let error = format!("{:#}", opened(&db, Some(&tenant)).unwrap_err());
         assert!(
-            format!("{error:#}").contains(FILE_NAME),
-            "the error names the file: {error:#}"
+            error.contains(FILE_NAME),
+            "the error names the file: {error}"
+        );
+        assert!(
+            error.contains("CHECK constraint failed"),
+            "the copy ran and rolled back: {error}"
         );
         assert!(old.exists(), "the old file keeps its name");
         assert!(!dir.path().join(IMPORTED_FILE).exists());

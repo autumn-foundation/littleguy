@@ -71,15 +71,16 @@ overlay log can now follow the rules.
 - **The overlay log moves in** (amended 2026-11-30). With a `[refine]`
   section, the overlay store opens through `with_connector`. Its
   connector is `littleguy_stores::connect_shared`, the connection of
-  `open_shared`, with `wal_autocheckpoint = 0`. The engine also turns off
-  the checkpoint at the close of each store connection. The engine schema
-  keeps the guards of the overlay tables.
+  `open_shared`. It sets `wal_autocheckpoint = 0`, and it turns off the
+  checkpoint at the close of the connection. The engine schema keeps the
+  guards of the overlay tables.
 - **The first start moves `overlays.db`.** When the tenant database holds
   no overlay row, the daemon copies the versions, the pointers, the moves
   and the policy log in one transaction. The counters move too, so the
-  store does not use a version number again. The old file then takes the name
-  `overlays.db.imported`. A failed copy stops the start, copies no row
-  and keeps the old name.
+  store does not use a version number again. The old file then takes the
+  name `overlays.db.imported`, or `.imported.2` and so on when that name
+  is in use. Its `-wal` and `-shm` files move with it. A failed copy
+  stops the start, copies no row and keeps the old name.
 - **One store stays out.** San Mateo stays in `san-mateo.db`
   (san-mateo #10). `lg.db` stays on its own until F2 runs the agent per
   tenant (autumn-harvest #2649).
@@ -105,8 +106,9 @@ flowchart LR
 - The OAuth connections and the runtime state still live on the volume
   only, until the engine asks land.
 - A crash after the copy and before the rename leaves `overlays.db` in
-  place. The next start finds overlay rows in the tenant database. It
-  logs a warning and does not read the file. `memory.db` works the same
-  way.
+  place. The next start finds each of its rows in the tenant database,
+  and it renames the file then. A file with other rows stays, and the
+  daemon logs a warning and does not read it. A file that does not read
+  stays too. `memory.db` works the same way.
 - The import names the four overlay tables. A test fails when the engine
   adds a table, so an upgrade adds it to the import.

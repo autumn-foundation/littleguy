@@ -634,20 +634,40 @@ mod tests {
         );
     }
 
+    /// A daemon on the tenant database `tenant`, and a connection that keeps
+    /// the file open, as the replicator of a fleet does.
+    fn on_a_fleet(db: &Path, tenant: &Path, config: &Config) -> (Daemon, rusqlite::Connection) {
+        littleguy_stores::SqliteStores::create_shared(tenant).unwrap();
+        let keeper = rusqlite::Connection::open(tenant).unwrap();
+        keeper.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        let extras = super::super::Extras {
+            tenant: Some(tenant.to_path_buf()),
+            ..super::super::Extras::default()
+        };
+        let daemon = Daemon::open_with(db, config, Arc::new(Mirror), UID, false, extras).unwrap();
+        (daemon, keeper)
+    }
+
+    /// The active overlay version in the tenant database at `tenant`.
+    fn active_in(tenant: &Path) -> Option<i64> {
+        rusqlite::Connection::open(tenant)
+            .unwrap()
+            .query_row(
+                "SELECT active FROM harvest_agent_overlay_heads WHERE kind = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn on_a_fleet_the_overlays_live_in_the_tenant_database() {
         let dir = tempfile::tempdir().unwrap();
         let tenant = dir.path().join("mark.db");
-        littleguy_stores::SqliteStores::create_shared(&tenant).unwrap();
         let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
         config.refine = Some(RefineConfig::default());
-        let extras = super::super::Extras {
-            tenant: Some(tenant.clone()),
-            ..super::super::Extras::default()
-        };
         let db = dir.path().join("lg.db");
-        let mut daemon =
-            Daemon::open_with(&db, &config, Arc::new(Mirror), UID, false, extras).unwrap();
+        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
         let overlay = format!("{{\"system\": \"{PIRATE}\"}}");
         let stored = daemon
             .handle_request(UID, Request::OverlayPut { overlay })
@@ -663,15 +683,37 @@ mod tests {
         daemon.handle_request(UID, request).await;
         assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
         assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
-        let conn = rusqlite::Connection::open(&tenant).unwrap();
-        let active: Option<i64> = conn
-            .query_row(
-                "SELECT active FROM harvest_agent_overlay_heads WHERE kind = 'assistant'",
-                [],
-                |row| row.get(0),
-            )
+        assert_eq!(active_in(&tenant), Some(1));
+
+        // A reload keeps the overlays in the tenant database.
+        daemon.reload(config).unwrap();
+        assert!(say(&mut daemon, "m-2").await.contains(PIRATE));
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        drop(keeper);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_that_turns_refine_on_moves_overlays_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let local = crate::refine::tests::opened(&db, None).unwrap();
+        local
+            .put(&format!("{{\"system\": \"{PIRATE}\"}}"), "mark")
+            .await
             .unwrap();
-        assert_eq!(active, Some(1));
+        local.activate(1, None, "mark").await.unwrap();
+        drop(local);
+        let tenant = dir.path().join("mark.db");
+        let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
+        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
+        assert!(dir.path().join(crate::refine::FILE_NAME).exists());
+
+        config.refine = Some(RefineConfig::default());
+        daemon.reload(config).unwrap();
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        assert_eq!(active_in(&tenant), Some(1));
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+        drop(keeper);
     }
 
     #[tokio::test(flavor = "multi_thread")]

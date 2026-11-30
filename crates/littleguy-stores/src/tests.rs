@@ -659,12 +659,17 @@ mod shared {
             })
             .unwrap();
         assert_eq!(row, (3, String::from("three")));
+        assert!(crate::holds_rows(&conn, &old, &["a", "b", "c"]).unwrap());
         // A table with a row takes nothing more.
         assert!(!crate::import_tables(&mut conn, &old, &["a", "b", "c"]).unwrap());
         let rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM a", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+        // A row that changes after the copy no longer matches.
+        conn.execute("UPDATE c SET y = 'four'", []).unwrap();
+        assert!(!crate::holds_rows(&conn, &old, &["a", "b", "c"]).unwrap());
+        assert!(crate::holds_rows(&conn, &old, &["a", "b"]).unwrap());
         drop(conn);
         drop(keeper);
     }
@@ -703,6 +708,10 @@ mod shared {
             .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
             .unwrap();
         assert_eq!(pages, 0);
+        let keeps = conn
+            .db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
+            .unwrap();
+        assert!(keeps, "a close does not checkpoint");
         drop(conn);
         drop(keeper);
     }

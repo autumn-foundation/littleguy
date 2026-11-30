@@ -155,10 +155,10 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// The tools of `config` for the database `db`. Web search needs
-    /// `search_key`.
+    /// The tools of `config`. The workspace lives beside `db`, and the run
+    /// log tools read `runtime`. Web search needs `search_key`.
     #[must_use]
-    pub fn new(config: &ToolsConfig, db: &Path, search_key: Option<&str>) -> Self {
+    pub fn new(config: &ToolsConfig, db: &Path, runtime: &Path, search_key: Option<&str>) -> Self {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         #[cfg(feature = "web")]
         tools.extend(web_tools(config, search_key));
@@ -175,8 +175,10 @@ impl Tools {
         }
         #[cfg(feature = "self-debug")]
         if config.runs {
-            tools.extend(crate::runlog::tools(db));
+            tools.extend(crate::runlog::tools(runtime));
         }
+        #[cfg(not(feature = "self-debug"))]
+        let _ = runtime;
         Self {
             tools,
             workspace: config.files.then(|| workspace_for(db)),
@@ -250,7 +252,7 @@ mod tests {
     #[test]
     fn the_config_picks_the_tools() {
         let db = Path::new("/var/lg/lg.db");
-        let all = Tools::new(&ToolsConfig::default(), db, Some("k"));
+        let all = Tools::new(&ToolsConfig::default(), db, db, Some("k"));
         let web: &[&str] = if cfg!(feature = "web") {
             &["web_fetch", "web_search"]
         } else {
@@ -281,7 +283,7 @@ mod tests {
         );
 
         // Without a key there is no search.
-        let keyless = Tools::new(&ToolsConfig::default(), db, None);
+        let keyless = Tools::new(&ToolsConfig::default(), db, db, None);
         assert!(!keyless.names().contains(&"web_search"));
 
         let none = ToolsConfig {
@@ -291,7 +293,7 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let empty = Tools::new(&none, db, Some("k"));
+        let empty = Tools::new(&none, db, db, Some("k"));
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
     }
@@ -360,7 +362,13 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None).with(mcp);
+        let tools = Tools::new(
+            &config,
+            Path::new("/var/lg/lg.db"),
+            Path::new("/var/lg/lg.db"),
+            None,
+        )
+        .with(mcp);
         assert_eq!(tools.names(), ["web_fetch", "web__echo"]);
         assert_eq!(tools.all().len(), 2);
     }

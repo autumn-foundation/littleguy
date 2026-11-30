@@ -556,6 +556,9 @@ pub struct Extras {
     /// The tenant database of a fleet, which holds the stores instead of
     /// `memory.db` (ADR 0017).
     pub tenant: Option<std::path::PathBuf>,
+    /// The runtime database of a fleet tenant. `None` keeps the runtime in
+    /// `db` (ADR 0048).
+    pub runtime: Option<std::path::PathBuf>,
     /// The model of the reviewer of `approve = "auto"`. `None` takes the
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
@@ -567,6 +570,33 @@ pub struct Extras {
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
     pub aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+}
+
+/// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
+/// folders of both first.
+fn open_runtime(
+    db: &Path,
+    runtime: Option<std::path::PathBuf>,
+) -> Result<(std::path::PathBuf, SqliteRuntime)> {
+    let marker = crate::tenants::moved_marker(db);
+    if runtime.is_none() && marker.exists() {
+        let moved = std::fs::read_to_string(&marker).unwrap_or_default();
+        bail!(
+            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [fleet]",
+            db.display(),
+            moved.trim()
+        );
+    }
+    let runtime = runtime.unwrap_or_else(|| db.to_path_buf());
+    for file in [db, runtime.as_path()] {
+        if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    let rt =
+        SqliteRuntime::open(&runtime).with_context(|| format!("opening {}", runtime.display()))?;
+    Ok((runtime, rt))
 }
 
 /// The daemon state: the runtime, the routing table and the pairings.
@@ -685,12 +715,7 @@ impl Daemon {
         discord: bool,
         extras: Extras,
     ) -> Result<Self> {
-        if let Some(parent) = db.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        let mut rt =
-            SqliteRuntime::open(db).with_context(|| format!("opening {}", db.display()))?;
+        let (runtime, mut rt) = open_runtime(db, extras.runtime.clone())?;
         let services: Vec<Service> = [(Service::Discord, discord), (Service::Slack, extras.slack)]
             .into_iter()
             .filter_map(|(service, on)| on.then_some(service))
@@ -701,6 +726,7 @@ impl Daemon {
         let reviewer = extras.reviewer.unwrap_or_else(|| Arc::clone(&model));
         let mut kit = reload::Kit {
             db: db.to_path_buf(),
+            runtime,
             model,
             #[cfg(feature = "auto-approve")]
             reviewer,
@@ -728,6 +754,8 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
+            #[cfg(feature = "fleet")]
+            host_fleet: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),
@@ -746,7 +774,8 @@ impl Daemon {
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
-        // The runtime lock is held now, so this daemon is the store's one writer.
+        // The runtime lock is held now, so this daemon is the store's one
+        // writer. On a fleet, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         // A request that waited before a restart still waits.
         let waiting = match &built.approvals {
@@ -830,6 +859,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
+            runtime: self.kit.runtime.clone(),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
             #[cfg(feature = "refine")]
@@ -2655,6 +2685,65 @@ mod tests {
             daemon.reads().answer(UID, &request("m-9", "hi")).await,
             None
         );
+    }
+
+    #[cfg(feature = "history")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runtime_apart_from_the_home_holds_the_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home").join("lg.db");
+        let runtime = dir.path().join("fleet").join("mark.harvest.db");
+        let extras = Extras {
+            runtime: Some(runtime.clone()),
+            ..Extras::default()
+        };
+        let mut daemon = Daemon::open_with(
+            &home,
+            &config(),
+            Arc::new(OfflineModel::new()),
+            UID,
+            false,
+            extras,
+        )
+        .unwrap();
+        daemon
+            .handle_request(UID, request("cli-1-1", "hello"))
+            .await;
+        assert!(runtime.exists(), "the runs live in the runtime file");
+        assert!(!home.exists(), "the home keeps no runtime");
+        let Response::Conversations { entries, .. } =
+            daemon.handle_request(UID, Request::Conversations).await
+        else {
+            panic!("a listing");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].first_text, "hello");
+        // The runtime holds its lock, so a second daemon cannot open it.
+        let second = Daemon::open_with(
+            &dir.path().join("other").join("lg.db"),
+            &config(),
+            Arc::new(OfflineModel::new()),
+            UID,
+            false,
+            Extras {
+                runtime: Some(runtime.clone()),
+                ..Extras::default()
+            },
+        );
+        let error = format!("{:#}", second.unwrap_err());
+        assert!(error.contains("harvest.db"), "{error}");
+        drop(daemon);
+        // A home whose runtime moved never starts an empty one.
+        std::fs::write(
+            crate::tenants::moved_marker(&home),
+            runtime.display().to_string(),
+        )
+        .unwrap();
+        let error = Daemon::open(&home, &config(), Arc::new(OfflineModel::new()), UID, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("moved to"), "{error}");
+        assert!(!home.exists());
     }
 
     #[cfg(feature = "history")]

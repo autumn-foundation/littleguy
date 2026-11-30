@@ -23,8 +23,8 @@ use autumn_web::sse::{Event, Sse};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use super::Web;
 use super::decisions::Poll;
+use super::{Owner, Web};
 
 mod scripts;
 use crate::client::render;
@@ -34,7 +34,7 @@ use crate::protocol::{
     Response as Answer, Speaker, Turn,
 };
 
-/// The session key that marks the owner.
+/// The session key that holds the name of the owner who signed in.
 pub const OWNER_KEY: &str = "lg.owner";
 
 /// The text for a browser with no owner session.
@@ -114,9 +114,22 @@ fn web(state: &AppState) -> Option<std::sync::Arc<Web>> {
     state.extension::<Web>()
 }
 
-/// Whether the session holds the owner.
-async fn is_owner(session: &Session) -> bool {
-    session.get(OWNER_KEY).await.as_deref() == Some("1")
+/// The owner whose session this is, or the answer that refuses the
+/// request. The session holds the name of the owner who signed in.
+async fn signed(
+    state: &AppState,
+    session: &Session,
+    fragment: bool,
+) -> Result<Owner, Box<Response>> {
+    let Some(name) = session.get(OWNER_KEY).await else {
+        return Err(Box::new(unsigned(fragment)));
+    };
+    let Some(web) = web(state) else {
+        return Err(Box::new(broken()));
+    };
+    web.owner(&name)
+        .cloned()
+        .ok_or_else(|| Box::new(unsigned(fragment)))
 }
 
 /// The answer for a request with no owner session.
@@ -163,7 +176,7 @@ fn page(title: &str, csrf: Option<&str>, body: &Markup) -> Markup {
 }
 
 /// Asks the daemon, and turns a failure into an answer for the page.
-async fn ask(web: &Web, request: Request) -> Answer {
+async fn ask(web: &Owner, request: Request) -> Answer {
     web.handle
         .ask(request)
         .await
@@ -238,11 +251,9 @@ fn answer_turn(text: &str, ok: bool) -> Markup {
 /// The page of the owner: the conversation, and the box to write in.
 #[get("/")]
 async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let history = ask(&web, Request::History).await;
     let pending = pending(&web).await;
@@ -287,11 +298,9 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
 /// The page of approvals, pairing, refine and connections.
 #[get("/manage")]
 async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let approvals = approvals_section(&web, None).await;
     let pairs = pairs_section(&web, None).await;
@@ -401,7 +410,7 @@ struct Counts {
 
 impl Counts {
     /// Asks the daemon for each listing.
-    async fn of(web: &Web) -> Self {
+    async fn of(web: &Owner) -> Self {
         Self {
             plans: ask(web, Request::Plans).await,
             skills: ask(web, Request::Skills).await,
@@ -476,11 +485,9 @@ async fn workspace(
     csrf: CsrfToken,
     Query(open): Query<Open>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let tab = Tab::parse(open.tab.as_deref());
     let counts = Counts::of(&web).await;
@@ -503,7 +510,7 @@ async fn workspace(
 }
 
 /// The files tab: the files, and the one at `path`.
-async fn files_view(web: &Web, path: Option<&str>) -> Markup {
+async fn files_view(web: &Owner, path: Option<&str>) -> Markup {
     let files = ask(web, Request::Workspace).await;
     let file = match path {
         Some(path) => Some(
@@ -550,11 +557,9 @@ async fn files_view(web: &Web, path: Option<&str>) -> Markup {
 /// like lost history.
 #[get("/history")]
 async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let listing = ask(&web, Request::Conversations).await;
     let body = html! {
@@ -613,11 +618,9 @@ async fn past(
     csrf: CsrfToken,
     Path(id): Path<i64>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let answer = ask(&web, Request::Conversation { id }).await;
     let body = html! {
@@ -905,11 +908,9 @@ async fn decide_plan(
     Path((decision, id)): Path<(String, i64)>,
 ) -> Response {
     use crate::protocol::PlanDecision;
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let (decision, tab) = match decision.as_str() {
         "accept" => (PlanDecision::Accept, Tab::Goals),
@@ -1098,11 +1099,9 @@ async fn decide_skill(
     session: Session,
     Path((action, target)): Path<(String, String)>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let draft = target.parse::<i64>();
     let request = match (action.as_str(), draft) {
@@ -1232,11 +1231,9 @@ async fn decide_patch(
     session: Session,
     Path((action, id, digest)): Path<(String, i64, String)>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let request = match action.as_str() {
         "open" => Request::OpenPatch { id, digest },
@@ -1265,11 +1262,9 @@ async fn accept_script(
     session: Session,
     Path((id, digest)): Path<(i64, String)>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let answer = ask(&web, Request::AcceptScript { id, digest }).await;
     script_answer(&web, &answer, Some(id), None).await
@@ -1283,11 +1278,9 @@ async fn decide_script(
     session: Session,
     Path((action, target)): Path<(String, String)>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let request = match (action.as_str(), target.parse::<i64>()) {
         ("decline", Ok(id)) => Request::DeclineScript { id },
@@ -1303,7 +1296,7 @@ async fn decide_script(
 /// The scripts tab after a decision: a refusal goes on top, and the tabs
 /// swap out of band, so the waiting count stays right.
 async fn script_answer(
-    web: &Web,
+    web: &Owner,
     answer: &Answer,
     id: Option<i64>,
     name: Option<&str>,
@@ -1364,17 +1357,22 @@ async fn login(
     let Some(web) = web(&state) else {
         return broken();
     };
-    if !web.logins.redeem(&form.token) {
+    // Each owner has its own links. The token finds its owner.
+    let Some(owner) = web
+        .owners
+        .iter()
+        .find(|owner| owner.logins.redeem(&form.token))
+    else {
         let body = page(
             "Sign in",
             None,
             &html! { h1 { "littleguy" } p { "This link was used or is too old. " (SIGN_IN) } },
         );
         return (StatusCode::FORBIDDEN, body).into_response();
-    }
+    };
     // A new id, so a session id that was set before sign-in is worth nothing.
     session.rotate_id().await;
-    session.insert(OWNER_KEY, "1").await;
+    session.insert(OWNER_KEY, owner.name.as_str()).await;
     Redirect::to("/").into_response()
 }
 
@@ -1396,11 +1394,9 @@ struct Message {
 /// Starts a new conversation. The answer replaces the thread.
 #[post("/new")]
 async fn new_conversation(State(state): State<AppState>, session: Session) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     match ask(&web, Request::NewConversation).await {
         Answer::Cleared => html! { p.empty { "Say hi to littleguy." } }.into_response(),
@@ -1414,11 +1410,9 @@ async fn chat(
     session: Session,
     Form(form): Form<Message>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let id = web.streams.put(web.handle.chat_live(form.text));
     answer_markdown(Markstream::stream(format!("/chat/stream/{id}"))).into_response()
@@ -1431,11 +1425,9 @@ async fn chat_stream(
     session: Session,
     Path(id): Path<String>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     Sse::new(answer_events(web.streams.take(&id)))
         .keep_alive(autumn_web::sse::keep_alive())
@@ -1501,7 +1493,7 @@ fn chat_text(answer: &Answer) -> (String, bool) {
 
 /// The calls that wait, as cards under the thread of the chat. The chat
 /// script asks for them again after each answer.
-async fn pending(web: &Web) -> Markup {
+async fn pending(web: &Owner) -> Markup {
     let answer = ask(web, Request::Approvals).await;
     html! {
         div #pending aria-live="polite" {
@@ -1537,11 +1529,9 @@ fn card(entry: &ApprovalEntry) -> Markup {
 /// The calls that wait, for the chat.
 #[get("/chat/pending")]
 async fn chat_pending(State(state): State<AppState>, session: Session) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     pending(&web).await.into_response()
 }
@@ -1554,11 +1544,9 @@ async fn chat_decide(
     session: Session,
     Path((id, choice)): Path<(i64, String)>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let (request, done) = match choice.as_str() {
         "approve" => (Request::Approve { id }, "Approved"),
@@ -1590,11 +1578,9 @@ async fn chat_decided(
     session: Session,
     Path(id): Path<i64>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let answer = match web.decisions.take(id) {
         Poll::Running => return StatusCode::NO_CONTENT.into_response(),
@@ -1619,7 +1605,7 @@ async fn chat_decided(
 }
 
 /// The approvals section, with `notice` on top.
-async fn approvals_section(web: &Web, notice: Option<Markup>) -> Markup {
+async fn approvals_section(web: &Owner, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Approvals).await;
     html! {
         section #approvals {
@@ -1678,11 +1664,9 @@ async fn decide(
     request: Request,
     done: &str,
 ) -> Response {
-    if !is_owner(session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(state) else {
-        return broken();
+    let web = match signed(state, session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let asked = web.clone();
     web.decisions
@@ -1701,11 +1685,9 @@ async fn decide(
 /// answers with no content, so the section keeps its notice and asks again.
 #[get("/approvals/{id}/result")]
 async fn decided(State(state): State<AppState>, session: Session, Path(id): Path<i64>) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     match web.decisions.take(id) {
         Poll::Running => StatusCode::NO_CONTENT.into_response(),
@@ -1719,7 +1701,7 @@ async fn decided(State(state): State<AppState>, session: Session, Path(id): Path
 }
 
 /// The pairing section, with `notice` on top.
-async fn pairs_section(web: &Web, notice: Option<Markup>) -> Markup {
+async fn pairs_section(web: &Owner, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Pairs).await;
     html! {
         section #pairs {
@@ -1790,7 +1772,7 @@ async fn unpair(
 }
 
 /// The refine section, with `notice` on top.
-async fn overlays_section(web: &Web, notice: Option<Markup>) -> Markup {
+async fn overlays_section(web: &Owner, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Overlays).await;
     html! {
         section #refine {
@@ -1844,11 +1826,9 @@ async fn overlay(
     session: Session,
     Path(version): Path<u64>,
 ) -> Response {
-    if !is_owner(&session).await {
-        return unsigned(false);
-    }
-    let Some(web) = web(&state) else {
-        return broken();
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let answer = ask(&web, Request::OverlayShow { version }).await;
     let body = match &answer {
@@ -1890,7 +1870,7 @@ async fn rollback(State(state): State<AppState>, session: Session) -> Response {
 }
 
 /// The OAuth connections, when the build has them.
-async fn connections_section(web: &Web) -> Markup {
+async fn connections_section(web: &Owner) -> Markup {
     let answer = ask(web, Request::Connections).await;
     html! {
         section #connections {
@@ -1923,7 +1903,7 @@ enum Section {
 }
 
 /// The markup of `section` for `web`, with `notice` on top.
-async fn render_section(web: &Web, section: Section, notice: Option<Markup>) -> Markup {
+async fn render_section(web: &Owner, section: Section, notice: Option<Markup>) -> Markup {
     match section {
         Section::Approvals => approvals_section(web, notice).await,
         Section::Pairs => pairs_section(web, notice).await,
@@ -1933,22 +1913,18 @@ async fn render_section(web: &Web, section: Section, notice: Option<Markup>) -> 
 
 /// Renders one section for the owner.
 async fn show(state: &AppState, session: &Session, section: Section) -> Response {
-    if !is_owner(session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(state) else {
-        return broken();
+    let web = match signed(state, session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     render_section(&web, section, None).await.into_response()
 }
 
 /// Sends `request`, then renders `section` again with the answer on top.
 async fn act(state: &AppState, session: &Session, request: Request, section: Section) -> Response {
-    if !is_owner(session).await {
-        return unsigned(true);
-    }
-    let Some(web) = web(state) else {
-        return broken();
+    let web = match signed(state, session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
     };
     let answer = ask(&web, request).await;
     render_section(&web, section, Some(note(&answer)))

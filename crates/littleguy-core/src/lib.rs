@@ -14,6 +14,7 @@ pub mod patch_path;
 pub mod reload;
 pub mod route;
 pub mod script_name;
+pub mod tenant_name;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelRoute, ChatConfig, CompactionConfig, Config,

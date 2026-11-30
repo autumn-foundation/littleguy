@@ -274,8 +274,8 @@ waited. The first start moves the memory rows of `memory.db` into the
 directory once, and leaves `memory.db` as it was, so `backend = "sqlite"`
 goes back. A change of `dimensions` needs a new directory. A clear tombstones
 what it removes, so `recall` no longer finds it. The history stays, as
-AletheiaDB keeps it immutable. AletheiaDB on a `[fleet]` waits for F2, so `lg serve`
-refuses `backend = "aletheia"` there.
+AletheiaDB keeps it immutable. The fleet ships SQLite files only, so `lg serve`
+refuses `backend = "aletheia"` with a `[fleet]`.
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.
 
@@ -1005,12 +1005,14 @@ signature guards them.
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
 section, the memory, the episode log, the approvals and the refine
-overlays live in a tenant database, `<owner>.db`, and the replicator of
-autumn-web ships its WAL to a replica:
+overlays live in a tenant database, `<owner>.db`, on the database fleet of
+autumn-web. The fleet ships the WAL of each file to a replica. The runtime
+of the owner moves to `<owner>.harvest.db` beside it:
 
 ```toml
 [fleet]
 root = "/data/fleet"       # the default is `fleet` next to the database
+tenants = ["ana.toml"]     # the config of each other owner on this host
 restore_missing = true     # a new volume restores the file from the replica
 rpo_secs = 30              # the default; it ships every 15 s
 
@@ -1023,14 +1025,35 @@ force_path_style = true
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
 
-Any S3-compatible store fits: R2, S3 or Tigris. The first start moves the
-rows of `memory.db` into the tenant database. With a `[refine]` section, it
-also moves the rows of `overlays.db`. Each old file then gets the suffix
-`.imported`. Serve one owner from one host
-only: nothing fences a second host yet. The OAuth connections and `lg.db`
-stay on the volume for now.
-[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) explains the
-design.
+Any S3-compatible store fits: R2, S3 or Tigris. Each tenant ships under
+`littleguy/tenants/<owner>`, the key of F1, so an F1 replica restores. The
+first start moves the rows of `memory.db` into the tenant database. With a
+`[refine]` section, it also moves the rows of `overlays.db`. Each old file
+then gets the suffix `.imported`. The start also moves `lg.db` to
+`<owner>.harvest.db`, and `lg.db.moved` names the new place. Serve an owner
+from one host only: nothing fences a second host yet. The OAuth
+connections stay on the volume for now. The runtime file does not ship
+yet.
+
+One `lg serve` serves each owner of `tenants`. A relative path starts at
+the folder of the host config. Each owner gets its own daemon, its own
+tenant, its own house keys, and a home folder `tenants/<owner>/` beside
+`lg.db`. A tenant config cannot set `[fleet]`, `[hooks]`, `[ui]` or
+`[san_mateo]`: the host binds them. A tenant reads its own sealed keys,
+and from the environment only the model and search keys. The chat channels
+of the environment serve the host owner only. The host operator writes
+each tenant config: it can run code as the user of `lg serve`. Talk to a
+tenant with `--tenant`:
+
+```sh
+lg --tenant ana chat "hi"
+lg --tenant ana ui                       # a sign-in link of ana
+lg --tenant ana keys set OPENAI_API_KEY < key.txt  # a house key of ana
+```
+
+[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) and
+[ADR 0048](docs/adr/0048-an-agent-per-tenant-on-a-database-fleet.md)
+explain the design.
 
 ## Refine loop
 

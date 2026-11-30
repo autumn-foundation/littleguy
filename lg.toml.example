@@ -287,3 +287,12 @@ bind = "127.0.0.1:3004"
 # [hooks]
 # bind = "0.0.0.0:8080"
 # token_env = "LG_HOOK_TOKEN"
+
+## A tenant per owner on a database fleet, shipped to a replica (ADR 0048).
+## Needs the `fleet` feature. Each file of tenants is the config of one
+## more owner on this host. Talk to one with `lg --tenant <owner>`.
+# [fleet]
+# tenants = ["ana.toml"]
+# restore_missing = true
+# [fleet.replica]
+# path = "/mnt/replica"

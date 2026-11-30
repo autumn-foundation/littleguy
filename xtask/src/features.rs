@@ -144,8 +144,11 @@ fn walk(
         if let Some(dep) = item.strip_prefix("dep:") {
             adds.crates.insert(dep.to_owned());
         } else if let Some((dep, inner)) = item.split_once('/') {
+            // `dep?/inner` is weak: it turns `inner` on only when another
+            // feature adds `dep`.
+            let weak = dep.ends_with('?');
             let dep = dep.trim_end_matches('?');
-            if krate.optional.contains(dep) {
+            if !weak && krate.optional.contains(dep) {
                 adds.crates.insert(dep.to_owned());
             }
             if crates.iter().any(|krate| krate.name == dep) {
@@ -413,6 +416,19 @@ mod tests {
             BTreeSet::from([String::from("harvest/sandbox")])
         );
         assert_eq!(adds(&crates, "outer", "gone"), Adds::default());
+    }
+
+    #[test]
+    fn a_weak_feature_adds_no_crate() {
+        let crates = vec![krate(
+            "outer",
+            &[("db", &["plugin?/sqlite"]), ("both", &["db", "dep:plugin"])],
+            &["plugin"],
+        )];
+        let db = adds(&crates, "outer", "db");
+        assert!(db.crates.is_empty(), "{:?}", db.crates);
+        assert_eq!(db.outside, BTreeSet::from([String::from("plugin/sqlite")]));
+        assert!(adds(&crates, "outer", "both").crates.contains("plugin"));
     }
 
     #[test]

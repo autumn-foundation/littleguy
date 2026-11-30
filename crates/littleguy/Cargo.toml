@@ -147,11 +147,13 @@ api = ["oauth", "littleguy-tools/api"]
 # change to its repository, and the owner opens it as a draft PR (ADR 0042).
 # Needs `api`.
 patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
-# `[fleet]`: the memory, the episodes, the approvals and the refine
-# overlays in a tenant database, replicated to a directory or an
-# S3-compatible store by autumn-web. The replication of autumn-web needs a
-# database backend, so it takes `postgres`.
-fleet = ["autumn-web/postgres", "autumn-web/http-client", "dep:tokio-util"]
+# `[fleet]`: a tenant per owner on the database fleet of autumn-web. The
+# tenant holds the memory, the episodes, the approvals and the refine
+# overlays. The fleet ships each tenant to a directory or an S3-compatible
+# store. One `lg serve` serves each owner of `tenants` (ADR 0048). The
+# fleet needs the `sqlite` backend of autumn-web. The plugin of `camel`
+# then needs it too.
+fleet = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "dep:tokio-util"]
 
 [dev-dependencies]
 autumn-web = { version = "0.11.0", default-features = false, features = ["maud", "htmx", "test-support"] }

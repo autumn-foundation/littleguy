@@ -70,6 +70,7 @@ mod scripts;
 #[cfg(feature = "skills")]
 mod skills;
 mod stamp;
+mod tenants;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;
@@ -104,6 +105,11 @@ struct Cli {
     /// The daemon socket. Defaults to `<data home>/littleguy/lg.sock`.
     #[arg(long, global = true, env = "LG_SOCKET")]
     socket: Option<PathBuf>,
+    /// Talk to the daemon of this fleet tenant, on its socket beside the
+    /// host socket (ADR 0048).
+    #[cfg(feature = "fleet")]
+    #[arg(long, global = true, env = "LG_TENANT")]
+    tenant: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -203,10 +209,23 @@ struct KeysArgs {
 
 /// Runs one `lg keys` command on standard input, and prints its text.
 #[cfg(feature = "sealed-keys")]
-fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
+fn keys(
+    args: KeysArgs,
+    env: &Env,
+    #[cfg(feature = "fleet")] tenant: Option<&OwnerName>,
+) -> Result<bool> {
     let db = match args.db {
         Some(db) => db,
         None => env.db()?,
+    };
+    // A tenant keeps its house keys in its own home (ADR 0048).
+    #[cfg(feature = "fleet")]
+    let db = match tenant {
+        Some(owner) => {
+            tenant_keys(&args.command, owner)?;
+            tenants::home_of(&db, owner).join(tenants::HOME_DB)
+        }
+        None => db,
     };
     let config = match &args.command {
         house_keys::cli::KeysCommand::Import { names } if names.is_empty() => {
@@ -836,16 +855,23 @@ fn hook_token(config: &Config, keys: &house_keys::HouseKeys) -> Result<Option<we
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the skills and scripts folders next to it, unless `[skills]`
-/// or `[scripts]` names one.
-fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Daemon {
+/// reads, and the skills and scripts folders in `folder`, unless `[skills]`
+/// or `[scripts]` names one. `folder` defaults to the folder of the file.
+fn with_config_file(
+    daemon: daemon::Daemon,
+    file: Option<PathBuf>,
+    folder: Option<PathBuf>,
+) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
+    let folder = folder.or_else(|| file.parent().map(Path::to_path_buf));
     #[cfg(feature = "skills")]
-    let skills = file.parent().map(|parent| parent.join("skills"));
+    let skills = folder.as_ref().map(|folder| folder.join("skills"));
     #[cfg(feature = "scripts")]
-    let scripts = file.parent().map(|parent| parent.join("scripts"));
+    let scripts = folder.as_ref().map(|folder| folder.join("scripts"));
+    #[cfg(not(any(feature = "skills", feature = "scripts")))]
+    let _ = folder;
     let daemon = daemon.with_config_file(file);
     #[cfg(feature = "skills")]
     let daemon = match skills {
@@ -909,30 +935,165 @@ async fn open_memory(
     ))
 }
 
-async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let config = load_config(args.config.as_deref(), env)?;
-    features::check(&config)?;
-    let db = match args.db.clone() {
-        Some(db) => db,
-        None => env.db()?,
+/// One owner, ready to run: its daemon and what its loop takes.
+struct Started {
+    daemon: daemon::Daemon,
+    listener: tokio::net::UnixListener,
+    links: daemon::Links,
+    camel: Option<camel::Camel>,
+    jobs: daemon::Jobs,
+    socket: PathBuf,
+}
+
+/// What the host owner adds to the app: the hooks and the Slack hook.
+#[derive(Default)]
+struct HostParts {
+    hooks: Option<web::HookToken>,
+    #[cfg(feature = "slack")]
+    slack: Option<web::SlackHook>,
+}
+
+/// The fleet of the host, and the home lock of each owner on it.
+#[cfg(feature = "fleet")]
+struct HostFleet {
+    fleet: fleet::Fleet,
+    /// Held until the fleet closes, so no other daemon opens a home.
+    _homes: Vec<fleet::HomeLock>,
+}
+
+/// The fleet of the host. A build without `fleet` has none.
+#[cfg(not(feature = "fleet"))]
+type HostFleet = std::convert::Infallible;
+
+/// Takes the home of each of `owners`, then opens a tenant for each, when
+/// `config` has a `[fleet]`. The first start of the host owner on a fleet
+/// moves `lg.db` to its runtime file (ADR 0048).
+#[cfg(feature = "fleet")]
+async fn open_fleet(
+    config: &Config,
+    db: &Path,
+    owners: &[tenants::Owner],
+) -> Result<Option<HostFleet>> {
+    let Some(section) = &config.fleet else {
+        return Ok(None);
     };
+    // The homes come first, so a second host stops before its fleet ships.
+    let mut homes = Vec::new();
+    for owner in owners {
+        let runtime = fleet::runtime_path(section, db, &owner.config.owner)?;
+        homes.push(fleet::take_home(&owner.db, &runtime)?);
+    }
+    let names: Vec<_> = owners
+        .iter()
+        .map(|owner| owner.config.owner.clone())
+        .collect();
+    let opened = fleet::Fleet::open(section, db, &names).await?;
+    tracing::info!(root = %opened.root().display(), tenants = names.len(), "the fleet is open");
+    Ok(Some(HostFleet {
+        fleet: opened,
+        _homes: homes,
+    }))
+}
+
+/// A build without `fleet` opens no fleet. `features::check` refuses a
+/// `[fleet]` before this.
+#[cfg(not(feature = "fleet"))]
+#[expect(
+    clippy::unused_async,
+    reason = "it stands in for the async open of a build with `fleet`"
+)]
+async fn open_fleet(
+    _config: &Config,
+    _db: &Path,
+    _owners: &[tenants::Owner],
+) -> Result<Option<HostFleet>> {
+    Ok(None)
+}
+
+/// Closes the fleet, which ships the last writes of each tenant. The home
+/// locks go after it.
+#[cfg(feature = "fleet")]
+async fn close_fleet(host: Option<HostFleet>) {
+    if let Some(host) = host {
+        host.fleet.close().await;
+    }
+}
+
+/// A build without `fleet` has no fleet to close.
+#[cfg(not(feature = "fleet"))]
+#[expect(
+    clippy::unused_async,
+    reason = "it stands in for the async close of a build with `fleet`"
+)]
+async fn close_fleet(_fleet: Option<HostFleet>) {}
+
+/// The tenant database and the runtime file of `owner` in `host`, or
+/// `None` for each to keep them beside its database.
+#[cfg(feature = "fleet")]
+fn tenant_files(
+    host: Option<&HostFleet>,
+    owner: &tenants::Owner,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    host.and_then(|host| host.fleet.tenant(&owner.config.owner))
+        .map_or((None, None), |tenant| {
+            (
+                Some(tenant.path().to_path_buf()),
+                Some(tenant.runtime().to_path_buf()),
+            )
+        })
+}
+
+/// A build without `fleet` keeps both files beside the database.
+#[cfg(not(feature = "fleet"))]
+const fn tenant_files(
+    _host: Option<&HostFleet>,
+    _owner: &tenants::Owner,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    (None, None)
+}
+
+/// Opens the daemon of `owner`, its socket and its camel routes. Only the
+/// host owner takes the chat channels of the environment and the hooks.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one step per part of a daemon, in the order that they must open"
+)]
+async fn start_owner(
+    owner: tenants::Owner,
+    args: &ServeArgs,
+    plan: &web::Plan,
+    fleet: Option<&HostFleet>,
+) -> Result<(Started, web::Owner, HostParts)> {
+    let (tenant, runtime) = tenant_files(fleet, &owner);
+    let tenants::Owner {
+        config,
+        file,
+        db,
+        socket,
+        host,
+    } = owner;
     // The house keys open first: each secret below reads through them.
-    let keys = Arc::new(house_keys::HouseKeys::load(&db, house_keys::process_env())?);
+    let keys = house_keys::HouseKeys::load(&db, house_keys::process_env())?;
+    // A tenant reads only the model and search keys of the host.
+    #[cfg(feature = "fleet")]
+    let keys = if host {
+        keys
+    } else {
+        keys.env_limited_to(tenants::TENANT_ENV)
+    };
+    let keys = Arc::new(keys);
     let secret = |var: &str| keys.get(var);
-    let model = build_model(&args, &db, secret)?;
-    let links = links(&args, secret, config.hooks.is_some())?;
+    let model = build_model(args, &db, secret)?;
+    let links = if host {
+        links(args, secret, config.hooks.is_some())?
+    } else {
+        daemon::Links::default()
+    };
     let uid = rustix::process::getuid().as_raw();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, &keys).await?;
     let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
-    // The tenant database opens before the daemon, which keeps its stores
-    // there.
-    #[cfg(feature = "fleet")]
-    let tenant = match &config.fleet {
-        Some(fleet) => Some(fleet::Tenant::open(fleet, &db, &config.owner).await?),
-        None => None,
-    };
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
     let aletheia = open_memory(&config, &db, &keys).await?;
@@ -949,12 +1110,10 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         slack: links.slack.is_some(),
         #[cfg(not(feature = "slack"))]
         slack: false,
-        #[cfg(feature = "fleet")]
-        tenant: tenant.as_ref().map(|tenant| tenant.path().to_path_buf()),
-        #[cfg(not(feature = "fleet"))]
-        tenant: None,
+        tenant,
+        runtime: runtime.clone(),
         #[cfg(feature = "auto-approve")]
-        reviewer: build_reviewer(&args, &db, secret)?,
+        reviewer: build_reviewer(args, &db, secret)?,
         keys: Arc::clone(&keys),
         #[cfg(feature = "aletheia")]
         aletheia,
@@ -965,21 +1124,37 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let discord = false;
     // The hook token is read first, so a missing one fails before the
     // daemon opens its database.
-    let plan = web::Plan::of(&config);
-    let hooks = hook_token(&config, &keys)?;
+    let hooks = if host {
+        hook_token(&config, &keys)?
+    } else {
+        None
+    };
     let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
-    // The daemon watches its config file, and `lg reload` reads it too.
-    let daemon = with_config_file(daemon, config_file(args.config.as_deref(), env));
+    // The daemon watches its config file, and `lg reload` reads it too. A
+    // tenant keeps its skills and scripts in its home, apart from the host.
+    let folder = (!host)
+        .then(|| db.parent().map(Path::to_path_buf))
+        .flatten();
+    let daemon = with_config_file(daemon, file, folder);
+    #[cfg(feature = "fleet")]
+    let daemon = match (&config.fleet, host) {
+        (Some(fleet), false) => daemon.with_host_fleet(fleet.clone()),
+        _ => daemon,
+    };
     #[cfg(feature = "oauth")]
     let daemon = match connections {
         Some(started) => daemon.with_connections(started),
         None => daemon,
     };
     let listener = daemon::bind(&socket).await?;
+    let runtime_db = runtime.unwrap_or_else(|| db.clone());
     #[cfg(feature = "camel")]
-    let camel = camel(&config, daemon.camel_mapper(&config), &db).await?;
+    let camel = camel(&config, daemon.camel_mapper(&config), &runtime_db).await?;
     #[cfg(not(feature = "camel"))]
-    let camel: Option<camel::Camel> = None;
+    let camel: Option<camel::Camel> = {
+        let _ = &runtime_db;
+        None
+    };
     let (handle, jobs) = daemon::jobs(uid);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
     let logins = web::Logins::new(web::base_url(plan.bind));
@@ -989,33 +1164,156 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     } else {
         daemon
     };
-    #[cfg(feature = "slack")]
-    let slack = slack_hook(&links, &daemon, &handle);
-    let routes = web::Web {
-        handle,
-        logins,
-        streams: web::Streams::default(),
-        decisions: web::Decisions::default(),
+    let parts = HostParts {
         hooks,
         #[cfg(feature = "slack")]
-        slack,
+        slack: host.then(|| slack_hook(&links, &daemon, &handle)).flatten(),
     };
-    web::serve(routes, &plan, move |stop| {
-        tokio::spawn(async move {
-            let stopped = async move { stop.notified().await };
-            daemon::run(daemon, listener, links, camel, jobs, stopped).await
-        })
-    })
-    .await?;
-    // The daemon has stopped, so the replicator ships the last writes.
-    #[cfg(feature = "fleet")]
-    if let Some(tenant) = tenant {
-        tenant.close().await;
+    let pages = web::Owner::new(config.owner.as_str(), handle, logins);
+    let started = Started {
+        daemon,
+        listener,
+        links,
+        camel,
+        jobs,
+        socket,
+    };
+    Ok((started, pages, parts))
+}
+
+/// Starts the daemon of each of `owners`. When one fails, the sockets of
+/// the others go, and the error comes back.
+async fn start_all(
+    owners: Vec<tenants::Owner>,
+    args: &ServeArgs,
+    plan: &web::Plan,
+    fleet: Option<&HostFleet>,
+) -> Result<(Vec<Started>, Vec<web::Owner>, HostParts)> {
+    let mut started: Vec<Started> = Vec::new();
+    let mut pages = Vec::new();
+    let mut host = HostParts::default();
+    for owner in owners {
+        let is_host = owner.host;
+        match Box::pin(start_owner(owner, args, plan, fleet)).await {
+            Ok((one, page, parts)) => {
+                if is_host {
+                    host = parts;
+                }
+                started.push(one);
+                pages.push(page);
+            }
+            Err(error) => {
+                // The daemons that started never ran. Their sockets go.
+                for one in started {
+                    let _ = std::fs::remove_file(&one.socket);
+                }
+                return Err(error);
+            }
+        }
     }
-    // The socket file goes with the daemon. A crash leaves it, and the next
-    // start replaces it.
-    let _ = std::fs::remove_file(&socket);
+    Ok((started, pages, host))
+}
+
+/// Runs each daemon until `stop`, then waits for each to end. Returns the
+/// first error.
+async fn run_all(started: Vec<Started>, stop: Arc<tokio::sync::Notify>) -> Result<()> {
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let mut loops = tokio::task::JoinSet::new();
+    for one in started {
+        let mut told = told.clone();
+        let stopped = async move {
+            let _ = told.wait_for(|stop| *stop).await;
+        };
+        loops.spawn(daemon::run(
+            one.daemon,
+            one.listener,
+            one.links,
+            one.camel,
+            one.jobs,
+            stopped,
+        ));
+    }
+    stop.notified().await;
+    let _ = tell.send(true);
+    let mut first = Ok(());
+    while let Some(ended) = loops.join_next().await {
+        let ended = ended.map_err(anyhow::Error::from).and_then(|run| run);
+        if first.is_ok() {
+            first = ended;
+        }
+    }
+    first
+}
+
+async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
+    let config = load_config(args.config.as_deref(), env)?;
+    features::check(&config)?;
+    let db = match args.db.clone() {
+        Some(db) => db,
+        None => env.db()?,
+    };
+    let file = config_file(args.config.as_deref(), env);
+    // The host owner first, then each tenant of `[fleet]` (ADR 0048).
+    let owners = tenants::owners(&config, file.as_deref(), &db, &socket)?;
+    for owner in &owners[1..] {
+        features::check(&owner.config)?;
+    }
+    // The tenant databases open before the daemons, which keep their stores
+    // there.
+    let fleet = open_fleet(&config, &db, &owners).await?;
+    let plan = web::Plan::of(&config);
+    let (started, pages, host) = match start_all(owners, &args, &plan, fleet.as_ref()).await {
+        Ok(started) => started,
+        Err(error) => {
+            // No daemon ran, so the fleet closes with nothing more to ship.
+            close_fleet(fleet).await;
+            return Err(error);
+        }
+    };
+    let sockets: Vec<PathBuf> = started.iter().map(|one| one.socket.clone()).collect();
+    let routes = web::Web {
+        owners: pages,
+        hooks: host.hooks,
+        #[cfg(feature = "slack")]
+        slack: host.slack,
+    };
+    let served = web::serve(routes, &plan, move |stop| {
+        tokio::spawn(run_all(started, stop))
+    })
+    .await;
+    // The daemons have stopped, so the fleet ships the last writes.
+    close_fleet(fleet).await;
+    // The socket files go with the daemons. A crash leaves them, and the
+    // next start replaces them.
+    for socket in sockets {
+        let _ = std::fs::remove_file(&socket);
+    }
+    served
+}
+
+/// Refuses an import with no names for a tenant. It would read the host
+/// config and seal the host keys that it names into the tenant.
+#[cfg(all(feature = "fleet", feature = "sealed-keys"))]
+fn tenant_keys(command: &house_keys::cli::KeysCommand, owner: &OwnerName) -> Result<()> {
+    if matches!(command, house_keys::cli::KeysCommand::Import { names } if names.is_empty()) {
+        anyhow::bail!(
+            "name each key to import for a tenant, such as `lg --tenant {owner} keys import OPENAI_API_KEY`"
+        );
+    }
     Ok(())
+}
+
+/// The owner that `--tenant` names. `lg serve` serves every owner, so it
+/// refuses the flag.
+#[cfg(feature = "fleet")]
+fn tenant_of(flag: Option<&str>, command: &Command) -> Result<Option<OwnerName>> {
+    let Some(name) = flag else {
+        return Ok(None);
+    };
+    if matches!(command, Command::Serve(_)) {
+        anyhow::bail!("`lg serve` serves every tenant: drop --tenant, or unset LG_TENANT");
+    }
+    tenants::tenant_flag(name).map(Some)
 }
 
 /// Sends one request and prints the answer.
@@ -1031,6 +1329,13 @@ async fn run(cli: Cli) -> Result<bool> {
     let socket = match cli.socket {
         Some(socket) => socket,
         None => env.socket()?,
+    };
+    #[cfg(feature = "fleet")]
+    let tenant = tenant_of(cli.tenant.as_deref(), &cli.command)?;
+    #[cfg(feature = "fleet")]
+    let socket = match &tenant {
+        Some(owner) => tenants::socket_of(&socket, owner),
+        None => socket,
     };
     match cli.command {
         Command::Serve(args) => Box::pin(serve(socket, args, &env)).await.map(|()| true),
@@ -1072,7 +1377,12 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
         #[cfg(feature = "sealed-keys")]
-        Command::Keys(args) => keys(args, &env),
+        Command::Keys(args) => keys(
+            args,
+            &env,
+            #[cfg(feature = "fleet")]
+            tenant.as_ref(),
+        ),
     }
 }
 
@@ -1098,6 +1408,37 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "fleet", feature = "sealed-keys"))]
+    #[test]
+    fn a_tenant_imports_only_the_keys_that_it_names() {
+        let owner = OwnerName::new("ana").unwrap();
+        let all = house_keys::cli::KeysCommand::Import { names: Vec::new() };
+        let error = tenant_keys(&all, &owner).unwrap_err().to_string();
+        assert!(error.contains("name each key"), "{error}");
+        let named = house_keys::cli::KeysCommand::Import {
+            names: vec![String::from("OPENAI_API_KEY")],
+        };
+        assert!(tenant_keys(&named, &owner).is_ok());
+        assert!(tenant_keys(&house_keys::cli::KeysCommand::List, &owner).is_ok());
+    }
+
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn serve_refuses_a_tenant_and_names_the_variable() {
+        let cli = Cli::try_parse_from(["lg", "--tenant", "ana", "serve"]).unwrap();
+        let error = tenant_of(cli.tenant.as_deref(), &cli.command)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LG_TENANT"), "{error}");
+        let chat = Cli::try_parse_from(["lg", "--tenant", "ana", "chat", "hi"]).unwrap();
+        let owner = tenant_of(chat.tenant.as_deref(), &chat.command).unwrap();
+        assert_eq!(
+            owner.map(|owner| owner.as_str().to_owned()).as_deref(),
+            Some("ana")
+        );
+        assert!(tenant_of(Some("../x"), &chat.command).is_err());
+    }
 
     fn refine_request(words: &[&str]) -> Result<Request> {
         match Cli::try_parse_from(words).unwrap().command {

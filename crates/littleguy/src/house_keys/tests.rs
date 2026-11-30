@@ -397,3 +397,13 @@ env = ["NOTES_KEY", "LG_NOTES_TOKEN"]
         ["LG_HOOK_TOKEN", "LG_NOTES_TOKEN", "NOTES_KEY"]
     );
 }
+
+#[cfg(feature = "fleet")]
+#[test]
+fn a_limited_lookup_reads_only_the_named_variables() {
+    let keys = HouseKeys::env_only(env(&[("OPENAI_API_KEY", "o"), ("SLACK_BOT_TOKEN", "s")]))
+        .env_limited_to(&["OPENAI_API_KEY"]);
+    assert_eq!(keys.get("OPENAI_API_KEY").as_deref(), Some("o"));
+    assert_eq!(keys.get("SLACK_BOT_TOKEN"), None, "a host token leaked");
+    assert_eq!((Arc::new(keys).lookup())("SLACK_BOT_TOKEN"), None);
+}

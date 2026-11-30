@@ -5,8 +5,12 @@ use serde_json::json;
 
 use super::*;
 
-fn owner() -> OwnerName {
-    OwnerName::new(String::from("mark")).unwrap()
+fn owner(name: &str) -> OwnerName {
+    OwnerName::new(String::from(name)).unwrap()
+}
+
+fn mark() -> OwnerName {
+    owner("mark")
 }
 
 fn config(volume: &Path, replica: &Path, restore_missing: bool) -> FleetConfig {
@@ -15,15 +19,16 @@ fn config(volume: &Path, replica: &Path, restore_missing: bool) -> FleetConfig {
         restore_missing,
         rpo_secs: 2,
         replica: Replica::Path(replica.to_path_buf()),
+        tenants: Vec::new(),
     }
 }
 
-fn scope() -> MemoryScope {
-    MemoryScope::new("agent:assistant/mark")
+fn scope(owner: &OwnerName) -> MemoryScope {
+    MemoryScope::new(format!("agent:assistant/{owner}"))
 }
 
-async fn entries(stores: &SqliteStores) -> Vec<String> {
-    let blocks = MemoryStore::load(stores, &scope()).await.unwrap();
+async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
+    let blocks = MemoryStore::load(stores, &scope(owner)).await.unwrap();
     blocks
         .into_iter()
         .find(|block| block.label == "memory")
@@ -31,15 +36,15 @@ async fn entries(stores: &SqliteStores) -> Vec<String> {
         .entries
 }
 
-/// Writes one row of each store in the tenant database.
-async fn remember(tenant: &Tenant) {
-    let stores = SqliteStores::open_shared(tenant.path()).unwrap();
+/// Writes one row of each store in the tenant database at `path`.
+async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
+    let stores = SqliteStores::open_shared(path).unwrap();
     let add = MemoryOp::Add {
         block: String::from("memory"),
-        text: String::from("Mark drinks tea"),
+        text: fact.to_owned(),
     };
     stores
-        .apply(&scope(), add, &EditKey::new("k1"))
+        .apply(&scope(owner), add, &EditKey::new("k1"))
         .await
         .unwrap();
     stores.mark_sent("brief:1").unwrap();
@@ -48,41 +53,228 @@ async fn remember(tenant: &Tenant) {
         .unwrap();
 }
 
+/// The files under `dir`, as paths relative to it, sorted.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else if let Ok(relative) = path.strip_prefix(base) {
+                out.push(relative.display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_fleet_holds_a_tenant_for_each_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let owners = [mark(), owner("ana")];
+    let fleet = Fleet::open(
+        &config(&volume, &replica, false),
+        &volume.join("lg.db"),
+        &owners,
+    )
+    .await
+    .unwrap();
+    let root = volume.join("fleet");
+    assert_eq!(fleet.root(), root);
+    let mark_tenant = fleet.tenant(&mark()).unwrap();
+    let ana_tenant = fleet.tenant(&owner("ana")).unwrap();
+    assert_eq!(mark_tenant.path(), root.join("mark.db"));
+    assert_eq!(mark_tenant.runtime(), root.join("mark.harvest.db"));
+    // The host takes each home before the fleet opens, at the same path.
+    assert_eq!(
+        runtime_path(
+            &config(&volume, &replica, false),
+            &volume.join("lg.db"),
+            &mark()
+        )
+        .unwrap(),
+        mark_tenant.runtime()
+    );
+    assert_eq!(ana_tenant.path(), root.join("ana.db"));
+    assert_eq!(ana_tenant.owner(), &owner("ana"));
+    assert!(fleet.tenant(&owner("bo")).is_none());
+    remember(mark_tenant.path(), &mark(), "Mark drinks tea").await;
+    remember(ana_tenant.path(), &owner("ana"), "Ana drinks coffee").await;
+    let (mark_db, ana_db) = (
+        mark_tenant.path().to_path_buf(),
+        ana_tenant.path().to_path_buf(),
+    );
+    fleet.close().await;
+
+    // Each owner reads only its own rows.
+    let mark_stores = SqliteStores::open_shared(&mark_db).unwrap();
+    assert_eq!(
+        entries(&mark_stores, &mark()).await,
+        vec![String::from("Mark drinks tea")]
+    );
+    let ana_stores = SqliteStores::open_shared(&ana_db).unwrap();
+    assert_eq!(
+        entries(&ana_stores, &owner("ana")).await,
+        vec![String::from("Ana drinks coffee")]
+    );
+    // Each tenant ships under its own key.
+    let shipped = files_under(&replica);
+    for name in ["mark", "ana"] {
+        let prefix = format!("littleguy/tenants/{name}/");
+        assert!(
+            shipped.iter().any(|file| file.starts_with(&prefix)),
+            "no replica under {prefix}: {shipped:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_memory_comes_back_from_the_replica_on_a_new_volume() {
     let dir = tempfile::tempdir().unwrap();
     let replica = dir.path().join("replica");
     let first = dir.path().join("volume-a");
-    let tenant = Tenant::open(
+    let owners = [mark(), owner("ana")];
+    let fleet = Fleet::open(
         &config(&first, &replica, true),
         &first.join("lg.db"),
-        &owner(),
+        &owners,
     )
     .await
     .unwrap();
-    assert!(tenant.path().starts_with(first.join("fleet")));
-    remember(&tenant).await;
-    tenant.close().await;
+    remember(
+        fleet.tenant(&mark()).unwrap().path(),
+        &mark(),
+        "Mark drinks tea",
+    )
+    .await;
+    remember(
+        fleet.tenant(&owner("ana")).unwrap().path(),
+        &owner("ana"),
+        "Ana drinks coffee",
+    )
+    .await;
+    fleet.close().await;
 
     // The volume is lost. A new one has no fleet at all.
     let second = dir.path().join("volume-b");
-    let tenant = Tenant::open(
+    let fleet = Fleet::open(
         &config(&second, &replica, true),
         &second.join("lg.db"),
-        &owner(),
+        &owners,
     )
     .await
     .unwrap();
+    let tenant = fleet.tenant(&owner("ana")).unwrap();
     assert!(tenant.path().starts_with(second.join("fleet")));
     let stores = SqliteStores::open_shared(tenant.path()).unwrap();
     assert_eq!(
-        entries(&stores).await,
-        vec![String::from("Mark drinks tea")]
+        entries(&stores, &owner("ana")).await,
+        vec![String::from("Ana drinks coffee")]
     );
     assert!(stores.was_sent("brief:1").unwrap());
     assert_eq!(stores.approval(1).unwrap().unwrap().tool, "run_code");
     drop(stores);
-    tenant.close().await;
+    fleet.close().await;
+}
+
+/// Makes the F1 layout of `owner` on `volume`: the tenant file with rows,
+/// shipped by the single-file replicator of F1 to `replica`.
+async fn f1_volume(volume: &Path, replica: &Path, owner: &OwnerName) -> PathBuf {
+    let path = volume.join("fleet").join(format!("{owner}.db"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    SqliteStores::create_shared(&path).unwrap();
+    let settings = ReplicationConfig {
+        enabled: true,
+        rpo_secs: 2,
+        prefix: Some(String::from(F1_PREFIX)),
+        path: Some(replica.display().to_string()),
+        ..ReplicationConfig::default()
+    };
+    let url = format!("sqlite://{}", path.display());
+    let name = owner.as_str().to_owned();
+    let mut replicator = tokio::task::spawn_blocking(move || {
+        let clock: Arc<dyn ClockSource> = Arc::new(SystemClock);
+        autumn_web::replication::build(&settings, &url, &name, None, clock)
+            .unwrap()
+            .replicator
+    })
+    .await
+    .unwrap();
+    replicator = tokio::task::spawn_blocking(move || {
+        replicator.tick().unwrap();
+        replicator
+    })
+    .await
+    .unwrap();
+    remember(&path, owner, "Mark drinks tea").await;
+    tokio::task::spawn_blocking(move || {
+        replicator.tick().unwrap();
+        drop(replicator);
+    })
+    .await
+    .unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_f1_tenant_file_opens_without_a_migration_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let path = f1_volume(&volume, &replica, &mark()).await;
+    let fleet = Fleet::open(
+        &config(&volume, &replica, false),
+        &volume.join("lg.db"),
+        &[mark()],
+    )
+    .await
+    .unwrap();
+    // The same file opens, with its rows, and nothing else ran first.
+    assert_eq!(fleet.tenant(&mark()).unwrap().path(), path);
+    let stores = SqliteStores::open_shared(&path).unwrap();
+    assert_eq!(
+        entries(&stores, &mark()).await,
+        vec![String::from("Mark drinks tea")]
+    );
+    assert!(stores.was_sent("brief:1").unwrap());
+    drop(stores);
+    fleet.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_f1_replica_restores_on_a_new_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    f1_volume(&dir.path().join("volume-a"), &replica, &mark()).await;
+
+    let second = dir.path().join("volume-b");
+    let fleet = Fleet::open(
+        &config(&second, &replica, true),
+        &second.join("lg.db"),
+        &[mark()],
+    )
+    .await
+    .unwrap();
+    let stores = SqliteStores::open_shared(fleet.tenant(&mark()).unwrap().path()).unwrap();
+    assert_eq!(
+        entries(&stores, &mark()).await,
+        vec![String::from("Mark drinks tea")]
+    );
+    drop(stores);
+    fleet.close().await;
+    // The fleet ships on, under the same F1 key.
+    let shipped = files_under(&replica);
+    assert!(
+        shipped
+            .iter()
+            .all(|file| file.starts_with("littleguy/tenants/mark/")),
+        "{shipped:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -90,24 +282,23 @@ async fn a_reopen_on_the_same_volume_keeps_the_rows() {
     let dir = tempfile::tempdir().unwrap();
     let replica = dir.path().join("replica");
     let volume = dir.path().join("volume");
-    let fleet = config(&volume, &replica, false);
     // The default root is `fleet` beside the database.
     let fleet = FleetConfig {
         root: None,
-        ..fleet
+        ..config(&volume, &replica, false)
     };
     let db = volume.join("lg.db");
-    let tenant = Tenant::open(&fleet, &db, &owner()).await.unwrap();
-    assert_eq!(tenant.path().parent().map(Path::exists), Some(true));
-    assert!(tenant.path().starts_with(volume.join(FLEET_DIR)));
-    remember(&tenant).await;
-    tenant.close().await;
+    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    let path = opened.tenant(&mark()).unwrap().path().to_path_buf();
+    assert!(path.starts_with(volume.join(FLEET_DIR)));
+    remember(&path, &mark(), "Mark drinks tea").await;
+    opened.close().await;
 
-    let tenant = Tenant::open(&fleet, &db, &owner()).await.unwrap();
-    let stores = SqliteStores::open_shared(tenant.path()).unwrap();
+    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    let stores = SqliteStores::open_shared(&path).unwrap();
     assert!(stores.was_sent("brief:1").unwrap());
     drop(stores);
-    tenant.close().await;
+    opened.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,28 +306,28 @@ async fn without_restore_a_new_volume_starts_empty() {
     let dir = tempfile::tempdir().unwrap();
     let replica = dir.path().join("replica");
     let first = dir.path().join("volume-a");
-    let tenant = Tenant::open(
+    let fleet = Fleet::open(
         &config(&first, &replica, false),
         &first.join("lg.db"),
-        &owner(),
+        &[mark()],
     )
     .await
     .unwrap();
-    remember(&tenant).await;
-    tenant.close().await;
+    remember(fleet.tenant(&mark()).unwrap().path(), &mark(), "tea").await;
+    fleet.close().await;
 
     let second = dir.path().join("volume-b");
-    let tenant = Tenant::open(
+    let fleet = Fleet::open(
         &config(&second, &replica, false),
         &second.join("lg.db"),
-        &owner(),
+        &[mark()],
     )
     .await
     .unwrap();
-    let stores = SqliteStores::open_shared(tenant.path()).unwrap();
+    let stores = SqliteStores::open_shared(fleet.tenant(&mark()).unwrap().path()).unwrap();
     assert!(!stores.was_sent("brief:1").unwrap());
     drop(stores);
-    tenant.close().await;
+    fleet.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -154,8 +345,9 @@ async fn a_replica_without_its_keys_fails_the_open() {
             secret_access_key_env: String::from("LG_TEST_UNSET_REPLICA_SECRET"),
             force_path_style: true,
         }),
+        tenants: Vec::new(),
     };
-    let error = Tenant::open(&fleet, &dir.path().join("lg.db"), &owner())
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark()])
         .await
         .unwrap_err();
     assert!(
@@ -167,39 +359,272 @@ async fn a_replica_without_its_keys_fails_the_open() {
 #[test]
 fn the_replica_settings_follow_the_config() {
     let dir = Path::new("/data");
-    let path = replication_config(&config(dir, Path::new("/replica"), false));
+    let fleet = config(dir, Path::new("/replica"), false);
+    let path = replication_config(&fleet);
     assert!(path.enabled);
     assert_eq!(path.rpo_secs, 2);
     assert_eq!(path.path.as_deref(), Some("/replica"));
     assert!(path.s3.is_none());
-    assert_eq!(path.prefix.as_deref(), Some(REPLICA_PREFIX));
-    assert!(is_tenant_name("mark"));
-    assert!(is_tenant_name("0-a_b"));
-    for bad in [
-        "",
-        "Mark",
-        "-mark",
-        "_mark",
-        "ma.rk",
-        "ma/rk",
-        &"a".repeat(129),
-    ] {
-        assert!(!is_tenant_name(bad), "{bad} passed");
-    }
+    let settings = replication_settings(&fleet, Path::new("/data/fleet"));
+    assert_eq!(settings.root, REPLICA_BASE);
+    assert_eq!(settings.sync_interval, Duration::from_secs(1));
+    let tenant = fleet_config(Path::new("/data/fleet")).unwrap();
+    assert_eq!(tenant.path.as_deref(), Some(TENANT_PATH));
+    assert_eq!(tenant.idle_close_secs, 0);
+    assert_eq!(tenant.create_on_demand, Some(true));
+    assert_eq!(
+        runtime_of(Path::new("/f/mark.db")),
+        Path::new("/f/mark.harvest.db")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_owner_that_is_no_tenant_name_fails_the_open() {
     let dir = tempfile::tempdir().unwrap();
     let fleet = config(dir.path(), &dir.path().join("replica"), false);
-    let owner = OwnerName::new(String::from("Mark")).unwrap();
-    let error = Tenant::open(&fleet, &dir.path().join("lg.db"), &owner)
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("Mark")])
         .await
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("tenant name"),
         "a plain error"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_tenants_with_one_owner_fail_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = config(dir.path(), &dir.path().join("replica"), false);
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark(), mark()])
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("two tenants"), "{error:#}");
+}
+
+/// Writes one row in a table of its own into the runtime at `path`.
+fn mark_runtime(path: &Path) {
+    drop(autumn_harvest_sqlite::SqliteRuntime::open(path).unwrap());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lg_test (v TEXT); INSERT INTO lg_test VALUES ('kept');",
+    )
+    .unwrap();
+}
+
+fn runtime_row(path: &Path) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row("SELECT v FROM lg_test", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn the_runtime_moves_into_the_fleet_once_with_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    // Nothing to move: the home lock alone.
+    drop(take_home(&old, &new).unwrap());
+    assert!(!crate::tenants::moved_marker(&old).exists());
+    mark_runtime(&old);
+    let home = take_home(&old, &new).unwrap();
+    assert!(!old.exists());
+    assert_eq!(runtime_row(&new), "kept");
+    let marker = std::fs::read_to_string(crate::tenants::moved_marker(&old)).unwrap();
+    assert_eq!(marker, new.display().to_string());
+    // While the home is held, no daemon opens a runtime in `lg.db`.
+    assert!(autumn_harvest_sqlite::SqliteRuntime::open(&old).is_err());
+    assert!(take_home(&old, &new).is_err(), "two holders of one home");
+    drop(home);
+    // A second start finds the runtime in the fleet. An old file beside it
+    // stays where it is.
+    mark_runtime(&old);
+    drop(take_home(&old, &new).unwrap());
+    assert!(old.exists());
+}
+
+#[test]
+fn a_running_daemon_stops_the_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    let held = autumn_harvest_sqlite::SqliteRuntime::open(&old).unwrap();
+    let error = take_home(&old, &new).unwrap_err();
+    assert!(format!("{error:#}").contains("lg.db"), "{error:#}");
+    assert!(old.exists());
+    assert!(!new.exists());
+    drop(held);
+}
+
+#[test]
+fn a_stale_wal_beside_the_new_runtime_stops_the_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    mark_runtime(&old);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(with_suffix(&new, "-wal"), b"stale").unwrap();
+    let error = take_home(&old, &new).unwrap_err().to_string();
+    assert!(error.contains("left from an earlier runtime"), "{error}");
+    assert!(old.exists(), "the runtime stays where it was");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_in_the_home_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = FleetConfig {
+        root: Some(dir.path().to_path_buf()),
+        ..config(dir.path(), &dir.path().join("replica"), false)
+    };
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("lg")])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("its own folder"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_does_not_open_closes_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = config(dir.path(), &dir.path().join("replica"), false);
+    // A folder where the file of `ana` goes cannot open as a database.
+    std::fs::create_dir_all(dir.path().join("fleet").join("ana.db").join("x")).unwrap();
+    let db = dir.path().join("lg.db");
+    assert!(
+        Fleet::open(&fleet, &db, &[mark(), owner("ana")])
+            .await
+            .is_err()
+    );
+    // The tenant of `mark` closed, so it opens again.
+    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    opened.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_replica_fails_the_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    f1_volume(&dir.path().join("volume-a"), &replica, &mark()).await;
+    // Each generation file of the replica loses its bytes.
+    let root = replica.join("littleguy/tenants/mark");
+    for file in files_under(&root) {
+        std::fs::write(root.join(file), b"broken").unwrap();
+    }
+    let second = dir.path().join("volume-b");
+    let error = Fleet::open(
+        &config(&second, &replica, true),
+        &second.join("lg.db"),
+        &[mark()],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("failed"), "{error:#}");
+}
+
+fn keys_in(dir: &Path) -> (Arc<dyn ReplicaDestination>, F1Keys) {
+    let raw: Arc<dyn ReplicaDestination> =
+        Arc::new(autumn_web::replication::FileDestination::new(dir.display().to_string()).unwrap());
+    (Arc::clone(&raw), F1Keys::new(raw))
+}
+
+#[test]
+fn a_tenant_key_of_the_fleet_lands_on_the_f1_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (raw, keys) = keys_in(dir.path());
+    keys.put("littleguy/fleet/tenant/mark/generations/a", b"one")
+        .unwrap();
+    keys.put("littleguy/fleet/slot/00001/x", b"two").unwrap();
+    // The tenant key is the F1 key. Any other key stays as it is.
+    assert_eq!(
+        raw.get("littleguy/tenants/mark/generations/a").unwrap(),
+        b"one"
+    );
+    assert_eq!(raw.get("littleguy/fleet/slot/00001/x").unwrap(), b"two");
+    assert_eq!(
+        keys.get("littleguy/fleet/tenant/mark/generations/a")
+            .unwrap(),
+        b"one"
+    );
+    // A list gives the keys of the fleet back.
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/mark/").unwrap(),
+        ["littleguy/fleet/tenant/mark/generations/a"]
+    );
+    assert_eq!(
+        keys.list("littleguy/fleet/").unwrap(),
+        [
+            "littleguy/fleet/slot/00001/x",
+            "littleguy/fleet/tenant/mark/generations/a"
+        ]
+    );
+    assert_eq!(keys.list("littleguy/").unwrap().len(), 2);
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/ana/").unwrap(),
+        Vec::<String>::new()
+    );
+    // A file round trip and a delete use the F1 key too.
+    let file = dir.path().join("body");
+    std::fs::write(&file, b"three").unwrap();
+    keys.put_file("littleguy/fleet/tenant/ana/b", &file)
+        .unwrap();
+    assert_eq!(raw.get("littleguy/tenants/ana/b").unwrap(), b"three");
+    let back = dir.path().join("back");
+    keys.get_to_file("littleguy/fleet/tenant/ana/b", &back)
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), b"three");
+    keys.delete("littleguy/fleet/tenant/ana/b").unwrap();
+    assert!(raw.get("littleguy/tenants/ana/b").is_err());
+    assert_eq!(keys.describe(), raw.describe());
+}
+
+#[test]
+fn a_prefix_without_its_slash_does_not_match_a_longer_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, keys) = keys_in(dir.path());
+    keys.put("littleguy/fleet/tenant/ana/a", b"1").unwrap();
+    keys.put("littleguy/fleet/tenant/anabel/a", b"2").unwrap();
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/ana/").unwrap(),
+        ["littleguy/fleet/tenant/ana/a"]
+    );
+    assert_eq!(keys.list("littleguy/fleet/tenant/ana").unwrap().len(), 2);
+    assert_eq!(keys.list("littleguy/fleet/tenant").unwrap().len(), 2);
+}
+
+#[test]
+fn a_moved_runtime_without_its_marker_gets_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    // A crash after the rename, before the marker.
+    mark_runtime(&old);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    drop(take_home(&old, &new).unwrap());
+    assert!(crate::tenants::moved_marker(&old).exists());
+}
+
+#[test]
+fn a_symlinked_runtime_does_not_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("real.db");
+    mark_runtime(&target);
+    let old = dir.path().join("lg.db");
+    std::os::unix::fs::symlink(&target, &old).unwrap();
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    let error = take_home(&old, &new).unwrap_err().to_string();
+    assert!(error.contains("symbolic link"), "{error}");
+    assert!(old.exists() && !new.exists());
+}
+
+#[test]
+fn a_bare_database_name_locks_the_working_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    // The lock path of a bare name is the same as of its full path.
+    let bare = lock_path(Path::new("lg.db")).unwrap();
+    assert_eq!(bare, cwd.canonicalize().unwrap().join("lg.db.lock"));
+    let full = lock_path(&dir.path().join("lg.db")).unwrap();
+    assert_eq!(full, dir.path().canonicalize().unwrap().join("lg.db.lock"));
 }
 
 #[cfg(feature = "refine")]
@@ -209,33 +634,34 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     let dir = tempfile::tempdir().unwrap();
     let replica = dir.path().join("replica");
     let first = dir.path().join("volume-a");
+    let owners = [mark(), owner("ana")];
     let db = first.join("lg.db");
-    // The volume holds an overlays.db from before the fleet.
+    // The home of mark holds an overlays.db from before the fleet.
     std::fs::create_dir_all(&first).unwrap();
     let local = opened(&db, None).unwrap();
     local.put("{}", "mark").await.unwrap();
     local.activate(1, None, "mark").await.unwrap();
     drop(local);
 
-    let tenant = Tenant::open(&config(&first, &replica, true), &db, &owner())
+    let fleet = Fleet::open(&config(&first, &replica, true), &db, &owners)
         .await
         .unwrap();
-    let refine = opened(&db, Some(tenant.path())).unwrap();
+    let refine = opened(&db, Some(fleet.tenant(&mark()).unwrap().path())).unwrap();
     refine
         .put(r#"{"guardrails": "Be short."}"#, "mark")
         .await
         .unwrap();
     refine.activate(2, None, "mark").await.unwrap();
     drop(refine);
-    tenant.close().await;
+    fleet.close().await;
 
     // The volume is lost. A new one has no fleet and no overlays.db.
     let second = dir.path().join("volume-b");
     let db = second.join("lg.db");
-    let tenant = Tenant::open(&config(&second, &replica, true), &db, &owner())
+    let fleet = Fleet::open(&config(&second, &replica, true), &db, &owners)
         .await
         .unwrap();
-    let refine = opened(&db, Some(tenant.path())).unwrap();
+    let refine = opened(&db, Some(fleet.tenant(&mark()).unwrap().path())).unwrap();
     let (pointer, entries) = refine.list().await.unwrap();
     assert_eq!(pointer.active, Some(2), "the active pointer came back");
     assert_eq!(pointer.head, Some(2), "the moves came back");
@@ -250,5 +676,10 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     let back = refine.rollback("mark").await.unwrap();
     assert_eq!((back.from, back.to), (2, 1));
     drop(refine);
-    tenant.close().await;
+    // The overlays of one owner never reach the tenant of another.
+    let home = second.join("tenants").join("ana").join("lg.db");
+    let ana = opened(&home, Some(fleet.tenant(&owner("ana")).unwrap().path())).unwrap();
+    assert_eq!(ana.list().await.unwrap().1, Vec::new());
+    drop(ana);
+    fleet.close().await;
 }

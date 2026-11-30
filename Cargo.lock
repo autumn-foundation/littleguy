@@ -455,6 +455,7 @@ dependencies = [
  "async-trait",
  "autumn-harvest",
  "autumn-harvest-agent",
+ "autumn-harvest-sqlite",
  "autumn-web 0.11.0",
  "deadpool",
  "diesel",

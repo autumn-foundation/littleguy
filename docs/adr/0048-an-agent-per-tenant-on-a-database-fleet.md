@@ -115,7 +115,7 @@ flowchart LR
   does.
 - autumn-web: a setting for the replica key of a fleet database, so an
   app keeps the layout that it shipped before without its own
-  destination.
+  destination (autumn-foundation/autumn#3831).
 
 ## Consequences
 

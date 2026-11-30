@@ -17,6 +17,10 @@
 /// The longest tenant name, in bytes.
 pub const MAX_TENANT_NAME: usize = 128;
 
+/// The rule of a tenant name, as an error says it after the name.
+pub const RULE: &str = "is not a tenant name: use 1 to 128 lowercase letters, digits, `-` and `_`, \
+     and start with a letter or a digit";
+
 /// Whether `b` may appear in a tenant name: `a`-`z`, `0`-`9`, `-` or `_`.
 const fn is_tenant_byte(b: u8) -> bool {
     // mirror-begin is_tenant_byte
@@ -87,26 +91,33 @@ mod tests {
         }
     }
 
+    /// The tenant database of `name`.
+    fn database(name: &str) -> String {
+        format!("{name}.db")
+    }
+
+    /// The runtime file of `name`.
+    fn runtime(name: &str) -> String {
+        format!("{name}.harvest.db")
+    }
+
     proptest! {
         #[test]
-        fn a_tenant_name_is_one_plain_component(name in ".{0,140}") {
+        fn a_tenant_name_is_one_plain_component(name in "[a-zA-Z0-9_./ -]{0,140}") {
             if is_tenant_name(&name) {
                 prop_assert!(!name.contains('/'));
                 prop_assert!(!name.contains('.'));
                 prop_assert!(name.len() <= MAX_TENANT_NAME);
-                let (database, runtime) = (format!("{}.db", name), format!("{}.harvest.db", name));
-                prop_assert_ne!(database, runtime);
+                prop_assert_ne!(database(&name), runtime(&name));
             }
         }
 
         #[test]
         fn two_names_never_share_a_file(a in "[a-z0-9][a-z0-9_.-]{0,12}", b in "[a-z0-9][a-z0-9_.-]{0,12}") {
             if is_tenant_name(&a) && is_tenant_name(&b) {
-                let (database, runtime) = (format!("{}.db", a), format!("{}.harvest.db", b));
-                prop_assert_ne!(database, runtime);
+                prop_assert_ne!(database(&a), runtime(&b));
                 if a != b {
-                    let (one, other) = (format!("{}.db", a), format!("{}.db", b));
-                    prop_assert_ne!(one, other);
+                    prop_assert_ne!(database(&a), database(&b));
                 }
             }
         }

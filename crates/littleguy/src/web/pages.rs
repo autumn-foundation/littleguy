@@ -1357,7 +1357,7 @@ async fn login(
     let Some(web) = web(&state) else {
         return broken();
     };
-    // Each owner has its own links, so the link names the owner.
+    // Each owner has its own links. The token finds its owner.
     let Some(owner) = web
         .owners
         .iter()

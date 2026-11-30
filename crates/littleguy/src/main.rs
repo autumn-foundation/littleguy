@@ -107,6 +107,7 @@ struct Cli {
     socket: Option<PathBuf>,
     /// Talk to the daemon of this fleet tenant, on its socket beside the
     /// host socket (ADR 0048).
+    #[cfg(feature = "fleet")]
     #[arg(long, global = true, env = "LG_TENANT")]
     tenant: Option<String>,
     #[command(subcommand)]
@@ -208,10 +209,20 @@ struct KeysArgs {
 
 /// Runs one `lg keys` command on standard input, and prints its text.
 #[cfg(feature = "sealed-keys")]
-fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
+fn keys(
+    args: KeysArgs,
+    env: &Env,
+    #[cfg(feature = "fleet")] tenant: Option<&OwnerName>,
+) -> Result<bool> {
     let db = match args.db {
         Some(db) => db,
         None => env.db()?,
+    };
+    // A tenant keeps its house keys in its own home (ADR 0048).
+    #[cfg(feature = "fleet")]
+    let db = match tenant {
+        Some(owner) => tenants::home_of(&db, owner).join("lg.db"),
+        None => db,
     };
     let config = match &args.command {
         house_keys::cli::KeysCommand::Import { names } if names.is_empty() => {
@@ -939,18 +950,103 @@ struct HostParts {
     slack: Option<web::SlackHook>,
 }
 
-/// The runtime file of `owner`: the one of its fleet tenant, or `None` to
-/// keep the runtime in its database. The first start of the host owner on
-/// a fleet moves `lg.db` there (ADR 0048).
+/// The fleet of the host, and the home lock of each owner on it.
 #[cfg(feature = "fleet")]
-fn runtime_of(tenants: Option<&fleet::Fleet>, owner: &tenants::Owner) -> Result<Option<PathBuf>> {
-    let Some(tenant) = tenants.and_then(|fleet| fleet.tenant(&owner.config.owner)) else {
+struct HostFleet {
+    fleet: fleet::Fleet,
+    /// Held until the fleet closes, so no other daemon opens a home.
+    _homes: Vec<fleet::HomeLock>,
+}
+
+/// The fleet of the host. A build without `fleet` has none.
+#[cfg(not(feature = "fleet"))]
+type HostFleet = std::convert::Infallible;
+
+/// Takes the home of each of `owners`, then opens a tenant for each, when
+/// `config` has a `[fleet]`. The first start of the host owner on a fleet
+/// moves `lg.db` to its runtime file (ADR 0048).
+#[cfg(feature = "fleet")]
+async fn open_fleet(
+    config: &Config,
+    db: &Path,
+    owners: &[tenants::Owner],
+) -> Result<Option<HostFleet>> {
+    let Some(section) = &config.fleet else {
         return Ok(None);
     };
-    if owner.host {
-        fleet::adopt_runtime(&owner.db, tenant.runtime())?;
+    // The homes come first, so a second host stops before its fleet ships.
+    let mut homes = Vec::new();
+    for owner in owners {
+        let runtime = fleet::runtime_path(section, db, &owner.config.owner)?;
+        homes.push(fleet::take_home(&owner.db, &runtime)?);
     }
-    Ok(Some(tenant.runtime().to_path_buf()))
+    let names: Vec<_> = owners
+        .iter()
+        .map(|owner| owner.config.owner.clone())
+        .collect();
+    let opened = fleet::Fleet::open(section, db, &names).await?;
+    tracing::info!(root = %opened.root().display(), tenants = names.len(), "the fleet is open");
+    Ok(Some(HostFleet {
+        fleet: opened,
+        _homes: homes,
+    }))
+}
+
+/// A build without `fleet` opens no fleet. `features::check` refuses a
+/// `[fleet]` before this.
+#[cfg(not(feature = "fleet"))]
+#[expect(
+    clippy::unused_async,
+    reason = "it stands in for the async open of a build with `fleet`"
+)]
+async fn open_fleet(
+    _config: &Config,
+    _db: &Path,
+    _owners: &[tenants::Owner],
+) -> Result<Option<HostFleet>> {
+    Ok(None)
+}
+
+/// Closes the fleet, which ships the last writes of each tenant. The home
+/// locks go after it.
+#[cfg(feature = "fleet")]
+async fn close_fleet(host: Option<HostFleet>) {
+    if let Some(host) = host {
+        host.fleet.close().await;
+    }
+}
+
+/// A build without `fleet` has no fleet to close.
+#[cfg(not(feature = "fleet"))]
+#[expect(
+    clippy::unused_async,
+    reason = "it stands in for the async close of a build with `fleet`"
+)]
+async fn close_fleet(_fleet: Option<HostFleet>) {}
+
+/// The tenant database and the runtime file of `owner` in `host`, or
+/// `None` for each to keep them beside its database.
+#[cfg(feature = "fleet")]
+fn tenant_files(
+    host: Option<&HostFleet>,
+    owner: &tenants::Owner,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    host.and_then(|host| host.fleet.tenant(&owner.config.owner))
+        .map_or((None, None), |tenant| {
+            (
+                Some(tenant.path().to_path_buf()),
+                Some(tenant.runtime().to_path_buf()),
+            )
+        })
+}
+
+/// A build without `fleet` keeps both files beside the database.
+#[cfg(not(feature = "fleet"))]
+const fn tenant_files(
+    _host: Option<&HostFleet>,
+    _owner: &tenants::Owner,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    (None, None)
 }
 
 /// Opens the daemon of `owner`, its socket and its camel routes. Only the
@@ -963,8 +1059,9 @@ async fn start_owner(
     owner: tenants::Owner,
     args: &ServeArgs,
     plan: &web::Plan,
-    #[cfg(feature = "fleet")] tenants: Option<&fleet::Fleet>,
+    fleet: Option<&HostFleet>,
 ) -> Result<(Started, web::Owner, HostParts)> {
+    let (tenant, runtime) = tenant_files(fleet, &owner);
     let tenants::Owner {
         config,
         file,
@@ -973,7 +1070,15 @@ async fn start_owner(
         host,
     } = owner;
     // The house keys open first: each secret below reads through them.
-    let keys = Arc::new(house_keys::HouseKeys::load(&db, house_keys::process_env())?);
+    let keys = house_keys::HouseKeys::load(&db, house_keys::process_env())?;
+    // A tenant reads only the model and search keys of the host.
+    #[cfg(feature = "fleet")]
+    let keys = if host {
+        keys
+    } else {
+        keys.env_limited_to(tenants::TENANT_ENV)
+    };
+    let keys = Arc::new(keys);
     let secret = |var: &str| keys.get(var);
     let model = build_model(args, &db, secret)?;
     let links = if host {
@@ -986,25 +1091,6 @@ async fn start_owner(
     #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, &keys).await?;
     let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
-    #[cfg(feature = "fleet")]
-    let tenant = tenants
-        .and_then(|fleet| fleet.tenant(&config.owner))
-        .map(|tenant| tenant.path().to_path_buf());
-    #[cfg(not(feature = "fleet"))]
-    let tenant = None;
-    #[cfg(feature = "fleet")]
-    let runtime = runtime_of(
-        tenants,
-        &tenants::Owner {
-            config: config.clone(),
-            file: None,
-            db: db.clone(),
-            socket: socket.clone(),
-            host,
-        },
-    )?;
-    #[cfg(not(feature = "fleet"))]
-    let runtime: Option<PathBuf> = None;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
     let aletheia = open_memory(&config, &db, &keys).await?;
@@ -1035,13 +1121,10 @@ async fn start_owner(
     let discord = false;
     // The hook token is read first, so a missing one fails before the
     // daemon opens its database.
-    let mut parts = HostParts {
-        hooks: if host {
-            hook_token(&config, &keys)?
-        } else {
-            None
-        },
-        ..HostParts::default()
+    let hooks = if host {
+        hook_token(&config, &keys)?
+    } else {
+        None
     };
     let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
     // The daemon watches its config file, and `lg reload` reads it too. A
@@ -1050,6 +1133,7 @@ async fn start_owner(
         .then(|| db.parent().map(Path::to_path_buf))
         .flatten();
     let daemon = with_config_file(daemon, file, folder);
+    #[cfg(feature = "fleet")]
     let daemon = match (&config.fleet, host) {
         (Some(fleet), false) => daemon.with_host_fleet(fleet.clone()),
         _ => daemon,
@@ -1077,10 +1161,11 @@ async fn start_owner(
     } else {
         daemon
     };
-    #[cfg(feature = "slack")]
-    if host {
-        parts.slack = slack_hook(&links, &daemon, &handle);
-    }
+    let parts = HostParts {
+        hooks,
+        #[cfg(feature = "slack")]
+        slack: host.then(|| slack_hook(&links, &daemon, &handle)).flatten(),
+    };
     let pages = web::Owner::new(config.owner.as_str(), handle, logins);
     let started = Started {
         daemon,
@@ -1091,6 +1176,70 @@ async fn start_owner(
         socket,
     };
     Ok((started, pages, parts))
+}
+
+/// Starts the daemon of each of `owners`. When one fails, the sockets of
+/// the others go, and the error comes back.
+async fn start_all(
+    owners: Vec<tenants::Owner>,
+    args: &ServeArgs,
+    plan: &web::Plan,
+    fleet: Option<&HostFleet>,
+) -> Result<(Vec<Started>, Vec<web::Owner>, HostParts)> {
+    let mut started: Vec<Started> = Vec::new();
+    let mut pages = Vec::new();
+    let mut host = HostParts::default();
+    for owner in owners {
+        let is_host = owner.host;
+        match Box::pin(start_owner(owner, args, plan, fleet)).await {
+            Ok((one, page, parts)) => {
+                if is_host {
+                    host = parts;
+                }
+                started.push(one);
+                pages.push(page);
+            }
+            Err(error) => {
+                // The daemons that started never ran. Their sockets go.
+                for one in started {
+                    let _ = std::fs::remove_file(&one.socket);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok((started, pages, host))
+}
+
+/// Runs each daemon until `stop`, then waits for each to end. Returns the
+/// first error.
+async fn run_all(started: Vec<Started>, stop: Arc<tokio::sync::Notify>) -> Result<()> {
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let mut loops = tokio::task::JoinSet::new();
+    for one in started {
+        let mut told = told.clone();
+        let stopped = async move {
+            let _ = told.wait_for(|stop| *stop).await;
+        };
+        loops.spawn(daemon::run(
+            one.daemon,
+            one.listener,
+            one.links,
+            one.camel,
+            one.jobs,
+            stopped,
+        ));
+    }
+    stop.notified().await;
+    let _ = tell.send(true);
+    let mut first = Ok(());
+    while let Some(ended) = loops.join_next().await {
+        let ended = ended.map_err(anyhow::Error::from).and_then(|run| run);
+        if first.is_ok() {
+            first = ended;
+        }
+    }
+    first
 }
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
@@ -1108,52 +1257,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     }
     // The tenant databases open before the daemons, which keep their stores
     // there.
-    #[cfg(feature = "fleet")]
-    let tenants = match &config.fleet {
-        Some(fleet) => {
-            let names: Vec<_> = owners
-                .iter()
-                .map(|owner| owner.config.owner.clone())
-                .collect();
-            let opened = fleet::Fleet::open(fleet, &db, &names).await?;
-            tracing::info!(root = %opened.root().display(), tenants = names.len(), "the fleet is open");
-            Some(opened)
-        }
-        None => None,
-    };
+    let fleet = open_fleet(&config, &db, &owners).await?;
     let plan = web::Plan::of(&config);
-    let mut started = Vec::new();
-    let mut pages = Vec::new();
-    let mut host = HostParts::default();
-    for owner in owners {
-        let is_host = owner.host;
-        let one = Box::pin(start_owner(
-            owner,
-            &args,
-            &plan,
-            #[cfg(feature = "fleet")]
-            tenants.as_ref(),
-        ))
-        .await;
-        let (one, page, parts) = match one {
-            Ok(one) => one,
-            Err(error) => {
-                // The daemons that started never ran, so the fleet closes
-                // with nothing more to ship.
-                drop(started);
-                #[cfg(feature = "fleet")]
-                if let Some(tenants) = tenants {
-                    tenants.close().await;
-                }
-                return Err(error);
-            }
-        };
-        if is_host {
-            host = parts;
+    let (started, pages, host) = match start_all(owners, &args, &plan, fleet.as_ref()).await {
+        Ok(started) => started,
+        Err(error) => {
+            // No daemon ran, so the fleet closes with nothing more to ship.
+            close_fleet(fleet).await;
+            return Err(error);
         }
-        started.push(one);
-        pages.push(page);
-    }
+    };
     let sockets: Vec<PathBuf> = started.iter().map(|one| one.socket.clone()).collect();
     let routes = web::Web {
         owners: pages,
@@ -1161,49 +1274,31 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         #[cfg(feature = "slack")]
         slack: host.slack,
     };
-    web::serve(routes, &plan, move |stop| {
-        tokio::spawn(async move {
-            // Each daemon stops when the app stops.
-            let (tell, told) = tokio::sync::watch::channel(false);
-            let mut loops = tokio::task::JoinSet::new();
-            for one in started {
-                let mut told = told.clone();
-                let stopped = async move {
-                    let _ = told.wait_for(|stop| *stop).await;
-                };
-                loops.spawn(daemon::run(
-                    one.daemon,
-                    one.listener,
-                    one.links,
-                    one.camel,
-                    one.jobs,
-                    stopped,
-                ));
-            }
-            stop.notified().await;
-            let _ = tell.send(true);
-            let mut first = Ok(());
-            while let Some(ended) = loops.join_next().await {
-                let ended = ended.map_err(anyhow::Error::from).and_then(|run| run);
-                if first.is_ok() {
-                    first = ended;
-                }
-            }
-            first
-        })
+    let served = web::serve(routes, &plan, move |stop| {
+        tokio::spawn(run_all(started, stop))
     })
-    .await?;
+    .await;
     // The daemons have stopped, so the fleet ships the last writes.
-    #[cfg(feature = "fleet")]
-    if let Some(tenants) = tenants {
-        tenants.close().await;
-    }
+    close_fleet(fleet).await;
     // The socket files go with the daemons. A crash leaves them, and the
     // next start replaces them.
     for socket in sockets {
         let _ = std::fs::remove_file(&socket);
     }
-    Ok(())
+    served
+}
+
+/// The owner that `--tenant` names. `lg serve` serves every owner, so it
+/// refuses the flag.
+#[cfg(feature = "fleet")]
+fn tenant_of(flag: Option<&str>, command: &Command) -> Result<Option<OwnerName>> {
+    let Some(name) = flag else {
+        return Ok(None);
+    };
+    if matches!(command, Command::Serve(_)) {
+        anyhow::bail!("`lg serve` serves every tenant: drop --tenant");
+    }
+    tenants::tenant_flag(name).map(Some)
 }
 
 /// Sends one request and prints the answer.
@@ -1220,11 +1315,11 @@ async fn run(cli: Cli) -> Result<bool> {
         Some(socket) => socket,
         None => env.socket()?,
     };
-    let socket = match cli.tenant {
-        Some(_) if matches!(cli.command, Command::Serve(_)) => {
-            anyhow::bail!("`lg serve` serves every tenant: drop --tenant")
-        }
-        Some(tenant) => tenants::socket_of(&socket, &OwnerName::new(tenant)?),
+    #[cfg(feature = "fleet")]
+    let tenant = tenant_of(cli.tenant.as_deref(), &cli.command)?;
+    #[cfg(feature = "fleet")]
+    let socket = match &tenant {
+        Some(owner) => tenants::socket_of(&socket, owner),
         None => socket,
     };
     match cli.command {
@@ -1267,7 +1362,12 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
         #[cfg(feature = "sealed-keys")]
-        Command::Keys(args) => keys(args, &env),
+        Command::Keys(args) => keys(
+            args,
+            &env,
+            #[cfg(feature = "fleet")]
+            tenant.as_ref(),
+        ),
     }
 }
 

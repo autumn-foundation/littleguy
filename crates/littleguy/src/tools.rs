@@ -177,6 +177,8 @@ impl Tools {
         if config.runs {
             tools.extend(crate::runlog::tools(runtime));
         }
+        #[cfg(not(feature = "self-debug"))]
+        let _ = runtime;
         Self {
             tools,
             workspace: config.files.then(|| workspace_for(db)),

@@ -90,6 +90,16 @@ async fn one_fleet_holds_a_tenant_for_each_owner() {
     let ana_tenant = fleet.tenant(&owner("ana")).unwrap();
     assert_eq!(mark_tenant.path(), root.join("mark.db"));
     assert_eq!(mark_tenant.runtime(), root.join("mark.harvest.db"));
+    // The host takes each home before the fleet opens, at the same path.
+    assert_eq!(
+        runtime_path(
+            &config(&volume, &replica, false),
+            &volume.join("lg.db"),
+            &mark()
+        )
+        .unwrap(),
+        mark_tenant.runtime()
+    );
     assert_eq!(ana_tenant.path(), root.join("ana.db"));
     assert_eq!(ana_tenant.owner(), &owner("ana"));
     assert!(fleet.tenant(&owner("bo")).is_none());
@@ -115,7 +125,7 @@ async fn one_fleet_holds_a_tenant_for_each_owner() {
     // Each tenant ships under its own key.
     let shipped = files_under(&replica);
     for name in ["mark", "ana"] {
-        let prefix = format!("littleguy/fleet/tenant/{name}/");
+        let prefix = format!("littleguy/tenants/{name}/");
         assert!(
             shipped.iter().any(|file| file.starts_with(&prefix)),
             "no replica under {prefix}: {shipped:?}"
@@ -257,11 +267,13 @@ async fn an_f1_replica_restores_on_a_new_volume() {
     );
     drop(stores);
     fleet.close().await;
-    // From now on, the tenant ships under the key of the fleet.
+    // The fleet ships on, under the same F1 key.
+    let shipped = files_under(&replica);
     assert!(
-        files_under(&replica)
+        shipped
             .iter()
-            .any(|file| file.starts_with("littleguy/fleet/tenant/mark/"))
+            .all(|file| file.starts_with("littleguy/tenants/mark/")),
+        "{shipped:?}"
     );
 }
 
@@ -389,23 +401,44 @@ async fn two_tenants_with_one_owner_fail_the_open() {
     assert!(format!("{error:#}").contains("two tenants"), "{error:#}");
 }
 
+/// Writes one row in a table of its own into the runtime at `path`.
+fn mark_runtime(path: &Path) {
+    drop(autumn_harvest_sqlite::SqliteRuntime::open(path).unwrap());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lg_test (v TEXT); INSERT INTO lg_test VALUES ('kept');",
+    )
+    .unwrap();
+}
+
+fn runtime_row(path: &Path) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row("SELECT v FROM lg_test", [], |row| row.get(0))
+        .unwrap()
+}
+
 #[test]
-fn the_runtime_moves_into_the_fleet_once() {
+fn the_runtime_moves_into_the_fleet_once_with_its_rows() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("lg.db");
     let new = dir.path().join("fleet").join("mark.harvest.db");
-    // Nothing to move.
-    assert!(!adopt_runtime(&old, &new).unwrap());
-    drop(autumn_harvest_sqlite::SqliteRuntime::open(&old).unwrap());
-    assert!(adopt_runtime(&old, &new).unwrap());
+    // Nothing to move: the home lock alone.
+    drop(take_home(&old, &new).unwrap());
+    assert!(!crate::tenants::moved_marker(&old).exists());
+    mark_runtime(&old);
+    let home = take_home(&old, &new).unwrap();
     assert!(!old.exists());
-    assert!(new.exists());
-    drop(autumn_harvest_sqlite::SqliteRuntime::open(&new).unwrap());
-    // A second start finds the runtime in the fleet.
-    assert!(!adopt_runtime(&old, &new).unwrap());
-    // An old file beside a moved one stays where it is.
-    drop(autumn_harvest_sqlite::SqliteRuntime::open(&old).unwrap());
-    assert!(!adopt_runtime(&old, &new).unwrap());
+    assert_eq!(runtime_row(&new), "kept");
+    let marker = std::fs::read_to_string(crate::tenants::moved_marker(&old)).unwrap();
+    assert_eq!(marker, new.display().to_string());
+    // While the home is held, no daemon opens a runtime in `lg.db`.
+    assert!(autumn_harvest_sqlite::SqliteRuntime::open(&old).is_err());
+    assert!(take_home(&old, &new).is_err(), "two holders of one home");
+    drop(home);
+    // A second start finds the runtime in the fleet. An old file beside it
+    // stays where it is.
+    mark_runtime(&old);
+    drop(take_home(&old, &new).unwrap());
     assert!(old.exists());
 }
 
@@ -415,8 +448,144 @@ fn a_running_daemon_stops_the_move() {
     let old = dir.path().join("lg.db");
     let new = dir.path().join("fleet").join("mark.harvest.db");
     let held = autumn_harvest_sqlite::SqliteRuntime::open(&old).unwrap();
-    assert!(adopt_runtime(&old, &new).is_err());
+    let error = take_home(&old, &new).unwrap_err();
+    assert!(format!("{error:#}").contains("lg.db"), "{error:#}");
     assert!(old.exists());
     assert!(!new.exists());
     drop(held);
+}
+
+#[test]
+fn a_stale_wal_beside_the_new_runtime_stops_the_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    mark_runtime(&old);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(with_suffix(&new, "-wal"), b"stale").unwrap();
+    let error = take_home(&old, &new).unwrap_err().to_string();
+    assert!(error.contains("left from an earlier runtime"), "{error}");
+    assert!(old.exists(), "the runtime stays where it was");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_in_the_home_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = FleetConfig {
+        root: Some(dir.path().to_path_buf()),
+        ..config(dir.path(), &dir.path().join("replica"), false)
+    };
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("lg")])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("its own folder"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_does_not_open_closes_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = config(dir.path(), &dir.path().join("replica"), false);
+    // A folder where the file of `ana` goes cannot open as a database.
+    std::fs::create_dir_all(dir.path().join("fleet").join("ana.db").join("x")).unwrap();
+    let db = dir.path().join("lg.db");
+    assert!(
+        Fleet::open(&fleet, &db, &[mark(), owner("ana")])
+            .await
+            .is_err()
+    );
+    // The tenant of `mark` closed, so it opens again.
+    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    opened.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_replica_fails_the_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    f1_volume(&dir.path().join("volume-a"), &replica, &mark()).await;
+    // Each generation file of the replica loses its bytes.
+    let root = replica.join("littleguy/tenants/mark");
+    for file in files_under(&root) {
+        std::fs::write(root.join(file), b"broken").unwrap();
+    }
+    let second = dir.path().join("volume-b");
+    let error = Fleet::open(
+        &config(&second, &replica, true),
+        &second.join("lg.db"),
+        &[mark()],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("failed"), "{error:#}");
+}
+
+fn keys_in(dir: &Path) -> (Arc<dyn ReplicaDestination>, F1Keys) {
+    let raw: Arc<dyn ReplicaDestination> =
+        Arc::new(autumn_web::replication::FileDestination::new(dir.display().to_string()).unwrap());
+    (Arc::clone(&raw), F1Keys::new(raw))
+}
+
+#[test]
+fn a_tenant_key_of_the_fleet_lands_on_the_f1_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (raw, keys) = keys_in(dir.path());
+    keys.put("littleguy/fleet/tenant/mark/generations/a", b"one")
+        .unwrap();
+    keys.put("littleguy/fleet/slot/00001/x", b"two").unwrap();
+    // The tenant key is the F1 key. Any other key stays as it is.
+    assert_eq!(
+        raw.get("littleguy/tenants/mark/generations/a").unwrap(),
+        b"one"
+    );
+    assert_eq!(raw.get("littleguy/fleet/slot/00001/x").unwrap(), b"two");
+    assert_eq!(
+        keys.get("littleguy/fleet/tenant/mark/generations/a")
+            .unwrap(),
+        b"one"
+    );
+    // A list gives the keys of the fleet back.
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/mark/").unwrap(),
+        ["littleguy/fleet/tenant/mark/generations/a"]
+    );
+    assert_eq!(
+        keys.list("littleguy/fleet/").unwrap(),
+        [
+            "littleguy/fleet/slot/00001/x",
+            "littleguy/fleet/tenant/mark/generations/a"
+        ]
+    );
+    assert_eq!(keys.list("littleguy/").unwrap().len(), 2);
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/ana/").unwrap(),
+        Vec::<String>::new()
+    );
+    // A file round trip and a delete use the F1 key too.
+    let file = dir.path().join("body");
+    std::fs::write(&file, b"three").unwrap();
+    keys.put_file("littleguy/fleet/tenant/ana/b", &file)
+        .unwrap();
+    assert_eq!(raw.get("littleguy/tenants/ana/b").unwrap(), b"three");
+    let back = dir.path().join("back");
+    keys.get_to_file("littleguy/fleet/tenant/ana/b", &back)
+        .unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), b"three");
+    keys.delete("littleguy/fleet/tenant/ana/b").unwrap();
+    assert!(raw.get("littleguy/tenants/ana/b").is_err());
+    assert_eq!(keys.describe(), raw.describe());
+}
+
+#[test]
+fn a_prefix_without_its_slash_does_not_match_a_longer_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, keys) = keys_in(dir.path());
+    keys.put("littleguy/fleet/tenant/ana/a", b"1").unwrap();
+    keys.put("littleguy/fleet/tenant/anabel/a", b"2").unwrap();
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/ana/").unwrap(),
+        ["littleguy/fleet/tenant/ana/a"]
+    );
+    assert_eq!(keys.list("littleguy/fleet/tenant/ana").unwrap().len(), 2);
+    assert_eq!(keys.list("littleguy/fleet/tenant").unwrap().len(), 2);
 }

@@ -295,6 +295,7 @@ mod camel {
     }
 }
 
+#[cfg(feature = "fleet")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tenant_reload_keeps_the_fleet_of_the_host_and_its_rules() {
     let dir = tempfile::tempdir().unwrap();

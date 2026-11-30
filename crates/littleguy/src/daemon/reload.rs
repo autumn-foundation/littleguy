@@ -88,6 +88,7 @@ pub(super) struct Kit {
     pub(super) file: Option<PathBuf>,
     /// The fleet of the host, when this daemon serves a tenant. A reload
     /// then reads the file as a tenant config (ADR 0048).
+    #[cfg(feature = "fleet")]
     pub(super) host_fleet: Option<littleguy_core::FleetConfig>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
@@ -143,6 +144,26 @@ impl Kit {
     /// # Errors
     ///
     /// Returns an error when the memory store does not open.
+    /// Every tool of the assistant, and which of them always wait.
+    fn assistant_tools(
+        &mut self,
+        config: &Config,
+    ) -> Result<(crate::tools::Tools, crate::guard::Always)> {
+        let (outside, always) = self.integration_tools(config);
+        let tools = crate::tools::Tools::new(
+            &config.tools,
+            &self.db,
+            &self.runtime,
+            crate::tools::search_key(&self.keys).as_deref(),
+        )
+        .with(self.mcp.clone())
+        .with(outside);
+        let tools = self.own_tools(config, tools)?;
+        tracing::info!(tools = ?tools.names(), "the assistant tools");
+        self.untrusted.learn(tools.all());
+        Ok((tools, always))
+    }
+
     fn own_tools(
         &mut self,
         config: &Config,
@@ -305,7 +326,6 @@ impl Kit {
 
     /// Builds the assistant and the parts around it from `config`.
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
-        let db = self.db.clone();
         let wake = Wake::new(
             config.brief.as_ref(),
             config.heartbeat.as_ref(),
@@ -314,18 +334,7 @@ impl Kit {
         )?;
         let runtime =
             crate::sandbox::share(self.sandbox.as_ref().filter(|_| config.sandbox.is_some()));
-        let (outside, always) = self.integration_tools(config);
-        let mut tools = crate::tools::Tools::new(
-            &config.tools,
-            &db,
-            &self.runtime,
-            crate::tools::search_key(&self.keys).as_deref(),
-        )
-        .with(self.mcp.clone())
-        .with(outside);
-        tools = self.own_tools(config, tools)?;
-        tracing::info!(tools = ?tools.names(), "the assistant tools");
-        self.untrusted.learn(tools.all());
+        let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
         let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
         // The brief keeps its sent reports in the memory store, and the
@@ -403,7 +412,7 @@ impl Kit {
         let tools = tools.traced(self.live.traces());
         let assistant = harness(config, Arc::clone(&model), memory, delivery, tools, guard);
         #[cfg(feature = "refine")]
-        let (assistant, refine) = super::refine::attach(assistant, config, &db, model)?;
+        let (assistant, refine) = super::refine::attach(assistant, config, &self.db, model)?;
         #[cfg(not(feature = "refine"))]
         let _ = model;
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);
@@ -493,6 +502,7 @@ impl Daemon {
 
     /// Serves a tenant of `fleet`: a reload reads the config file as a
     /// tenant config, with the fleet of the host (ADR 0048).
+    #[cfg(feature = "fleet")]
     #[must_use]
     pub fn with_host_fleet(mut self, fleet: littleguy_core::FleetConfig) -> Self {
         self.kit.host_fleet = Some(fleet);
@@ -519,6 +529,7 @@ impl Daemon {
             .clone()
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let next = Config::load(&file).with_context(|| format!("reading {}", file.display()))?;
+        #[cfg(feature = "fleet")]
         let next = match &self.kit.host_fleet {
             Some(fleet) => crate::tenants::as_tenant(next, fleet)?,
             None => next,

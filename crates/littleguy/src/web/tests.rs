@@ -1591,13 +1591,16 @@ struct Pair {
     client: TestClient,
     mark: (Handle, Logins),
     ana: (Handle, Logins),
-    stop: Arc<Notify>,
+    /// The stop of each daemon: `mark`, then `ana`.
+    stops: [Arc<Notify>; 2],
     _dir: tempfile::TempDir,
 }
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        self.stop.notify_waiters();
+        for stop in &self.stops {
+            stop.notify_one();
+        }
     }
 }
 
@@ -1609,9 +1612,9 @@ async fn pair() -> Pair {
         ..HooksConfig::default()
     });
     let plan = Plan::of(&host);
-    let stop = Arc::new(Notify::new());
+    let stops = [Arc::new(Notify::new()), Arc::new(Notify::new())];
     let mut owners = Vec::new();
-    for name in ["mark", "ana"] {
+    for (name, stop) in ["mark", "ana"].into_iter().zip(&stops) {
         let config = Config {
             owner: OwnerName::new(name).unwrap(),
             ..host.clone()
@@ -1626,7 +1629,7 @@ async fn pair() -> Pair {
             .unwrap();
         let (handle, jobs) = daemon::jobs(UID);
         let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
-        let stopped = Arc::clone(&stop);
+        let stopped = Arc::clone(stop);
         tokio::spawn(async move {
             let until = async move { stopped.notified().await };
             daemon::run(daemon, listener, Links::default(), None, jobs, until).await
@@ -1655,18 +1658,18 @@ async fn pair() -> Pair {
         client,
         mark: owners.next().unwrap(),
         ana: owners.next().unwrap(),
-        stop,
+        stops,
         _dir: dir,
     }
 }
 
 /// The first text of each past conversation of the daemon behind `handle`.
+#[cfg(feature = "history")]
 async fn first_texts(handle: &Handle) -> Vec<String> {
     match handle.ask(Request::Conversations).await.unwrap() {
         Response::Conversations { entries, .. } => {
             entries.into_iter().map(|entry| entry.first_text).collect()
         }
-        Response::Off { .. } => Vec::new(),
         other => panic!("not a listing: {}", reply_text(&other)),
     }
 }
@@ -1705,10 +1708,32 @@ async fn a_sign_in_link_names_its_owner_and_the_pages_ask_only_that_daemon() {
         first_texts(&pair.mark.0).await.is_empty(),
         "mark saw a chat of ana"
     );
-    // A link of one owner never works for the other.
+    // The link of `mark` signs the same browser in as `mark`, and a chat
+    // then lands on the daemon of `mark`.
     let link = pair.mark.1.link();
-    let token = &link[link.find("token=").unwrap() + "token=".len()..];
-    assert!(!pair.ana.1.redeem(token));
+    let path = &link[link.find("/login").unwrap()..];
+    pair.client.get(path).send().await.assert_status(303);
+    let home = pair.client.get("/").send().await;
+    let token = home
+        .selector_attr("input[name=_csrf]", "value")
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap();
+    let reply = pair
+        .client
+        .post("/chat")
+        .header("X-CSRF-Token", &token)
+        .form("text=milk")
+        .send()
+        .await;
+    pair.client
+        .get(&stream_src(&reply))
+        .send()
+        .await
+        .assert_status(200);
+    assert_eq!(first_texts(&pair.mark.0).await, ["milk"]);
+    assert_eq!(first_texts(&pair.ana.0).await, ["tea"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1731,4 +1756,20 @@ async fn the_tick_hook_ticks_each_owner() {
             .unwrap();
         assert_eq!(reply_text(&answer), "littleguy (offline): you said 'hi'");
     }
+    // With the daemon of `ana` stopped, the hook asks it too, and says so.
+    pair.stops[1].notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pair.ana.0.tick().await.is_ok() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the daemon of ana did not stop"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    pair.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(503);
 }

@@ -680,8 +680,8 @@ fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
 fn fleet_owner(owner: OwnerName, fleet: bool) -> Result<OwnerName, ConfigError> {
     if fleet && !crate::tenant_name::is_tenant_name(owner.as_str()) {
         return Err(ConfigError::Fleet(format!(
-            "owner `{owner}` is not a tenant name: use 1 to 128 lowercase letters, digits, \
-             `-` and `_`, and start with a letter or a digit"
+            "owner `{owner}` {}",
+            crate::tenant_name::RULE
         )));
     }
     Ok(owner)

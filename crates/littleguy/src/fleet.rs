@@ -11,10 +11,13 @@
 //! `HarvestPlugin::sqlite_per_tenant`. It does not ship yet
 //! (autumn-harvest #2649).
 //!
+//! The fleet names the replica of a tenant `<base>/fleet/tenant/<owner>`.
+//! [`F1Keys`] maps that key to the F1 key `littleguy/tenants/<owner>`, so
+//! an F1 replica stays the replica of its owner.
+//!
 //! A new volume has no tenant file. With `restore_missing`, the file comes
-//! back from the replica before the fleet opens it. The F1 replica key is
-//! the fallback. Nothing fences another host yet, so only one host may
-//! serve an owner (F5).
+//! back from the replica before the fleet opens it. Nothing fences another
+//! host yet, so only one host may serve an owner (F5).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +28,9 @@ use autumn_web::config::{DatabaseFleetConfig, ReplicationConfig, ReplicationS3Co
 use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase};
 use autumn_web::db::fleet_replication::{FleetReplication, replica_root};
 use autumn_web::replication::restore::restore;
-use autumn_web::replication::{ReplicaDestination, ReplicationSettings, RestoreError};
+use autumn_web::replication::{
+    DestinationError, ReplicaDestination, ReplicationSettings, RestoreError,
+};
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::tenant_name::is_tenant_name;
@@ -40,8 +45,11 @@ pub const FLEET_DIR: &str = "fleet";
 /// `littleguy/fleet/tenant/<owner>`.
 const REPLICA_BASE: &str = "littleguy";
 
+/// The key prefix of a tenant replica in the fleet layout.
+const FLEET_PREFIX: &str = "littleguy/fleet/tenant/";
+
 /// The key prefix of each F1 replica. The owner name follows it.
-const F1_PREFIX: &str = "littleguy/tenants";
+const F1_PREFIX: &str = "littleguy/tenants/";
 
 /// The path of each tenant database in the fleet root. F1 used it too.
 const TENANT_PATH: &str = "{tenant}.db";
@@ -121,9 +129,7 @@ impl Fleet {
         for (index, owner) in owners.iter().enumerate() {
             let name = owner.as_str();
             if !is_tenant_name(name) {
-                bail!(
-                    "owner `{name}` is not a tenant name: use lowercase letters, digits, `-` and `_`"
-                );
+                bail!("owner `{name}` {}", littleguy_core::tenant_name::RULE);
             }
             if owners[..index].contains(owner) {
                 bail!("two tenants have the owner `{name}`");
@@ -132,6 +138,7 @@ impl Fleet {
         let root = root_of(config, db);
         std::fs::create_dir_all(&root)
             .with_context(|| format!("creating the fleet {}", root.display()))?;
+        check_root(&root, db)?;
         let fleet = DatabaseFleet::builder(fleet_config(&root)?)
             .build()
             .map_err(|error| anyhow!("the fleet in {} does not open: {error}", root.display()))?;
@@ -144,6 +151,8 @@ impl Fleet {
         })
         .await
         .context("building the fleet replica")??;
+        // Each tenant keeps its F1 replica key.
+        let destination: Arc<dyn ReplicaDestination> = Arc::new(F1Keys::new(destination));
         let clock: Arc<dyn ClockSource> = Arc::new(SystemClock);
         let replication = Arc::new(
             FleetReplication::new(
@@ -198,17 +207,15 @@ impl Fleet {
             .map_err(|error| anyhow!("owner `{owner}` has no tenant key: {error}"))?;
         let path = self.databases.path_of(&key);
         if restore_missing && !path.exists() {
-            let roots = [
-                replica_root(REPLICA_BASE, &key),
-                format!("{F1_PREFIX}/{owner}"),
-            ];
+            let root = replica_root(REPLICA_BASE, &key);
             let (file, destination) = (path.clone(), Arc::clone(destination));
-            let from =
-                tokio::task::spawn_blocking(move || restore_first(&destination, &roots, &file))
-                    .await
-                    .context("restoring the tenant database")??;
-            if let Some(root) = from {
-                tracing::info!(path = %path.display(), %root, "the tenant database came back from the replica");
+            let restored = tokio::task::spawn_blocking(move || {
+                restore_missing_file(&destination, &root, &file)
+            })
+            .await
+            .context("restoring the tenant database")??;
+            if restored {
+                tracing::info!(path = %path.display(), "the tenant database came back from the replica");
             }
         }
         // The open registers the file with the replication. Its connection
@@ -246,13 +253,23 @@ impl Fleet {
         self.databases.root()
     }
 
-    /// Closes each tenant. Each close ships the last frames. Then the
+    /// Closes each tenant. Each close ships the last frames. A ship that
+    /// fails at close gets more tries until [`FINAL_FLUSH`] ends. Then the
     /// replication stops.
     pub async fn close(mut self) {
+        self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
         // The leases go first, or the close waits for them.
         let tenants = std::mem::take(&mut self.tenants);
         drop(tenants);
         self.databases.close_all().await;
+        let replication = Arc::clone(&self.replication);
+        let unshipped =
+            tokio::task::spawn_blocking(move || replication.flush_closing(FINAL_FLUSH)).await;
+        match unshipped {
+            Ok(names) if names.is_empty() => {}
+            Ok(names) => tracing::error!(?names, "the last writes of these tenants did not ship"),
+            Err(error) => tracing::error!(%error, "the final flush of the fleet did not run"),
+        }
         self.replication.stop();
         if let Some(shipper) = self.shipper.take() {
             let _ = tokio::task::spawn_blocking(move || shipper.join()).await;
@@ -260,21 +277,125 @@ impl Fleet {
     }
 }
 
-/// Restores `file` from the first of `roots` that holds a replica. Returns
-/// that root, or `None` when no root holds one.
-fn restore_first(
+/// Restores `file` from the replica at `root`. Returns whether a replica
+/// was there.
+fn restore_missing_file(
     destination: &Arc<dyn ReplicaDestination>,
-    roots: &[String],
+    root: &str,
     file: &Path,
-) -> Result<Option<String>> {
-    for root in roots {
-        match restore(destination.as_ref(), root, None, file) {
-            Ok(_) => return Ok(Some(root.clone())),
-            Err(RestoreError::NoReplica { .. }) => {}
-            Err(error) => bail!("restoring {} from {root} failed: {error}", file.display()),
-        }
+) -> Result<bool> {
+    match restore(destination.as_ref(), root, None, file) {
+        Ok(_) => Ok(true),
+        Err(RestoreError::NoReplica { .. }) => Ok(false),
+        Err(error) => bail!("restoring {} from {root} failed: {error}", file.display()),
     }
-    Ok(None)
+}
+
+/// Whether `a` and `b` name one folder. A folder that does not exist yet
+/// is compared by its path.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// A replica destination that keeps the F1 key of each tenant.
+///
+/// The fleet writes a tenant under `littleguy/fleet/tenant/<owner>/`. This
+/// destination writes it under `littleguy/tenants/<owner>/`, the F1 key,
+/// and gives the fleet key back in each list. Every other key stays as it
+/// is.
+pub struct F1Keys {
+    inner: Arc<dyn ReplicaDestination>,
+}
+
+impl F1Keys {
+    /// The keys of `inner`, with each tenant on its F1 key.
+    #[must_use]
+    pub fn new(inner: Arc<dyn ReplicaDestination>) -> Self {
+        Self { inner }
+    }
+
+    /// The key in `inner` of the fleet key `key`.
+    fn to_f1(key: &str) -> String {
+        key.strip_prefix(FLEET_PREFIX)
+            .map_or_else(|| key.to_owned(), |rest| format!("{F1_PREFIX}{rest}"))
+    }
+
+    /// The fleet key of the key `key` in `inner`.
+    fn to_fleet(key: &str) -> String {
+        key.strip_prefix(F1_PREFIX)
+            .map_or_else(|| key.to_owned(), |rest| format!("{FLEET_PREFIX}{rest}"))
+    }
+}
+
+impl ReplicaDestination for F1Keys {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn put(&self, key: &str, body: &[u8]) -> Result<(), DestinationError> {
+        self.inner.put(&Self::to_f1(key), body)
+    }
+
+    fn put_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        self.inner.put_file(&Self::to_f1(key), path)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>, DestinationError> {
+        self.inner.get(&Self::to_f1(key))
+    }
+
+    fn get_to_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        self.inner.get_to_file(&Self::to_f1(key), path)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, DestinationError> {
+        let mut found = std::collections::BTreeSet::new();
+        found.extend(self.inner.list(&Self::to_f1(prefix))?);
+        // A prefix above the tenants, such as `littleguy/fleet/`, also
+        // covers each tenant on its F1 key.
+        if FLEET_PREFIX.starts_with(prefix) {
+            found.extend(self.inner.list(F1_PREFIX)?);
+        }
+        Ok(found
+            .iter()
+            .map(|key| Self::to_fleet(key))
+            .filter(|key| key.starts_with(prefix))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), DestinationError> {
+        self.inner.delete(&Self::to_f1(key))
+    }
+}
+
+/// The runtime file of `owner` in the fleet of `config`, with `db` the
+/// database of the host owner. A fleet opens the tenant at the same place.
+///
+/// # Errors
+///
+/// Returns an error when the fleet root is the folder of `db`.
+pub fn runtime_path(config: &FleetConfig, db: &Path, owner: &OwnerName) -> Result<PathBuf> {
+    let root = root_of(config, db);
+    check_root(&root, db)?;
+    Ok(runtime_of(&root.join(format!("{owner}.db"))))
+}
+
+/// Refuses a fleet root that is the folder of `db`. A tenant file there
+/// could be a file of the host, such as `lg.db` or `memory.db`.
+fn check_root(root: &Path, db: &Path) -> Result<()> {
+    if db.parent().is_some_and(|home| same_dir(home, root)) {
+        bail!(
+            "[fleet] root {} is the folder of {}: give the fleet its own folder",
+            root.display(),
+            db.display()
+        );
+    }
+    Ok(())
 }
 
 /// The runtime file beside the tenant database `path`: `acme.db` gives
@@ -284,19 +405,37 @@ pub fn runtime_of(path: &Path) -> PathBuf {
     path.with_extension("harvest.db")
 }
 
-/// Moves the runtime at `old`, such as `lg.db`, to `new`, once. Returns
-/// whether it moved.
+/// The lock of the home folder of an owner, held while its daemon runs.
 ///
-/// It opens the runtime at `old` first. That takes its lock, so a daemon
-/// that runs on `old` stops the move. The close folds the WAL into the
-/// file. A runtime at `new` wins: `old` then stays where it is.
+/// It is the lock that a runtime in `lg.db` takes, so a daemon that runs
+/// without the fleet cannot open the home at the same time.
+#[derive(Debug)]
+pub struct HomeLock {
+    _file: std::fs::File,
+}
+
+/// Takes the home of the owner whose database path is `old`, and moves its
+/// runtime to `new` once (ADR 0048).
+///
+/// The move opens the runtime at `old` first, so a daemon that runs on it
+/// stops the move, and the close folds the WAL into the file. Then the home
+/// lock keeps every other daemon out. Only the main file moves, and a
+/// marker `<old>.moved` names its new place. A runtime at `new` wins: `old`
+/// then stays where it is.
 ///
 /// # Errors
 ///
-/// Returns an error when another daemon holds `old`, or a rename fails, as
-/// across two file systems.
-pub fn adopt_runtime(old: &Path, new: &Path) -> Result<bool> {
-    if new.exists() {
+/// Returns an error when another daemon holds `old` or the home, a WAL is
+/// left at `old` or `new`, or the rename fails, as across two file systems.
+pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
+    let found = old.exists() && !new.exists();
+    if found {
+        let held = autumn_harvest_sqlite::SqliteRuntime::open(old)
+            .with_context(|| format!("opening {} to move it", old.display()))?;
+        drop(held);
+    }
+    let lock = lock_home(old)?;
+    if !found {
         if old.exists() {
             tracing::warn!(
                 old = %old.display(),
@@ -304,32 +443,70 @@ pub fn adopt_runtime(old: &Path, new: &Path) -> Result<bool> {
                 "the runtime of the fleet runs; the old runtime stays unused"
             );
         }
-        return Ok(false);
+        return Ok(lock);
     }
-    if !old.exists() {
-        return Ok(false);
+    if std::fs::metadata(with_suffix(old, "-wal")).is_ok_and(|wal| wal.len() > 0) {
+        bail!(
+            "{} keeps a WAL after its close: stop each process that opens it, then start again",
+            old.display()
+        );
     }
-    let held = autumn_harvest_sqlite::SqliteRuntime::open(old)
-        .with_context(|| format!("opening {} to move it", old.display()))?;
-    drop(held);
+    for suffix in ["-wal", "-shm"] {
+        let stale = with_suffix(new, suffix);
+        if stale.exists() {
+            bail!(
+                "{} is left from an earlier runtime: remove it, then start again",
+                stale.display()
+            );
+        }
+    }
     if let Some(parent) = new.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    // The sidecars move first. A crash between two renames then leaves the
-    // main file in place, and the next start moves it.
+    std::fs::rename(old, new).with_context(|| {
+        format!(
+            "moving {} to {}: keep the fleet root on the file system of the database",
+            old.display(),
+            new.display()
+        )
+    })?;
     for suffix in ["-wal", "-shm"] {
-        let from = with_suffix(old, suffix);
-        if from.exists() {
-            let to = with_suffix(new, suffix);
-            std::fs::rename(&from, &to)
-                .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
-        }
+        let _ = std::fs::remove_file(with_suffix(old, suffix));
     }
-    std::fs::rename(old, new)
-        .with_context(|| format!("moving {} to {}", old.display(), new.display()))?;
+    std::fs::write(crate::tenants::moved_marker(old), new.display().to_string())
+        .with_context(|| format!("writing {}", crate::tenants::moved_marker(old).display()))?;
     tracing::info!(old = %old.display(), new = %new.display(), "the runtime moved into the fleet");
-    Ok(true)
+    Ok(lock)
+}
+
+/// Takes the lock of the home of `db`: the lock file of a runtime in `db`.
+fn lock_home(db: &Path) -> Result<HomeLock> {
+    let home = db.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
+    let path = with_suffix(&home.canonicalize()?.join(file_name(db)?), ".lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            anyhow!("another daemon holds the home lock {}", path.display())
+        }
+        std::fs::TryLockError::Error(error) => {
+            anyhow!("locking {} failed: {error}", path.display())
+        }
+    })?;
+    Ok(HomeLock { _file: file })
+}
+
+/// The file name of `path`.
+fn file_name(path: &Path) -> Result<&std::ffi::OsStr> {
+    path.file_name()
+        .with_context(|| format!("{} names no file", path.display()))
 }
 
 /// `path` with `suffix` after its file name.

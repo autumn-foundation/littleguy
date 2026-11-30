@@ -6,7 +6,6 @@
 #![cfg(feature = "fleet")]
 
 use std::error::Error;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -40,12 +39,12 @@ impl Host {
 
 fn host() -> TestResult<Host> {
     let dir = tempfile::tempdir()?;
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let config = dir.path().join("lg.toml");
+    // Port 0 picks a free port, so no two tests race for one.
     std::fs::write(
         &config,
         format!(
-            "owner = \"mark\"\n[ui]\nbind = \"127.0.0.1:{port}\"\n[memory]\nbackend = \"sqlite\"\n\
+            "owner = \"mark\"\n[ui]\nbind = \"127.0.0.1:0\"\n[memory]\nbackend = \"sqlite\"\n\
              [fleet]\ntenants = [\"ana.toml\"]\n[fleet.replica]\npath = \"{}\"\n",
             dir.path().join("replica").display()
         ),
@@ -57,6 +56,21 @@ fn host() -> TestResult<Host> {
         config,
         dir,
     })
+}
+
+/// The command of `lg serve` on `host`.
+fn serve_command(host: &Host) -> Command {
+    let mut command = Command::new(LG);
+    command
+        .arg("--socket")
+        .arg(&host.socket)
+        .arg("serve")
+        .arg("--config")
+        .arg(&host.config)
+        .arg("--db")
+        .arg(&host.db)
+        .env("LG_LOG", "warn");
+    command
 }
 
 /// Starts `lg serve` and waits until the socket of each owner answers.
@@ -150,7 +164,25 @@ fn one_host_serves_two_owners_each_in_its_own_tenant() -> TestResult {
         "(already delivered) littleguy (offline): you said 'coffee'"
     );
     // An owner that the host does not serve has no socket.
-    assert!(!chat(&host, Some("bo"), "m-1", "hi")?.status.success());
+    let bo = chat(&host, Some("bo"), "m-1", "hi")?;
+    assert!(!bo.status.success());
+    let stderr = String::from_utf8(bo.stderr)?;
+    assert!(stderr.contains("tenants/bo.sock"), "{stderr}");
+    // A name that is no tenant name never becomes a path.
+    let bad = chat(&host, Some("../x"), "m-1", "hi")?;
+    assert!(String::from_utf8(bad.stderr)?.contains("not a tenant name"));
+    // A second host on the same fleet stops at its start.
+    let second = serve_command(&host)
+        .arg("--model")
+        .arg("offline")
+        .env("LG_SOCKET", host.path("other.sock"))
+        .output()?;
+    assert!(!second.status.success());
+    let stderr = String::from_utf8(second.stderr)?;
+    assert!(
+        stderr.contains("lock") || stderr.contains("answers on"),
+        "{stderr}"
+    );
     stop(running)?;
 
     // Each owner has its own tenant database and its own runtime.
@@ -217,5 +249,18 @@ fn an_f1_host_moves_its_runtime_into_the_fleet_and_keeps_its_runs() -> TestResul
     stop(running)?;
     assert!(exists(&harvest));
     assert!(!exists(&host.db));
+    Ok(())
+}
+
+#[test]
+fn serve_refuses_the_tenant_flag() -> TestResult {
+    let host = host()?;
+    let output = Command::new(LG)
+        .args(["--tenant", "ana", "serve", "--config"])
+        .arg(&host.config)
+        .env("LG_LOG", "warn")
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8(output.stderr)?.contains("drop --tenant"));
     Ok(())
 }

@@ -578,6 +578,15 @@ fn open_runtime(
     db: &Path,
     runtime: Option<std::path::PathBuf>,
 ) -> Result<(std::path::PathBuf, SqliteRuntime)> {
+    let marker = crate::tenants::moved_marker(db);
+    if runtime.is_none() && marker.exists() {
+        let moved = std::fs::read_to_string(&marker).unwrap_or_default();
+        bail!(
+            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [fleet]",
+            db.display(),
+            moved.trim()
+        );
+    }
     let runtime = runtime.unwrap_or_else(|| db.to_path_buf());
     for file in [db, runtime.as_path()] {
         if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -745,6 +754,7 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
+            #[cfg(feature = "fleet")]
             host_fleet: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
@@ -764,7 +774,8 @@ impl Daemon {
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
-        // The runtime lock is held now, so this daemon is the store's one writer.
+        // The runtime lock is held now, so this daemon is the store's one
+        // writer. On a fleet, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         // A request that waited before a restart still waits.
         let waiting = match &built.approvals {
@@ -2715,11 +2726,24 @@ mod tests {
             UID,
             false,
             Extras {
-                runtime: Some(runtime),
+                runtime: Some(runtime.clone()),
                 ..Extras::default()
             },
         );
-        assert!(second.is_err());
+        let error = format!("{:#}", second.unwrap_err());
+        assert!(error.contains("harvest.db"), "{error}");
+        drop(daemon);
+        // A home whose runtime moved never starts an empty one.
+        std::fs::write(
+            crate::tenants::moved_marker(&home),
+            runtime.display().to_string(),
+        )
+        .unwrap();
+        let error = Daemon::open(&home, &config(), Arc::new(OfflineModel::new()), UID, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("moved to"), "{error}");
+        assert!(!home.exists());
     }
 
     #[cfg(feature = "history")]

@@ -236,9 +236,11 @@ where
 {
     let stop = Arc::new(Notify::new());
     let task: Arc<Mutex<Option<JoinHandle<anyhow::Result<()>>>>> = Arc::new(Mutex::new(None));
-    let start = Mutex::new(Some(daemon));
+    // It turns true when the daemons end.
+    let (ended, done) = tokio::sync::watch::channel(false);
+    let start = Mutex::new(Some((daemon, ended)));
     let (start_stop, start_task) = (Arc::clone(&stop), Arc::clone(&task));
-    let (hook_stop, hook_task) = (Arc::clone(&stop), Arc::clone(&task));
+    let hook_stop = Arc::clone(&stop);
     if plan.pages {
         tracing::info!(url = %base_url(plan.bind), "the pages serve; run `lg ui` to sign in");
     }
@@ -250,21 +252,25 @@ where
             .on_startup(move |_state| {
                 // The hook is `Fn`, and the daemon starts once.
                 let daemon = start.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(daemon) = daemon {
+                if let Some((daemon, ended)) = daemon {
                     let running = daemon(Arc::clone(&start_stop));
-                    *start_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(running);
+                    let watched = tokio::spawn(async move {
+                        let result = running.await;
+                        let _ = ended.send(true);
+                        result?
+                    });
+                    *start_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(watched);
                 }
                 async { Ok(()) }
             })
             .on_shutdown(move || {
                 let stop = Arc::clone(&hook_stop);
-                let task = Arc::clone(&hook_task);
+                let mut done = done.clone();
                 async move {
+                    // The hook only waits. When its time runs out, `serve`
+                    // still waits for the daemons below.
                     stop.notify_one();
-                    let running = task.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    if let Some(running) = running {
-                        finish(running).await;
-                    }
+                    let _ = done.wait_for(|ended| *ended).await;
                 }
             })
             .run(),
@@ -276,15 +282,6 @@ where
     match running {
         Some(running) => running.await?,
         None => Ok(()),
-    }
-}
-
-/// Waits for the job loop, and logs how it ended.
-async fn finish(running: JoinHandle<anyhow::Result<()>>) {
-    match running.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(error = %format!("{error:#}"), "the daemon failed"),
-        Err(error) => tracing::error!(%error, "the daemon task ended early"),
     }
 }
 

@@ -1026,24 +1026,28 @@ force_path_style = true
 ```
 
 Any S3-compatible store fits: R2, S3 or Tigris. Each tenant ships under
-`littleguy/fleet/tenant/<owner>`. A new volume restores from there, or from
-the F1 key `littleguy/tenants/<owner>` when the new key has no replica. The
+`littleguy/tenants/<owner>`, the key of F1, so an F1 replica restores. The
 first start moves the rows of `memory.db` into the tenant database and
 renames the old file `memory.db.imported`. It also moves `lg.db` to
-`<owner>.harvest.db`. Serve an owner from one host only: nothing fences a
-second host yet. The refine overlays and the OAuth connections stay on the
-volume for now, and the runtime file does not ship yet.
+`<owner>.harvest.db`, and `lg.db.moved` names the new place. Serve an owner
+from one host only: nothing fences a second host yet. The refine overlays
+and the OAuth connections stay on the volume for now. The runtime file does
+not ship yet.
 
 One `lg serve` serves each owner of `tenants`. A relative path starts at
 the folder of the host config. Each owner gets its own daemon, its own
 tenant, its own house keys, and a home folder `tenants/<owner>/` beside
 `lg.db`. A tenant config cannot set `[fleet]`, `[hooks]`, `[ui]` or
-`[san_mateo]`: the host binds them. The chat channels of the environment
-serve the host owner only. Talk to a tenant with `--tenant`:
+`[san_mateo]`: the host binds them. A tenant reads its own sealed keys,
+and from the environment only the model and search keys. The chat channels
+of the environment serve the host owner only. The host operator writes
+each tenant config: it can run code as the user of `lg serve`. Talk to a
+tenant with `--tenant`:
 
 ```sh
 lg --tenant ana chat "hi"
-lg --tenant ana ui          # a sign-in link of ana
+lg --tenant ana ui                       # a sign-in link of ana
+lg --tenant ana keys set OPENAI_API_KEY < key.txt  # a house key of ana
 ```
 
 [ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) and

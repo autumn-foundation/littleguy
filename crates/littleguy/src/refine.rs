@@ -32,8 +32,7 @@ use crate::protocol::{ExpectedPointer, OverlayEntry};
 /// The file of the overlay store, next to the database.
 pub const FILE_NAME: &str = "overlays.db";
 
-/// The name that `overlays.db` takes once its rows moved into a tenant
-/// database.
+/// The name of `overlays.db` after its rows move into a tenant database.
 pub const IMPORTED_FILE: &str = "overlays.db.imported";
 
 /// The tables of the overlay log, parents first.
@@ -71,9 +70,9 @@ pub fn path_for(db: &Path) -> PathBuf {
 /// and closes it before it returns. The store keeps the guards of its
 /// tables.
 ///
-/// The rows of `overlays.db` beside `db` move into a tenant database with
-/// no overlay row, once. The old file then takes the name
-/// [`IMPORTED_FILE`], so the owner can go back.
+/// When the tenant database has no overlay row, the rows of `overlays.db`
+/// beside `db` move into it. The old file then gets the name
+/// [`IMPORTED_FILE`]. The owner can use it to go back.
 ///
 /// # Errors
 ///
@@ -102,7 +101,7 @@ fn open_in_tenant(
     } else {
         tracing::warn!(
             file = %old.display(),
-            "the tenant database holds overlays already, so this file stays unread"
+            "the tenant database already holds overlays, so the daemon does not read this file"
         );
     }
     Ok(store)
@@ -973,7 +972,8 @@ pub mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].author, "operator:mark");
         assert_eq!(rows(&tenant, "harvest_agent_refine_policies"), 1);
-        // The counters moved too, so no number comes back.
+        // The counters move too. The store does not use a version number
+        // again.
         assert_eq!(refine.put("{}", "mark").await.unwrap(), 3);
         let back = refine.rollback("mark").await.unwrap();
         assert_eq!((back.from, back.to, back.head), (2, 1, Some(3)));

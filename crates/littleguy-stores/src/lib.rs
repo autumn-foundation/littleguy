@@ -386,7 +386,6 @@ impl SqliteStores {
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
         self.connected(|conn| import_tables(conn, old, &TABLES))
-            .map_err(StoreError::Sqlite)
     }
 
     /// The memory rows of the file: the blocks, the edit keys, the episode
@@ -784,9 +783,9 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 /// How long a call waits for the lock of another writer.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Opens one connection to the file at `path`, which another part keeps
-/// open in WAL mode and checkpoints. The tenant database of a fleet is such
-/// a file (ADR 0017).
+/// Opens one connection to the file at `path`. Another connection of the
+/// app keeps the file open in WAL mode and checkpoints it. The tenant
+/// database of a fleet is such a file (ADR 0017).
 ///
 /// The file must exist: the part that keeps it open creates it. The
 /// connection does not checkpoint after a commit
@@ -833,7 +832,11 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
 ///
 /// Returns an error when a file does not open, a table is missing, or a
 /// row does not fit its new table.
-pub fn import_tables(conn: &mut Connection, old: &Path, tables: &[&str]) -> rusqlite::Result<bool> {
+pub fn import_tables(
+    conn: &mut Connection,
+    old: &Path,
+    tables: &[&str],
+) -> Result<bool, StoreError> {
     let empty = tables.iter().try_fold(true, |empty, table| {
         let rows: i64 =
             conn.query_row(&format!("SELECT COUNT(*) FROM main.{table}"), [], |row| {

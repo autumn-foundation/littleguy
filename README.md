@@ -1004,9 +1004,9 @@ signature guards them.
 ## Fleet
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
-section, the memory, the episode log, the approvals and the refine overlays
-live in a tenant database, `<owner>.db`, and the replicator of autumn-web ships its WAL to a
-replica:
+section, the memory, the episode log, the approvals and the refine
+overlays live in a tenant database, `<owner>.db`, and the replicator of
+autumn-web ships its WAL to a replica:
 
 ```toml
 [fleet]
@@ -1024,8 +1024,9 @@ force_path_style = true
 ```
 
 Any S3-compatible store fits: R2, S3 or Tigris. The first start moves the
-rows of `memory.db` and `overlays.db` into the tenant database, and renames
-each old file with the suffix `.imported`. Serve one owner from one host
+rows of `memory.db` into the tenant database. With a `[refine]` section, it
+also moves the rows of `overlays.db`. Each old file then gets the suffix
+`.imported`. Serve one owner from one host
 only: nothing fences a second host yet. The OAuth connections and `lg.db`
 stay on the volume for now.
 [ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) explains the

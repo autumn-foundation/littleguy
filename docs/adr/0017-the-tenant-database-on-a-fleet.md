@@ -33,10 +33,10 @@ same `libsqlite3-sys` 0.38, so one SQLite library runs in the process, and
 its locks see both.
 
 Two other stores keep a connection open for their whole life: the refine
-overlay log of autumn-harvest-agent and the San Mateo store. Neither can
-take a connection factory today, so neither can follow the rules.
-autumn-harvest-agent 0.11 adds `SqliteOverlayStore::with_connector`
-(autumn-harvest #2656): the store opens a connection per call.
+overlay log of autumn-harvest-agent and the San Mateo store. Until 0.11,
+neither could take a connection factory. autumn-harvest-agent 0.11 adds
+`SqliteOverlayStore::with_connector` (autumn-harvest #2656), so the
+overlay log can now follow the rules.
 
 ## Decision
 
@@ -71,12 +71,13 @@ autumn-harvest-agent 0.11 adds `SqliteOverlayStore::with_connector`
 - **The overlay log moves in** (amended 2026-11-30). With a `[refine]`
   section, the overlay store opens through `with_connector`. Its
   connector is `littleguy_stores::connect_shared`, the connection of
-  `open_shared`. The engine turns off the checkpoint at each close, and
-  it keeps the guards of the overlay tables.
+  `open_shared`, with `wal_autocheckpoint = 0`. The engine also turns off
+  the checkpoint at the close of each store connection. The engine schema
+  keeps the guards of the overlay tables.
 - **The first start moves `overlays.db`.** When the tenant database holds
   no overlay row, the daemon copies the versions, the pointers, the moves
-  and the policy log in one transaction. The counters move too, so no
-  version number comes back. The old file then takes the name
+  and the policy log in one transaction. The counters move too, so the
+  store does not use a version number again. The old file then takes the name
   `overlays.db.imported`. A failed copy stops the start, copies no row
   and keeps the old name.
 - **One store stays out.** San Mateo stays in `san-mateo.db`
@@ -104,7 +105,8 @@ flowchart LR
 - The OAuth connections and the runtime state still live on the volume
   only, until the engine asks land.
 - A crash after the copy and before the rename leaves `overlays.db` in
-  place. The next start finds overlay rows in the tenant, so it warns and
-  reads the file no more. `memory.db` works the same way.
+  place. The next start finds overlay rows in the tenant database. It
+  logs a warning and does not read the file. `memory.db` works the same
+  way.
 - The import names the four overlay tables. A test fails when the engine
   adds a table, so an upgrade adds it to the import.

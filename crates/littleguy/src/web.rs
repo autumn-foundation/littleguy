@@ -5,8 +5,11 @@
 //! with htmx. They reach the daemon through a [`Handle`], so each action is
 //! one owner request, as `lg` sends over the socket.
 //!
-//! The engine runtime stays in the job loop. `HarvestPlugin` cannot run the
-//! durable agent on SQLite yet, so the app does not mount it.
+//! The engine runtime stays in the job loop. `HarvestPlugin` cannot run a
+//! harness per tenant yet, so the app does not mount it (ADR 0048).
+//!
+//! One app serves the pages of each owner of a fleet. A sign-in link names
+//! its owner, and the session keeps that owner.
 
 pub mod decisions;
 pub mod hooks;
@@ -41,22 +44,53 @@ use crate::daemon::Handle;
 /// The session cookie of the pages.
 pub const COOKIE: &str = "lg.sid";
 
-/// What the routes need from the daemon.
+/// What the pages of one owner need from its daemon.
 #[derive(Debug, Clone)]
-pub struct Web {
+pub struct Owner {
+    /// The owner name, which the session holds.
+    pub name: String,
     /// The way into the job loop, as the owner.
     pub handle: Handle,
-    /// The sign-in links.
+    /// The sign-in links of this owner.
     pub logins: Logins,
     /// The chat answers that wait for their stream.
     pub streams: Streams,
     /// The approvals that a page decided, until their run answers.
     pub decisions: Decisions,
+}
+
+impl Owner {
+    /// The pages of the owner `name`, on its daemon.
+    #[must_use]
+    pub fn new(name: impl Into<String>, handle: Handle, logins: Logins) -> Self {
+        Self {
+            name: name.into(),
+            handle,
+            logins,
+            streams: Streams::default(),
+            decisions: Decisions::default(),
+        }
+    }
+}
+
+/// What the routes need from the daemons.
+#[derive(Debug, Clone)]
+pub struct Web {
+    /// The owners, the host owner first (ADR 0048).
+    pub owners: Vec<Owner>,
     /// The bearer token of the hooks, when the hooks serve.
     pub hooks: Option<HookToken>,
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackHook>,
+}
+
+impl Web {
+    /// The pages of the owner `name`.
+    #[must_use]
+    pub fn owner(&self, name: &str) -> Option<&Owner> {
+        self.owners.iter().find(|owner| owner.name == name)
+    }
 }
 
 /// Where the app serves, and what.
@@ -202,9 +236,11 @@ where
 {
     let stop = Arc::new(Notify::new());
     let task: Arc<Mutex<Option<JoinHandle<anyhow::Result<()>>>>> = Arc::new(Mutex::new(None));
-    let start = Mutex::new(Some(daemon));
+    // It turns true when the daemons end.
+    let (ended, done) = tokio::sync::watch::channel(false);
+    let start = Mutex::new(Some((daemon, ended)));
     let (start_stop, start_task) = (Arc::clone(&stop), Arc::clone(&task));
-    let (hook_stop, hook_task) = (Arc::clone(&stop), Arc::clone(&task));
+    let hook_stop = Arc::clone(&stop);
     if plan.pages {
         tracing::info!(url = %base_url(plan.bind), "the pages serve; run `lg ui` to sign in");
     }
@@ -216,21 +252,25 @@ where
             .on_startup(move |_state| {
                 // The hook is `Fn`, and the daemon starts once.
                 let daemon = start.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(daemon) = daemon {
+                if let Some((daemon, ended)) = daemon {
                     let running = daemon(Arc::clone(&start_stop));
-                    *start_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(running);
+                    let watched = tokio::spawn(async move {
+                        let result = running.await;
+                        let _ = ended.send(true);
+                        result?
+                    });
+                    *start_task.lock().unwrap_or_else(PoisonError::into_inner) = Some(watched);
                 }
                 async { Ok(()) }
             })
             .on_shutdown(move || {
                 let stop = Arc::clone(&hook_stop);
-                let task = Arc::clone(&hook_task);
+                let mut done = done.clone();
                 async move {
+                    // The hook only waits. When its time runs out, `serve`
+                    // still waits for the daemons below.
                     stop.notify_one();
-                    let running = task.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    if let Some(running) = running {
-                        finish(running).await;
-                    }
+                    let _ = done.wait_for(|ended| *ended).await;
                 }
             })
             .run(),
@@ -242,15 +282,6 @@ where
     match running {
         Some(running) => running.await?,
         None => Ok(()),
-    }
-}
-
-/// Waits for the job loop, and logs how it ended.
-async fn finish(running: JoinHandle<anyhow::Result<()>>) {
-    match running.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(error = %format!("{error:#}"), "the daemon failed"),
-        Err(error) => tracing::error!(%error, "the daemon task ended early"),
     }
 }
 

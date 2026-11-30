@@ -138,7 +138,8 @@ durable workflow continues as new. The temporal vector index waits for
   applies at the next start.
 - **Not on a fleet yet.** `[fleet]` replicates one SQLite file (ADR 0017).
   The plugin's `fleet` feature replicates an AletheiaDB directory on the
-  autumn-web database fleet, which F2 brings. Until then `backend =
+  autumn-web database fleet, which F2 brings. F2 (ADR 0048) ships SQLite
+  files only, so a later step adds the directory. Until then `backend =
   "aletheia"` with a `[fleet]` fails `lg serve` at start, and names
   `memory.backend`.
 
@@ -176,4 +177,5 @@ sequenceDiagram
 - The node count grows by one for each edit and each op, because each
   version of a scope or a log is a node. A later step can compact old
   versions when the engine gives a way.
-- F2 moves the directory onto the fleet through `AletheiaDbFleetPlugin`.
+- A step after F2 moves the directory onto the fleet through
+  `AletheiaDbFleetPlugin` (ADR 0048).

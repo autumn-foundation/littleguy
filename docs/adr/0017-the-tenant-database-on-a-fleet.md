@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-11-11.
+Accepted, 2026-11-11. ADR 0048 replaces the replicator of one file with
+the database fleet. The replica key stays. Three lines below are no longer
+true, and each one names ADR 0048.
 
 ## Context
 
@@ -68,7 +70,8 @@ take a connection factory today, so neither can follow the rules.
 - **Two stores stay out.** The refine overlay log stays in `overlays.db`
   (autumn-harvest #2656) and San Mateo stays in `san-mateo.db`
   (san-mateo #10). `lg.db` stays on its own until F2 runs the agent per
-  tenant (autumn-harvest #2649).
+  tenant (autumn-harvest #2649). ADR 0048 moves it to
+  `<owner>.harvest.db` in the fleet.
 
 ```mermaid
 flowchart LR
@@ -84,8 +87,11 @@ flowchart LR
   when `restore_missing` is on.
 - The fleet feature adds diesel, the Postgres backend and the S3 client of
   autumn-web to the build. The replication module needs a database
-  backend. The feature stays out of the default features.
+  backend. The feature stays out of the default features. ADR 0048 uses
+  the SQLite backend instead.
 - F2 replaces the single-file replicator with `DatabaseFleet` and
-  `HarvestPlugin::sqlite_per_tenant` on 0.11. The file name stays.
+  `HarvestPlugin::sqlite_per_tenant` on 0.11. The file name stays. ADR 0048
+  keeps a job loop per owner, because the plugin cannot host the agent per
+  tenant yet.
 - The refine overlays, the OAuth connections and the runtime state still
   live on the volume only, until the engine asks land.

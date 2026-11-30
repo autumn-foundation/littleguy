@@ -168,15 +168,15 @@ pub fn missing(what: &str, feature: &str) -> String {
 ///
 /// Returns an error that names each section and its missing feature.
 pub fn check(config: &Config) -> Result<()> {
-    // `[fleet]` replicates one SQLite file. The AletheiaDB directory waits
-    // for the database fleet of F2 (ADR 0047).
-    // With a fleet, the backend is AletheiaDB only when the config asks.
+    // The fleet ships SQLite files only. The AletheiaDB directory waits for
+    // a later step (ADR 0048). With a fleet, the backend is AletheiaDB only
+    // when the config asks.
     if config.fleet.is_some()
         && crate::memory::backend(config) == littleguy_core::MemoryBackend::Aletheia
     {
         bail!(
-            "memory.backend = \"aletheia\" does not run with [fleet] yet: the fleet replicates \
-             one SQLite file. Set memory.backend = \"sqlite\", or remove [fleet]"
+            "memory.backend = \"aletheia\" does not run with [fleet] yet: the fleet ships SQLite \
+             files only. Set memory.backend = \"sqlite\", or remove [fleet]"
         );
     }
     let needs = [

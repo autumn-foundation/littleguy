@@ -103,3 +103,11 @@ fn the_script_name_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/script_name.rs",
     )
 }
+
+#[test]
+fn the_tenant_name_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tenant_name.rs",
+        "formal/verus/src/tenant_name.rs",
+    )
+}

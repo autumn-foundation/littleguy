@@ -674,7 +674,7 @@ mod tests {
             .await;
         assert!(
             matches!(stored, Response::OverlayStored { .. }),
-            "{stored:?}"
+            "the put stores a version"
         );
         let request = Request::OverlayActivate {
             version: 1,

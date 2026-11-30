@@ -35,10 +35,10 @@ use.
 | M5 | Postgres mode and camel request and reply | Planned |
 
 The fleet milestones F1 to F6 follow the Claude Doc "littleguy on a fleet:
-design". F1 keeps two stores out of the tenant database. The refine
-overlay log waits on autumn-harvest #2656, and the San Mateo store waits on
-san-mateo #10. Each keeps one connection open, which the replicator of the
-fleet cannot allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
+design". The refine overlay log moved into the tenant database with
+autumn-harvest 0.11. The San Mateo store stays out and waits on san-mateo
+#10. It keeps one connection open, which the replicator of the fleet cannot
+allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
 
 Each engine gap gets a workaround here first. The engine issues are
 autumn-harvest #2603 (approval notices), #2604 (durable episode and

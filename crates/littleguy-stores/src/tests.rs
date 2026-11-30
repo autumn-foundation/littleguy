@@ -618,6 +618,95 @@ mod shared {
         drop(keeper);
     }
 
+    /// A file with the tables `a` and `b`. `b` refuses a negative value
+    /// only when `strict`.
+    fn two_tables(path: &Path, strict: bool) -> rusqlite::Connection {
+        let check = if strict { "CHECK (x >= 0)" } else { "" };
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS a (x INTEGER, y TEXT);
+             CREATE TABLE IF NOT EXISTS b (x INTEGER {check});"
+        ))
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn named_tables_move_into_empty_tables_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        let source = two_tables(&old, true);
+        // The columns of the old file are in another order.
+        source
+            .execute_batch(
+                "CREATE TABLE c (y TEXT, x INTEGER);
+                 INSERT INTO a VALUES (1, 'one');
+                 INSERT INTO b VALUES (2);
+                 INSERT INTO c VALUES ('three', 3);",
+            )
+            .unwrap();
+        drop(source);
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let mut conn = crate::connect_shared(&path).unwrap();
+        two_tables(&path, true)
+            .execute_batch("CREATE TABLE c (x INTEGER, y TEXT)")
+            .unwrap();
+        assert!(crate::import_tables(&mut conn, &old, &["a", "b", "c"]).unwrap());
+        let row: (i64, String) = conn
+            .query_row("SELECT x, y FROM c", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, (3, String::from("three")));
+        // A table with a row takes nothing more.
+        assert!(!crate::import_tables(&mut conn, &old, &["a", "b", "c"]).unwrap());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM a", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop(conn);
+        drop(keeper);
+    }
+
+    #[test]
+    fn a_failed_copy_moves_no_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.db");
+        two_tables(&old, false)
+            .execute_batch("INSERT INTO a VALUES (1, 'one'); INSERT INTO b VALUES (-1);")
+            .unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        drop(two_tables(&path, true));
+        let mut conn = crate::connect_shared(&path).unwrap();
+        assert!(crate::import_tables(&mut conn, &old, &["a", "b"]).is_err());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM a", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "the copy of a stays out");
+        // The old file is no longer attached, so a second try can run.
+        assert!(crate::import_tables(&mut conn, &old, &["a", "b"]).is_err());
+        drop(conn);
+        drop(keeper);
+    }
+
+    #[test]
+    fn a_shared_connection_does_not_create_its_file_or_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::connect_shared(&dir.path().join("none.db")).is_err());
+        assert!(!dir.path().join("none.db").exists());
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let conn = crate::connect_shared(&path).unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pages, 0);
+        drop(conn);
+        drop(keeper);
+    }
+
     #[test]
     fn an_import_from_a_newer_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -5,6 +5,7 @@
 Accepted, 2026-11-10. Amended 2026-11-25: an activation can name the
 pointer it read, and it moves only when no move came in between.
 Amended 2026-11-26: `overlay_active` names the head of its move.
+Amended 2026-11-30: on a fleet, the store lives in the tenant database.
 
 ## Context
 
@@ -31,9 +32,11 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
 
 - **The overlay store is real; the refine workflow waits.** A `[refine]`
   section gives the assistant harness a `SqliteOverlayStore` in
-  `overlays.db`, next to `lg.db`. The harness itself validates each
-  overlay, so a version above the ceilings of the refine policy is never
-  stored or activated.
+  `overlays.db`, next to `lg.db`. With a `[fleet]`, the store lives in
+  the tenant database instead, and it opens a connection per call (ADR
+  0017, amended 2026-11-30). The harness itself validates each overlay, so
+  a version above the ceilings of the refine policy is never stored or
+  activated.
 - **One proposer call, outside a workflow.** `lg refine propose` reads the
   last `messages` messages of the assistant transcript (40 by default;
   ADR 0034 removed a bound of 500 and of 64 KiB). It asks the engine `ModelProposer`, over

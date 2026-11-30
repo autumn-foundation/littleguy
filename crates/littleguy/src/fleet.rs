@@ -1,10 +1,10 @@
 //! The tenant database of the owner, replicated (ADR 0017). Feature `fleet`.
 //!
-//! `lg serve` keeps the memory, the episode log and the approvals in
-//! `<root>/<owner>.db`, and the replicator of autumn-web ships its WAL to the
-//! replica. The replicator is the one checkpointer of the file. So the
-//! stores open a short connection per call with the checkpoint off
-//! (`SqliteStores::open_shared`).
+//! `lg serve` keeps the memory, the episode log, the approvals and the
+//! refine overlays in `<root>/<owner>.db`, and the replicator of autumn-web
+//! ships its WAL to the replica. The replicator is the one checkpointer of
+//! the file. So the stores open a short connection per call with the
+//! checkpoint off (`littleguy_stores::connect_shared`).
 //!
 //! A new volume has no tenant file. With `restore_missing`, the file comes
 //! back from the replica before the daemon opens it. Nothing fences another

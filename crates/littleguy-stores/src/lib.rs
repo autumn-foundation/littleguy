@@ -337,7 +337,7 @@ impl SqliteStores {
     /// holds a newer schema.
     pub fn open_shared(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
-        prepare(&shared_connection(&path)?)?;
+        prepare(&connect_shared(&path)?)?;
         Ok(Self {
             source: Mutex::new(Source::Shared(path)),
             template: Mutex::new(MemoryBlock::defaults()),
@@ -385,23 +385,8 @@ impl SqliteStores {
     pub fn import(&self, old: &Path) -> Result<bool, StoreError> {
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| {
-            let empty = TABLES.iter().try_fold(true, |empty, table| {
-                let rows: i64 =
-                    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                        row.get(0)
-                    })?;
-                Ok::<_, rusqlite::Error>(empty && rows == 0)
-            })?;
-            if !empty {
-                return Ok(false);
-            }
-            conn.execute("ATTACH DATABASE ?1 AS old", params![old.to_string_lossy()])?;
-            let copied = copy_tables(conn);
-            conn.execute("DETACH DATABASE old", [])?;
-            copied?;
-            Ok(true)
-        })
+        self.connected(|conn| import_tables(conn, old, &TABLES))
+            .map_err(StoreError::Sqlite)
     }
 
     /// The memory rows of the file: the blocks, the edit keys, the episode
@@ -463,7 +448,7 @@ impl SqliteStores {
         match &mut *source {
             Source::Held(conn) => f(conn),
             Source::Shared(path) => {
-                let mut conn = shared_connection(path)?;
+                let mut conn = connect_shared(path)?;
                 f(&mut conn)
             }
         }
@@ -799,9 +784,19 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 /// How long a call waits for the lock of another writer.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A connection to the shared file at `path`, with the checkpoint off. It
-/// never creates the file: the part that keeps it open does.
-fn shared_connection(path: &Path) -> rusqlite::Result<Connection> {
+/// Opens one connection to the file at `path`, which another part keeps
+/// open in WAL mode and checkpoints. The tenant database of a fleet is such
+/// a file (ADR 0017).
+///
+/// The file must exist: the part that keeps it open creates it. The
+/// connection does not checkpoint after a commit
+/// (`wal_autocheckpoint = 0`), and it waits up to 5 s for a lock. Close it
+/// at the end of each call.
+///
+/// # Errors
+///
+/// Returns an error when the file does not exist or does not open.
+pub fn connect_shared(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -822,12 +817,46 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Copies each table of the attached database `old` into `main`, by the
-/// column names. An older file gained its columns at the end, so the
+/// Copies the rows of `tables` from the file at `old` into `conn`, when
+/// each of these tables in `conn` is empty. Returns whether it copied.
+///
+/// - Both files must have each table. The names come from the code, never
+///   from input.
+/// - The copy goes by the column names, in the order of `tables`. So put a
+///   parent table before its children.
+/// - One transaction copies all tables. A failure copies no row.
+///
+/// The memory of `memory.db` and the overlay log of `overlays.db` move into
+/// a tenant database this way.
+///
+/// # Errors
+///
+/// Returns an error when a file does not open, a table is missing, or a
+/// row does not fit its new table.
+pub fn import_tables(conn: &mut Connection, old: &Path, tables: &[&str]) -> rusqlite::Result<bool> {
+    let empty = tables.iter().try_fold(true, |empty, table| {
+        let rows: i64 =
+            conn.query_row(&format!("SELECT COUNT(*) FROM main.{table}"), [], |row| {
+                row.get(0)
+            })?;
+        Ok::<_, rusqlite::Error>(empty && rows == 0)
+    })?;
+    if !empty {
+        return Ok(false);
+    }
+    conn.execute("ATTACH DATABASE ?1 AS old", params![old.to_string_lossy()])?;
+    let copied = copy_tables(conn, tables);
+    conn.execute("DETACH DATABASE old", [])?;
+    copied?;
+    Ok(true)
+}
+
+/// Copies each of `tables` of the attached database `old` into `main`, by
+/// the column names. An older file gained its columns at the end, so the
 /// column order of the two files can differ.
-fn copy_tables(conn: &mut Connection) -> rusqlite::Result<()> {
+fn copy_tables(conn: &mut Connection, tables: &[&str]) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for table in TABLES {
+    for table in tables {
         let columns = {
             let mut statement = tx.prepare(&format!("PRAGMA old.table_info({table})"))?;
             let names = statement.query_map([], |row| row.get::<_, String>(1))?;

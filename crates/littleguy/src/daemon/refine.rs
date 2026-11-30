@@ -16,13 +16,14 @@ use littleguy_core::Config;
 use super::Daemon;
 use crate::client::show_version;
 use crate::protocol::{Request, Response};
-use crate::refine::{Proposal, Refine, Swap, path_for};
+use crate::refine::{Proposal, Refine, Swap};
 
 /// The text for a refine request when the config has no `[refine]`.
 const OFF: &str = "the refine loop is off: add a [refine] section to the config";
 
 /// `assistant` with the overlay store of `config`, and the refine state.
-/// With no `[refine]` section, both come back unchanged.
+/// With no `[refine]` section, both come back unchanged. With a `tenant`
+/// database, the overlays live there (ADR 0017).
 ///
 /// # Errors
 ///
@@ -31,12 +32,13 @@ pub(super) fn attach(
     assistant: AgentHarness,
     config: &Config,
     db: &Path,
+    tenant: Option<&Path>,
     model: Arc<dyn AgentModel>,
 ) -> Result<(AgentHarness, Option<Arc<Refine>>)> {
     let Some(settings) = &config.refine else {
         return Ok((assistant, None));
     };
-    let refine = Refine::open(&path_for(db), settings, &assistant, model)?;
+    let refine = Refine::open(db, tenant, settings, &assistant, model)?;
     Ok((
         assistant.overlay_store(refine.store()),
         Some(Arc::new(refine)),
@@ -630,6 +632,46 @@ mod tests {
             message.contains("no transcript"),
             "the error names the cause"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_a_fleet_the_overlays_live_in_the_tenant_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("mark.db");
+        littleguy_stores::SqliteStores::create_shared(&tenant).unwrap();
+        let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
+        config.refine = Some(RefineConfig::default());
+        let extras = super::super::Extras {
+            tenant: Some(tenant.clone()),
+            ..super::super::Extras::default()
+        };
+        let db = dir.path().join("lg.db");
+        let mut daemon =
+            Daemon::open_with(&db, &config, Arc::new(Mirror), UID, false, extras).unwrap();
+        let overlay = format!("{{\"system\": \"{PIRATE}\"}}");
+        let stored = daemon
+            .handle_request(UID, Request::OverlayPut { overlay })
+            .await;
+        assert!(
+            matches!(stored, Response::OverlayStored { .. }),
+            "{stored:?}"
+        );
+        let request = Request::OverlayActivate {
+            version: 1,
+            expected: None,
+        };
+        daemon.handle_request(UID, request).await;
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        let conn = rusqlite::Connection::open(&tenant).unwrap();
+        let active: Option<i64> = conn
+            .query_row(
+                "SELECT active FROM harvest_agent_overlay_heads WHERE kind = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, Some(1));
     }
 
     #[tokio::test(flavor = "multi_thread")]

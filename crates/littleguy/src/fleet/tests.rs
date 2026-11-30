@@ -201,3 +201,54 @@ async fn an_owner_that_is_no_tenant_name_fails_the_open() {
         "a plain error"
     );
 }
+
+#[cfg(feature = "refine")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
+    use crate::refine::tests::opened;
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let first = dir.path().join("volume-a");
+    let db = first.join("lg.db");
+    // The volume holds an overlays.db from before the fleet.
+    std::fs::create_dir_all(&first).unwrap();
+    let local = opened(&db, None).unwrap();
+    local.put("{}", "mark").await.unwrap();
+    local.activate(1, None, "mark").await.unwrap();
+    drop(local);
+
+    let tenant = Tenant::open(&config(&first, &replica, true), &db, &owner())
+        .await
+        .unwrap();
+    let refine = opened(&db, Some(tenant.path())).unwrap();
+    refine
+        .put(r#"{"guardrails": "Be short."}"#, "mark")
+        .await
+        .unwrap();
+    refine.activate(2, None, "mark").await.unwrap();
+    drop(refine);
+    tenant.close().await;
+
+    // The volume is lost. A new one has no fleet and no overlays.db.
+    let second = dir.path().join("volume-b");
+    let db = second.join("lg.db");
+    let tenant = Tenant::open(&config(&second, &replica, true), &db, &owner())
+        .await
+        .unwrap();
+    let refine = opened(&db, Some(tenant.path())).unwrap();
+    let (pointer, entries) = refine.list().await.unwrap();
+    assert_eq!(pointer.active, Some(2), "the active pointer came back");
+    assert_eq!(pointer.head, Some(2), "the moves came back");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.version)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    // The move log came back too, so a rollback finds the version before.
+    let back = refine.rollback("mark").await.unwrap();
+    assert_eq!((back.from, back.to), (2, 1));
+    drop(refine);
+    tenant.close().await;
+}

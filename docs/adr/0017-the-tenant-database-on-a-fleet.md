@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-11.
+Accepted, 2026-11-11. Amended 2026-11-30: the refine overlay log moves
+into the tenant database.
 
 ## Context
 
@@ -34,6 +35,8 @@ its locks see both.
 Two other stores keep a connection open for their whole life: the refine
 overlay log of autumn-harvest-agent and the San Mateo store. Neither can
 take a connection factory today, so neither can follow the rules.
+autumn-harvest-agent 0.11 adds `SqliteOverlayStore::with_connector`
+(autumn-harvest #2656): the store opens a connection per call.
 
 ## Decision
 
@@ -65,8 +68,18 @@ take a connection factory today, so neither can follow the rules.
   restores the tenant file from the replica. Nothing fences another host
   yet, so two hosts with the same owner and replica can diverge. F5 adds
   slot ownership and fencing.
-- **Two stores stay out.** The refine overlay log stays in `overlays.db`
-  (autumn-harvest #2656) and San Mateo stays in `san-mateo.db`
+- **The overlay log moves in** (amended 2026-11-30). With a `[refine]`
+  section, the overlay store opens through `with_connector`. Its
+  connector is `littleguy_stores::connect_shared`, the connection of
+  `open_shared`. The engine turns off the checkpoint at each close, and
+  it keeps the guards of the overlay tables.
+- **The first start moves `overlays.db`.** When the tenant database holds
+  no overlay row, the daemon copies the versions, the pointers, the moves
+  and the policy log in one transaction. The counters move too, so no
+  version number comes back. The old file then takes the name
+  `overlays.db.imported`. A failed copy stops the start, copies no row
+  and keeps the old name.
+- **One store stays out.** San Mateo stays in `san-mateo.db`
   (san-mateo #10). `lg.db` stays on its own until F2 runs the agent per
   tenant (autumn-harvest #2649).
 
@@ -80,12 +93,18 @@ flowchart LR
 
 ## Consequences
 
-- A lost volume loses at most the RPO of memory, episodes and approvals,
-  when `restore_missing` is on.
+- A lost volume loses at most the RPO of memory, episodes, approvals and
+  overlays, when `restore_missing` is on. The overlay versions and the
+  active pointer come back from the replica.
 - The fleet feature adds diesel, the Postgres backend and the S3 client of
   autumn-web to the build. The replication module needs a database
   backend. The feature stays out of the default features.
 - F2 replaces the single-file replicator with `DatabaseFleet` and
   `HarvestPlugin::sqlite_per_tenant` on 0.11. The file name stays.
-- The refine overlays, the OAuth connections and the runtime state still
-  live on the volume only, until the engine asks land.
+- The OAuth connections and the runtime state still live on the volume
+  only, until the engine asks land.
+- A crash after the copy and before the rename leaves `overlays.db` in
+  place. The next start finds overlay rows in the tenant, so it warns and
+  reads the file no more. `memory.db` works the same way.
+- The import names the four overlay tables. A test fails when the engine
+  adds a table, so an upgrade adds it to the import.

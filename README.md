@@ -1004,8 +1004,8 @@ signature guards them.
 ## Fleet
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
-section, the memory, the episode log and the approvals live in a tenant
-database, `<owner>.db`, and the replicator of autumn-web ships its WAL to a
+section, the memory, the episode log, the approvals and the refine overlays
+live in a tenant database, `<owner>.db`, and the replicator of autumn-web ships its WAL to a
 replica:
 
 ```toml
@@ -1024,9 +1024,9 @@ force_path_style = true
 ```
 
 Any S3-compatible store fits: R2, S3 or Tigris. The first start moves the
-rows of `memory.db` into the tenant database and renames the old file
-`memory.db.imported`. Serve one owner from one host only: nothing fences a
-second host yet. The refine overlays, the OAuth connections and `lg.db`
+rows of `memory.db` and `overlays.db` into the tenant database, and renames
+each old file with the suffix `.imported`. Serve one owner from one host
+only: nothing fences a second host yet. The OAuth connections and `lg.db`
 stay on the volume for now.
 [ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) explains the
 design.
@@ -1054,7 +1054,8 @@ lg refine put base.json   # your own overlay; {} is the config profile
 An overlay can change the system prompt, guardrails, tool guidance and
 skills, and narrow the bounds. It cannot raise a bound or pick another
 model. Nothing activates without you, and no restart is needed. The
-versions live in `overlays.db` next to the database.
+versions live in `overlays.db` next to the database, or in the tenant
+database of a [fleet](#fleet).
 [ADR 0013](docs/adr/0013-refine-loop.md) explains the design.
 
 ## Config

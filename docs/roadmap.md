@@ -26,8 +26,8 @@ use.
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
-| M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | This PR |
-| F2 | An agent per tenant on `DatabaseFleet` and `HarvestPlugin::sqlite_per_tenant` | Waits on autumn-harvest 0.11 |
+| M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done (#127) |
+| F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | This PR |
 | F3 | The leader: one always-on host that takes Slack and forwards each event to the follower of its owner | Planned |
 | F4 | The wake sweep: the leader wakes a closed tenant at its next timer | Waits on autumn-harvest #2650 |
 | F5 | A takeover drill with slot ownership and fencing | Waits on autumn-harvest #2649 |
@@ -39,6 +39,9 @@ design". F1 keeps two stores out of the tenant database. The refine
 overlay log waits on autumn-harvest #2656, and the San Mateo store waits on
 san-mateo #10. Each keeps one connection open, which the replicator of the
 fleet cannot allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
+F2 keeps a job loop per owner: the plugin runs one harness for every tenant,
+so the plugin driver waits on the engine
+([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)).
 
 Each engine gap gets a workaround here first. The engine issues are
 autumn-harvest #2603 (approval notices), #2604 (durable episode and

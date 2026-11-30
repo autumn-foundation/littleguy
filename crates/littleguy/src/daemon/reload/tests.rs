@@ -294,3 +294,39 @@ mod camel {
         served.await.unwrap().unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_reload_keeps_the_fleet_of_the_host_and_its_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ana.toml");
+    std::fs::write(&file, "owner = \"ana\"\nsystem = \"Old.\"").unwrap();
+    let host = Config::parse("owner = \"mark\"\n[fleet.replica]\npath = \"/r\"").unwrap();
+    let fleet = host.fleet.unwrap();
+    let config = crate::tenants::as_tenant(Config::load(&file).unwrap(), &fleet).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone())
+    .with_host_fleet(fleet.clone());
+    std::fs::write(&file, "owner = \"ana\"\nsystem = \"New.\"").unwrap();
+    let merge = daemon.reload_file().unwrap();
+    assert!(merge.restart.is_empty(), "{:?}", merge.restart);
+    assert_eq!(daemon.config().system, "New.");
+    assert_eq!(
+        daemon.config().fleet.as_ref().map(|f| &f.replica),
+        Some(&fleet.replica)
+    );
+    // A part of the host stays out, also at a reload.
+    std::fs::write(&file, "owner = \"ana\"\n[hooks]").unwrap();
+    let error = daemon.reload_file().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("binds a part of the host"),
+        "{error:#}"
+    );
+    assert_eq!(daemon.config().system, "New.");
+}

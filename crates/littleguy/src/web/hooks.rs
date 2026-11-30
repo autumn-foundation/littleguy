@@ -72,7 +72,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
     routes![tick]
 }
 
-/// Ticks the daemon and answers once the runs block.
+/// Ticks each daemon and answers once their runs block. It fails when one
+/// tick fails, after it ticks the others.
 #[post("/hooks/tick")]
 async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(web) = state.extension::<Web>() else {
@@ -84,10 +85,20 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    match web.handle.tick().await {
-        Ok(true) => (StatusCode::OK, "ticked\n").into_response(),
-        Ok(false) => (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response(),
+    let (mut failed, mut stopping) = (false, false);
+    for owner in &web.owners {
+        match owner.handle.tick().await {
+            Ok(true) => {}
+            Ok(false) => failed = true,
+            Err(_) => stopping = true,
+        }
+    }
+    if stopping {
+        (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response()
+    } else if failed {
+        (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response()
+    } else {
+        (StatusCode::OK, "ticked\n").into_response()
     }
 }
 

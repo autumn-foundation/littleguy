@@ -33,8 +33,11 @@ pub struct View {
     pub(super) config: Arc<Config>,
     pub(super) stores: Option<Arc<SqliteStores>>,
     pub(super) approvals: Option<Arc<SqliteStores>>,
-    /// The runtime database, for the state of the assistant.
+    /// The database path of the owner, for the workspace beside it.
     pub(super) db: PathBuf,
+    /// The runtime database, for the state of the assistant and its past
+    /// conversations.
+    pub(super) runtime: PathBuf,
     pub(super) assistant: AgentId,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
@@ -119,11 +122,11 @@ impl View {
             }
             #[cfg(feature = "history")]
             Request::Conversations => {
-                super::history::listing(&self.config, &self.db, &self.assistant)
+                super::history::listing(&self.config, &self.runtime, &self.assistant)
             }
             #[cfg(feature = "history")]
             Request::Conversation { id } => {
-                super::history::conversation(&self.db, &self.assistant, *id)
+                super::history::conversation(&self.runtime, &self.assistant, *id)
             }
             #[cfg(not(feature = "history"))]
             Request::Conversations => Ok(Response::Off {
@@ -186,7 +189,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.db, &self.assistant) {
+        match committed_state(&self.runtime, &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,

@@ -5,8 +5,11 @@
 //! with htmx. They reach the daemon through a [`Handle`], so each action is
 //! one owner request, as `lg` sends over the socket.
 //!
-//! The engine runtime stays in the job loop. `HarvestPlugin` cannot run the
-//! durable agent on SQLite yet, so the app does not mount it.
+//! The engine runtime stays in the job loop. `HarvestPlugin` cannot run a
+//! harness per tenant yet, so the app does not mount it (ADR 0048).
+//!
+//! One app serves the pages of each owner of a fleet. A sign-in link names
+//! its owner, and the session keeps that owner.
 
 pub mod decisions;
 pub mod hooks;
@@ -41,22 +44,53 @@ use crate::daemon::Handle;
 /// The session cookie of the pages.
 pub const COOKIE: &str = "lg.sid";
 
-/// What the routes need from the daemon.
+/// What the pages of one owner need from its daemon.
 #[derive(Debug, Clone)]
-pub struct Web {
+pub struct Owner {
+    /// The owner name, which the session holds.
+    pub name: String,
     /// The way into the job loop, as the owner.
     pub handle: Handle,
-    /// The sign-in links.
+    /// The sign-in links of this owner.
     pub logins: Logins,
     /// The chat answers that wait for their stream.
     pub streams: Streams,
     /// The approvals that a page decided, until their run answers.
     pub decisions: Decisions,
+}
+
+impl Owner {
+    /// The pages of the owner `name`, on its daemon.
+    #[must_use]
+    pub fn new(name: impl Into<String>, handle: Handle, logins: Logins) -> Self {
+        Self {
+            name: name.into(),
+            handle,
+            logins,
+            streams: Streams::default(),
+            decisions: Decisions::default(),
+        }
+    }
+}
+
+/// What the routes need from the daemons.
+#[derive(Debug, Clone)]
+pub struct Web {
+    /// The owners, the host owner first (ADR 0048).
+    pub owners: Vec<Owner>,
     /// The bearer token of the hooks, when the hooks serve.
     pub hooks: Option<HookToken>,
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackHook>,
+}
+
+impl Web {
+    /// The pages of the owner `name`.
+    #[must_use]
+    pub fn owner(&self, name: &str) -> Option<&Owner> {
+        self.owners.iter().find(|owner| owner.name == name)
+    }
 }
 
 /// Where the app serves, and what.

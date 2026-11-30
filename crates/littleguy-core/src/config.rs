@@ -570,6 +570,9 @@ pub struct FleetConfig {
     pub rpo_secs: u64,
     /// Where the fleet ships the tenant database.
     pub replica: Replica,
+    /// The config file of each other owner on this host (ADR 0048). A
+    /// relative path starts at the folder of this config.
+    pub tenants: Vec<std::path::PathBuf>,
 }
 
 /// Where the fleet ships the tenant database.
@@ -605,6 +608,8 @@ struct RawFleet {
     restore_missing: Option<bool>,
     rpo_secs: Option<u64>,
     replica: Option<RawReplica>,
+    #[serde(default)]
+    tenants: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -644,6 +649,21 @@ fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
     if rpo_secs == 0 {
         return bad("rpo_secs must be 1 or more");
     }
+    let mut tenants: Vec<std::path::PathBuf> = Vec::new();
+    for tenant in raw.tenants {
+        let tenant = tenant.trim();
+        if tenant.is_empty() {
+            return bad("a name in tenants is empty");
+        }
+        let tenant = std::path::PathBuf::from(tenant);
+        if tenants.contains(&tenant) {
+            return Err(ConfigError::Fleet(format!(
+                "tenants names {} twice",
+                tenant.display()
+            )));
+        }
+        tenants.push(tenant);
+    }
     Ok(FleetConfig {
         root: raw
             .root
@@ -652,7 +672,19 @@ fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
         restore_missing: raw.restore_missing.unwrap_or(false),
         rpo_secs,
         replica,
+        tenants,
     })
+}
+
+/// Checks that `owner` names a tenant, when the config has a fleet.
+fn fleet_owner(owner: OwnerName, fleet: bool) -> Result<OwnerName, ConfigError> {
+    if fleet && !crate::tenant_name::is_tenant_name(owner.as_str()) {
+        return Err(ConfigError::Fleet(format!(
+            "owner `{owner}` is not a tenant name: use 1 to 128 lowercase letters, digits, \
+             `-` and `_`, and start with a letter or a digit"
+        )));
+    }
+    Ok(owner)
 }
 
 /// Checks the s3 table of the replica.
@@ -2533,8 +2565,9 @@ impl Config {
             .map(|raw| heartbeat(raw, &memory.timezone))
             .transpose()?;
         let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
+        let owner = fleet_owner(OwnerName::new(raw.owner)?, raw.fleet.is_some())?;
         Ok(Self {
-            owner: OwnerName::new(raw.owner)?,
+            owner,
             system: raw.system.unwrap_or_else(|| String::from(DEFAULT_SYSTEM)),
             window,
             max_steps,
@@ -2689,6 +2722,44 @@ mod tests {
             let text = format!("owner = \"mark\"\n{bad}");
             assert!(Config::parse(&text).is_err(), "{bad} parsed");
         }
+    }
+
+    #[test]
+    fn the_fleet_section_names_the_config_of_each_other_tenant() {
+        let fleet = Config::parse(
+            "owner = \"mark\"\n[fleet]\ntenants = [\"ana.toml\", \"/etc/lg/bo.toml\"]\n[fleet.replica]\npath = \"/r\"",
+        )
+        .unwrap()
+        .fleet
+        .unwrap();
+        assert_eq!(
+            fleet.tenants,
+            vec![
+                std::path::PathBuf::from("ana.toml"),
+                std::path::PathBuf::from("/etc/lg/bo.toml")
+            ]
+        );
+        let alone = Config::parse("owner = \"mark\"\n[fleet.replica]\npath = \"/r\"")
+            .unwrap()
+            .fleet
+            .unwrap();
+        assert!(alone.tenants.is_empty(), "a fleet of one owner");
+        for bad in [
+            "[fleet]\ntenants = [\" \"]\n[fleet.replica]\npath = \"/r\"",
+            "[fleet]\ntenants = [\"a.toml\", \"a.toml\"]\n[fleet.replica]\npath = \"/r\"",
+        ] {
+            let text = format!("owner = \"mark\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn the_owner_of_a_fleet_is_a_tenant_name() {
+        let text = "owner = \"Mark\"\n[fleet.replica]\npath = \"/r\"";
+        let error = Config::parse(text).unwrap_err().to_string();
+        assert!(error.contains("not a tenant name"), "{error}");
+        // Without a fleet, the owner name keeps its own rule.
+        assert!(Config::parse("owner = \"Mark\"").is_ok());
     }
 
     #[test]
@@ -3303,6 +3374,7 @@ mod tests {
         );
         assert!(all.google.is_some() && all.api.is_some() && all.patches.is_some());
         assert!(!all.camel.is_empty() && all.hooks.is_some());
+        assert!(all.fleet.is_some_and(|fleet| fleet.tenants.len() == 1));
         assert_eq!(all.max_request_bytes, Some(600_000));
         assert!(all.compaction.is_some_and(|c| c.max_resets == Some(20)));
         assert!(

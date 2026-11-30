@@ -34,8 +34,12 @@ use crate::wake::Wake;
 /// What a reload needs that the config does not hold, and the config that
 /// runs.
 pub(super) struct Kit {
-    /// The runtime database.
+    /// The database path of the owner. Its folder holds the other files of
+    /// the owner, such as `memory.db` and the workspace.
     pub(super) db: PathBuf,
+    /// The runtime database: `db`, or the runtime file of a fleet tenant
+    /// (ADR 0048).
+    pub(super) runtime: PathBuf,
     /// The model of the assistant.
     pub(super) model: Arc<dyn AgentModel>,
     /// The model of the reviewer of `approve = "auto"` (ADR 0037).
@@ -82,6 +86,9 @@ pub(super) struct Kit {
     pub(super) config: Config,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The fleet of the host, when this daemon serves a tenant. A reload
+    /// then reads the file as a tenant config (ADR 0048).
+    pub(super) host_fleet: Option<littleguy_core::FleetConfig>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -311,6 +318,7 @@ impl Kit {
         let mut tools = crate::tools::Tools::new(
             &config.tools,
             &db,
+            &self.runtime,
             crate::tools::search_key(&self.keys).as_deref(),
         )
         .with(self.mcp.clone())
@@ -375,9 +383,15 @@ impl Kit {
             // start (ADR 0047).
             #[cfg(feature = "aletheia")]
             if let Some(aletheia) = aletheia {
-                return (crate::memory::Stores::Aletheia(aletheia), db.as_path());
+                return (
+                    crate::memory::Stores::Aletheia(aletheia),
+                    self.runtime.as_path(),
+                );
             }
-            (crate::memory::Stores::Sqlite(stores), db.as_path())
+            (
+                crate::memory::Stores::Sqlite(stores),
+                self.runtime.as_path(),
+            )
         });
         let model = Arc::clone(&self.model);
         // The assistant can read what this load of the config turned on.
@@ -477,6 +491,14 @@ impl Daemon {
         self
     }
 
+    /// Serves a tenant of `fleet`: a reload reads the config file as a
+    /// tenant config, with the fleet of the host (ADR 0048).
+    #[must_use]
+    pub fn with_host_fleet(mut self, fleet: littleguy_core::FleetConfig) -> Self {
+        self.kit.host_fleet = Some(fleet);
+        self
+    }
+
     /// The config file that a reload reads, if any.
     #[must_use]
     pub fn config_file(&self) -> Option<&Path> {
@@ -497,6 +519,10 @@ impl Daemon {
             .clone()
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let next = Config::load(&file).with_context(|| format!("reading {}", file.display()))?;
+        let next = match &self.kit.host_fleet {
+            Some(fleet) => crate::tenants::as_tenant(next, fleet)?,
+            None => next,
+        };
         self.reload(next)
     }
 
@@ -668,7 +694,7 @@ pub(super) async fn reload_job(
     if merge.applied.contains(&"camel")
         && let Err(error) = reload_camel(
             daemon.camel_mapper(&daemon.kit.config),
-            daemon.kit.db.clone(),
+            daemon.kit.runtime.clone(),
             camel,
             tasks,
             jobs,

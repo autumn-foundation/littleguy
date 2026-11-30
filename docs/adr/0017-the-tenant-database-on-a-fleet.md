@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-11.
+Accepted, 2026-11-11. ADR 0048 replaces the replicator of one file with
+the database fleet, and moves the replica key.
 
 ## Context
 

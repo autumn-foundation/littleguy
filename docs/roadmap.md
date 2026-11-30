@@ -35,10 +35,10 @@ use.
 | M5 | Postgres mode and camel request and reply | Planned |
 
 The fleet milestones F1 to F6 follow the Claude Doc "littleguy on a fleet:
-design". F1 keeps two stores out of the tenant database. The refine
-overlay log waits on autumn-harvest #2656, and the San Mateo store waits on
-san-mateo #10. Each keeps one connection open, which the replicator of the
-fleet cannot allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
+design". The refine overlay log is in the tenant database from
+autumn-harvest 0.11 on. The San Mateo store stays out and waits on san-mateo
+#10. It keeps one connection open, which the replicator of the fleet cannot
+allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
 F2 keeps a job loop per owner. The plugin refuses the agent with
 `sqlite_per_tenant`, so the plugin driver waits on the engine
 ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)).

@@ -1004,10 +1004,10 @@ signature guards them.
 ## Fleet
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
-section, the memory, the episode log and the approvals live in a tenant
-database, `<owner>.db`, on the database fleet of autumn-web. The fleet ships
-the WAL of each file to a replica. The runtime of the owner moves to
-`<owner>.harvest.db` beside it:
+section, the memory, the episode log, the approvals and the refine
+overlays live in a tenant database, `<owner>.db`, on the database fleet of
+autumn-web. The fleet ships the WAL of each file to a replica. The runtime
+of the owner moves to `<owner>.harvest.db` beside it:
 
 ```toml
 [fleet]
@@ -1027,12 +1027,13 @@ force_path_style = true
 
 Any S3-compatible store fits: R2, S3 or Tigris. Each tenant ships under
 `littleguy/tenants/<owner>`, the key of F1, so an F1 replica restores. The
-first start moves the rows of `memory.db` into the tenant database and
-renames the old file `memory.db.imported`. It also moves `lg.db` to
+first start moves the rows of `memory.db` into the tenant database. With a
+`[refine]` section, it also moves the rows of `overlays.db`. Each old file
+then gets the suffix `.imported`. The start also moves `lg.db` to
 `<owner>.harvest.db`, and `lg.db.moved` names the new place. Serve an owner
-from one host only: nothing fences a second host yet. The refine overlays
-and the OAuth connections stay on the volume for now. The runtime file does
-not ship yet.
+from one host only: nothing fences a second host yet. The OAuth
+connections stay on the volume for now. The runtime file does not ship
+yet.
 
 One `lg serve` serves each owner of `tenants`. A relative path starts at
 the folder of the host config. Each owner gets its own daemon, its own
@@ -1077,7 +1078,8 @@ lg refine put base.json   # your own overlay; {} is the config profile
 An overlay can change the system prompt, guardrails, tool guidance and
 skills, and narrow the bounds. It cannot raise a bound or pick another
 model. Nothing activates without you, and no restart is needed. The
-versions live in `overlays.db` next to the database.
+versions live in `overlays.db` next to the database, or in the tenant
+database of a [fleet](#fleet).
 [ADR 0013](docs/adr/0013-refine-loop.md) explains the design.
 
 ## Config

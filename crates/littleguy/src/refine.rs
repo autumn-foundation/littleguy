@@ -21,9 +21,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{
     AgentHarness, AgentModel, ChatMessage, ChatRole, ContentPart, Dimension, Evidence,
-    ModelProposer, OverlayProposer, OverlayStoreError, OverlayVersion, ProfileOverlay,
-    ProfileOverlayStore, ProposeContext, ProposerReply, Provenance, Rollback, SqliteOverlayStore,
-    StoredOverlay,
+    ModelProposer, OverlayProposer, OverlayStoreError, OverlayValidator, OverlayVersion,
+    ProfileOverlay, ProfileOverlayStore, ProposeContext, ProposerReply, Provenance, Rollback,
+    SqliteConnector, SqliteOverlayStore, StoredOverlay,
 };
 use littleguy_core::{ASSISTANT_KIND, RefineConfig, RefineDimension};
 
@@ -31,6 +31,25 @@ use crate::protocol::{ExpectedPointer, OverlayEntry};
 
 /// The file of the overlay store, next to the database.
 pub const FILE_NAME: &str = "overlays.db";
+
+/// The name of `overlays.db` after its rows move into a tenant database.
+pub const IMPORTED_FILE: &str = "overlays.db.imported";
+
+/// The tables of the overlay log, parents first.
+const TABLES: [&str; 4] = [
+    "harvest_agent_overlays",
+    "harvest_agent_overlay_heads",
+    "harvest_agent_overlay_activations",
+    "harvest_agent_refine_policies",
+];
+
+/// The tables of the overlay log that only append. The heads change at
+/// each move, so they are not here.
+const APPEND_ONLY: [&str; 3] = [
+    "harvest_agent_overlays",
+    "harvest_agent_overlay_activations",
+    "harvest_agent_refine_policies",
+];
 
 /// The operator id of a version that `lg refine propose` stores. The owner
 /// still activates it, so a person decides each change.
@@ -50,6 +69,98 @@ pub fn path_for(db: &Path) -> PathBuf {
     db.parent()
         .unwrap_or_else(|| Path::new("."))
         .join(FILE_NAME)
+}
+
+/// Opens the overlay store in the `tenant` database of a fleet (ADR 0017).
+///
+/// The replicator of the fleet is the one checkpointer of the file. So
+/// each call of the store opens its own connection with the checkpoint off,
+/// and closes it before it returns. The store keeps the guards of its
+/// tables.
+///
+/// When the tenant database has no overlay row, the rows of `overlays.db`
+/// beside `db` move into it. The old file then gets the name
+/// [`IMPORTED_FILE`]. The owner can use it to go back. A crash after the
+/// copy leaves `overlays.db` in place. The next start finds its rows in the
+/// tenant database, and renames it then.
+///
+/// # Errors
+///
+/// Returns an error when the tenant file does not exist or does not open,
+/// or the move fails. A failed copy copies no row and keeps the old name.
+fn open_in_tenant(
+    db: &Path,
+    tenant: &Path,
+    validator: Arc<dyn OverlayValidator>,
+) -> Result<SqliteOverlayStore> {
+    let file = tenant.to_path_buf();
+    let connect: SqliteConnector = Arc::new(move || littleguy_stores::connect_shared(&file));
+    // The store applies its schema and its guards through the connector.
+    let store = SqliteOverlayStore::with_connector(Arc::clone(&connect), Arc::clone(&validator))
+        .with_context(|| format!("opening the overlays in {}", tenant.display()))?;
+    let old = path_for(db);
+    if !old.exists() {
+        return Ok(store);
+    }
+    let moved = import(&old, &connect, validator).with_context(|| {
+        format!(
+            "moving {} into the tenant database. Repair the file or move it away, then start again",
+            old.display()
+        )
+    })?;
+    if moved == Moved::Now {
+        crate::paths::retire(&old, IMPORTED_FILE)?;
+        tracing::info!(from = %old.display(), "the overlays moved into the tenant database");
+    } else if moved == Moved::Before {
+        crate::paths::retire(&old, IMPORTED_FILE)?;
+        tracing::info!(from = %old.display(), "an earlier move of the overlays is complete");
+    } else {
+        tracing::warn!(
+            file = %old.display(),
+            "the tenant database already holds overlays, so the daemon does not read this file"
+        );
+    }
+    Ok(store)
+}
+
+/// The outcome of a move of `overlays.db`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// This call copied the rows.
+    Now,
+    /// An earlier call copied the rows, and a crash stopped the rename.
+    Before,
+    /// The tenant database holds another log. Nothing moved.
+    No,
+}
+
+/// Copies the overlay log of the file at `old` into the database of
+/// `connect`, when that database holds no overlay row.
+fn import(
+    old: &Path,
+    connect: &SqliteConnector,
+    validator: Arc<dyn OverlayValidator>,
+) -> Result<Moved> {
+    let mut conn = connect()?;
+    if littleguy_stores::tables_empty(&conn, &TABLES)? {
+        // The open adds the tables that an older engine did not make.
+        drop(SqliteOverlayStore::open(old, validator)?);
+        if littleguy_stores::import_tables(&mut conn, old, &TABLES)? {
+            return Ok(Moved::Now);
+        }
+    }
+    // The tenant holds a log, so the daemon does not need `old`. A file
+    // that does not read stays, and the start goes on.
+    Ok(
+        match littleguy_stores::holds_rows(&conn, old, &APPEND_ONLY) {
+            Ok(true) => Moved::Before,
+            Ok(false) => Moved::No,
+            Err(error) => {
+                tracing::warn!(%error, file = %old.display(), "the daemon cannot read this file");
+                Moved::No
+            }
+        },
+    )
 }
 
 /// The outcome of one proposal.
@@ -111,21 +222,30 @@ pub struct Refine {
 }
 
 impl Refine {
-    /// Opens the store at `path`. `base` is the harness of the assistant
-    /// with no overlay store. It validates each overlay, and it gives the
-    /// base profile.
+    /// Opens the store for the database `db`: in the `tenant` database of
+    /// a fleet, or in `overlays.db` beside `db`. `base` is the harness of
+    /// the assistant with no overlay store. It validates each overlay, and
+    /// it gives the base profile.
     ///
     /// # Errors
     ///
-    /// Returns an error when the store does not open.
+    /// Returns an error when the store does not open, or the move of
+    /// `overlays.db` fails.
     pub fn open(
-        path: &Path,
+        db: &Path,
+        tenant: Option<&Path>,
         settings: &RefineConfig,
         base: &AgentHarness,
         model: Arc<dyn AgentModel>,
     ) -> Result<Self> {
-        let store = SqliteOverlayStore::open(path, Arc::new(base.clone()))
-            .with_context(|| format!("opening {}", path.display()))?;
+        let validator: Arc<dyn OverlayValidator> = Arc::new(base.clone());
+        let store = if let Some(tenant) = tenant {
+            open_in_tenant(db, tenant, validator)?
+        } else {
+            let path = path_for(db);
+            SqliteOverlayStore::open(&path, validator)
+                .with_context(|| format!("opening {}", path.display()))?
+        };
         Ok(Self::with_store(store, settings, base, model))
     }
 
@@ -545,7 +665,7 @@ fn block(message: &ChatMessage) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::Mutex;
 
     use autumn_harvest_agent::{
@@ -760,9 +880,7 @@ mod tests {
     async fn a_move_stands_when_the_read_after_it_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("overlays.db");
-        let model: Arc<dyn AgentModel> = Script::new(&[]);
-        let base = base(Arc::clone(&model));
-        let refine = Refine::open(&path, &RefineConfig::default(), &base, model).unwrap();
+        let refine = opened(&dir.path().join("lg.db"), None).unwrap();
         for _ in 0..3 {
             refine.put(GUIDE, "mark").await.unwrap();
         }
@@ -790,6 +908,344 @@ mod tests {
         // A read that fails before the move is an error, and nothing moves.
         assert!(refine.activate(2, None, "mark").await.is_err());
         assert!(refine.show(3).await.unwrap().unwrap().0.active);
+    }
+
+    /// The refine state of the assistant for the database `db`, with no
+    /// scripted reply. With `tenant`, the overlays live in that file.
+    pub fn opened(db: &Path, tenant: Option<&Path>) -> Result<Refine> {
+        let model: Arc<dyn AgentModel> = Script::new(&[]);
+        let base = base(Arc::clone(&model));
+        Refine::open(db, tenant, &RefineConfig::default(), &base, model)
+    }
+
+    /// A tenant file in WAL mode with the checkpoint off. The connection
+    /// stays open, as the replicator of a fleet does.
+    fn keeper(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = wal", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch("CREATE TABLE keeper (x INTEGER)")
+            .unwrap();
+        conn
+    }
+
+    /// The number of rows in `table` of the file at `path`.
+    fn rows(path: &Path, table: &str) -> i64 {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tenant_store_leaves_the_checkpoint_to_the_keeper() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let refine = opened(&dir.path().join("lg.db"), Some(&tenant)).unwrap();
+        // Enough writes to pass the default checkpoint of 1000 pages.
+        for _ in 0..600 {
+            refine.put(GUIDE, "mark").await.unwrap();
+        }
+        refine.activate(600, None, "mark").await.unwrap();
+        drop(refine);
+        // Each call closed its own connection, and none checkpointed.
+        let frames: i64 = keeper
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))
+            .unwrap();
+        assert!(
+            frames > 1_000,
+            "the WAL lost frames to a checkpoint: {frames}"
+        );
+        assert!(
+            !dir.path().join(FILE_NAME).exists(),
+            "no overlays.db on a fleet"
+        );
+        let again = opened(&dir.path().join("lg.db"), Some(&tenant)).unwrap();
+        assert_eq!(again.pointer().await.unwrap().active, Some(600));
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_store_needs_the_tenant_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("mark.db");
+        assert!(opened(&dir.path().join("lg.db"), Some(&tenant)).is_err());
+        assert!(!tenant.exists(), "the store creates no tenant file");
+    }
+
+    #[tokio::test]
+    async fn overlays_db_moves_into_the_tenant_once() {
+        use autumn_harvest_agent::RefinePolicy;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = dir.path().join(FILE_NAME);
+        {
+            let local = opened(&db, None).unwrap();
+            local.put(GUIDE, "mark").await.unwrap();
+            local.put("{}", "mark").await.unwrap();
+            local.activate(1, None, "mark").await.unwrap();
+            local.activate(2, None, "mark").await.unwrap();
+            local
+                .store()
+                .set_policy(
+                    ASSISTANT_KIND,
+                    &RefinePolicy::default(),
+                    None,
+                    Provenance::operator("mark"),
+                )
+                .await
+                .unwrap();
+        }
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(!old.exists(), "the old file takes a new name");
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        let wal = dir.path().join(format!("{FILE_NAME}-wal"));
+        assert!(!wal.exists(), "no WAL of the old file stays");
+        // The copy left its frames in the WAL of the tenant.
+        let frames: i64 = keeper
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))
+            .unwrap();
+        assert!(frames > 0, "the copy checkpointed the tenant");
+        // The versions, the pointer, the moves and the policy log moved.
+        let (pointer, entries) = refine.list().await.unwrap();
+        assert_eq!(pointer.active, Some(2));
+        assert_eq!(pointer.head, Some(2));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].author, "operator:mark");
+        assert_eq!(rows(&tenant, "harvest_agent_refine_policies"), 1);
+        // The counters move too. The store does not use a version number
+        // again.
+        assert_eq!(refine.put("{}", "mark").await.unwrap(), 3);
+        let back = refine.rollback("mark").await.unwrap();
+        assert_eq!((back.from, back.to, back.head), (2, 1, Some(3)));
+        // The guards of the log hold in the tenant database.
+        let conn = rusqlite::Connection::open(&tenant).unwrap();
+        for (change, guard) in [
+            (
+                "UPDATE harvest_agent_overlays SET author = 'x'",
+                "append-only",
+            ),
+            (
+                "INSERT OR REPLACE INTO harvest_agent_overlays
+                 SELECT kind, version, x'00', author_kind, author, created_at_ms
+                 FROM harvest_agent_overlays WHERE version = 1",
+                "append-only",
+            ),
+            (
+                "DELETE FROM harvest_agent_overlays WHERE version = 1",
+                "keeps its active version",
+            ),
+            ("DELETE FROM harvest_agent_overlay_heads", "keeps its rows"),
+            (
+                "UPDATE harvest_agent_overlay_activations SET actor = 'x'",
+                "append-only",
+            ),
+            (
+                "INSERT OR REPLACE INTO harvest_agent_overlay_activations
+                 SELECT * FROM harvest_agent_overlay_activations WHERE seq = 1",
+                "append-only",
+            ),
+            (
+                "UPDATE harvest_agent_refine_policies SET actor = 'x'",
+                "append-only",
+            ),
+        ] {
+            let error = conn.execute(change, []).unwrap_err().to_string();
+            assert!(error.contains(guard), "{change}: {error}");
+        }
+        drop(conn);
+        drop(refine);
+
+        // A crash after the copy leaves overlays.db in place. The next start
+        // finds its rows in the tenant, and renames it. No row doubles.
+        std::fs::copy(dir.path().join(IMPORTED_FILE), &old).unwrap();
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(!old.exists(), "the next start completes the move");
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        assert!(
+            dir.path().join(format!("{IMPORTED_FILE}.2")).exists(),
+            "the rename replaces no file"
+        );
+        assert_eq!(refine.list().await.unwrap().1.len(), 3);
+        drop(refine);
+
+        // A later overlays.db with other rows stays unread.
+        opened(&db, None).unwrap().put(GUIDE, "mark").await.unwrap();
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(old.exists(), "a second file stays");
+        assert_eq!(refine.list().await.unwrap().1.len(), 3);
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_with_a_log_takes_no_part_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = dir.path().join(FILE_NAME);
+        {
+            let local = opened(&db, None).unwrap();
+            local.put("{}", "mark").await.unwrap();
+            local
+                .store()
+                .set_policy(
+                    ASSISTANT_KIND,
+                    &autumn_harvest_agent::RefinePolicy::default(),
+                    None,
+                    Provenance::operator("mark"),
+                )
+                .await
+                .unwrap();
+        }
+        // The tenant holds another version 1 and no policy row. A start
+        // without overlays.db makes it.
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        std::fs::rename(&old, dir.path().join("aside.db")).unwrap();
+        opened(&db, Some(&tenant))
+            .unwrap()
+            .put(GUIDE, "mark")
+            .await
+            .unwrap();
+        std::fs::rename(dir.path().join("aside.db"), &old).unwrap();
+
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert!(old.exists(), "the old file keeps its name");
+        assert_eq!(rows(&tenant, "harvest_agent_refine_policies"), 0);
+        let (_, json) = refine.show(1).await.unwrap().unwrap();
+        assert!(json.contains("Answer in one sentence."), "{json}");
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn an_old_file_from_an_older_engine_moves_with_its_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        {
+            let local = opened(&db, None).unwrap();
+            local.put(GUIDE, "mark").await.unwrap();
+            local.activate(1, None, "mark").await.unwrap();
+        }
+        // An older engine had no move log and no policy log.
+        rusqlite::Connection::open(path_for(&db))
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE harvest_agent_overlay_activations;
+                 DROP TABLE harvest_agent_refine_policies;",
+            )
+            .unwrap();
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        let pointer = refine.pointer().await.unwrap();
+        assert_eq!((pointer.active, pointer.head), (Some(1), None));
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn an_overlays_db_that_does_not_read_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        std::fs::write(path_for(&db), "not a database file at all, just text").unwrap();
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let error = format!("{:#}", opened(&db, Some(&tenant)).unwrap_err());
+        assert!(
+            error.contains(FILE_NAME),
+            "the error names the file: {error}"
+        );
+        assert!(
+            error.contains("Repair the file"),
+            "the error says what to do"
+        );
+        assert!(path_for(&db).exists());
+
+        // Beside a tenant with a log, the daemon does not need the file, so
+        // the start goes on and the file stays.
+        let aside = dir.path().join("aside.db");
+        std::fs::rename(path_for(&db), &aside).unwrap();
+        opened(&db, Some(&tenant))
+            .unwrap()
+            .put(GUIDE, "mark")
+            .await
+            .unwrap();
+        std::fs::rename(&aside, path_for(&db)).unwrap();
+        let refine = opened(&db, Some(&tenant)).unwrap();
+        assert_eq!(refine.list().await.unwrap().1.len(), 1);
+        assert!(path_for(&db).exists());
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_keeps_overlays_db_and_moves_no_row() {
+        // A version row as an older engine wrote it, and a policy row that
+        // the new table refuses. The policy table moves last.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = dir.path().join(FILE_NAME);
+        let mut conn = rusqlite::Connection::open(&old).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harvest_agent_refine_policies (
+                 kind TEXT NOT NULL, seq INTEGER NOT NULL, old_body BLOB,
+                 new_body BLOB, actor_kind TEXT NOT NULL, actor TEXT NOT NULL,
+                 changed_at_ms INTEGER NOT NULL, PRIMARY KEY (kind, seq));
+             INSERT INTO harvest_agent_refine_policies
+                 VALUES ('assistant', 1, NULL, NULL, 'auto', 'x', 0);",
+        )
+        .unwrap();
+        drop(opened(&db, None).unwrap());
+        conn = rusqlite::Connection::open(&old).unwrap();
+        conn.execute(
+            "INSERT INTO harvest_agent_overlays VALUES (?1, 1, x'7b7d', 'operator', 'mark', 0)",
+            [ASSISTANT_KIND],
+        )
+        .unwrap();
+        drop(conn);
+        let tenant = dir.path().join("mark.db");
+        let keeper = keeper(&tenant);
+        let error = format!("{:#}", opened(&db, Some(&tenant)).unwrap_err());
+        assert!(
+            error.contains(FILE_NAME),
+            "the error names the file: {error}"
+        );
+        assert!(
+            error.contains("CHECK constraint failed"),
+            "the copy ran and rolled back: {error}"
+        );
+        assert!(old.exists(), "the old file keeps its name");
+        assert!(!dir.path().join(IMPORTED_FILE).exists());
+        assert_eq!(rows(&tenant, "harvest_agent_overlays"), 0);
+        drop(keeper);
+    }
+
+    #[test]
+    fn the_import_names_every_table_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        drop(opened(&db, None).unwrap());
+        let conn = rusqlite::Connection::open(path_for(&db)).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        let found: Vec<String> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut known: Vec<String> = TABLES.iter().map(|&table| table.to_owned()).collect();
+        known.sort();
+        assert_eq!(found, known, "an engine table is not in TABLES");
     }
 
     #[test]

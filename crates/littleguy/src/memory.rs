@@ -51,7 +51,9 @@ pub const IMPORTED_FILE: &str = "memory.db.imported";
 /// `db`.
 ///
 /// On a fleet, the rows of `memory.db` move into an empty tenant database
-/// once. The old file then takes the name [`IMPORTED_FILE`].
+/// once. The old file then takes the name [`IMPORTED_FILE`]. When a crash
+/// stopped a move after the copy, the next open finds the rows in the
+/// tenant database and renames the old file then.
 ///
 /// # Errors
 ///
@@ -67,18 +69,28 @@ pub fn open(db: &Path, tenant: Option<&Path>) -> Result<Arc<SqliteStores>> {
         .with_context(|| format!("opening the stores in {}", tenant.display()))?;
     let old = path_for(db);
     if old.exists() {
-        if stores
-            .import(&old)
-            .with_context(|| format!("moving {} into the tenant database", old.display()))?
-        {
-            let imported = old.with_file_name(IMPORTED_FILE);
-            std::fs::rename(&old, &imported)
-                .with_context(|| format!("renaming {}", old.display()))?;
+        let moved = stores.import(&old).with_context(|| {
+            format!(
+                "moving {} into the tenant database. Repair the file or move it away, then start again",
+                old.display()
+            )
+        })?;
+        if moved {
+            crate::paths::retire(&old, IMPORTED_FILE)?;
             tracing::info!(from = %old.display(), "the memory moved into the tenant database");
+        } else if stores.holds(&old).unwrap_or_else(|error| {
+            // The tenant holds a memory, so the daemon does not need the
+            // file. A file that does not read stays, and the start goes on.
+            tracing::warn!(%error, file = %old.display(), "the daemon cannot read this file");
+            false
+        }) {
+            // A crash stopped an earlier move after the copy.
+            crate::paths::retire(&old, IMPORTED_FILE)?;
+            tracing::info!(from = %old.display(), "an earlier move of the memory is complete");
         } else {
             tracing::warn!(
                 file = %old.display(),
-                "the tenant database holds a memory already, so this file stays unread"
+                "the tenant database already holds a memory, so the daemon does not read this file"
             );
         }
     }
@@ -353,10 +365,23 @@ mod tests {
         drop(stores);
         assert!(open(&db, Some(&file)).unwrap().was_sent("brief:1").unwrap());
 
+        // A crash after the copy leaves memory.db in place. The next open
+        // completes the move.
+        std::fs::copy(dir.path().join(IMPORTED_FILE), path_for(&db)).unwrap();
+        assert!(open(&db, Some(&file)).unwrap().was_sent("brief:1").unwrap());
+        assert!(!path_for(&db).exists());
+        assert!(dir.path().join(format!("{IMPORTED_FILE}.2")).exists());
+
         // A memory.db that comes back stays unread beside a full tenant.
         open(&db, None).unwrap().mark_sent("brief:2").unwrap();
         let stores = open(&db, Some(&file)).unwrap();
         assert!(!stores.was_sent("brief:2").unwrap());
+        assert!(path_for(&db).exists());
+        drop(stores);
+
+        // A memory.db that does not read stays, and the start goes on.
+        std::fs::write(path_for(&db), "not a database file at all, just text").unwrap();
+        assert!(open(&db, Some(&file)).unwrap().was_sent("brief:1").unwrap());
         assert!(path_for(&db).exists());
         drop(keeper);
     }

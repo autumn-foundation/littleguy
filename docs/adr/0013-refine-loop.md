@@ -5,6 +5,7 @@
 Accepted, 2026-11-10. Amended 2026-11-25: an activation can name the
 pointer it read, and it moves only when no move came in between.
 Amended 2026-11-26: `overlay_active` names the head of its move.
+Amended 2026-11-30: on a fleet, the store lives in the tenant database.
 
 ## Context
 
@@ -31,9 +32,11 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
 
 - **The overlay store is real; the refine workflow waits.** A `[refine]`
   section gives the assistant harness a `SqliteOverlayStore` in
-  `overlays.db`, next to `lg.db`. The harness itself validates each
-  overlay, so a version above the ceilings of the refine policy is never
-  stored or activated.
+  `overlays.db`, next to `lg.db`. With a `[fleet]`, the store lives in
+  the tenant database instead, and it opens a connection per call (ADR
+  0017, amended 2026-11-30). The harness itself validates each overlay, so
+  a version above the ceilings of the refine policy is never stored or
+  activated.
 - **One proposer call, outside a workflow.** `lg refine propose` reads the
   last `messages` messages of the assistant transcript (40 by default;
   ADR 0034 removed a bound of 500 and of 64 KiB). It asks the engine `ModelProposer`, over
@@ -78,7 +81,7 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
   caller stores it and compares it with the next `overlays.head`. The
   engine store returns no `seq` from a swap, so the daemon reads the
   pointer again right after the swap, in the same job. The loop runs one
-  job at a time, but another process on the same `overlays.db` can move
+  job at a time, but another process on the same overlay store can move
   in between. The store numbers the moves of a kind 1, 2, 3 and so on, so
   the daemon answers the head only when the version is the one just made
   active and the head is one past the head before the swap, or the same
@@ -106,7 +109,7 @@ sequenceDiagram
   participant O as owner
   participant D as lg serve
   participant M as model
-  participant S as overlays.db
+  participant S as overlay store
   participant A as assistant
   O->>D: lg refine propose
   D->>A: read the transcript tail

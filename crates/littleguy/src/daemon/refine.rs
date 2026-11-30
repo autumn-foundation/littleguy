@@ -16,13 +16,14 @@ use littleguy_core::Config;
 use super::Daemon;
 use crate::client::show_version;
 use crate::protocol::{Request, Response};
-use crate::refine::{Proposal, Refine, Swap, path_for};
+use crate::refine::{Proposal, Refine, Swap};
 
 /// The text for a refine request when the config has no `[refine]`.
 const OFF: &str = "the refine loop is off: add a [refine] section to the config";
 
 /// `assistant` with the overlay store of `config`, and the refine state.
-/// With no `[refine]` section, both come back unchanged.
+/// With no `[refine]` section, both come back unchanged. With a `tenant`
+/// database, the overlays live there (ADR 0017).
 ///
 /// # Errors
 ///
@@ -31,12 +32,13 @@ pub(super) fn attach(
     assistant: AgentHarness,
     config: &Config,
     db: &Path,
+    tenant: Option<&Path>,
     model: Arc<dyn AgentModel>,
 ) -> Result<(AgentHarness, Option<Arc<Refine>>)> {
     let Some(settings) = &config.refine else {
         return Ok((assistant, None));
     };
-    let refine = Refine::open(&path_for(db), settings, &assistant, model)?;
+    let refine = Refine::open(db, tenant, settings, &assistant, model)?;
     Ok((
         assistant.overlay_store(refine.store()),
         Some(Arc::new(refine)),
@@ -630,6 +632,88 @@ mod tests {
             message.contains("no transcript"),
             "the error names the cause"
         );
+    }
+
+    /// A daemon on the tenant database `tenant`, and a connection that keeps
+    /// the file open, as the replicator of a fleet does.
+    fn on_a_fleet(db: &Path, tenant: &Path, config: &Config) -> (Daemon, rusqlite::Connection) {
+        littleguy_stores::SqliteStores::create_shared(tenant).unwrap();
+        let keeper = rusqlite::Connection::open(tenant).unwrap();
+        keeper.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        let extras = super::super::Extras {
+            tenant: Some(tenant.to_path_buf()),
+            ..super::super::Extras::default()
+        };
+        let daemon = Daemon::open_with(db, config, Arc::new(Mirror), UID, false, extras).unwrap();
+        (daemon, keeper)
+    }
+
+    /// The active overlay version in the tenant database at `tenant`.
+    fn active_in(tenant: &Path) -> Option<i64> {
+        rusqlite::Connection::open(tenant)
+            .unwrap()
+            .query_row(
+                "SELECT active FROM harvest_agent_overlay_heads WHERE kind = 'assistant'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_a_fleet_the_overlays_live_in_the_tenant_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant = dir.path().join("mark.db");
+        let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
+        config.refine = Some(RefineConfig::default());
+        let db = dir.path().join("lg.db");
+        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
+        let overlay = format!("{{\"system\": \"{PIRATE}\"}}");
+        let stored = daemon
+            .handle_request(UID, Request::OverlayPut { overlay })
+            .await;
+        assert!(
+            matches!(stored, Response::OverlayStored { .. }),
+            "the put stores a version"
+        );
+        let request = Request::OverlayActivate {
+            version: 1,
+            expected: None,
+        };
+        daemon.handle_request(UID, request).await;
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        assert_eq!(active_in(&tenant), Some(1));
+
+        // A reload keeps the overlays in the tenant database.
+        daemon.reload(config).unwrap();
+        assert!(say(&mut daemon, "m-2").await.contains(PIRATE));
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        drop(keeper);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reload_that_turns_refine_on_moves_overlays_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let local = crate::refine::tests::opened(&db, None).unwrap();
+        local
+            .put(&format!("{{\"system\": \"{PIRATE}\"}}"), "mark")
+            .await
+            .unwrap();
+        local.activate(1, None, "mark").await.unwrap();
+        drop(local);
+        let tenant = dir.path().join("mark.db");
+        let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
+        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
+        assert!(dir.path().join(crate::refine::FILE_NAME).exists());
+
+        config.refine = Some(RefineConfig::default());
+        daemon.reload(config).unwrap();
+        assert!(!dir.path().join(crate::refine::FILE_NAME).exists());
+        assert_eq!(active_in(&tenant), Some(1));
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+        drop(keeper);
     }
 
     #[tokio::test(flavor = "multi_thread")]

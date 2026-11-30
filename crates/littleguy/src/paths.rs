@@ -2,9 +2,9 @@
 //!
 //! They follow the XDG base directories, with `$HOME` as the fallback.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 /// The environment that the defaults read.
 #[derive(Debug, Clone, Default)]
@@ -77,9 +77,77 @@ impl Env {
     }
 }
 
+/// Renames the SQLite file at `old` to `name` in the same folder, and
+/// returns the new path. When a file has the name `name`, it takes the
+/// first free name of `name.2`, `name.3` and so on. So it never replaces a
+/// file.
+///
+/// The `-wal` and `-shm` files of `old` move with it. A WAL file that
+/// stays could join a new file of the old name.
+///
+/// # Errors
+///
+/// Returns an error when the rename fails.
+pub fn retire(old: &Path, name: &str) -> Result<PathBuf> {
+    let mut target = old.with_file_name(name);
+    let mut count = 1_u32;
+    while target
+        .try_exists()
+        .with_context(|| format!("reading {}", target.display()))?
+    {
+        count = count
+            .checked_add(1)
+            .context("no free name for the old file")?;
+        target = old.with_file_name(format!("{name}.{count}"));
+    }
+    std::fs::rename(old, &target).with_context(|| format!("renaming {}", old.display()))?;
+    for suffix in ["-wal", "-shm"] {
+        let side = companion(old, suffix);
+        if side.try_exists().unwrap_or(false) {
+            std::fs::rename(&side, companion(&target, suffix))
+                .with_context(|| format!("renaming {}", side.display()))?;
+        }
+    }
+    Ok(target)
+}
+
+/// The file beside `path` whose name is the name of `path` and `suffix`.
+fn companion(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retire_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        for round in ["one", "two", "three"] {
+            std::fs::write(file("memory.db"), round).unwrap();
+            retire(&file("memory.db"), "memory.db.imported").unwrap();
+        }
+        assert!(!file("memory.db").exists());
+        let text = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(text("memory.db.imported"), "one");
+        assert_eq!(text("memory.db.imported.2"), "two");
+        assert_eq!(text("memory.db.imported.3"), "three");
+        assert!(retire(&file("none.db"), "none.db.imported").is_err());
+
+        // The WAL and the shared memory file move with the database.
+        for side in ["memory.db", "memory.db-wal", "memory.db-shm"] {
+            std::fs::write(file(side), side).unwrap();
+        }
+        let target = retire(&file("memory.db"), "memory.db.imported").unwrap();
+        assert_eq!(target, file("memory.db.imported.4"));
+        assert!(!file("memory.db-wal").exists());
+        assert!(!file("memory.db-shm").exists());
+        assert_eq!(text("memory.db.imported.4-wal"), "memory.db-wal");
+        assert_eq!(text("memory.db.imported.4-shm"), "memory.db-shm");
+    }
 
     #[test]
     fn xdg_wins_over_home() {

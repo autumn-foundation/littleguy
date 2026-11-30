@@ -412,7 +412,8 @@ impl Kit {
         let tools = tools.traced(self.live.traces());
         let assistant = harness(config, Arc::clone(&model), memory, delivery, tools, guard);
         #[cfg(feature = "refine")]
-        let (assistant, refine) = super::refine::attach(assistant, config, &self.db, model)?;
+        let (assistant, refine) =
+            super::refine::attach(assistant, config, &self.db, self.tenant.as_deref(), model)?;
         #[cfg(not(feature = "refine"))]
         let _ = model;
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);

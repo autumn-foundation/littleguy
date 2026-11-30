@@ -221,7 +221,10 @@ fn keys(
     // A tenant keeps its house keys in its own home (ADR 0048).
     #[cfg(feature = "fleet")]
     let db = match tenant {
-        Some(owner) => tenants::home_of(&db, owner).join("lg.db"),
+        Some(owner) => {
+            tenant_keys(&args.command, owner)?;
+            tenants::home_of(&db, owner).join(tenants::HOME_DB)
+        }
         None => db,
     };
     let config = match &args.command {
@@ -1288,6 +1291,18 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     served
 }
 
+/// Refuses an import with no names for a tenant. It would read the host
+/// config and seal the host keys that it names into the tenant.
+#[cfg(all(feature = "fleet", feature = "sealed-keys"))]
+fn tenant_keys(command: &house_keys::cli::KeysCommand, owner: &OwnerName) -> Result<()> {
+    if matches!(command, house_keys::cli::KeysCommand::Import { names } if names.is_empty()) {
+        anyhow::bail!(
+            "name each key to import for a tenant, such as `lg --tenant {owner} keys import OPENAI_API_KEY`"
+        );
+    }
+    Ok(())
+}
+
 /// The owner that `--tenant` names. `lg serve` serves every owner, so it
 /// refuses the flag.
 #[cfg(feature = "fleet")]
@@ -1296,7 +1311,7 @@ fn tenant_of(flag: Option<&str>, command: &Command) -> Result<Option<OwnerName>>
         return Ok(None);
     };
     if matches!(command, Command::Serve(_)) {
-        anyhow::bail!("`lg serve` serves every tenant: drop --tenant");
+        anyhow::bail!("`lg serve` serves every tenant: drop --tenant, or unset LG_TENANT");
     }
     tenants::tenant_flag(name).map(Some)
 }
@@ -1393,6 +1408,37 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "fleet", feature = "sealed-keys"))]
+    #[test]
+    fn a_tenant_imports_only_the_keys_that_it_names() {
+        let owner = OwnerName::new("ana").unwrap();
+        let all = house_keys::cli::KeysCommand::Import { names: Vec::new() };
+        let error = tenant_keys(&all, &owner).unwrap_err().to_string();
+        assert!(error.contains("name each key"), "{error}");
+        let named = house_keys::cli::KeysCommand::Import {
+            names: vec![String::from("OPENAI_API_KEY")],
+        };
+        assert!(tenant_keys(&named, &owner).is_ok());
+        assert!(tenant_keys(&house_keys::cli::KeysCommand::List, &owner).is_ok());
+    }
+
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn serve_refuses_a_tenant_and_names_the_variable() {
+        let cli = Cli::try_parse_from(["lg", "--tenant", "ana", "serve"]).unwrap();
+        let error = tenant_of(cli.tenant.as_deref(), &cli.command)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LG_TENANT"), "{error}");
+        let chat = Cli::try_parse_from(["lg", "--tenant", "ana", "chat", "hi"]).unwrap();
+        let owner = tenant_of(chat.tenant.as_deref(), &chat.command).unwrap();
+        assert_eq!(
+            owner.map(|owner| owner.as_str().to_owned()).as_deref(),
+            Some("ana")
+        );
+        assert!(tenant_of(Some("../x"), &chat.command).is_err());
+    }
 
     fn refine_request(words: &[&str]) -> Result<Request> {
         match Cli::try_parse_from(words).unwrap().command {

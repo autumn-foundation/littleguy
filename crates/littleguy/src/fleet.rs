@@ -257,14 +257,16 @@ impl Fleet {
     /// fails at close gets more tries until [`FINAL_FLUSH`] ends. Then the
     /// replication stops.
     pub async fn close(mut self) {
+        let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
         // The leases go first, or the close waits for them.
         let tenants = std::mem::take(&mut self.tenants);
         drop(tenants);
         self.databases.close_all().await;
         let replication = Arc::clone(&self.replication);
-        let unshipped =
-            tokio::task::spawn_blocking(move || replication.flush_closing(FINAL_FLUSH)).await;
+        // The flush gets what is left of the one window.
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let unshipped = tokio::task::spawn_blocking(move || replication.flush_closing(left)).await;
         match unshipped {
             Ok(names) if names.is_empty() => {}
             Ok(names) => tracing::error!(?names, "the last writes of these tenants did not ship"),
@@ -428,6 +430,14 @@ pub struct HomeLock {
 /// Returns an error when another daemon holds `old` or the home, a WAL is
 /// left at `old` or `new`, or the rename fails, as across two file systems.
 pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
+    // A rename moves a link, not its file, so a link stays where it is.
+    if std::fs::symlink_metadata(old).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        bail!(
+            "{} is a symbolic link: move the file it names into its place, then start again",
+            old.display()
+        );
+    }
+    let marker = crate::tenants::moved_marker(old);
     let found = old.exists() && !new.exists();
     if found {
         let held = autumn_harvest_sqlite::SqliteRuntime::open(old)
@@ -442,6 +452,9 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
                 new = %new.display(),
                 "the runtime of the fleet runs; the old runtime stays unused"
             );
+        } else if new.exists() && !marker.exists() {
+            // A crash after an earlier move can leave no marker.
+            write_marker(&marker, new)?;
         }
         return Ok(lock);
     }
@@ -464,6 +477,8 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    // The marker comes first. After a crash, the next start moves the file.
+    write_marker(&marker, new)?;
     std::fs::rename(old, new).with_context(|| {
         format!(
             "moving {} to {}: keep the fleet root on the file system of the database",
@@ -474,17 +489,33 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(with_suffix(old, suffix));
     }
-    std::fs::write(crate::tenants::moved_marker(old), new.display().to_string())
-        .with_context(|| format!("writing {}", crate::tenants::moved_marker(old).display()))?;
     tracing::info!(old = %old.display(), new = %new.display(), "the runtime moved into the fleet");
     Ok(lock)
 }
 
+/// Writes the marker of a runtime that moved to `new`.
+fn write_marker(marker: &Path, new: &Path) -> Result<()> {
+    std::fs::write(marker, new.display().to_string())
+        .with_context(|| format!("writing {}", marker.display()))
+}
+
+/// The lock file of a runtime in `db`: `<canonical folder>/<name>.lock`.
+/// It makes the folder first.
+fn lock_path(db: &Path) -> Result<PathBuf> {
+    let home = db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
+    let home = home
+        .canonicalize()
+        .with_context(|| format!("finding the folder {}", home.display()))?;
+    Ok(with_suffix(&home.join(file_name(db)?), ".lock"))
+}
+
 /// Takes the lock of the home of `db`: the lock file of a runtime in `db`.
 fn lock_home(db: &Path) -> Result<HomeLock> {
-    let home = db.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
-    let path = with_suffix(&home.canonicalize()?.join(file_name(db)?), ".lock");
+    let path = lock_path(db)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

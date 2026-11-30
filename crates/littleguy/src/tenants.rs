@@ -29,7 +29,7 @@ pub const TENANTS_DIR: &str = "tenants";
 
 /// The database name that anchors the home folder of an owner.
 #[cfg(feature = "fleet")]
-const HOME_DB: &str = "lg.db";
+pub const HOME_DB: &str = "lg.db";
 
 /// The variables of the environment that a tenant reads: the keys of the
 /// models and of web search. Every other secret of a tenant is one of its

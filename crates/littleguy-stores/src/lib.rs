@@ -327,8 +327,8 @@ impl SqliteStores {
     /// database (ADR 0017).
     ///
     /// The fleet replicates the file, so only the fleet replication may
-    /// checkpoint the WAL. Each call opens a connection with the checkpoint off, and
-    /// closes it at once. A connection that is not the last one open does
+    /// checkpoint the WAL. Each call opens a connection with the checkpoint
+    /// off, and closes it at once. A connection that is not the last one open does
     /// not checkpoint at its close.
     ///
     /// # Errors

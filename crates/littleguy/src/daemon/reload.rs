@@ -138,12 +138,6 @@ impl Kit {
         Ok(stores)
     }
 
-    /// `tools` and the assistant's own tools of `config`: its goals, ideas,
-    /// wakes and skills, and its notes. Each lives in the memory store.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the memory store does not open.
     /// Every tool of the assistant, and which of them always wait.
     fn assistant_tools(
         &mut self,
@@ -164,6 +158,12 @@ impl Kit {
         Ok((tools, always))
     }
 
+    /// `tools` and the assistant's own tools of `config`: its goals, ideas,
+    /// wakes and skills, and its notes. Each lives in the memory store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
     fn own_tools(
         &mut self,
         config: &Config,

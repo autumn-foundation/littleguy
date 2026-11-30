@@ -589,3 +589,40 @@ fn a_prefix_without_its_slash_does_not_match_a_longer_owner() {
     assert_eq!(keys.list("littleguy/fleet/tenant/ana").unwrap().len(), 2);
     assert_eq!(keys.list("littleguy/fleet/tenant").unwrap().len(), 2);
 }
+
+#[test]
+fn a_moved_runtime_without_its_marker_gets_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("lg.db");
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    // A crash after the rename, before the marker.
+    mark_runtime(&old);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    drop(take_home(&old, &new).unwrap());
+    assert!(crate::tenants::moved_marker(&old).exists());
+}
+
+#[test]
+fn a_symlinked_runtime_does_not_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("real.db");
+    mark_runtime(&target);
+    let old = dir.path().join("lg.db");
+    std::os::unix::fs::symlink(&target, &old).unwrap();
+    let new = dir.path().join("fleet").join("mark.harvest.db");
+    let error = take_home(&old, &new).unwrap_err().to_string();
+    assert!(error.contains("symbolic link"), "{error}");
+    assert!(old.exists() && !new.exists());
+}
+
+#[test]
+fn a_bare_database_name_locks_the_working_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    // The lock path of a bare name is the same as of its full path.
+    let bare = lock_path(Path::new("lg.db")).unwrap();
+    assert_eq!(bare, cwd.canonicalize().unwrap().join("lg.db.lock"));
+    let full = lock_path(&dir.path().join("lg.db")).unwrap();
+    assert_eq!(full, dir.path().canonicalize().unwrap().join("lg.db.lock"));
+}

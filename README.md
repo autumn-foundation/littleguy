@@ -985,7 +985,7 @@ design.
 ## Hooks
 
 A host that sleeps, such as a Fly Sprite, fires no timer while it is
-paused, and an outbound socket does not keep it awake. A hook wakes it:
+paused. A hook wakes it:
 
 ```toml
 [hooks]
@@ -1000,6 +1000,19 @@ hooks address, and the pages serve only when that address is loopback.
 With `SLACK_SIGNING_SECRET`, Slack calls its own two hooks, and the Slack
 signature guards them.
 [ADR 0015](docs/adr/0015-hooks-that-wake-the-host.md) explains the design.
+
+On a Sprite, run `lg serve` as a service, so a cold boot starts it again,
+and open the URL to Slack and the cron:
+
+```sh
+sprite-env services create lg --cmd lg --args serve --http-port 8080
+sprite config update --url-auth public
+```
+
+The URL needs an org token until then. The hook token and the Slack
+signature guard each hook. A pause drops each open connection, so a run
+that outlasts the idle window can be cut until M5.5 holds a Sprite task.
+[ADR 0051](docs/adr/0051-littleguy-on-a-sprite.md) has the Sprite facts.
 
 ## Fleet
 

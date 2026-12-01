@@ -24,13 +24,14 @@ use.
 | M5.2 | `lg serve` as an autumn-web app, with maud and htmx pages on loopback and `lg ui` sign-in links | Done (#16) |
 | M5.3 | Hooks that wake a sleeping host: `[hooks]` and `POST /hooks/tick`, after a Fly Sprite spike | Done (#17) |
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
+| M5.5 | Hold a Sprite task while a run is in flight or a hook is open, so a pause never cuts a run ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
-| F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | This PR |
-| F3 | The leader: one always-on host that takes Slack and forwards each event to the follower of its owner | Planned |
+| F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
+| F3 | The leader: one host that takes Slack and forwards each event to the follower of its owner. Whether it sleeps is open ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | F4 | The wake sweep: the leader wakes a closed tenant at its next timer | Waits on autumn-harvest #2650 |
-| F5 | A takeover drill with slot ownership and fencing | Waits on autumn-harvest #2649 |
+| F5 | A takeover drill with slot ownership and fencing. A Sprite disk is durable, so its scope on Sprites is open ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Waits on autumn-harvest #2649 |
 | F6 | Operator write tools behind the approval gate | Planned |
 | M5 | Postgres mode and camel request and reply | Planned |
 

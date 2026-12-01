@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted, 2026-11-10.
+Accepted, 2026-11-10. Amended 2026-12-01:
+[ADR 0051](0051-littleguy-on-a-sprite.md) corrects the Sprite facts below. The
+idle window is about 30 s today, a task can hold a Sprite running, and the
+URL needs `--url-auth public`.
 
 ## Context
 

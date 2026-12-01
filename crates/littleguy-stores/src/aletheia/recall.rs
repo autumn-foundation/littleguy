@@ -34,7 +34,7 @@ pub enum RecallKind {
 
 impl RecallKind {
     /// The node label of the kind.
-    const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Fact => FACT,
             Self::Episode => EPISODE,
@@ -116,14 +116,27 @@ impl AletheiaStores {
                 "the embedder answered no vector",
             ));
         };
-        let label = match kinds.as_slice() {
+        let found = self.nearest(&embedding, recall, &kinds, limit).await?;
+        Ok(found.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    /// The node ids and hits of the `limit` nodes closest to `embedding`
+    /// that fit the scopes and the time of `recall` and one of `kinds`.
+    pub(super) async fn nearest(
+        &self,
+        embedding: &[f32],
+        recall: &Recall,
+        kinds: &[RecallKind],
+        limit: usize,
+    ) -> Result<Vec<(u64, Recalled)>, AgentError> {
+        let label = match kinds {
             [kind] => Some(kind.label()),
             _ => None,
         };
         // Other scopes, kinds and times share the index, so ask for more.
         let mut want = limit * 4 + 16;
         loop {
-            let mut search = SemanticQuery::new(embedding.clone()).with_k(want);
+            let mut search = SemanticQuery::new(embedding.to_vec()).with_k(want);
             if let Some(label) = label {
                 search = search.with_label(label);
             }
@@ -133,9 +146,11 @@ impl AletheiaStores {
                 .await
                 .map_err(|e| agent(&e))?;
             let exhausted = hits.len() < want;
-            let found: Vec<Recalled> = hits
+            let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
-                .filter_map(|hit| keep(&hit.node, hit.score, recall, &kinds))
+                .filter_map(|hit| {
+                    keep(&hit.node, hit.score, recall, kinds).map(|r| (hit.node.id, r))
+                })
                 .take(limit)
                 .collect();
             if found.len() == limit || exhausted || want >= MAX_SEARCH {
@@ -147,11 +162,16 @@ impl AletheiaStores {
 }
 
 /// The most nodes that one search asks the index for.
-const MAX_SEARCH: usize = 4_096;
+pub(super) const MAX_SEARCH: usize = 4_096;
 
 /// The hit that `node` gives `recall`, or `None` when its scope, its kind
 /// or its time does not fit.
-fn keep(node: &NodeView, score: f32, recall: &Recall, kinds: &[RecallKind]) -> Option<Recalled> {
+pub(super) fn keep(
+    node: &NodeView,
+    score: f32,
+    recall: &Recall,
+    kinds: &[RecallKind],
+) -> Option<Recalled> {
     let kind = RecallKind::of(&node.label)?;
     let wanted = match kind {
         RecallKind::Fact => &recall.facts,

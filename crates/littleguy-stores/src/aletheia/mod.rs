@@ -10,13 +10,16 @@
 //! memory entry is a `Fact` node, and an entry that goes away has its valid
 //! time ended. Each episode is an `Episode` node that stays when the log
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
-//! them by meaning, now or as of a past time.
+//! them by meaning, now or as of a past time. With the `semantic-reasoning`
+//! feature, [`AletheiaStores::connect`] finds what lies between topics.
 //!
 //! One lock runs the writes one at a time. A write transaction of
 //! AletheiaDB does not refuse two writers that each create a key that the
 //! other one looks for. The embedding calls run before each write, while
 //! the lock waits.
 
+#[cfg(feature = "semantic-reasoning")]
+mod connect;
 mod graph;
 mod log;
 mod recall;
@@ -38,6 +41,8 @@ use autumn_plugin_aletheiadb::{
 use littleguy_core::embed::Embedder;
 use serde_json::Value;
 
+#[cfg(feature = "semantic-reasoning")]
+pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, Reads,
     SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,

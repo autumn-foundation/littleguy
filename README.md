@@ -279,6 +279,24 @@ refuses `backend = "aletheia"` with a `[fleet]`.
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.
 
+### Connect
+
+`recall` looks near one query. The `connect` tool looks between two or more
+topics. Each topic finds its closest current fact or episode, the seed.
+The Muse engine of AletheiaDB then lists the facts and episodes nearest to
+the centre of the seeds. The answer also has a coherence score and a
+novelty score. A high novelty means that nothing in the memory links the
+topics yet:
+
+```text
+connect {"topics": ["the trip to Lisbon", "the dentist"], "limit": 5}
+```
+
+It only reads, and it shows current facts and episodes only. The
+`semantic-reasoning` feature holds it, on by default. It needs `aletheia`
+and turns on the `semantic-reasoning` cohort of AletheiaDB.
+[ADR 0049](docs/adr/0049-connect-by-meaning.md) explains the design.
+
 ## Morning brief
 
 A `[brief]` section turns on a short brief on weekday mornings. At each

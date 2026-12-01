@@ -859,6 +859,11 @@ pub struct MemoryConfig {
     /// The endpoint that embeds facts, episodes and queries. `None` runs
     /// the local hashing embedder.
     pub embeddings: Option<EmbeddingsConfig>,
+    /// The snapshots of the temporal vector index of the AletheiaDB store
+    /// (ADR 0047). A recall as of a past time reads them. Each write that
+    /// changes a vector takes one, and the oldest goes past this count.
+    /// Zero turns the index off. The store reads it at a start.
+    pub history: usize,
 }
 
 /// The store of the memory blocks and the episode log.
@@ -890,6 +895,13 @@ pub struct EmbeddingsConfig {
 /// AletheiaDB takes no more.
 pub const MAX_EMBEDDING_DIMENSIONS: u32 = 65_536;
 
+/// The default count of snapshots of the temporal vector index: none.
+///
+/// About one in 32 snapshots is a full copy of the vector index, so the
+/// memory, the time of a start and the time of a write grow with the count
+/// and with the nodes of the store. The owner turns it on.
+pub const DEFAULT_HISTORY: usize = 0;
+
 /// The default size of the `memory` block. The engine default is 2 200,
 /// which fills in a day.
 pub const DEFAULT_MEMORY_CHARS: usize = 16_000;
@@ -914,6 +926,7 @@ impl Default for MemoryConfig {
             pass_tokens: None,
             backend: None,
             embeddings: None,
+            history: DEFAULT_HISTORY,
         }
     }
 }
@@ -931,6 +944,7 @@ struct RawMemory {
     pass_tokens: Option<u32>,
     backend: Option<MemoryBackend>,
     embeddings: Option<RawEmbeddings>,
+    history: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1009,6 +1023,8 @@ fn memory(raw: RawMemory) -> Result<MemoryConfig, ConfigError> {
         },
         backend: raw.backend,
         embeddings: raw.embeddings.map(embeddings).transpose()?,
+        // Zero is a choice: it turns the temporal vector index off.
+        history: raw.history.unwrap_or(defaults.history),
     })
 }
 
@@ -3102,8 +3118,14 @@ mod tests {
                 pass_tokens: None,
                 backend: None,
                 embeddings: None,
+                history: DEFAULT_HISTORY,
             }
         );
+        let off = Config::parse("owner = \"mark\"\n[memory]\nhistory = 0").unwrap();
+        assert_eq!(off.memory.history, 0, "zero turns the index off");
+        let long = Config::parse("owner = \"mark\"\n[memory]\nhistory = 20000").unwrap();
+        assert_eq!(long.memory.history, 20_000);
+        assert!(Config::parse("owner = \"mark\"\n[memory]\nhistory = -1").is_err());
         let batch = Config::parse("owner = \"mark\"\n[memory]\npass_episodes = 50").unwrap();
         assert_eq!(
             batch.memory.pass_episodes, 50,

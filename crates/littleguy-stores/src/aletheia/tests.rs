@@ -11,24 +11,26 @@ use proptest::prelude::*;
 
 use super::*;
 
-fn embedder() -> Arc<dyn Embedder> {
+pub(super) fn embedder() -> Arc<dyn Embedder> {
     Arc::new(HashingEmbedder::new(64))
 }
 
-async fn store() -> AletheiaStores {
-    AletheiaStores::open_in_memory(embedder()).await.unwrap()
+pub(super) async fn store() -> AletheiaStores {
+    AletheiaStores::open_in_memory(embedder(), TEST_HISTORY)
+        .await
+        .unwrap()
 }
 
-fn scope() -> MemoryScope {
+pub(super) fn scope() -> MemoryScope {
     MemoryScope::new("agent:assistant/mark")
 }
 
 /// The scope of the episode log, as the engine names it.
-fn log_scope() -> MemoryScope {
+pub(super) fn log_scope() -> MemoryScope {
     MemoryScope::new("agent:assistant/mark:episodes")
 }
 
-fn add(text: &str) -> MemoryOp {
+pub(super) fn add(text: &str) -> MemoryOp {
     MemoryOp::Add {
         block: String::from("memory"),
         text: String::from(text),
@@ -43,7 +45,7 @@ fn replace(old: &str, text: &str) -> MemoryOp {
     }
 }
 
-fn remove(old: &str) -> MemoryOp {
+pub(super) fn remove(old: &str) -> MemoryOp {
     MemoryOp::Remove {
         block: String::from("memory"),
         old: String::from(old),
@@ -59,7 +61,7 @@ async fn entries(store: &AletheiaStores) -> Vec<String> {
         .entries
 }
 
-fn episode(id: &str, text: &str) -> Episode {
+pub(super) fn episode(id: &str, text: &str) -> Episode {
     Episode {
         id: String::from(id),
         text: String::from(text),
@@ -69,7 +71,7 @@ fn episode(id: &str, text: &str) -> Episode {
     }
 }
 
-fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
+pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
     Recall {
         facts: scope(),
         episodes: log_scope(),
@@ -85,13 +87,17 @@ async fn a_memory_edit_survives_a_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
     {
-        let store = AletheiaStores::open(&path, embedder()).await.unwrap();
+        let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap();
         store
             .apply(&scope(), add("Mark likes tea"), &EditKey::new("k1"))
             .await
             .unwrap();
     }
-    let store = AletheiaStores::open(&path, embedder()).await.unwrap();
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
     assert_eq!(entries(&store).await, vec![String::from("Mark likes tea")]);
     // The key survives too.
     store
@@ -109,23 +115,33 @@ async fn a_memory_edit_survives_a_reopen() {
 async fn a_second_process_cannot_open_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
-    let first = AletheiaStores::open(&path, embedder()).await.unwrap();
-    let second = AletheiaStores::open(&path, embedder()).await.unwrap_err();
+    let first = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    let second = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap_err();
     assert!(matches!(second, OpenError::Locked(_)), "{second}");
     assert!(
         second.to_string().contains("memory.aletheia.lock"),
         "{second}"
     );
     drop(first);
-    AletheiaStores::open(&path, embedder()).await.unwrap();
+    AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn other_dimensions_fail_the_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
-    drop(AletheiaStores::open(&path, embedder()).await.unwrap());
-    let error = AletheiaStores::open(&path, Arc::new(HashingEmbedder::new(32)))
+    drop(
+        AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap(),
+    );
+    let error = AletheiaStores::open(&path, Arc::new(HashingEmbedder::new(32)), TEST_HISTORY)
         .await
         .unwrap_err();
     assert!(
@@ -351,6 +367,14 @@ async fn recall_as_of_a_past_time_finds_the_old_fact() {
     let mut past = recall("where does the owner live Lisbon", vec![RecallKind::Fact]);
     past.as_of_ms = Some(then);
     let past_hits = store.recall(&past).await.unwrap();
+    assert_eq!(
+        past_hits
+            .iter()
+            .filter(|hit| hit.text.contains("Lisbon"))
+            .count(),
+        1,
+        "both searches find the fact, and it counts once"
+    );
     let lisbon = past_hits
         .iter()
         .find(|hit| hit.text.contains("Lisbon"))
@@ -492,7 +516,9 @@ async fn an_edit_lands_when_the_embedder_fails_and_the_index_pass_embeds_it_late
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
     {
-        let store = AletheiaStores::open(&path, Arc::new(Broken)).await.unwrap();
+        let store = AletheiaStores::open(&path, Arc::new(Broken), TEST_HISTORY)
+            .await
+            .unwrap();
         store
             .apply(&scope(), add("tea"), &EditKey::new("k1"))
             .await
@@ -509,7 +535,9 @@ async fn an_edit_lands_when_the_embedder_fails_and_the_index_pass_embeds_it_late
         assert_eq!(entries(&store).await, vec![String::from("tea")]);
         assert!(store.embed_nodes(false).await.is_err());
     }
-    let store = AletheiaStores::open(&path, embedder()).await.unwrap();
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
     assert_eq!(store.embed_nodes(false).await.unwrap(), 2);
     assert_eq!(store.embed_nodes(false).await.unwrap(), 0);
     let hits = store.recall(&recall("tea", Vec::new())).await.unwrap();
@@ -537,15 +565,21 @@ async fn another_model_of_the_same_dimensions_embeds_every_node_again() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
     {
-        let store = AletheiaStores::open(&path, embedder()).await.unwrap();
+        let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap();
         store
             .apply(&scope(), add("tea"), &EditKey::new("k1"))
             .await
             .unwrap();
     }
-    let store = AletheiaStores::open(&path, Arc::new(Renamed(HashingEmbedder::new(64))))
-        .await
-        .unwrap();
+    let store = AletheiaStores::open(
+        &path,
+        Arc::new(Renamed(HashingEmbedder::new(64))),
+        TEST_HISTORY,
+    )
+    .await
+    .unwrap();
     let meta = store
         .db
         .read(|tx| find_one(tx, META, "kind", META))

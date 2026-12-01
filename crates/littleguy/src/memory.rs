@@ -186,7 +186,7 @@ pub async fn open_aletheia(
 ) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
     use littleguy_stores::aletheia::{self, AletheiaStores};
     let dir = aletheia::path_for(db);
-    let stores = AletheiaStores::open(&dir, embedder(config, key)?)
+    let stores = AletheiaStores::open(&dir, embedder(config, key)?, config.history)
         .await
         .with_context(|| format!("opening {}", dir.display()))?;
     if !stores.imported().await? {
@@ -320,6 +320,27 @@ mod tests {
             path_for(&db).exists(),
             "memory.db stays, so an owner can go back"
         );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn the_history_follows_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let off = MemoryConfig::default();
+        let stores = open_aletheia(&db, &off, |_| None).await.unwrap();
+        assert_eq!(
+            stores.history_snapshots().await.unwrap(),
+            None,
+            "off by default"
+        );
+        drop(stores);
+        let on = MemoryConfig {
+            history: 50,
+            ..MemoryConfig::default()
+        };
+        let stores = open_aletheia(&db, &on, |_| None).await.unwrap();
+        assert!(stores.history_snapshots().await.unwrap().is_some());
     }
 
     #[cfg(feature = "aletheia")]

@@ -12,6 +12,12 @@
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
 //! them by meaning, now or as of a past time.
 //!
+//! The temporal vector index of AletheiaDB keeps the vectors as they were
+//! at each write (ADR 0047, amended). A recall as of a past time reads it,
+//! so it also finds a node that a clear retracted since. Its snapshots
+//! cost memory and time, so the owner sets how many the store keeps:
+//! `[memory] history`. Zero turns the index off.
+//!
 //! One lock runs the writes one at a time. A write transaction of
 //! AletheiaDB does not refuse two writers that each create a key that the
 //! other one looks for. The embedding calls run before each write, while
@@ -23,6 +29,7 @@ mod recall;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::episode::{
@@ -31,9 +38,12 @@ use autumn_harvest_agent::episode::{
 use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use autumn_plugin_aletheiadb::tuning::{
+    SnapshotRetention, SnapshotSchedule, TemporalVectorSettings,
+};
 use autumn_plugin_aletheiadb::{
-    AletheiaDb, AletheiaDbConfig, AletheiaDbError, AletheiaTime, IN_MEMORY, NodeView, VectorMetric,
-    WriteTx,
+    AletheiaDb, AletheiaDbConfig, AletheiaDbError, AletheiaTime, ErrorKind as DbErrorKind,
+    IN_MEMORY, NodeView, VectorMetric, WriteTx,
 };
 use littleguy_core::embed::Embedder;
 use serde_json::Value;
@@ -50,6 +60,14 @@ pub const MAX_EDIT_KEYS: u64 = 4_096;
 
 /// The name of the directory beside the database.
 pub const DIRECTORY: &str = "memory.aletheia";
+
+/// The snapshots between two full copies of the vector index. A delta
+/// snapshot holds the vectors that changed since the last full copy.
+const FULL_SNAPSHOT_EVERY: usize = 32;
+
+/// The file in which AletheiaDB records the settings of the temporal
+/// vector index. A reopen turns the index on again from it.
+const HISTORY_FILE: &str = "indexes/temporal_vector_indexes.dat";
 
 /// How long one call to the database may take. An import of a large
 /// `memory.db` writes in one transaction.
@@ -89,6 +107,11 @@ pub struct AletheiaStores {
     embedder: Arc<dyn Embedder>,
     writer: tokio::sync::Mutex<()>,
     template: Mutex<Vec<MemoryBlock>>,
+    /// The earliest time in epoch milliseconds that a recall reads the
+    /// temporal vector index for, or [`NO_HISTORY`] when the index is off.
+    /// An earlier snapshot holds the vectors of an embedder that the
+    /// directory no longer uses.
+    history_from_ms: AtomicI64,
     /// The lock file of the directory. It is held while the store is open.
     _lock: Option<std::fs::File>,
 }
@@ -101,6 +124,9 @@ impl std::fmt::Debug for AletheiaStores {
             .finish_non_exhaustive()
     }
 }
+
+/// The value of `history_from_ms` when the temporal vector index is off.
+const NO_HISTORY: i64 = i64::MAX;
 
 /// The directory of the store beside the database `db`.
 #[must_use]
@@ -142,6 +168,40 @@ fn agent(error: &AletheiaDbError) -> AgentError {
     unavailable(error)
 }
 
+/// The settings of the database at `path`. The open builds the vector
+/// index: it keeps the index that the directory holds, and fills a new one
+/// from the stored nodes. With `history` above zero it then turns on the
+/// temporal vector index, which the engine fills from the history.
+fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig {
+    let mut config = AletheiaDbConfig::default();
+    config.path = path;
+    config.vector_property = Some(EMBEDDING.to_owned());
+    config.vector_dimensions = Some(dimensions);
+    config.vector_metric = VectorMetric::Cosine;
+    config.timeout_ms = CALL_TIMEOUT_MS;
+    config.auto_vector_index = true;
+    if history > 0 {
+        let mut temporal = TemporalVectorSettings::default();
+        // A snapshot at each write that changes a vector, as the fill
+        // from the history takes them. So an as-of search is exact.
+        temporal.snapshot = SnapshotSchedule::Transactions { every: 1 };
+        temporal.retention = SnapshotRetention::KeepAll;
+        temporal.max_snapshots = history;
+        temporal.full_snapshot_interval = FULL_SNAPSHOT_EVERY;
+        config.temporal_vector = Some(temporal);
+    }
+    config
+}
+
+/// Removes the record of the temporal vector index from the directory at
+/// `path`, so the next open does not turn it on with old settings.
+fn forget_history(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(Path::new(path).join(HISTORY_FILE)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// The time now.
 fn now() -> Result<AletheiaTime, AletheiaDbError> {
     AletheiaTime::now()
@@ -158,7 +218,9 @@ fn now_ms() -> i64 {
 
 impl AletheiaStores {
     /// Opens the store in the directory `dir`, and creates it when it is
-    /// missing. The file `<dir>.lock` keeps a second process out.
+    /// missing. The file `<dir>.lock` keeps a second process out. The
+    /// temporal vector index keeps `history` snapshots, and zero turns it
+    /// off.
     ///
     /// # Errors
     ///
@@ -167,6 +229,7 @@ impl AletheiaStores {
     pub async fn open(
         dir: impl AsRef<Path>,
         embedder: Arc<dyn Embedder>,
+        history: usize,
     ) -> Result<Self, OpenError> {
         let dir = dir.as_ref();
         if let Some(parent) = dir.parent()
@@ -184,92 +247,142 @@ impl AletheiaStores {
             .open(&lock_path)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
-        Self::start(dir.to_string_lossy().into_owned(), embedder, Some(lock)).await
+        Self::start(
+            dir.to_string_lossy().into_owned(),
+            embedder,
+            Some(lock),
+            history,
+        )
+        .await
     }
 
-    /// Opens a store in process memory, for tests.
+    /// Opens a store in process memory, for tests. It keeps `history`
+    /// snapshots of the temporal vector index, as [`open`](Self::open) does.
     ///
     /// # Errors
     ///
     /// Returns [`OpenError`] when the database does not start.
-    pub async fn open_in_memory(embedder: Arc<dyn Embedder>) -> Result<Self, OpenError> {
-        Self::start(IN_MEMORY.to_owned(), embedder, None).await
+    pub async fn open_in_memory(
+        embedder: Arc<dyn Embedder>,
+        history: usize,
+    ) -> Result<Self, OpenError> {
+        Self::start(IN_MEMORY.to_owned(), embedder, None, history).await
     }
 
     async fn start(
         path: String,
         embedder: Arc<dyn Embedder>,
         lock: Option<std::fs::File>,
+        history: usize,
     ) -> Result<Self, OpenError> {
-        let mut config = AletheiaDbConfig::default();
-        config.path = path;
-        config.vector_property = Some(EMBEDDING.to_owned());
-        config.vector_dimensions = Some(embedder.dimensions());
-        config.vector_metric = VectorMetric::Cosine;
-        config.timeout_ms = CALL_TIMEOUT_MS;
-        let db = AletheiaDb::open(config).await?;
+        let on_disk = path != IN_MEMORY;
+        if on_disk && history == 0 {
+            forget_history(&path)?;
+        }
+        let config = db_config(path.clone(), embedder.dimensions(), history);
+        let db = match AletheiaDb::open(config.clone()).await {
+            // The directory records other settings. The index is derived
+            // data: the engine fills it again from the history.
+            Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
+                tracing::info!(%error, "the temporal vector index starts again with new settings");
+                forget_history(&path)?;
+                AletheiaDb::open(config).await?
+            }
+            opened => opened?,
+        };
         let store = Self {
             db,
             embedder,
             writer: tokio::sync::Mutex::new(()),
             template: Mutex::new(MemoryBlock::defaults()),
+            history_from_ms: AtomicI64::new(NO_HISTORY),
             _lock: lock,
         };
-        store.check_meta().await?;
+        let embedded_ms = store.check_meta().await?;
+        if history > 0 {
+            store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
+        }
         Ok(store)
+    }
+
+    /// The earliest time that a recall reads the temporal vector index for,
+    /// or `None` when the index is off.
+    fn history_from_ms(&self) -> Option<i64> {
+        let from = self.history_from_ms.load(Ordering::Relaxed);
+        (from != NO_HISTORY).then_some(from)
+    }
+
+    /// Counts the snapshots of the temporal vector index, or `None` when
+    /// the index is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn history_snapshots(&self) -> Result<Option<usize>, AgentError> {
+        self.db
+            .temporal_vector_snapshot_count()
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// Reads the embedder that the directory records. A new directory
     /// records this one. Other dimensions fail the open. Another model of
     /// the same dimensions embeds every node again.
-    async fn check_meta(&self) -> Result<(), OpenError> {
+    ///
+    /// Returns the time of the last change of embedder, in epoch
+    /// milliseconds: 0 when the directory never changed it.
+    async fn check_meta(&self) -> Result<i64, OpenError> {
         let meta = self.db.read(|tx| find_one(tx, META, "kind", META)).await?;
         let name = self.embedder.name().to_owned();
         let dims = self.embedder.dimensions();
-        match meta {
-            Some(meta) => {
-                let stored = u32::try_from(int(&meta, "dimensions")).unwrap_or(0);
-                if stored != dims {
-                    return Err(OpenError::Dimensions {
-                        stored,
-                        configured: dims,
-                    });
-                }
-                if text(&meta, "embedder").as_deref() != Some(name.as_str()) {
-                    self.db.rebuild_vector_index().await?;
-                    self.embed_nodes(true).await?;
-                    let id = meta.id;
-                    self.db
-                        .write(move |tx| {
-                            tx.update_node(id, &patch(vec![("embedder", Value::from(name))]))
-                        })
-                        .await?;
-                }
-            }
-            None => {
-                self.db
-                    .write(move |tx| {
-                        tx.create_node(
+        let Some(meta) = meta else {
+            self.db
+                .write(move |tx| {
+                    tx.create_node(
+                        META,
+                        &props(
                             META,
-                            &props(
-                                META,
-                                "",
-                                vec![
-                                    ("embedder", Value::from(name)),
-                                    ("dimensions", Value::from(dims)),
-                                    ("imported", Value::Bool(false)),
-                                ],
-                            ),
-                        )
-                        .map(drop)
-                    })
-                    .await?;
-            }
+                            "",
+                            vec![
+                                ("embedder", Value::from(name)),
+                                ("dimensions", Value::from(dims)),
+                                ("imported", Value::Bool(false)),
+                                ("embedded_ms", Value::from(0)),
+                            ],
+                        ),
+                    )
+                    .map(drop)
+                })
+                .await?;
+            return Ok(0);
+        };
+        let stored = u32::try_from(int(&meta, "dimensions")).unwrap_or(0);
+        if stored != dims {
+            return Err(OpenError::Dimensions {
+                stored,
+                configured: dims,
+            });
         }
-        // A rebuild keeps the index that the directory holds, and fills a
-        // new one from the stored nodes.
-        self.db.rebuild_vector_index().await?;
-        Ok(())
+        if text(&meta, "embedder").as_deref() == Some(name.as_str()) {
+            return Ok(int(&meta, "embedded_ms"));
+        }
+        self.embed_nodes(true).await?;
+        // A snapshot before this time holds vectors of the old model, so a
+        // recall does not read it.
+        let embedded_ms = now_ms();
+        let id = meta.id;
+        self.db
+            .write(move |tx| {
+                tx.update_node(
+                    id,
+                    &patch(vec![
+                        ("embedder", Value::from(name)),
+                        ("embedded_ms", Value::from(embedded_ms)),
+                    ]),
+                )
+            })
+            .await?;
+        Ok(embedded_ms)
     }
 
     /// The blocks of a new scope.
@@ -1197,5 +1310,10 @@ impl AletheiaStores {
     }
 }
 
+#[cfg(test)]
+mod history_tests;
+/// The snapshots that the tests keep.
+#[cfg(test)]
+const TEST_HISTORY: usize = 64;
 #[cfg(test)]
 mod tests;

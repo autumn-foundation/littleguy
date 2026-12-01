@@ -210,9 +210,12 @@ mod tests {
     #[tokio::test]
     async fn the_tool_finds_a_fact_that_an_edit_replaced() {
         let stores = Arc::new(
-            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()))
-                .await
-                .unwrap(),
+            AletheiaStores::open_in_memory(
+                Arc::new(HashingEmbedder::default()),
+                littleguy_core::config::DEFAULT_HISTORY,
+            )
+            .await
+            .unwrap(),
         );
         stores
             .apply(

@@ -171,7 +171,7 @@ mod tests {
     #[tokio::test]
     async fn the_tool_names_the_fact_between_two_topics() {
         let stores = Arc::new(
-            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()))
+            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
                 .await
                 .unwrap(),
         );

@@ -241,7 +241,7 @@ mod tests {
     }
 
     async fn stores(facts: &[&str]) -> AletheiaStores {
-        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()))
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
             .await
             .unwrap();
         let scope = scopes().facts;

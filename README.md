@@ -261,6 +261,7 @@ that matches shared words, not meaning:
 ```toml
 [memory]
 backend = "aletheia"            # the default; "sqlite" keeps memory.db
+history = 0                     # snapshots for as-of recall of cleared items
 
 [memory.embeddings]
 url = "https://api.openai.com/v1"   # or http://localhost:11434/v1 for Ollama
@@ -273,8 +274,16 @@ An edit lands even when the endpoint is down. The next start embeds what
 waited. The first start moves the memory rows of `memory.db` into the
 directory once, and leaves `memory.db` as it was, so `backend = "sqlite"`
 goes back. A change of `dimensions` needs a new directory. A clear tombstones
-what it removes, so `recall` no longer finds it. The history stays, as
-AletheiaDB keeps it immutable. The fleet ships SQLite files only, so `lg serve`
+what it removes, so `recall` no longer finds it now. The history stays, as
+AletheiaDB keeps it immutable.
+
+`history` under `[memory]` turns on the temporal vector index of AletheiaDB.
+A recall with `as_of` then also finds what a clear removed after that time,
+as far back as the snapshots reach. Each write that changes a vector takes a
+snapshot, and the store keeps the newest `history` of them. The default is 0,
+off: the snapshots cost memory and slow each start and each write, and the
+cost grows with the store. `history = 200` is a good start. It applies at the
+next start. The fleet ships SQLite files only, so `lg serve`
 refuses `backend = "aletheia"` with a `[fleet]`.
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.

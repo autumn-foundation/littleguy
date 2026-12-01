@@ -6,14 +6,23 @@
 //! it needs, then keeps those of the right scope, kind and time. When the
 //! filter leaves too few, it asks again for twice as many.
 //!
-//! A time filter reads the times that each node keeps: `added_ms` and
-//! `ended_ms` of a fact, `at_ms` of an episode. The as-of search of
-//! AletheiaDB needs a temporal vector index. That index takes snapshots,
-//! and a rebuild at a reopen skips it, so the store does not use it.
+//! A recall as of a past time joins two searches:
+//!
+//! - The live index, with a filter on the times that each node keeps:
+//!   `added_ms` and `ended_ms` of a fact, `at_ms` of an episode. An ended
+//!   fact keeps its node, so this search reaches back to the first fact.
+//! - The temporal vector index, as of that time. It reads each hit as it
+//!   was then, so it also finds a node that a clear retracted since. It
+//!   holds the newest snapshots only, and none from before the last change
+//!   of embedder (ADR 0047, amended).
+//!
+//! A node that both searches find counts once, with the higher score.
+
+use std::collections::HashMap;
 
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use autumn_plugin_aletheiadb::{NodeView, SemanticQuery};
+use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
 use serde_json::Value;
 
 use super::graph::{EPISODE, FACT, int, text};
@@ -116,12 +125,110 @@ impl AletheiaStores {
                 "the embedder answered no vector",
             ));
         };
-        let found = self.nearest(&embedding, recall, &kinds, limit).await?;
-        Ok(found.into_iter().map(|(_, hit)| hit).collect())
+        let label = match kinds.as_slice() {
+            [kind] => Some(kind.label()),
+            _ => None,
+        };
+        let past = recall
+            .as_of_ms
+            .filter(|then| self.history_from_ms().is_some_and(|from| *then >= from));
+        // Other scopes, kinds and times share the index, so ask for more.
+        let mut want = limit * 4 + 16;
+        loop {
+            let mut search = SemanticQuery::new(embedding.clone()).with_k(want);
+            if let Some(label) = label {
+                search = search.with_label(label);
+            }
+            let hits = self
+                .db
+                .semantic_search(&search)
+                .await
+                .map_err(|e| agent(&e))?;
+            let mut exhausted = hits.len() < want;
+            let mut found: Vec<(u64, Recalled)> = hits
+                .into_iter()
+                .filter_map(|hit| {
+                    keep(&hit.node, hit.score, recall, &kinds).map(|kept| (hit.node.id, kept))
+                })
+                .collect();
+            if let Some(then) = past {
+                let (then_found, then_exhausted) = self
+                    .recall_then(&embedding, want, then, recall, &kinds)
+                    .await?;
+                exhausted &= then_exhausted;
+                found = merge(found, then_found);
+            }
+            if found.len() >= limit || exhausted || want >= MAX_SEARCH {
+                found.truncate(limit);
+                return Ok(found.into_iter().map(|(_, hit)| hit).collect());
+            }
+            want = (want * 2).min(MAX_SEARCH);
+        }
     }
 
-    /// The node ids and hits of the `limit` nodes closest to `embedding`
-    /// that fit the scopes and the time of `recall` and one of `kinds`.
+    /// The hits of the temporal vector index as of `then`, each read as it
+    /// was then, and whether the index has no more of them.
+    async fn recall_then(
+        &self,
+        embedding: &[f32],
+        want: usize,
+        then: i64,
+        recall: &Recall,
+        kinds: &[RecallKind],
+    ) -> Result<(Vec<(u64, Recalled)>, bool), AgentError> {
+        let at =
+            AletheiaTime::from_unix_micros(then.saturating_mul(1_000)).map_err(|e| agent(&e))?;
+        // The engine refuses a label filter with as_of, so `keep` filters.
+        let search = SemanticQuery::new(embedding.to_vec())
+            .with_k(want)
+            .as_of(at);
+        let hits = match self.db.semantic_search(&search).await {
+            Ok(hits) => hits,
+            // A snapshot can hold a node that a write retracted just before
+            // `then`. The live search still answers, so skip this one.
+            Err(error) if error.kind() == DbErrorKind::NotFound => {
+                tracing::warn!(%error, "the as-of search read a node that was gone then");
+                return Ok((Vec::new(), true));
+            }
+            Err(error) => return Err(agent(&error)),
+        };
+        let exhausted = hits.len() < want;
+        let kept: Vec<(u64, Recalled)> = hits
+            .into_iter()
+            .filter_map(|hit| {
+                keep(&hit.node, hit.score, recall, kinds).map(|kept| (hit.node.id, kept))
+            })
+            .collect();
+        // The node as it was then does not say whether it is still here.
+        let ids: Vec<u64> = kept.iter().map(|(id, _)| *id).collect();
+        let current = self
+            .db
+            .read(move |tx| {
+                ids.into_iter()
+                    .map(|id| match tx.get_node(id) {
+                        Ok(node) => Ok(node.properties.get("ended_ms").is_none_or(Value::is_null)),
+                        Err(error) if error.kind() == DbErrorKind::NotFound => Ok(false),
+                        Err(error) => Err(error),
+                    })
+                    .collect::<Result<Vec<bool>, _>>()
+            })
+            .await
+            .map_err(|e| agent(&e))?;
+        let kept = kept
+            .into_iter()
+            .zip(current)
+            .map(|((id, mut hit), now)| {
+                hit.current = now;
+                (id, hit)
+            })
+            .collect();
+        Ok((kept, exhausted))
+    }
+
+    /// The node ids and hits of the `limit` current nodes closest to
+    /// `embedding` that fit the scopes of `recall` and one of `kinds`.
+    /// It reads the live index only, so it ignores `recall.as_of_ms`.
+    #[cfg(feature = "semantic-reasoning")]
     pub(super) async fn nearest(
         &self,
         embedding: &[f32],
@@ -129,6 +236,10 @@ impl AletheiaStores {
         kinds: &[RecallKind],
         limit: usize,
     ) -> Result<Vec<(u64, Recalled)>, AgentError> {
+        let now = Recall {
+            as_of_ms: None,
+            ..recall.clone()
+        };
         let label = match kinds {
             [kind] => Some(kind.label()),
             _ => None,
@@ -148,9 +259,7 @@ impl AletheiaStores {
             let exhausted = hits.len() < want;
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
-                .filter_map(|hit| {
-                    keep(&hit.node, hit.score, recall, kinds).map(|r| (hit.node.id, r))
-                })
+                .filter_map(|hit| keep(&hit.node, hit.score, &now, kinds).map(|r| (hit.node.id, r)))
                 .take(limit)
                 .collect();
             if found.len() == limit || exhausted || want >= MAX_SEARCH {
@@ -163,6 +272,27 @@ impl AletheiaStores {
 
 /// The most nodes that one search asks the index for.
 pub(super) const MAX_SEARCH: usize = 4_096;
+
+/// The hits of `live` and `then` by node, each once with its higher score,
+/// closest first. A hit of both keeps what the live index read.
+fn merge(live: Vec<(u64, Recalled)>, then: Vec<(u64, Recalled)>) -> Vec<(u64, Recalled)> {
+    let mut all = live;
+    let mut at: HashMap<u64, usize> = all
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| (*id, n))
+        .collect();
+    for (id, hit) in then {
+        if let Some(&n) = at.get(&id) {
+            all[n].1.score = all[n].1.score.max(hit.score);
+        } else {
+            at.insert(id, all.len());
+            all.push((id, hit));
+        }
+    }
+    all.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
+    all
+}
 
 /// The hit that `node` gives `recall`, or `None` when its scope, its kind
 /// or its time does not fit.
@@ -197,4 +327,36 @@ pub(super) fn keep(
         at_ms,
         current: ended.is_none(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(text: &str, score: f32, current: bool) -> Recalled {
+        Recalled {
+            kind: RecallKind::Fact,
+            text: text.to_owned(),
+            block: None,
+            score,
+            at_ms: 0,
+            current,
+        }
+    }
+
+    #[test]
+    fn a_node_of_both_searches_counts_once_with_its_higher_score() {
+        let live = vec![(1, hit("tea", 0.5, false)), (2, hit("coffee", 0.4, true))];
+        let then = vec![(1, hit("tea", 0.9, true)), (3, hit("water", 0.7, false))];
+        let merged = merge(live, then);
+        let ids: Vec<u64> = merged.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 3, 2], "closest first");
+        assert!((merged[0].1.score - 0.9).abs() < f32::EPSILON);
+        assert!(!merged[0].1.current, "the live read decides");
+    }
+
+    #[test]
+    fn a_merge_of_nothing_is_empty() {
+        assert_eq!(merge(Vec::new(), Vec::new()), Vec::new());
+    }
 }

@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed, 2026-12-01. The owner picks the option before the build starts.
+Accepted, 2026-12-01. The owner picked the recommendation: A for the
+knowledge tables, then C for research.
 
 ## Context
 
@@ -132,4 +133,15 @@ The order of the build:
 
 ## Consequences
 
-To be written when the owner picks an option.
+- `recall` and `connect` will see notes, ideas, goals, skills and
+  scripts, and a note will keep every version.
+- Each change to a knowledge table costs a second write and one
+  embedding call. A crash between the writes leaves a stale hit until
+  the next start, never a lost row.
+- A `[fleet]` keeps every knowledge table, because SQLite stays the
+  record. The mirror is off there until AletheiaDB is on the fleet.
+- Research findings and fetched pages will outlive compaction and clears,
+  with `untrusted_input` on every hit.
+- The graph gains edges between kinds. A later ADR picks the reasoning
+  engines that they unlock.
+- Each step ships as its own PR, in the order above.

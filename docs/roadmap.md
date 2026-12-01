@@ -27,7 +27,7 @@ use.
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
-| M2.3 | `connect`: the facts and episodes between topics, through the Muse engine of AletheiaDB ([ADR 0049](adr/0049-connect-by-meaning.md)). More than memory in AletheiaDB is proposed in [ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md) | This PR |
+| M2.3 | `connect`: the facts and episodes between topics, through the Muse engine of AletheiaDB ([ADR 0049](adr/0049-connect-by-meaning.md)). More than memory in AletheiaDB is accepted in [ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md) | This PR |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | This PR |
 | F3 | The leader: one always-on host that takes Slack and forwards each event to the follower of its owner | Planned |
 | F4 | The wake sweep: the leader wakes a closed tenant at its next timer | Waits on autumn-harvest #2650 |

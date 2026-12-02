@@ -43,7 +43,7 @@ pub enum RecallKind {
 
 impl RecallKind {
     /// The node label of the kind.
-    const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Fact => FACT,
             Self::Episode => EPISODE,
@@ -224,10 +224,54 @@ impl AletheiaStores {
             .collect();
         Ok((kept, exhausted))
     }
+
+    /// The node ids and hits of the `limit` current nodes closest to
+    /// `embedding` that fit the scopes of `recall` and one of `kinds`.
+    /// It reads the live index only, so it ignores `recall.as_of_ms`.
+    #[cfg(feature = "semantic-reasoning")]
+    pub(super) async fn nearest(
+        &self,
+        embedding: &[f32],
+        recall: &Recall,
+        kinds: &[RecallKind],
+        limit: usize,
+    ) -> Result<Vec<(u64, Recalled)>, AgentError> {
+        let now = Recall {
+            as_of_ms: None,
+            ..recall.clone()
+        };
+        let label = match kinds {
+            [kind] => Some(kind.label()),
+            _ => None,
+        };
+        // Other scopes, kinds and times share the index, so ask for more.
+        let mut want = limit * 4 + 16;
+        loop {
+            let mut search = SemanticQuery::new(embedding.to_vec()).with_k(want);
+            if let Some(label) = label {
+                search = search.with_label(label);
+            }
+            let hits = self
+                .db
+                .semantic_search(&search)
+                .await
+                .map_err(|e| agent(&e))?;
+            let exhausted = hits.len() < want;
+            let found: Vec<(u64, Recalled)> = hits
+                .into_iter()
+                .filter_map(|hit| keep(&hit.node, hit.score, &now, kinds).map(|r| (hit.node.id, r)))
+                .take(limit)
+                .collect();
+            if found.len() == limit || exhausted || want >= MAX_SEARCH {
+                return Ok(found);
+            }
+            want = (want * 2).min(MAX_SEARCH);
+        }
+    }
 }
 
 /// The most nodes that one search asks the index for.
-const MAX_SEARCH: usize = 4_096;
+pub(super) const MAX_SEARCH: usize = 4_096;
 
 /// The hits of `live` and `then` by node, each once with its higher score,
 /// closest first. A hit of both keeps what the live index read.
@@ -252,7 +296,12 @@ fn merge(live: Vec<(u64, Recalled)>, then: Vec<(u64, Recalled)>) -> Vec<(u64, Re
 
 /// The hit that `node` gives `recall`, or `None` when its scope, its kind
 /// or its time does not fit.
-fn keep(node: &NodeView, score: f32, recall: &Recall, kinds: &[RecallKind]) -> Option<Recalled> {
+pub(super) fn keep(
+    node: &NodeView,
+    score: f32,
+    recall: &Recall,
+    kinds: &[RecallKind],
+) -> Option<Recalled> {
     let kind = RecallKind::of(&node.label)?;
     let wanted = match kind {
         RecallKind::Fact => &recall.facts,

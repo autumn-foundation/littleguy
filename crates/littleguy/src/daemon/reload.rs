@@ -204,6 +204,11 @@ impl Kit {
             && let Some(aletheia) = &self.aletheia
         {
             tools = tools.with(vec![crate::recall::tool(aletheia, config.owner.as_str())]);
+            // `connect` reads the same store through Muse (ADR 0049).
+            #[cfg(feature = "semantic-reasoning")]
+            {
+                tools = tools.with(vec![crate::connect::tool(aletheia, config.owner.as_str())]);
+            }
         }
         Ok(tools)
     }

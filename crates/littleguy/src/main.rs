@@ -36,6 +36,8 @@ mod chats;
 mod client;
 #[cfg(feature = "self-debug")]
 mod config_view;
+#[cfg(feature = "semantic-reasoning")]
+mod connect;
 mod daemon;
 mod features;
 #[cfg(feature = "fleet")]

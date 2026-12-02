@@ -10,7 +10,14 @@
 //! memory entry is a `Fact` node, and an entry that goes away has its valid
 //! time ended. Each episode is an `Episode` node that stays when the log
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
-//! them by meaning, now or as of a past time.
+//! them by meaning, now or as of a past time. With the `semantic-reasoning`
+//! feature, [`AletheiaStores::connect`] finds what lies between topics.
+//!
+//! The temporal vector index of AletheiaDB keeps the vectors as they were
+//! at each write (ADR 0047, amended). A recall as of a past time reads it,
+//! so it also finds a node that a clear retracted since. Its snapshots
+//! cost memory and time, so the owner sets how many the store keeps:
+//! `[memory] history`. Zero turns the index off.
 //!
 //! The temporal vector index of AletheiaDB keeps the vectors as they were
 //! at each write (ADR 0047, amended). A recall as of a past time reads it,
@@ -23,6 +30,8 @@
 //! other one looks for. The embedding calls run before each write, while
 //! the lock waits.
 
+#[cfg(feature = "semantic-reasoning")]
+mod connect;
 mod graph;
 mod log;
 mod recall;
@@ -48,6 +57,8 @@ use autumn_plugin_aletheiadb::{
 use littleguy_core::embed::Embedder;
 use serde_json::Value;
 
+#[cfg(feature = "semantic-reasoning")]
+pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, Reads,
     SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,

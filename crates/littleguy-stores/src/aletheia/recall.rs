@@ -25,7 +25,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
 use serde_json::Value;
 
-use super::graph::{EPISODE, FACT, int, text};
+use super::graph::{EPISODE, FACT, NOTE, int, text};
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -39,14 +39,20 @@ pub enum RecallKind {
     Fact,
     /// Episodes: what the assistant answered at the end of an op.
     Episode,
+    /// Notes of `memory.db`, each version that the mirror kept (ADR 0050).
+    Note,
 }
 
 impl RecallKind {
+    /// Every kind, in the order a recall lists them.
+    pub const ALL: [Self; 3] = [Self::Fact, Self::Episode, Self::Note];
+
     /// The node label of the kind.
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Fact => FACT,
             Self::Episode => EPISODE,
+            Self::Note => NOTE,
         }
     }
 
@@ -55,6 +61,7 @@ impl RecallKind {
         match label {
             FACT => Some(Self::Fact),
             EPISODE => Some(Self::Episode),
+            NOTE => Some(Self::Note),
             _ => None,
         }
     }
@@ -67,11 +74,13 @@ pub struct Recall {
     pub facts: MemoryScope,
     /// The scope of the episode log, `agent:<id>:episodes` in the engine.
     pub episodes: MemoryScope,
+    /// The scope of the mirrored notes, `agent:<id>:notes`.
+    pub notes: MemoryScope,
     /// The words to search by.
     pub query: String,
     /// The most hits, from 1 to [`MAX_RECALL`].
     pub limit: usize,
-    /// The kinds to return. Empty means both.
+    /// The kinds to return. Empty means all.
     pub kinds: Vec<RecallKind>,
     /// Search the memory as it was at this time, in epoch milliseconds.
     pub as_of_ms: Option<i64>,
@@ -82,10 +91,12 @@ pub struct Recall {
 pub struct Recalled {
     /// What the hit is.
     pub kind: RecallKind,
-    /// The text of the entry or the episode.
+    /// The text of the entry or the episode, or the start of a note.
     pub text: String,
     /// The block of a fact.
     pub block: Option<String>,
+    /// The name of a note.
+    pub name: Option<String>,
     /// The similarity, higher is closer.
     pub score: f32,
     /// When the entry was added, or when the op of the episode ended, in
@@ -114,7 +125,7 @@ impl AletheiaStores {
         }
         let limit = recall.limit.clamp(1, MAX_RECALL);
         let kinds = if recall.kinds.is_empty() {
-            vec![RecallKind::Fact, RecallKind::Episode]
+            RecallKind::ALL.to_vec()
         } else {
             recall.kinds.clone()
         };
@@ -306,13 +317,14 @@ pub(super) fn keep(
     let wanted = match kind {
         RecallKind::Fact => &recall.facts,
         RecallKind::Episode => &recall.episodes,
+        RecallKind::Note => &recall.notes,
     };
     if !kinds.contains(&kind) || text(node, "scope").as_deref() != Some(wanted.as_str()) {
         return None;
     }
     let ended = node.properties.get("ended_ms").and_then(Value::as_i64);
     let at_ms = match kind {
-        RecallKind::Fact => int(node, "added_ms"),
+        RecallKind::Fact | RecallKind::Note => int(node, "added_ms"),
         RecallKind::Episode => int(node, "at_ms"),
     };
     let fits = recall.as_of_ms.map_or_else(
@@ -321,12 +333,27 @@ pub(super) fn keep(
     );
     fits.then(|| Recalled {
         kind,
-        text: text(node, "text").unwrap_or_default(),
+        text: excerpt(kind, text(node, "text").unwrap_or_default()),
         block: text(node, "block"),
+        name: text(node, "name"),
         score,
         at_ms,
         current: ended.is_none(),
     })
+}
+
+/// The most characters of a note that a hit shows. A note has no size
+/// limit, so a hit shows its start, and `read_note` reads the rest.
+pub const NOTE_EXCERPT: usize = 400;
+
+/// `text` as a hit of `kind` shows it.
+fn excerpt(kind: RecallKind, text: String) -> String {
+    if kind != RecallKind::Note || text.chars().count() <= NOTE_EXCERPT {
+        return text;
+    }
+    let mut start: String = text.chars().take(NOTE_EXCERPT).collect();
+    start.push('…');
+    start
 }
 
 #[cfg(test)]
@@ -338,6 +365,7 @@ mod tests {
             kind: RecallKind::Fact,
             text: text.to_owned(),
             block: None,
+            name: None,
             score,
             at_ms: 0,
             current,

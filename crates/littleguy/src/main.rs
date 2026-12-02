@@ -932,9 +932,37 @@ async fn open_memory(
     {
         return Ok(None);
     }
-    Ok(Some(
-        memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await?,
-    ))
+    let stores = memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await?;
+    #[cfg(feature = "notes")]
+    if config.tools.files {
+        reconcile_notes(&stores, config, db).await;
+    }
+    Ok(Some(stores))
+}
+
+/// Brings the note mirror level with `memory.db` (ADR 0050). It runs before
+/// the daemon starts, so no note tool writes while it compares the stores.
+/// A failure only logs: the notes stay in `memory.db`, and the next start
+/// tries again.
+#[cfg(all(feature = "aletheia", feature = "notes"))]
+async fn reconcile_notes(
+    stores: &Arc<littleguy_stores::aletheia::AletheiaStores>,
+    config: &littleguy_core::Config,
+    db: &Path,
+) {
+    let mirror = notes::AletheiaNotes::new(stores, config.owner.as_str());
+    let record = match littleguy_stores::SqliteStores::open(memory::path_for(db)) {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::warn!(%error, "the note mirror waits for the next start");
+            return;
+        }
+    };
+    match mirror.reconcile(&record).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "the note mirror caught up with memory.db"),
+        Err(error) => tracing::warn!(%error, "the note mirror waits for the next start"),
+    }
 }
 
 /// One owner, ready to run: its daemon and what its loop takes.

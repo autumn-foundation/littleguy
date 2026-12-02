@@ -145,3 +145,15 @@ The order of the build:
 - The graph gains edges between kinds. A later ADR picks the reasoning
   engines that they unlock.
 - Each step ships as its own PR, in the order above.
+
+## Progress
+
+- **Notes.** A `Note` node per version, in the scope
+  `agent:assistant/<owner>:notes`. Its `live` key is the scope and the
+  name, as a fact's is. `write_note` and `delete_note` write `memory.db`
+  first, then the mirror. A failed mirror write only logs. Each start
+  compares the two stores before the daemon runs, so no tool writes
+  during the compare. The embedding reads the name and the first 8 000
+  characters. A hit shows the first 400 characters, and `read_note` reads
+  the rest. `recall` takes the kind `notes`, and `connect` seeds from
+  notes too.

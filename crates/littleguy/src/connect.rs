@@ -61,6 +61,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
             notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
             plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
             skills: MemoryScope::new(format!("{}:skills", scope.as_str())),
+            research: MemoryScope::new(format!("{}:research", scope.as_str())),
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),
@@ -105,7 +106,7 @@ pub fn tool(
     FnTool::new(
         "connect",
         "Find what links several things you know. Give two or more topics. Each topic finds its \
-         closest current fact, episode, note, idea, goal, skill or script, the seed, and the tool returns \
+         closest current fact, episode, note, idea, goal, skill, script, finding or page, the seed, and the tool returns \
          what sits between the seeds in meaning. A high novelty means nothing you know links \
          them yet. Use it to join threads of your memory, or before you file an idea.",
         json!({

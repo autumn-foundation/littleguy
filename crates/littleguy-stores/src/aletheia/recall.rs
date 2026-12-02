@@ -25,7 +25,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
 use serde_json::Value;
 
-use super::graph::{EPISODE, FACT, GOAL, IDEA, NOTE, SCRIPT, SKILL, int, text};
+use super::graph::{EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, int, text};
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -49,6 +49,10 @@ pub enum RecallKind {
     Skill,
     /// Scripts of `memory.db`. A current one is accepted (ADR 0050).
     Script,
+    /// Answered rows of past `sweep` calls (ADR 0050).
+    Finding,
+    /// The start of each page that `web_fetch` read (ADR 0050).
+    Page,
 }
 
 impl RecallKind {
@@ -71,6 +75,8 @@ impl RecallKind {
             Self::Goal => GOAL,
             Self::Skill => SKILL,
             Self::Script => SCRIPT,
+            Self::Finding => FINDING,
+            Self::Page => PAGE,
         }
     }
 
@@ -84,6 +90,8 @@ impl RecallKind {
             GOAL => Some(Self::Goal),
             SKILL => Some(Self::Skill),
             SCRIPT => Some(Self::Script),
+            FINDING => Some(Self::Finding),
+            PAGE => Some(Self::Page),
             _ => None,
         }
     }
@@ -102,6 +110,8 @@ pub struct Recall {
     pub plans: MemoryScope,
     /// The scope of the mirrored skills and scripts, `agent:<id>:skills`.
     pub skills: MemoryScope,
+    /// The scope of the kept findings and pages, `agent:<id>:research`.
+    pub research: MemoryScope,
     /// The words to search by.
     pub query: String,
     /// The most hits, from 1 to [`MAX_RECALL`].
@@ -121,8 +131,8 @@ pub struct Recalled {
     pub text: String,
     /// The block of a fact.
     pub block: Option<String>,
-    /// The name of a note, a skill or a script, or the number of an idea or
-    /// a goal.
+    /// The name of a note, a skill or a script, the number of an idea or a
+    /// goal, the label of a finding or the URL of a page.
     pub name: Option<String>,
     /// The similarity, higher is closer.
     pub score: f32,
@@ -347,6 +357,7 @@ pub(super) fn keep(
         RecallKind::Note => &recall.notes,
         RecallKind::Idea | RecallKind::Goal => &recall.plans,
         RecallKind::Skill | RecallKind::Script => &recall.skills,
+        RecallKind::Finding | RecallKind::Page => &recall.research,
     };
     if !kinds.contains(&kind) || text(node, "scope").as_deref() != Some(wanted.as_str()) {
         return None;

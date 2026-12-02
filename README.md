@@ -256,6 +256,14 @@ and says whether each hit is still current:
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}
 ```
 
+The research of each op stays too. After each op the daemon reads the
+transcript: each answered row of a `sweep` becomes a finding, and the first
+window of each `web_fetch` becomes a page, cut to 8 000 characters. A
+finding whose source is the URL of a kept page links to that page. So a
+sweep outlives compaction and `lg new`, and `recall` with the kind
+`findings` or `pages` finds it. A finding and a page are outside text, so
+each hit marks the run as untrusted, as every `recall` hit does.
+
 Each fact and episode gets an embedding when it lands. Name any server of
 the OpenAI embeddings API, or leave the section out for a local embedder
 that matches shared words, not meaning:

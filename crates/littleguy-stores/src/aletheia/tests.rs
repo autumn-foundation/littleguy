@@ -78,6 +78,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         notes: MemoryScope::new(format!("{}:notes", scope().as_str())),
         plans: MemoryScope::new("agent:assistant/mark:plans"),
         skills: MemoryScope::new("agent:assistant/mark:skills"),
+        research: MemoryScope::new("agent:assistant/mark:research"),
         query: query.to_owned(),
         limit: 5,
         kinds,

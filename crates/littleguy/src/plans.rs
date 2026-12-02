@@ -145,7 +145,7 @@ impl SkillsDir {
     }
 
     /// The folder now.
-    fn get(&self) -> Option<std::path::PathBuf> {
+    pub(crate) fn get(&self) -> Option<std::path::PathBuf> {
         self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

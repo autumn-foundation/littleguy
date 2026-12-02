@@ -214,15 +214,20 @@ impl Kit {
             && let Some(aletheia) = self.aletheia.clone()
         {
             let aletheia = &aletheia;
-            // Each search first brings the ideas and goals of `memory.db`
+            // Each search first brings the ideas, goals, skills and scripts
             // into the store (ADR 0050).
-            #[cfg(feature = "plans")]
-            let refresh = Some(Arc::new(crate::mirror::PlansMirror::new(
-                aletheia,
-                &self.stores()?,
-                config.owner.as_str(),
-            )) as Arc<dyn crate::mirror::Refresh>);
-            #[cfg(not(feature = "plans"))]
+            #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
+            let refresh = {
+                let mirror = crate::mirror::KnowledgeMirror::new(
+                    aletheia,
+                    &self.stores()?,
+                    config.owner.as_str(),
+                );
+                #[cfg(feature = "skills")]
+                let mirror = mirror.with_skills(&self.skills_dir);
+                Some(Arc::new(mirror) as Arc<dyn crate::mirror::Refresh>)
+            };
+            #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
             let refresh = None;
             tools = tools.with(vec![crate::recall::tool(
                 aletheia,

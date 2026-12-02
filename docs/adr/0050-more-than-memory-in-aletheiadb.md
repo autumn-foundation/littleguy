@@ -166,3 +166,13 @@ The order of the build:
   costs an embedding. An idea that is answered or dropped, and a goal
   that ends, ends in the mirror, so `as_of` still finds it. `recall` takes
   the kinds `ideas` and `goals`.
+- **Skills and scripts.** A `Skill` node per version of each skill that
+  loads from the skills folder, and a `Script` node per version of each
+  accepted script, in the scope `agent:assistant/<owner>:skills`, named
+  by name. A skill embeds its name, its description and its know-how. A
+  script embeds its name, its runtime and its description, never its
+  code. The refresh before each search covers them too. Until the daemon
+  sets the skills folder, the refresh leaves the skills alone, and a
+  folder that fails to read is an error. So neither ends every skill in
+  the mirror. `recall` takes the kinds `skills` and `scripts`. Waiting
+  drafts stay out: `read_skill_draft` and `read_script` read them.

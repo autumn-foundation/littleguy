@@ -227,6 +227,7 @@ mod tests {
             episodes: MemoryScope::new("agent:assistant/mark:episodes"),
             notes: MemoryScope::new("agent:assistant/mark:notes"),
             plans: MemoryScope::new("agent:assistant/mark:plans"),
+            skills: MemoryScope::new("agent:assistant/mark:skills"),
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),

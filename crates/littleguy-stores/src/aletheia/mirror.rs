@@ -18,7 +18,8 @@ use autumn_plugin_aletheiadb::NodeView;
 use serde_json::Value;
 
 use super::graph::{
-    EMBEDDING, GOAL, IDEA, NOTE, find_all, find_one, join, patch, props, text, vector,
+    EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, find_all, find_one, join, patch, props, text,
+    vector,
 };
 use super::{AletheiaStores, agent, now_ms};
 
@@ -44,6 +45,10 @@ pub enum Mirrored {
     Idea,
     /// A proposed or active goal, named by its number.
     Goal,
+    /// An accepted skill, named by its name.
+    Skill,
+    /// An accepted script, named by its name. Its text holds no code.
+    Script,
 }
 
 impl Mirrored {
@@ -54,16 +59,19 @@ impl Mirrored {
             Self::Note => NOTE,
             Self::Idea => IDEA,
             Self::Goal => GOAL,
+            Self::Skill => SKILL,
+            Self::Script => SCRIPT,
         }
     }
 
     /// The text that the embedding of `name` and `text` reads. The text of
     /// an idea or a goal starts with its title, and its name is a number.
+    /// The text of a script starts with its name.
     #[must_use]
     pub fn embed_input(self, name: &str, text: &str) -> String {
         match self {
-            Self::Note => embed_input(name, text),
-            Self::Idea | Self::Goal => text.chars().take(EMBED_CHARS).collect(),
+            Self::Note | Self::Skill => embed_input(name, text),
+            Self::Idea | Self::Goal | Self::Script => text.chars().take(EMBED_CHARS).collect(),
         }
     }
 }
@@ -310,6 +318,7 @@ mod tests {
             episodes: MemoryScope::new("agent:assistant/mark:episodes"),
             notes: scope(),
             plans: MemoryScope::new("agent:assistant/mark:plans"),
+            skills: MemoryScope::new("agent:assistant/mark:skills"),
             query: query.to_owned(),
             limit: 5,
             kinds: vec![RecallKind::Note],
@@ -460,6 +469,10 @@ mod tests {
         assert_eq!(
             Mirrored::Idea.embed_input("3", "Learn the tide tables"),
             "Learn the tide tables"
+        );
+        assert_eq!(
+            Mirrored::Skill.embed_input("deploy", "Ship the site."),
+            "deploy\nShip the site."
         );
     }
 

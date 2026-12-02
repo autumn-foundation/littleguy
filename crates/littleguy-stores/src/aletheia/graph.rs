@@ -37,6 +37,11 @@ pub const IDEA: &str = "Idea";
 /// The label of one version of one proposed or active goal of `memory.db`
 /// (ADR 0050).
 pub const GOAL: &str = "Goal";
+/// The label of one version of one accepted skill (ADR 0050).
+pub const SKILL: &str = "Skill";
+/// The label of one version of one accepted script of `memory.db`
+/// (ADR 0050).
+pub const SCRIPT: &str = "Script";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
 

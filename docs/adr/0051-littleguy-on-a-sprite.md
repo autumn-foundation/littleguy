@@ -134,7 +134,10 @@ The owner chose on 2026-12-02: only the private network of the org
 reaches the control plane. It has no public URL and no sign-in of its
 own until an owner outside the org needs one. Each Sprite must reach the
 control plane for `fleet_wake_me`. The Sprite docs do not say if a Sprite
-joins the private network of the org, so F3 checks that first.
+joins the private network of the org, so F3 checks that first. If a
+Sprite cannot join it, the control plane goes public, and F3 builds the
+autumn-web auth in from the start: a sign-in for owners, and a bearer
+token per tenant for the MCP server.
 
 ## No standby on Sprites
 

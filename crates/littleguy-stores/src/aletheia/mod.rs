@@ -61,11 +61,12 @@ use serde_json::Value;
 #[cfg(feature = "semantic-reasoning")]
 pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, NOTE, Reads,
-    SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, GOAL, IDEA, LOG, LOG_ENTRY, LOG_KEY, META,
+    NOTE, Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
+    vector,
 };
 use self::log::{Entry, Parts, align};
-pub use self::mirror::{EMBED_CHARS, NoteChange, embed_input, plan as plan_notes};
+pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
@@ -520,8 +521,8 @@ impl AletheiaStores {
         }
     }
 
-    /// Embeds each fact, episode and note that has no embedding, or every one
-    /// with `all`. Returns how many it embedded.
+    /// Embeds each fact, episode, note, idea and goal that has no embedding,
+    /// or every one with `all`. Returns how many it embedded.
     ///
     /// # Errors
     ///
@@ -530,7 +531,7 @@ impl AletheiaStores {
     pub async fn embed_nodes(&self, all: bool) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
         let mut done = 0;
-        for label in [FACT, EPISODE, NOTE] {
+        for label in [FACT, EPISODE, NOTE, IDEA, GOAL] {
             let waiting: Vec<(u64, String)> = self
                 .db
                 .read(move |tx| {

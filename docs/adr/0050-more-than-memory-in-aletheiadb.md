@@ -157,3 +157,12 @@ The order of the build:
   characters. A hit shows the first 400 characters, and `read_note` reads
   the rest. `recall` takes the kind `notes`, and `connect` seeds from
   notes too.
+- **Ideas and goals.** An `Idea` node per version of an open idea and a
+  `Goal` node per version of a proposed or active goal, in the scope
+  `agent:assistant/<owner>:plans`, named by number. Many writers change
+  the plans: the plan tools, the reflection, the council and the owner's
+  pages. So the mirror follows none of them. `recall` and `connect` bring
+  it level with `memory.db` before each search, and only a changed plan
+  costs an embedding. An idea that is answered or dropped, and a goal
+  that ends, ends in the mirror, so `as_of` still finds it. `recall` takes
+  the kinds `ideas` and `goals`.

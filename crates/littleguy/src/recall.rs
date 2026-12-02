@@ -56,9 +56,11 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         Some("facts") => vec![RecallKind::Fact],
         Some("episodes") => vec![RecallKind::Episode],
         Some("notes") => vec![RecallKind::Note],
+        Some("ideas") => vec![RecallKind::Idea],
+        Some("goals") => vec![RecallKind::Goal],
         Some(other) => {
             return Err(refuse(format!(
-                "`kind` is `facts`, `episodes`, `notes` or `all`, not `{other}`"
+                "`kind` is `facts`, `episodes`, `notes`, `ideas`, `goals` or `all`, not `{other}`"
             )));
         }
     };
@@ -70,6 +72,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         facts: scope.clone(),
         episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
         notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
+        plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
         query: query.to_owned(),
         limit,
         kinds,
@@ -110,6 +113,8 @@ pub fn row(hit: &Recalled) -> Value {
             RecallKind::Fact => "fact",
             RecallKind::Episode => "episode",
             RecallKind::Note => "note",
+            RecallKind::Idea => "idea",
+            RecallKind::Goal => "goal",
         },
         "text": hit.text,
         "score": (f64::from(hit.score) * 1000.0).round() / 1000.0,
@@ -119,7 +124,16 @@ pub fn row(hit: &Recalled) -> Value {
         row["block"] = json!(block);
     }
     if let Some(name) = &hit.name {
-        row["note"] = json!(name);
+        // A note goes by its name, an idea or a goal by its number.
+        let number = || {
+            name.parse::<i64>()
+                .map_or_else(|_| json!(name), |id| json!(id))
+        };
+        match hit.kind {
+            RecallKind::Idea => row["idea"] = number(),
+            RecallKind::Goal => row["goal"] = number(),
+            _ => row["note"] = json!(name),
+        }
     }
     row["at"] = crate::stamp::from_millis(hit.at_ms).map_or(Value::Null, |at| {
         json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -127,23 +141,29 @@ pub fn row(hit: &Recalled) -> Value {
     row
 }
 
-/// The `recall` tool over `stores`, for the assistant of `owner`.
+/// The `recall` tool over `stores`, for the assistant of `owner`. Each
+/// call runs `refresh` first, so the mirrors are level with `memory.db`.
 #[must_use]
-pub fn tool(stores: &Arc<AletheiaStores>, owner: &str) -> Arc<dyn Tool> {
+pub fn tool(
+    stores: &Arc<AletheiaStores>,
+    owner: &str,
+    refresh: Option<Arc<dyn crate::mirror::Refresh>>,
+) -> Arc<dyn Tool> {
     let stores = Arc::clone(stores);
     let scope = scope_of(owner);
     FnTool::new(
         "recall",
         "Search your memory by meaning: the facts of your memory blocks, the ones you replaced \
-         or removed, what you answered in past ops, and your saved notes with each older \
-         version. Use it when you half remember something, or to see what you knew at a past \
-         time with as_of. Each hit says whether it is still current. A note hit shows the \
-         start of the note; read_note reads all of it.",
+         or removed, what you answered in past ops, your saved notes, and your ideas and goals, \
+         each with its older versions. Use it when you half remember something, or to see \
+         what you knew at a past time with as_of. Each hit says whether it is still current: \
+         an idea is current while open, a goal while proposed or active. A note, idea or goal \
+         hit shows only its start; read_note or list_plans shows all of it.",
         json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "What to look for, in your own words."},
-                "kind": {"type": "string", "enum": ["all", "facts", "episodes", "notes"], "description": "What to search. Default all."},
+                "kind": {"type": "string", "enum": ["all", "facts", "episodes", "notes", "ideas", "goals"], "description": "What to search. Default all."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "The most hits. Default 8."},
                 "as_of": {"type": "string", "description": "Search the memory as it was then: an RFC 3339 time or a date."},
             },
@@ -152,8 +172,12 @@ pub fn tool(stores: &Arc<AletheiaStores>, owner: &str) -> Arc<dyn Tool> {
         move |input| {
             let stores = Arc::clone(&stores);
             let scope = scope.clone();
+            let refresh = refresh.clone();
             async move {
                 let recall = parse(&input, &scope)?;
+                if let Some(refresh) = &refresh {
+                    refresh.refresh().await;
+                }
                 let hits = stores.recall(&recall).await?;
                 Ok(reply(&hits))
             }
@@ -247,7 +271,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let tool = tool(&stores, "mark");
+        let tool = tool(&stores, "mark", None);
         assert_eq!(tool.name(), "recall");
         let recall = parse(
             &json!({"query": "dentist Silva", "kind": "facts"}),

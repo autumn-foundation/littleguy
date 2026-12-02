@@ -32,6 +32,11 @@ pub const CLEAR: &str = "EpisodeClear";
 /// The label of one version of one note of `memory.db`, mirrored for
 /// recall (ADR 0050).
 pub const NOTE: &str = "Note";
+/// The label of one version of one open idea of `memory.db` (ADR 0050).
+pub const IDEA: &str = "Idea";
+/// The label of one version of one proposed or active goal of `memory.db`
+/// (ADR 0050).
+pub const GOAL: &str = "Goal";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
 

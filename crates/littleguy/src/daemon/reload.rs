@@ -211,13 +211,32 @@ impl Kit {
         // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         #[cfg(feature = "aletheia")]
         if config.memory.enabled
-            && let Some(aletheia) = &self.aletheia
+            && let Some(aletheia) = self.aletheia.clone()
         {
-            tools = tools.with(vec![crate::recall::tool(aletheia, config.owner.as_str())]);
+            let aletheia = &aletheia;
+            // Each search first brings the ideas and goals of `memory.db`
+            // into the store (ADR 0050).
+            #[cfg(feature = "plans")]
+            let refresh = Some(Arc::new(crate::mirror::PlansMirror::new(
+                aletheia,
+                &self.stores()?,
+                config.owner.as_str(),
+            )) as Arc<dyn crate::mirror::Refresh>);
+            #[cfg(not(feature = "plans"))]
+            let refresh = None;
+            tools = tools.with(vec![crate::recall::tool(
+                aletheia,
+                config.owner.as_str(),
+                refresh.clone(),
+            )]);
             // `connect` reads the same store through Muse (ADR 0049).
             #[cfg(feature = "semantic-reasoning")]
             {
-                tools = tools.with(vec![crate::connect::tool(aletheia, config.owner.as_str())]);
+                tools = tools.with(vec![crate::connect::tool(
+                    aletheia,
+                    config.owner.as_str(),
+                    refresh,
+                )]);
             }
         }
         Ok(tools)

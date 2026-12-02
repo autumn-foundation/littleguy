@@ -25,7 +25,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
 use serde_json::Value;
 
-use super::graph::{EPISODE, FACT, NOTE, int, text};
+use super::graph::{EPISODE, FACT, GOAL, IDEA, NOTE, int, text};
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -41,11 +41,21 @@ pub enum RecallKind {
     Episode,
     /// Notes of `memory.db`, each version that the mirror kept (ADR 0050).
     Note,
+    /// Ideas of `memory.db`. A current one is open (ADR 0050).
+    Idea,
+    /// Goals of `memory.db`. A current one is proposed or active (ADR 0050).
+    Goal,
 }
 
 impl RecallKind {
     /// Every kind, in the order a recall lists them.
-    pub const ALL: [Self; 3] = [Self::Fact, Self::Episode, Self::Note];
+    pub const ALL: [Self; 5] = [
+        Self::Fact,
+        Self::Episode,
+        Self::Note,
+        Self::Idea,
+        Self::Goal,
+    ];
 
     /// The node label of the kind.
     pub(super) const fn label(self) -> &'static str {
@@ -53,6 +63,8 @@ impl RecallKind {
             Self::Fact => FACT,
             Self::Episode => EPISODE,
             Self::Note => NOTE,
+            Self::Idea => IDEA,
+            Self::Goal => GOAL,
         }
     }
 
@@ -62,6 +74,8 @@ impl RecallKind {
             FACT => Some(Self::Fact),
             EPISODE => Some(Self::Episode),
             NOTE => Some(Self::Note),
+            IDEA => Some(Self::Idea),
+            GOAL => Some(Self::Goal),
             _ => None,
         }
     }
@@ -76,6 +90,8 @@ pub struct Recall {
     pub episodes: MemoryScope,
     /// The scope of the mirrored notes, `agent:<id>:notes`.
     pub notes: MemoryScope,
+    /// The scope of the mirrored ideas and goals, `agent:<id>:plans`.
+    pub plans: MemoryScope,
     /// The words to search by.
     pub query: String,
     /// The most hits, from 1 to [`MAX_RECALL`].
@@ -95,7 +111,7 @@ pub struct Recalled {
     pub text: String,
     /// The block of a fact.
     pub block: Option<String>,
-    /// The name of a note.
+    /// The name of a note, or the number of an idea or a goal.
     pub name: Option<String>,
     /// The similarity, higher is closer.
     pub score: f32,
@@ -318,13 +334,16 @@ pub(super) fn keep(
         RecallKind::Fact => &recall.facts,
         RecallKind::Episode => &recall.episodes,
         RecallKind::Note => &recall.notes,
+        RecallKind::Idea | RecallKind::Goal => &recall.plans,
     };
     if !kinds.contains(&kind) || text(node, "scope").as_deref() != Some(wanted.as_str()) {
         return None;
     }
     let ended = node.properties.get("ended_ms").and_then(Value::as_i64);
     let at_ms = match kind {
-        RecallKind::Fact | RecallKind::Note => int(node, "added_ms"),
+        RecallKind::Fact | RecallKind::Note | RecallKind::Idea | RecallKind::Goal => {
+            int(node, "added_ms")
+        }
         RecallKind::Episode => int(node, "at_ms"),
     };
     let fits = recall.as_of_ms.map_or_else(
@@ -342,13 +361,15 @@ pub(super) fn keep(
     })
 }
 
-/// The most characters of a note that a hit shows. A note has no size
-/// limit, so a hit shows its start, and `read_note` reads the rest.
+/// The most characters of a note, an idea or a goal that a hit shows.
+/// None has a size limit, so a hit shows its start, and the read tool of
+/// its kind reads the rest.
 pub const NOTE_EXCERPT: usize = 400;
 
 /// `text` as a hit of `kind` shows it.
 fn excerpt(kind: RecallKind, text: String) -> String {
-    if kind != RecallKind::Note || text.chars().count() <= NOTE_EXCERPT {
+    let mirrored = matches!(kind, RecallKind::Note | RecallKind::Idea | RecallKind::Goal);
+    if !mirrored || text.chars().count() <= NOTE_EXCERPT {
         return text;
     }
     let mut start: String = text.chars().take(NOTE_EXCERPT).collect();

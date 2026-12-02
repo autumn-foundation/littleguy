@@ -1,8 +1,8 @@
-//! The mirror of the notes of `memory.db` (ADR 0050).
+//! The mirror of the notes, ideas and goals of `memory.db` (ADR 0050).
 //!
-//! SQLite stays the record of each note. The mirror keeps one `Note` node
-//! per version, with an embedding, so `recall` and `connect` find a note by
-//! its meaning. A changed note gets a new node. The old node gets
+//! SQLite stays the record of each note, idea and goal. The mirror keeps
+//! one node per version, with an embedding, so `recall` and `connect` find
+//! it by its meaning. A [`Mirrored`] kind names the label of the nodes. A changed note gets a new node. The old node gets
 //! `ended_ms` and loses its `live` key, as a replaced fact does. So the
 //! mirror keeps the history that `write_note` overwrites.
 //!
@@ -17,7 +17,9 @@ use autumn_harvest_agent::memory::MemoryScope;
 use autumn_plugin_aletheiadb::NodeView;
 use serde_json::Value;
 
-use super::graph::{EMBEDDING, NOTE, find_all, find_one, join, patch, props, text, vector};
+use super::graph::{
+    EMBEDDING, GOAL, IDEA, NOTE, find_all, find_one, join, patch, props, text, vector,
+};
 use super::{AletheiaStores, agent, now_ms};
 
 /// The most characters of a note that its embedding reads. Embedding
@@ -31,6 +33,39 @@ pub fn embed_input(name: &str, text: &str) -> String {
     let mut input = format!("{name}\n");
     input.extend(text.chars().take(EMBED_CHARS));
     input
+}
+
+/// What a mirror holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mirrored {
+    /// A note, named by its name.
+    Note,
+    /// An open idea, named by its number.
+    Idea,
+    /// A proposed or active goal, named by its number.
+    Goal,
+}
+
+impl Mirrored {
+    /// The node label of the kind.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Note => NOTE,
+            Self::Idea => IDEA,
+            Self::Goal => GOAL,
+        }
+    }
+
+    /// The text that the embedding of `name` and `text` reads. The text of
+    /// an idea or a goal starts with its title, and its name is a number.
+    #[must_use]
+    pub fn embed_input(self, name: &str, text: &str) -> String {
+        match self {
+            Self::Note => embed_input(name, text),
+            Self::Idea | Self::Goal => text.chars().take(EMBED_CHARS).collect(),
+        }
+    }
 }
 
 /// One change to the mirror: the note `name` now holds `text`, or `None`
@@ -62,13 +97,29 @@ impl AletheiaStores {
         scope: &MemoryScope,
         changes: Vec<NoteChange>,
     ) -> Result<usize, AgentError> {
+        self.put_docs(Mirrored::Note, scope, changes).await
+    }
+
+    /// Writes `changes` of `kind` to the mirror of `scope`, as
+    /// [`Self::put_notes`] does for notes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn put_docs(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        changes: Vec<NoteChange>,
+    ) -> Result<usize, AgentError> {
+        let label = kind.label();
         let inputs: Vec<String> = changes
             .iter()
             .filter_map(|change| {
                 change
                     .text
                     .as_deref()
-                    .map(|text| embed_input(&change.name, text))
+                    .map(|text| kind.embed_input(&change.name, text))
             })
             .collect();
         let mut vectors = self.embed_quietly(&inputs).await.into_iter();
@@ -91,7 +142,7 @@ impl AletheiaStores {
                 let mut wrote = 0;
                 for (change, embedding) in &planned {
                     let key = live(&scope, &change.name);
-                    let old = find_one(tx, NOTE, "live", &key)?;
+                    let old = find_one(tx, label, "live", &key)?;
                     if old.as_ref().and_then(|node| text(node, "text")) == change.text {
                         continue;
                     }
@@ -116,7 +167,7 @@ impl AletheiaStores {
                         if let Some(v) = embedding {
                             more.push((EMBEDDING, vector(v)));
                         }
-                        tx.create_node(NOTE, &props(NOTE, &scope, more))?;
+                        tx.create_node(label, &props(label, &scope, more))?;
                     }
                     wrote += 1;
                 }
@@ -135,10 +186,24 @@ impl AletheiaStores {
         &self,
         scope: &MemoryScope,
     ) -> Result<BTreeMap<String, String>, AgentError> {
+        self.mirrored_docs(Mirrored::Note, scope).await
+    }
+
+    /// The current nodes of `kind` in the mirror of `scope`, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn mirrored_docs(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+    ) -> Result<BTreeMap<String, String>, AgentError> {
+        let label = kind.label();
         let scope = scope.as_str().to_owned();
         self.db
             .read(move |tx| {
-                Ok(find_all(tx, NOTE, "scope", &scope)?
+                Ok(find_all(tx, label, "scope", &scope)?
                     .iter()
                     .filter(|node| is_live(node))
                     .filter_map(|node| Some((text(node, "name")?, text(node, "text")?)))
@@ -159,12 +224,27 @@ impl AletheiaStores {
         scope: &MemoryScope,
         record: &BTreeMap<String, String>,
     ) -> Result<usize, AgentError> {
-        let mirrored = self.mirrored_notes(scope).await?;
+        self.reconcile_docs(Mirrored::Note, scope, record).await
+    }
+
+    /// Brings the nodes of `kind` in the mirror of `scope` level with
+    /// `record`. Returns how many changes it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read or write.
+    pub async fn reconcile_docs(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        record: &BTreeMap<String, String>,
+    ) -> Result<usize, AgentError> {
+        let mirrored = self.mirrored_docs(kind, scope).await?;
         let changes = plan(record, &mirrored);
         if changes.is_empty() {
             return Ok(0);
         }
-        self.put_notes(scope, changes).await
+        self.put_docs(kind, scope, changes).await
     }
 }
 
@@ -229,6 +309,7 @@ mod tests {
             facts: MemoryScope::new("agent:assistant/mark"),
             episodes: MemoryScope::new("agent:assistant/mark:episodes"),
             notes: scope(),
+            plans: MemoryScope::new("agent:assistant/mark:plans"),
             query: query.to_owned(),
             limit: 5,
             kinds: vec![RecallKind::Note],
@@ -343,6 +424,43 @@ mod tests {
             "long\n".len() + EMBED_CHARS
         );
         assert_eq!(stores.mirrored_notes(&scope()).await.unwrap()["long"], long);
+    }
+
+    #[tokio::test]
+    async fn ideas_and_goals_keep_apart_from_notes_and_each_other() {
+        let stores = stores().await;
+        let plans = MemoryScope::new("agent:assistant/mark:plans");
+        let idea: BTreeMap<String, String> =
+            [("3".to_owned(), "Learn the tide tables".to_owned())].into();
+        let goal: BTreeMap<String, String> =
+            [("3".to_owned(), "Swim at high tide".to_owned())].into();
+        assert_eq!(
+            stores
+                .reconcile_docs(Mirrored::Idea, &plans, &idea)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            stores
+                .reconcile_docs(Mirrored::Goal, &plans, &goal)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            stores.mirrored_docs(Mirrored::Idea, &plans).await.unwrap(),
+            idea
+        );
+        assert_eq!(
+            stores.mirrored_docs(Mirrored::Goal, &plans).await.unwrap(),
+            goal
+        );
+        assert_eq!(stores.mirrored_notes(&plans).await.unwrap().len(), 0);
+        assert_eq!(
+            Mirrored::Idea.embed_input("3", "Learn the tide tables"),
+            "Learn the tide tables"
+        );
     }
 
     fn notes() -> impl Strategy<Value = BTreeMap<String, String>> {

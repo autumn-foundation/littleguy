@@ -6,7 +6,7 @@ Accepted, 2026-12-01. It corrects ADR 0015, ADR 0016 and ADR 0017, and the
 Sprite parts of the Claude Doc "littleguy on a fleet: design". Amended
 2026-12-02: the owner proposes a control plane on a Fly Machine, with the
 web UI as the main way in. The section "The control plane" has the
-proposal, and "Open choice" names what stays open.
+proposal. The owner decided its two choices on the same day.
 
 ## Context
 
@@ -136,20 +136,20 @@ own until an owner outside the org needs one. Each Sprite must reach the
 control plane for `fleet_wake_me`. The Sprite docs do not say if a Sprite
 joins the private network of the org, so F3 checks that first.
 
-## Open choice
+## No standby on Sprites
 
-This changes the fleet design, so the owner decides it.
-
-1. **Does a Sprite fleet still need a standby and a takeover?** The disk
-   outlives every pause and crash, so F5 guards a smaller risk than the
-   design assumed. The recommendation keeps the replica, for a move to
-   another host and for hosts that are not Sprites. It drops the standby
-   from the Sprite plan, and takes a checkpoint before each upgrade.
+The owner chose on 2026-12-02. The disk outlives every pause and crash,
+so F5 guards a smaller risk than the design assumed. The fleet keeps the
+replica, for a move to another host and for hosts that are not Sprites.
+It drops the standby from the Sprite plan. The control plane takes a
+checkpoint of a Sprite before each upgrade. F5 becomes a move drill: the
+control plane moves a tenant to a new Sprite through the replica, with
+fencing, and no message is lost.
 
 ## Consequences
 
 - F3 becomes the control plane on a Fly Machine. F4 moves onto it, with
-  `fleet_wake_me`. F5 waits on the open choice.
+  `fleet_wake_me`. F5 becomes a move drill.
 - ADR 0015, ADR 0016 and ADR 0017 keep their decisions. Each one names
   this ADR for the facts that it got wrong.
 - The documentation does not say if the Sprites API or `sprite exec` wakes

@@ -105,7 +105,15 @@ littleguy keeps the parts that run inside `lg serve`:
 
 - **An owner request hook (M5.6).** The pages of `lg serve` serve only on
   loopback (ADR 0015). zerg forwards each page through a hook that takes
-  an owner `Request` with a bearer token.
+  an owner `Request` with a bearer token. `POST /hooks/owner` takes
+  `{"owner": "<name>", "request": <Request>}` and answers the `Response`
+  as JSON. Its token comes from `hooks.owner_token_env`, apart from the
+  tick token, because the hook acts as the owner and a tick only wakes the
+  host. Without that variable the route answers 404. A `chat_stream` is
+  refused, because a hook gives one answer. The message id still makes a
+  retry deliver once. A private Sprite URL takes the org token in
+  `Authorization`, so each hook also takes its token in the
+  `X-Lg-Hook-Token` header.
 - **`fleet_wake_me` through the MCP client.** The local `wake_me` arms a
   timer in the runtime, and a paused Sprite fires no timer. On a fleet,
   an `[[mcp.server]]` entry names the zerg MCP server, with the effect

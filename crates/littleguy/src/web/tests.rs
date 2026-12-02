@@ -16,6 +16,9 @@ const UID: u32 = 1000;
 /// A hook token for the tests.
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+/// An owner hook token for the tests, apart from the tick token.
+const OWNER_TOKEN: &str = "fedcba9876543210fedcba9876543210";
+
 /// A daemon that runs its job loop until the test ends, and the pages over
 /// it.
 struct Rig {
@@ -109,6 +112,11 @@ async fn rig_extras(
     let hooks = plan
         .hooks
         .then(|| HookToken::new("T", Some(TOKEN.to_owned())).unwrap());
+    let owner_hook = config
+        .hooks
+        .as_ref()
+        .and_then(|hooks| hooks.owner_token_env.as_ref())
+        .map(|_| HookToken::new("O", Some(OWNER_TOKEN.to_owned())).unwrap());
     let web = Web {
         owners: vec![Owner::new(
             config.owner.as_str(),
@@ -116,6 +124,7 @@ async fn rig_extras(
             logins.clone(),
         )],
         hooks,
+        owner_hook,
         #[cfg(feature = "slack")]
         slack,
     };
@@ -620,6 +629,114 @@ async fn without_hooks_the_tick_route_does_not_exist() {
         .send()
         .await
         .assert_status(404);
+}
+
+/// Posts `body` to the owner hook with `token`.
+async fn owner_call(
+    client: &TestClient,
+    token: Option<&str>,
+    body: &str,
+) -> autumn_web::test::TestResponse {
+    let mut call = client
+        .post("/hooks/owner")
+        .header("Content-Type", "application/json");
+    if let Some(token) = token {
+        call = call.header("Authorization", &format!("Bearer {token}"));
+    }
+    call.body(body.to_owned()).send().await
+}
+
+/// The response in the JSON body of an owner hook answer.
+fn answer_of(response: &autumn_web::test::TestResponse) -> Response {
+    serde_json::from_str(&response.text()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_owner_token_the_owner_hook_does_not_serve() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    let body = r#"{"owner":"mark","request":{"kind":"approvals"}}"#;
+    owner_call(&rig.client, Some(TOKEN), body)
+        .await
+        .assert_status(404);
+    owner_call(&rig.client, Some(OWNER_TOKEN), body)
+        .await
+        .assert_status(404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_asks_as_the_owner_with_its_own_token() {
+    let mut config = hooked("0.0.0.0:0");
+    if let Some(hooks) = config.hooks.as_mut() {
+        hooks.owner_token_env = Some(String::from("LG_OWNER_HOOK_TOKEN"));
+    }
+    let rig = rig(&config).await;
+    let chat = r#"{"owner":"mark","request":{"kind":"chat","message_id":"zerg-1","text":"hi"}}"#;
+    owner_call(&rig.client, None, chat).await.assert_status(401);
+    // The tick token is not the owner token.
+    owner_call(&rig.client, Some(TOKEN), chat)
+        .await
+        .assert_status(401);
+    let answered = owner_call(&rig.client, Some(OWNER_TOKEN), chat).await;
+    answered.assert_status(200);
+    assert_eq!(
+        reply_text(&answer_of(&answered)),
+        "littleguy (offline): you said 'hi'"
+    );
+    // Behind a private Sprite URL, the proxy takes `Authorization` for the
+    // org token, and the hook token rides in its own header.
+    let proxied = rig
+        .client
+        .post("/hooks/owner")
+        .header("Content-Type", "application/json")
+        .header("Authorization", "Bearer org-token")
+        .header("X-Lg-Hook-Token", OWNER_TOKEN)
+        .body(String::from(
+            r#"{"owner":"mark","request":{"kind":"history"}}"#,
+        ))
+        .send()
+        .await;
+    proxied.assert_status(200);
+    // The message id keeps the op idempotent through the hook too.
+    let again = owner_call(&rig.client, Some(OWNER_TOKEN), chat).await;
+    assert!(matches!(answer_of(&again), Response::Duplicate { .. }));
+    let listed = owner_call(
+        &rig.client,
+        Some(OWNER_TOKEN),
+        r#"{"owner":"mark","request":{"kind":"history"}}"#,
+    )
+    .await;
+    assert!(matches!(
+        answer_of(&listed),
+        Response::History { turns } if turns.iter().any(|turn| turn.text == "hi")
+    ));
+    for (bad, status) in [
+        (r#"{"owner":"ana","request":{"kind":"approvals"}}"#, 404),
+        (r#"{"owner":"mark","request":{"kind":"nope"}}"#, 400),
+        ("not json", 400),
+        (
+            r#"{"owner":"mark","request":{"kind":"chat_stream","message_id":"m","text":"hi"}}"#,
+            400,
+        ),
+    ] {
+        owner_call(&rig.client, Some(OWNER_TOKEN), bad)
+            .await
+            .assert_status(status);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_reaches_only_the_named_owner() {
+    let pair = pair().await;
+    let call = |owner: &str| {
+        format!(
+            r#"{{"owner":"{owner}","request":{{"kind":"chat","message_id":"zerg-1","text":"hi"}}}}"#
+        )
+    };
+    let first = owner_call(&pair.client, Some(OWNER_TOKEN), &call("mark")).await;
+    assert!(matches!(answer_of(&first), Response::Reply { .. }));
+    // The same id is new to ana, so her daemon runs it.
+    let other = owner_call(&pair.client, Some(OWNER_TOKEN), &call("ana")).await;
+    assert!(matches!(answer_of(&other), Response::Reply { .. }));
 }
 
 #[tokio::test]
@@ -1642,6 +1759,7 @@ async fn pair() -> Pair {
             .map(|(name, handle, logins)| Owner::new(*name, handle.clone(), logins.clone()))
             .collect(),
         hooks: Some(HookToken::new("T", Some(TOKEN.to_owned())).unwrap()),
+        owner_hook: Some(HookToken::new("O", Some(OWNER_TOKEN.to_owned())).unwrap()),
         #[cfg(feature = "slack")]
         slack: None,
     };

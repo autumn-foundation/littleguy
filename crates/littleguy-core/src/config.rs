@@ -508,6 +508,11 @@ pub struct HooksConfig {
     pub bind: std::net::SocketAddr,
     /// The environment variable that holds the bearer token of the hooks.
     pub token_env: String,
+    /// The environment variable that holds the bearer token of the owner
+    /// request hook (M5.6). Without it, that hook does not serve. It is a
+    /// token apart from `token_env`, because it acts as the owner, and a
+    /// tick only wakes the host.
+    pub owner_token_env: Option<String>,
 }
 
 impl Default for HooksConfig {
@@ -515,6 +520,7 @@ impl Default for HooksConfig {
         Self {
             bind: std::net::SocketAddr::from(([0, 0, 0, 0], 8080)),
             token_env: String::from(DEFAULT_HOOKS_TOKEN_ENV),
+            owner_token_env: None,
         }
     }
 }
@@ -524,6 +530,7 @@ impl Default for HooksConfig {
 struct RawHooks {
     bind: Option<String>,
     token_env: Option<String>,
+    owner_token_env: Option<String>,
 }
 
 /// Checks the hooks section.
@@ -542,7 +549,23 @@ fn hooks(raw: RawHooks) -> Result<HooksConfig, ConfigError> {
             "token_env `{token_env}` is not an environment variable name"
         )));
     }
-    Ok(HooksConfig { bind, token_env })
+    if let Some(owner) = &raw.owner_token_env {
+        if !is_variable(owner) {
+            return Err(ConfigError::Hooks(format!(
+                "owner_token_env `{owner}` is not an environment variable name"
+            )));
+        }
+        if *owner == token_env {
+            return Err(ConfigError::Hooks(format!(
+                "owner_token_env `{owner}` must name a variable apart from token_env"
+            )));
+        }
+    }
+    Ok(HooksConfig {
+        bind,
+        token_env,
+        owner_token_env: raw.owner_token_env,
+    })
 }
 
 /// The RPO of the tenant database when the config names none, in seconds.
@@ -2792,7 +2815,19 @@ mod tests {
         let hooks = set.hooks.unwrap();
         assert_eq!(hooks.bind.to_string(), "[::]:9000");
         assert_eq!(hooks.token_env, "MY_TOKEN");
-        for bad in ["bind = \"nowhere\"", "token_env = \"lower\"", "port = 1"] {
+        assert_eq!(hooks.owner_token_env, None);
+        let owner = Config::parse("owner = \"mark\"\n[hooks]\nowner_token_env = \"LG_OWNER\"")
+            .unwrap()
+            .hooks
+            .unwrap();
+        assert_eq!(owner.owner_token_env.as_deref(), Some("LG_OWNER"));
+        for bad in [
+            "bind = \"nowhere\"",
+            "token_env = \"lower\"",
+            "port = 1",
+            "owner_token_env = \"lower\"",
+            "owner_token_env = \"LG_HOOK_TOKEN\"",
+        ] {
             let result = Config::parse(&format!("owner = \"mark\"\n[hooks]\n{bad}"));
             assert!(result.is_err(), "{bad}");
         }

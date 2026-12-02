@@ -31,7 +31,7 @@ use.
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
 | M2.3 | `connect`: the facts and episodes between topics, through the Muse engine of AletheiaDB ([ADR 0049](adr/0049-connect-by-meaning.md)). More than memory in AletheiaDB is accepted in [ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md) | Done (#137) |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
-| F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [madmax983/zerg](https://github.com/madmax983/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
+| F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [wheelhorsedev/zerg](https://github.com/wheelhorsedev/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
 | M5 | Postgres mode and camel request and reply | Planned |
 
 The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:

@@ -95,7 +95,7 @@ The documentation says this:
 
 On 2026-12-02 the owner chose a fleet control plane on an always-on Fly
 Machine, in its own repository,
-[madmax983/zerg](https://github.com/madmax983/zerg). Its ADR 0001 holds
+[wheelhorsedev/zerg](https://github.com/wheelhorsedev/zerg). Its ADR 0001 holds
 the design: the web UI as the main way in, Slack optional, the private
 network of the org only, the Sprite lifecycle, `fleet_wake_me`, the wake
 sweep, a move drill and no standby on Sprites. It replaces the leader

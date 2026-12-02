@@ -58,6 +58,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
         scopes: Recall {
             facts: scope.clone(),
             episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
+            notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),

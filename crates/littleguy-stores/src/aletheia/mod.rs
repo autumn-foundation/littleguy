@@ -34,6 +34,7 @@
 mod connect;
 mod graph;
 mod log;
+mod mirror;
 mod recall;
 
 use std::collections::BTreeSet;
@@ -60,11 +61,12 @@ use serde_json::Value;
 #[cfg(feature = "semantic-reasoning")]
 pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, Reads,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, NOTE, Reads,
     SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,
 };
 use self::log::{Entry, Parts, align};
-pub use self::recall::{Recall, RecallKind, Recalled};
+pub use self::mirror::{EMBED_CHARS, NoteChange, embed_input, plan as plan_notes};
+pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
 pub const MAX_EDIT_KEYS: u64 = 4_096;
@@ -518,7 +520,7 @@ impl AletheiaStores {
         }
     }
 
-    /// Embeds each fact and episode that has no embedding, or every one
+    /// Embeds each fact, episode and note that has no embedding, or every one
     /// with `all`. Returns how many it embedded.
     ///
     /// # Errors
@@ -528,14 +530,21 @@ impl AletheiaStores {
     pub async fn embed_nodes(&self, all: bool) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
         let mut done = 0;
-        for label in [FACT, EPISODE] {
+        for label in [FACT, EPISODE, NOTE] {
             let waiting: Vec<(u64, String)> = self
                 .db
                 .read(move |tx| {
                     Ok(find_all(tx, label, "kind", label)?
                         .into_iter()
                         .filter(|node| all || !node.properties.contains_key(EMBEDDING))
-                        .filter_map(|node| text(&node, "text").map(|t| (node.id, t)))
+                        .filter_map(|node| {
+                            let body = text(&node, "text")?;
+                            let input = match text(&node, "name") {
+                                Some(name) if label == NOTE => mirror::embed_input(&name, &body),
+                                _ => body,
+                            };
+                            Some((node.id, input))
+                        })
                         .collect())
                 })
                 .await

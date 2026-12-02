@@ -55,9 +55,10 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         None | Some("all") => Vec::new(),
         Some("facts") => vec![RecallKind::Fact],
         Some("episodes") => vec![RecallKind::Episode],
+        Some("notes") => vec![RecallKind::Note],
         Some(other) => {
             return Err(refuse(format!(
-                "`kind` is `facts`, `episodes` or `all`, not `{other}`"
+                "`kind` is `facts`, `episodes`, `notes` or `all`, not `{other}`"
             )));
         }
     };
@@ -68,6 +69,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
     Ok(Recall {
         facts: scope.clone(),
         episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
+        notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
         query: query.to_owned(),
         limit,
         kinds,
@@ -107,6 +109,7 @@ pub fn row(hit: &Recalled) -> Value {
         "kind": match hit.kind {
             RecallKind::Fact => "fact",
             RecallKind::Episode => "episode",
+            RecallKind::Note => "note",
         },
         "text": hit.text,
         "score": (f64::from(hit.score) * 1000.0).round() / 1000.0,
@@ -114,6 +117,9 @@ pub fn row(hit: &Recalled) -> Value {
     });
     if let Some(block) = &hit.block {
         row["block"] = json!(block);
+    }
+    if let Some(name) = &hit.name {
+        row["note"] = json!(name);
     }
     row["at"] = crate::stamp::from_millis(hit.at_ms).map_or(Value::Null, |at| {
         json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
@@ -128,15 +134,16 @@ pub fn tool(stores: &Arc<AletheiaStores>, owner: &str) -> Arc<dyn Tool> {
     let scope = scope_of(owner);
     FnTool::new(
         "recall",
-        "Search your memory by meaning: the facts you keep, the ones you replaced or removed, \
-         and what you answered in past ops, also the ones that your notes no longer hold. Use \
-         it when you half remember something, or to see what you knew at a past time with \
-         as_of. Each hit says whether it is still current.",
+        "Search your memory by meaning: the facts of your memory blocks, the ones you replaced \
+         or removed, what you answered in past ops, and your saved notes with each older \
+         version. Use it when you half remember something, or to see what you knew at a past \
+         time with as_of. Each hit says whether it is still current. A note hit shows the \
+         start of the note; read_note reads all of it.",
         json!({
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "What to look for, in your own words."},
-                "kind": {"type": "string", "enum": ["all", "facts", "episodes"], "description": "What to search. Default all."},
+                "kind": {"type": "string", "enum": ["all", "facts", "episodes", "notes"], "description": "What to search. Default all."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "The most hits. Default 8."},
                 "as_of": {"type": "string", "description": "Search the memory as it was then: an RFC 3339 time or a date."},
             },
@@ -197,7 +204,7 @@ mod tests {
         for input in [
             json!({}),
             json!({"query": "  "}),
-            json!({"query": "tea", "kind": "notes"}),
+            json!({"query": "tea", "kind": "pages"}),
             json!({"query": "tea", "limit": 0}),
             json!({"query": "tea", "limit": "five"}),
             json!({"query": "tea", "as_of": "last spring"}),

@@ -116,7 +116,7 @@ impl AletheiaStores {
             as_of_ms: None,
             ..connect.scopes.clone()
         };
-        let both = [RecallKind::Fact, RecallKind::Episode];
+        let both = RecallKind::ALL;
         let mut seeds = Vec::with_capacity(topics.len());
         let mut ids = Vec::new();
         for vector in &vectors {
@@ -225,6 +225,7 @@ mod tests {
         Recall {
             facts: MemoryScope::new("agent:assistant/mark"),
             episodes: MemoryScope::new("agent:assistant/mark:episodes"),
+            notes: MemoryScope::new("agent:assistant/mark:notes"),
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),

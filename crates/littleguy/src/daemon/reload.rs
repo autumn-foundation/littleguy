@@ -196,7 +196,17 @@ impl Kit {
         // with memory off opens no memory file for them.
         #[cfg(feature = "notes")]
         if config.tools.files && config.memory.enabled {
-            tools = tools.with(crate::notes::tools(&self.stores()?));
+            // The AletheiaDB store mirrors each note change (ADR 0050).
+            #[cfg(feature = "aletheia")]
+            let mirror = self.aletheia.as_ref().map(|aletheia| {
+                Arc::new(crate::notes::AletheiaNotes::new(
+                    aletheia,
+                    config.owner.as_str(),
+                )) as Arc<dyn crate::notes::NoteMirror>
+            });
+            #[cfg(not(feature = "aletheia"))]
+            let mirror = None;
+            tools = tools.with(crate::notes::tools(&self.stores()?, mirror));
         }
         // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         #[cfg(feature = "aletheia")]

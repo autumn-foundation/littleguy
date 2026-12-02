@@ -5,7 +5,9 @@
 Accepted, 2026-11-11. ADR 0048 replaces the replicator of one file with
 the database fleet. The replica key stays. Three lines below are no longer
 true, and each one names ADR 0048. Amended 2026-11-30: the refine overlay
-log moves into the tenant database.
+log moves into the tenant database. Amended 2026-12-01: the disk of a
+Sprite is durable ([ADR 0051](0051-littleguy-on-a-sprite.md)). The first
+line of the context is not true of a Sprite.
 
 ## Context
 

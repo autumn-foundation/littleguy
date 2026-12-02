@@ -1,8 +1,7 @@
 //! The inbound hooks: routes that wake a sleeping host (M5.3, ADR 0015).
 //!
-//! A host such as a Fly Sprite pauses about a minute after its last inbound
-//! request. A paused host fires no timer, and an outbound socket does not
-//! keep it awake. So something outside calls a hook, and the hook holds the
+//! A host such as a Fly Sprite pauses soon after its last inbound request,
+//! about 30 s today. A paused host fires no timer. ADR 0051 has the facts. So something outside calls a hook, and the hook holds the
 //! request open until the work it starts is done.
 //!
 //! Each hook needs the bearer token from the variable that `[hooks]`

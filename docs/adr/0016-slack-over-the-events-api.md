@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted, 2026-11-10.
+Accepted, 2026-11-10. Amended 2026-12-01:
+[ADR 0051](0051-littleguy-on-a-sprite.md) corrects the Sprite facts below. A
+pause drops the model call in flight, so a run must hold a task, not trust
+the idle window. The URL is private until `--url-auth public`.
 
 ## Context
 

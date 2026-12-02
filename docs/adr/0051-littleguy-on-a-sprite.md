@@ -3,8 +3,10 @@
 ## Status
 
 Accepted, 2026-12-01. It corrects ADR 0015, ADR 0016 and ADR 0017, and the
-Sprite parts of the Claude Doc "littleguy on a fleet: design". Two choices
-for the fleet stay open. The section "Open choices" names them.
+Sprite parts of the Claude Doc "littleguy on a fleet: design". Amended
+2026-12-02: the owner proposes a control plane on a Fly Machine, with the
+web UI as the main way in. The section "The control plane" has the
+proposal, and "Open choices" names what stays open.
 
 ## Context
 
@@ -71,9 +73,12 @@ The documentation says this:
   `sprite-env services create lg --cmd lg --args serve --http-port 8080`.
   A cold boot then starts it again, and the URL routes to it. The README
   shows the command.
-- **The URL is public, and the hooks guard themselves.** Set
-  `sprite config update --url-auth public`. `[hooks]` keeps the pages off
-  a public bind, and each hook checks its token or its Slack signature.
+- **The URL stays private when only the org calls it.** The control plane
+  below calls each Sprite with an org token, so the default URL auth fits.
+  A caller outside the org, such as Slack or a cron elsewhere, needs
+  `sprite config update --url-auth public`. Each hook then checks its
+  token or its Slack signature, and `[hooks]` keeps the pages off a
+  public bind.
 - **`lg serve` holds a task while it works (M5.5).** It holds the task
   `lg-runs` while a run is in flight or a hook is open. It refreshes the
   task every minute with an `expire` of five minutes, and deletes it when
@@ -86,15 +91,42 @@ The documentation says this:
 - **Timers still need a tick from outside.** No scheduler wakes a Sprite.
   A cron calls `POST /hooks/tick`, as ADR 0015 says.
 
+## The control plane
+
+Proposed 2026-12-02. The owner asked for one always-on Fly Machine that
+runs an autumn-web app to manage the fleet. It replaces the leader of the
+design. The leader was a Sprite, so it had to hold a task for ever. A
+Machine with auto stop off stays up, and its clock runs.
+
+- **The web UI is the main way in.** Slack becomes optional. An owner
+  signs in to the control plane, and each page forwards to the Sprite of
+  that owner. The forward wakes the Sprite.
+- **The control plane calls each Sprite with an org token.** So each
+  Sprite URL stays private. `lg serve` needs an owner request hook for
+  this, because its pages serve only on loopback today (ADR 0015).
+- **It runs the Sprite lifecycle.** It creates a Sprite for a new owner,
+  installs the `lg` service, and destroys a Sprite that is no longer
+  needed. A destroy deletes the disk and its checkpoints for good, so it
+  waits for owner approval, after a last ship to the replica.
+- **It runs the wake sweep and the operator agent.** Its timers fire, so
+  it ticks each tenant at its next deadline (F4) with no cron outside.
+  The operator agent stays off the hosts that it manages, as the design
+  wants.
+- **It holds the control database.** The ownership table, the tenant
+  index and the wake times live there, not on a Sprite.
+
+The control plane is a public app with a sign-in, unlike the loopback
+pages of `lg serve`. That is new attack surface, and the open choices
+name it.
+
 ## Open choices
 
 These change the fleet design, so the owner decides them.
 
-1. **Does the leader sleep?** An always-on leader on a Sprite holds a task
-   for ever. The alternative is a router that sleeps too. Slack wakes it
-   with each event, and one outside cron wakes it for the sweep. The
-   recommendation is a router that sleeps: Slack already wakes a Sprite,
-   and the sweep needs a clock outside in any case.
+1. **How does an owner sign in to the control plane?** The options are a
+   Machine that only the private network of the org reaches, or a public
+   Machine with a sign-in of its own. The recommendation is the private
+   network first, while each owner is a member of the org.
 2. **Does a Sprite fleet still need a standby and a takeover?** The disk
    outlives every pause and crash, so F5 guards a smaller risk than the
    design assumed. The recommendation keeps the replica, for a move to
@@ -103,7 +135,8 @@ These change the fleet design, so the owner decides them.
 
 ## Consequences
 
-- F3, F4 and F5 wait on the open choices.
+- F3 becomes the control plane on a Fly Machine. F4 moves onto it. F5
+  waits on the second open choice.
 - ADR 0015, ADR 0016 and ADR 0017 keep their decisions. Each one names
   this ADR for the facts that it got wrong.
 - The documentation does not say if the Sprites API or `sprite exec` wakes

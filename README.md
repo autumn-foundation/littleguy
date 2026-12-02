@@ -1009,8 +1009,9 @@ sprite-env services create lg --cmd lg --args serve --http-port 8080
 sprite config update --url-auth public
 ```
 
-The URL needs an org token until then. The hook token and the Slack
-signature guard each hook. A pause drops each open connection, so a run
+The URL needs an org token until then, so open it only for a caller
+outside the org, such as Slack or a cron elsewhere. The hook token and
+the Slack signature guard each hook. A pause drops each open connection, so a run
 that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 [ADR 0051](docs/adr/0051-littleguy-on-a-sprite.md) has the Sprite facts.
 

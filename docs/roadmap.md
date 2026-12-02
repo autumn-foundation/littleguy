@@ -25,19 +25,17 @@ use.
 | M5.3 | Hooks that wake a sleeping host: `[hooks]` and `POST /hooks/tick`, after a Fly Sprite spike | Done (#17) |
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
 | M5.5 | Hold a Sprite task while a run is in flight or a hook is open, so a pause never cuts a run ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
+| M5.6 | An owner request hook, so the zerg control plane forwards its pages to `lg serve` ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
 | M2.3 | `connect`: the facts and episodes between topics, through the Muse engine of AletheiaDB ([ADR 0049](adr/0049-connect-by-meaning.md)). More than memory in AletheiaDB is accepted in [ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md) | Done (#137) |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
-| F3 | The control plane: an always-on Fly Machine on the private network of the org, with the web UI, the Sprite lifecycle, `fleet_wake_me` and the operator tools. Each page forwards to the Sprite of its owner. Slack is optional ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Proposed |
-| F4 | The wake sweep: the control plane wakes a closed tenant at its next timer | Waits on autumn-harvest #2650 |
-| F5 | A move drill: the control plane moves a tenant to a new Sprite through the replica, with slot ownership and fencing. No standby on Sprites, since the disk is durable ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Waits on autumn-harvest #2649 |
-| F6 | Operator write tools behind the approval gate | Planned |
+| F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [madmax983/zerg](https://github.com/madmax983/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
 | M5 | Postgres mode and camel request and reply | Planned |
 
-The fleet milestones F1 to F6 follow the Claude Doc "littleguy on a fleet:
-design". The refine overlay log is in the tenant database from
+The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:
+design". The rest moved to zerg. The refine overlay log is in the tenant database from
 autumn-harvest 0.11 on. The San Mateo store stays out and waits on san-mateo
 #10. It keeps one connection open, which the replicator of the fleet cannot
 allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).

@@ -4,9 +4,9 @@
 
 Accepted, 2026-12-01. It corrects ADR 0015, ADR 0016 and ADR 0017, and the
 Sprite parts of the Claude Doc "littleguy on a fleet: design". Amended
-2026-12-02: the owner proposes a control plane on a Fly Machine, with the
-web UI as the main way in. The section "The control plane" has the
-proposal. The owner decided its two choices on the same day.
+2026-12-02: the owner chose a control plane on a Fly Machine, in its own
+repository, zerg. zerg ADR 0001 holds its design. The section "The
+control plane moves to zerg" says what stays here.
 
 ## Context
 
@@ -73,8 +73,8 @@ The documentation says this:
   `sprite-env services create lg --cmd lg --args serve --http-port 8080`.
   A cold boot then starts it again, and the URL routes to it. The README
   shows the command.
-- **The URL stays private when only the org calls it.** The control plane
-  below calls each Sprite with an org token, so the default URL auth fits.
+- **The URL stays private when only the org calls it.** The zerg control
+  plane calls each Sprite with an org token, so the default URL auth fits.
   A caller outside the org, such as Slack or a cron elsewhere, needs
   `sprite config update --url-auth public`. Each hook then checks its
   token or its Slack signature, and `[hooks]` keeps the pages off a
@@ -91,68 +91,30 @@ The documentation says this:
 - **Timers still need a tick from outside.** No scheduler wakes a Sprite.
   A cron calls `POST /hooks/tick`, as ADR 0015 says.
 
-## The control plane
+## The control plane moves to zerg
 
-Proposed 2026-12-02. The owner asked for one always-on Fly Machine that
-runs an autumn-web app to manage the fleet. It replaces the leader of the
-design. The leader was a Sprite, so it had to hold a task for ever. A
-Machine with auto stop off stays up, and its clock runs.
+On 2026-12-02 the owner chose a fleet control plane on an always-on Fly
+Machine, in its own repository,
+[madmax983/zerg](https://github.com/madmax983/zerg). Its ADR 0001 holds
+the design: the web UI as the main way in, Slack optional, the private
+network of the org only, the Sprite lifecycle, `fleet_wake_me`, the wake
+sweep, a move drill and no standby on Sprites. It replaces the leader
+and the standby of the fleet design.
 
-- **The web UI is the main way in.** Slack becomes optional. An owner
-  signs in to the control plane, and each page forwards to the Sprite of
-  that owner. The forward wakes the Sprite.
-- **The control plane calls each Sprite with an org token.** So each
-  Sprite URL stays private. `lg serve` needs an owner request hook for
-  this, because its pages serve only on loopback today (ADR 0015).
-- **It runs the Sprite lifecycle.** It creates a Sprite for a new owner,
-  installs the `lg` service, and destroys a Sprite that is no longer
-  needed. A destroy deletes the disk and its checkpoints for good, so it
-  waits for owner approval, after a last ship to the replica.
-- **It runs the wake sweep and the operator agent.** Its timers fire, so
-  it ticks each tenant at its next deadline (F4) with no cron outside.
-  The operator agent stays off the hosts that it manages, as the design
-  wants.
-- **It holds the control database.** The ownership table, the tenant
-  index and the wake times live there, not on a Sprite.
-- **An agent books its own wake there.** The control plane serves an MCP
-  server, as the supervisor of agent-mud does (its ADR 0005 and ADR
-  0008). `fleet_wake_me(minutes, note)` books a wake in a durable wake
-  book on the control plane. `fleet_cancel_wake(id)` drops one. The
-  bearer token of each tenant names it, so no tool takes a tenant
-  argument. At the due time the control plane calls the Sprite, and the
-  wake carries the note back as `untrusted_text`. The limits follow
-  `mud_wake_me`: 1 minute to 7 days ahead, at most 5 pending, a daily
-  cap, and a note of at most 280 characters. A booking answers ok only
-  after its row is written.
-- **The local `wake_me` is not enough on a Sprite.** It arms a timer in
-  the runtime, and a paused Sprite fires no timer. So on a fleet the
-  model sees `fleet_wake_me`. The server effect is `internal`, so an
-  unattended tick may book a wake, as the world server of agent-mud
-  allows. The wake it books runs with the usual unattended rules.
+littleguy keeps the parts that run inside `lg serve`:
 
-The owner chose on 2026-12-02: only the private network of the org
-reaches the control plane. It has no public URL and no sign-in of its
-own until an owner outside the org needs one. Each Sprite must reach the
-control plane for `fleet_wake_me`. The Sprite docs do not say if a Sprite
-joins the private network of the org, so F3 checks that first. If a
-Sprite cannot join it, the control plane goes public, and F3 builds the
-autumn-web auth in from the start: a sign-in for owners, and a bearer
-token per tenant for the MCP server.
-
-## No standby on Sprites
-
-The owner chose on 2026-12-02. The disk outlives every pause and crash,
-so F5 guards a smaller risk than the design assumed. The fleet keeps the
-replica, for a move to another host and for hosts that are not Sprites.
-It drops the standby from the Sprite plan. The control plane takes a
-checkpoint of a Sprite before each upgrade. F5 becomes a move drill: the
-control plane moves a tenant to a new Sprite through the replica, with
-fencing, and no message is lost.
+- **An owner request hook (M5.6).** The pages of `lg serve` serve only on
+  loopback (ADR 0015). zerg forwards each page through a hook that takes
+  an owner `Request` with a bearer token.
+- **`fleet_wake_me` through the MCP client.** The local `wake_me` arms a
+  timer in the runtime, and a paused Sprite fires no timer. On a fleet,
+  an `[[mcp.server]]` entry names the zerg MCP server, with the effect
+  `internal`, so an unattended tick may book a wake.
+- **The service, the task and the reconnects** of the decision above.
 
 ## Consequences
 
-- F3 becomes the control plane on a Fly Machine. F4 moves onto it, with
-  `fleet_wake_me`. F5 becomes a move drill.
+- F3 to F6 move to zerg as Z1 to Z5. F5 becomes a move drill there.
 - ADR 0015, ADR 0016 and ADR 0017 keep their decisions. Each one names
   this ADR for the facts that it got wrong.
 - The documentation does not say if the Sprites API or `sprite exec` wakes

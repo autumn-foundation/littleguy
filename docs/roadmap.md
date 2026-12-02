@@ -29,7 +29,7 @@ use.
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
-| F3 | The control plane: an always-on Fly Machine with the web UI, the Sprite lifecycle and the operator tools. Each page forwards to the Sprite of its owner. Slack is optional ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Proposed |
+| F3 | The control plane: an always-on Fly Machine on the private network of the org, with the web UI, the Sprite lifecycle, `fleet_wake_me` and the operator tools. Each page forwards to the Sprite of its owner. Slack is optional ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Proposed |
 | F4 | The wake sweep: the control plane wakes a closed tenant at its next timer | Waits on autumn-harvest #2650 |
 | F5 | A takeover drill with slot ownership and fencing. A Sprite disk is durable, so its scope on Sprites is open ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Waits on autumn-harvest #2649 |
 | F6 | Operator write tools behind the approval gate | Planned |

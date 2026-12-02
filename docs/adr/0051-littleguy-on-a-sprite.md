@@ -6,7 +6,7 @@ Accepted, 2026-12-01. It corrects ADR 0015, ADR 0016 and ADR 0017, and the
 Sprite parts of the Claude Doc "littleguy on a fleet: design". Amended
 2026-12-02: the owner proposes a control plane on a Fly Machine, with the
 web UI as the main way in. The section "The control plane" has the
-proposal, and "Open choices" names what stays open.
+proposal, and "Open choice" names what stays open.
 
 ## Context
 
@@ -114,20 +114,33 @@ Machine with auto stop off stays up, and its clock runs.
   wants.
 - **It holds the control database.** The ownership table, the tenant
   index and the wake times live there, not on a Sprite.
+- **An agent books its own wake there.** The control plane serves an MCP
+  server, as the supervisor of agent-mud does (its ADR 0005 and ADR
+  0008). `fleet_wake_me(minutes, note)` books a wake in a durable wake
+  book on the control plane. `fleet_cancel_wake(id)` drops one. The
+  bearer token of each tenant names it, so no tool takes a tenant
+  argument. At the due time the control plane calls the Sprite, and the
+  wake carries the note back as `untrusted_text`. The limits follow
+  `mud_wake_me`: 1 minute to 7 days ahead, at most 5 pending, a daily
+  cap, and a note of at most 280 characters. A booking answers ok only
+  after its row is written.
+- **The local `wake_me` is not enough on a Sprite.** It arms a timer in
+  the runtime, and a paused Sprite fires no timer. So on a fleet the
+  model sees `fleet_wake_me`. The server effect is `internal`, so an
+  unattended tick may book a wake, as the world server of agent-mud
+  allows. The wake it books runs with the usual unattended rules.
 
-The control plane is a public app with a sign-in, unlike the loopback
-pages of `lg serve`. That is new attack surface, and the open choices
-name it.
+The owner chose on 2026-12-02: only the private network of the org
+reaches the control plane. It has no public URL and no sign-in of its
+own until an owner outside the org needs one. Each Sprite must reach the
+control plane for `fleet_wake_me`. The Sprite docs do not say if a Sprite
+joins the private network of the org, so F3 checks that first.
 
-## Open choices
+## Open choice
 
-These change the fleet design, so the owner decides them.
+This changes the fleet design, so the owner decides it.
 
-1. **How does an owner sign in to the control plane?** The options are a
-   Machine that only the private network of the org reaches, or a public
-   Machine with a sign-in of its own. The recommendation is the private
-   network first, while each owner is a member of the org.
-2. **Does a Sprite fleet still need a standby and a takeover?** The disk
+1. **Does a Sprite fleet still need a standby and a takeover?** The disk
    outlives every pause and crash, so F5 guards a smaller risk than the
    design assumed. The recommendation keeps the replica, for a move to
    another host and for hosts that are not Sprites. It drops the standby
@@ -135,8 +148,8 @@ These change the fleet design, so the owner decides them.
 
 ## Consequences
 
-- F3 becomes the control plane on a Fly Machine. F4 moves onto it. F5
-  waits on the second open choice.
+- F3 becomes the control plane on a Fly Machine. F4 moves onto it, with
+  `fleet_wake_me`. F5 waits on the open choice.
 - ADR 0015, ADR 0016 and ADR 0017 keep their decisions. Each one names
   this ADR for the facts that it got wrong.
 - The documentation does not say if the Sprites API or `sprite exec` wakes

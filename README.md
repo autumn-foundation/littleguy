@@ -247,8 +247,9 @@ with a [fleet](#fleet) in its tenant database. The pass runs only while
 The blocks have a size limit, so an entry that an edit replaced or removed
 leaves the prompt, and so does an episode that the log evicted. AletheiaDB
 keeps them all: each version of each entry is a fact, with the time it was
-added and the time it ended. The `recall` tool finds them by meaning, now
-or as of a past time, and says whether each hit is still current:
+added and the time it ended. The same goes for each version of each
+note. The `recall` tool finds them by meaning, now or as of a past time,
+and says whether each hit is still current:
 
 ```text
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}
@@ -361,7 +362,11 @@ fetch_max_chars = 20000         # one page of text; `offset` reads on
   them too, where `write_file` and `delete_file` are refused. You read them on the
   **Notes** tab of the Workspace page.
   [ADR 0029](docs/adr/0029-notes-that-a-tick-can-write.md) explains the
-  design. `grep_files` finds the
+  design. With the AletheiaDB memory, each note change is also mirrored
+  there with an embedding, so `recall` finds a note by meaning and keeps
+  every older version for `as_of`. `memory.db` stays the record, and each
+  start brings the mirror level with it
+  ([ADR 0050](docs/adr/0050-more-than-memory-in-aletheiadb.md)). `grep_files` finds the
   lines that match a pattern, with their paths and line numbers, as `rg`
   does, so littleguy can find where code is defined or used. It comes with
   the `grep-files` feature, on by default.

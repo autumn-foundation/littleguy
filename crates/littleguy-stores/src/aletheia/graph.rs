@@ -29,10 +29,14 @@ pub const LOG_KEY: &str = "LogKey";
 pub const DERIVED: &str = "Derived";
 /// The label of the last episode clear of one scope.
 pub const CLEAR: &str = "EpisodeClear";
+/// The label of one version of one note of `memory.db`, mirrored for
+/// recall (ADR 0050).
+pub const NOTE: &str = "Note";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
 
-/// The property that carries the embedding of a fact or an episode.
+/// The property that carries the embedding of a fact, an episode or a
+/// note.
 pub const EMBEDDING: &str = "embedding";
 
 /// The separator of the parts of a lookup key.

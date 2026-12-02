@@ -6,14 +6,99 @@
 //! `Internal`, as `add_idea` is, and they persist on a tick. `read_note`
 //! and `list_notes` only read. A note can hold what a page said, so both
 //! carry the `untrusted_input` label, as `list_plans` does.
+//!
+//! `memory.db` is the record of each note. A [`NoteMirror`] gets each
+//! change after it lands there (ADR 0050). The AletheiaDB mirror keeps
+//! every version with an embedding, so `recall` finds a note by meaning.
+//! A failed mirror write costs no note: the next start reconciles.
 
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
+use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
+
+/// Where a note change goes after it lands in `memory.db` (ADR 0050).
+pub trait NoteMirror: Send + Sync {
+    /// The note `name` now holds `text`, or `None` when it is gone.
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        text: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentError>>;
+}
+
+/// Sends one change to `mirror`. A failure only logs: `memory.db` holds
+/// the note, and the next start brings the mirror level.
+async fn mirror_quietly(mirror: Option<&Arc<dyn NoteMirror>>, name: &str, text: Option<&str>) {
+    if let Some(mirror) = mirror
+        && let Err(error) = mirror.put(name, text).await
+    {
+        tracing::warn!(%error, "the note mirror waits for the next start");
+    }
+}
+
+/// The mirror of the notes in AletheiaDB, for the assistant of one owner.
+#[cfg(feature = "aletheia")]
+pub struct AletheiaNotes {
+    stores: Arc<littleguy_stores::aletheia::AletheiaStores>,
+    scope: autumn_harvest_agent::memory::MemoryScope,
+}
+
+#[cfg(feature = "aletheia")]
+impl AletheiaNotes {
+    /// The mirror of the notes of `owner` in `stores`, in the scope
+    /// `agent:assistant/<owner>:notes`.
+    #[must_use]
+    pub fn new(stores: &Arc<littleguy_stores::aletheia::AletheiaStores>, owner: &str) -> Self {
+        let scope = crate::recall::scope_of(owner);
+        Self {
+            stores: Arc::clone(stores),
+            scope: autumn_harvest_agent::memory::MemoryScope::new(format!(
+                "{}:notes",
+                scope.as_str()
+            )),
+        }
+    }
+
+    /// Brings the mirror level with the notes of `record`. Returns how
+    /// many changes it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either store fails.
+    pub async fn reconcile(&self, record: &SqliteStores) -> Result<usize, AgentError> {
+        let notes = record
+            .notes()?
+            .into_iter()
+            .map(|note| (note.name, note.text))
+            .collect();
+        self.stores.reconcile_notes(&self.scope, &notes).await
+    }
+}
+
+#[cfg(feature = "aletheia")]
+impl NoteMirror for AletheiaNotes {
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        text: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move {
+            let change = littleguy_stores::aletheia::NoteChange {
+                name: name.to_owned(),
+                text: text.map(str::to_owned),
+            };
+            self.stores
+                .put_notes(&self.scope, vec![change])
+                .await
+                .map(drop)
+        })
+    }
+}
 
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
@@ -80,9 +165,14 @@ fn name_schema(extra: Option<(&str, &str)>) -> Value {
     json!({"type": "object", "properties": properties, "required": required})
 }
 
-/// The four note tools over `stores`.
+/// The four note tools over `stores`. Each change also goes to `mirror`.
 #[must_use]
-pub fn tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
+pub fn tools(
+    stores: &Arc<SqliteStores>,
+    mirror: Option<Arc<dyn NoteMirror>>,
+) -> Vec<Arc<dyn Tool>> {
+    let write_mirror = mirror.clone();
+    let delete_mirror = mirror;
     let write = Arc::clone(stores);
     let read = Arc::clone(stores);
     let list = Arc::clone(stores);
@@ -96,10 +186,12 @@ pub fn tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
             name_schema(Some(("text", "The whole note, in markdown."))),
             move |input| {
                 let stores = Arc::clone(&write);
+                let mirror = write_mirror.clone();
                 async move {
                     let name = text(&input, "name")?;
                     let body = text(&input, "text")?;
                     let new = stores.write_note(name, body, Timestamp::now().as_millisecond())?;
+                    mirror_quietly(mirror.as_ref(), name.trim(), Some(body)).await;
                     Ok(json!({"note": name.trim(), "new": new, "chars": body.chars().count()}))
                 }
             },
@@ -154,9 +246,14 @@ pub fn tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
             name_schema(None),
             move |input| {
                 let stores = Arc::clone(&delete);
+                let mirror = delete_mirror.clone();
                 async move {
                     let name = text(&input, "name")?;
-                    Ok(json!({"note": name.trim(), "deleted": stores.delete_note(name)?}))
+                    let deleted = stores.delete_note(name)?;
+                    if deleted {
+                        mirror_quietly(mirror.as_ref(), name.trim(), None).await;
+                    }
+                    Ok(json!({"note": name.trim(), "deleted": deleted}))
                 }
             },
         )
@@ -174,7 +271,7 @@ mod tests {
     #[test]
     fn write_note_names_the_refusal_and_not_a_read_only_workspace() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let write = tools(&stores)
+        let write = tools(&stores, None)
             .into_iter()
             .find(|tool| tool.name() == "write_note")
             .unwrap();
@@ -186,7 +283,7 @@ mod tests {
     #[tokio::test]
     async fn notes_are_written_found_read_and_deleted_and_safe_on_a_tick() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let tools = tools(&stores);
+        let tools = tools(&stores, None);
         let tool = |name: &str| {
             tools
                 .iter()
@@ -268,7 +365,7 @@ mod tests {
         stores
             .write_note("todo", "Fix the docs links.", stale)
             .unwrap();
-        let tools = tools(&stores);
+        let tools = tools(&stores, None);
         let tool = |name: &str| {
             tools
                 .iter()
@@ -316,5 +413,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read["updated_ms"], fresh);
+    }
+
+    /// ADR 0050: a written note reaches the mirror, a delete ends it, and
+    /// a reconcile brings back a change that the mirror missed.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn the_mirror_follows_each_change_and_a_reconcile_catches_up() {
+        use littleguy_core::embed::HashingEmbedder;
+        use littleguy_stores::aletheia::{AletheiaStores, RecallKind};
+
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let aletheia = Arc::new(
+            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+                .await
+                .unwrap(),
+        );
+        let mirror = Arc::new(AletheiaNotes::new(&aletheia, "mark"));
+        let tools = tools(&stores, Some(mirror.clone() as Arc<dyn NoteMirror>));
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap()
+                .clone()
+        };
+        let ctx = autumn_harvest_agent::ToolContext {
+            run_id: autumn_harvest_agent::RunId::new("r"),
+            call_id: String::from("c"),
+            session_id: None,
+            step: 0,
+            workspace: None,
+        };
+        let recall = |query: &str| {
+            let mut recall = crate::recall::parse(
+                &json!({"query": query, "kind": "notes"}),
+                &crate::recall::scope_of("mark"),
+            )
+            .unwrap();
+            recall.kinds = vec![RecallKind::Note];
+            recall
+        };
+        tool("write_note")
+            .execute(
+                json!({"name": "drinks", "text": "Mark likes green tea."}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let hits = aletheia.recall(&recall("green tea")).await.unwrap();
+        assert_eq!(hits[0].name.as_deref(), Some("drinks"));
+        tool("delete_note")
+            .execute(json!({"name": "drinks"}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            aletheia.recall(&recall("green tea")).await.unwrap().len(),
+            0
+        );
+        // A write that bypasses the tools, as a crash between the two
+        // writes would leave it.
+        stores.write_note("todo", "Fix the docs links.", 1).unwrap();
+        assert_eq!(mirror.reconcile(&stores).await.unwrap(), 1);
+        let hits = aletheia.recall(&recall("docs links")).await.unwrap();
+        assert_eq!(hits[0].name.as_deref(), Some("todo"));
+        assert_eq!(mirror.reconcile(&stores).await.unwrap(), 0);
     }
 }

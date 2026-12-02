@@ -44,6 +44,8 @@ mod features;
 mod fleet;
 mod fnv;
 mod guard;
+#[cfg(feature = "aletheia")]
+mod harvest;
 mod house_keys;
 mod memory;
 #[cfg(feature = "aletheia")]

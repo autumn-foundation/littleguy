@@ -312,6 +312,10 @@ impl Daemon {
         }
         // The op ran over two drives, so its usage is not known here.
         let state = sqlite::state(&self.rt, &id).await?;
+        #[cfg(feature = "aletheia")]
+        if let Some(state) = &state {
+            self.keep_research(&state.transcript);
+        }
         Ok(super::answer_of(
             state.as_ref().and_then(|s| s.last_stop),
             state

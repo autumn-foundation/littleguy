@@ -42,6 +42,11 @@ pub const SKILL: &str = "Skill";
 /// The label of one version of one accepted script of `memory.db`
 /// (ADR 0050).
 pub const SCRIPT: &str = "Script";
+/// The label of one answered row of a `sweep` call (ADR 0050).
+pub const FINDING: &str = "Finding";
+/// The label of the first window of one page that `web_fetch` read
+/// (ADR 0050).
+pub const PAGE: &str = "Page";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
 

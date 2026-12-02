@@ -378,6 +378,16 @@ fn run_id(state: &autumn_harvest_agent::AgentState, segment: u64) -> String {
     format!("{}:s{segment}", state.incarnation)
 }
 
+/// Keeps the research of `transcript` through the store of `kit`.
+#[cfg(feature = "aletheia")]
+fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
+    if kit.config.memory.enabled
+        && let Some(aletheia) = &kit.aletheia
+    {
+        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript);
+    }
+}
+
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
@@ -1154,6 +1164,8 @@ impl Daemon {
                 reason: String::from("the assistant has no running run"),
             });
         };
+        #[cfg(feature = "aletheia")]
+        self.keep_research(&state.transcript);
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
@@ -1340,6 +1352,14 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot read the state, send the op
     /// or drive the run.
+    /// Keeps the sweep findings and the fetched pages of `transcript` in
+    /// AletheiaDB, in the background (ADR 0050). With memory off, or with
+    /// no store, it keeps nothing.
+    #[cfg(feature = "aletheia")]
+    fn keep_research(&self, transcript: &[autumn_harvest_agent::ChatMessage]) {
+        keep_research(&self.kit, transcript);
+    }
+
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
             return Ok(Response::Busy { approval });
@@ -1347,6 +1367,9 @@ impl Daemon {
         let id = self.assistant().clone();
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
+            // The research of the old conversation outlives the clear.
+            #[cfg(feature = "aletheia")]
+            self.keep_research(&state.transcript);
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
@@ -1496,6 +1519,11 @@ impl Daemon {
         } else {
             None
         };
+        // The wake holds `self` here, so the call reads the kit alone.
+        #[cfg(feature = "aletheia")]
+        if let Some(state) = &state {
+            keep_research(&self.kit, &state.transcript);
+        }
         let ticks = state.as_ref().map_or(0, |state| state.ticks);
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.

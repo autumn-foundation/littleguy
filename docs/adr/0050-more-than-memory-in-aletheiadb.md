@@ -176,3 +176,16 @@ The order of the build:
   folder that fails to read is an error. So neither ends every skill in
   the mirror. `recall` takes the kinds `skills` and `scripts`. Waiting
   drafts stay out: `read_skill_draft` and `read_script` read them.
+- **Research.** A `Finding` node per answered row of a `sweep` and a `Page`
+  node per first window of a `web_fetch`, in the scope
+  `agent:assistant/<owner>:research`. The sweep runs in the engine, so no
+  tool of littleguy sees its rows. The daemon reads the transcript after
+  each op, each tick, each approval and before each clear. The key of an
+  item is its tool call id and its label, so a transcript read twice
+  writes nothing new. Only the rows that the sweep accepted are kept. A
+  page keeps its URL after redirects and its first 8 000 characters. A
+  finding whose source is the URL of a kept page gets a `FROM` edge to
+  that page. `recall` takes the kinds `findings` and `pages`, and `connect`
+  seeds from both. Two parts wait. `Finding -ASKED_IN-> Episode` needs the
+  episode id of the op, and the transcript does not carry it.
+  `[memory] keep_pages_days` waits until the store grows enough to need it.

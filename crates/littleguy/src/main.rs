@@ -850,14 +850,30 @@ async fn camel(config: &Config, mapper: camel::Mapper, db: &Path) -> Result<Opti
     Ok(Some(camel::Camel::start(mapper, db).await?))
 }
 
-/// The bearer token of the hooks, from the house key that the config names.
-fn hook_token(config: &Config, keys: &house_keys::HouseKeys) -> Result<Option<web::HookToken>> {
-    config
-        .hooks
+/// The bearer tokens of the hooks, from the house keys that the config
+/// names: the tick token, and the owner hook token when `owner_token_env`
+/// names one (M5.6).
+fn hook_tokens(config: &Config, keys: &house_keys::HouseKeys) -> Result<HookTokens> {
+    let Some(hooks) = config.hooks.as_ref() else {
+        return Ok(HookTokens::default());
+    };
+    let tick = web::HookToken::new(&hooks.token_env, keys.get(&hooks.token_env))?;
+    let owner = hooks
+        .owner_token_env
         .as_ref()
-        .map(|hooks| web::HookToken::new(&hooks.token_env, keys.get(&hooks.token_env)))
-        .transpose()
-        .map_err(Into::into)
+        .map(|var| web::HookToken::new(var, keys.get(var)))
+        .transpose()?;
+    Ok(HookTokens {
+        tick: Some(tick),
+        owner,
+    })
+}
+
+/// The bearer tokens of the hooks.
+#[derive(Default)]
+struct HookTokens {
+    tick: Option<web::HookToken>,
+    owner: Option<web::HookToken>,
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
@@ -983,6 +999,7 @@ struct Started {
 #[derive(Default)]
 struct HostParts {
     hooks: Option<web::HookToken>,
+    owner_hook: Option<web::HookToken>,
     #[cfg(feature = "slack")]
     slack: Option<web::SlackHook>,
 }
@@ -1158,10 +1175,10 @@ async fn start_owner(
     let discord = false;
     // The hook token is read first, so a missing one fails before the
     // daemon opens its database.
-    let hooks = if host {
-        hook_token(&config, &keys)?
+    let tokens = if host {
+        hook_tokens(&config, &keys)?
     } else {
-        None
+        HookTokens::default()
     };
     let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
     // The daemon watches its config file, and `lg reload` reads it too. A
@@ -1199,7 +1216,8 @@ async fn start_owner(
         daemon
     };
     let parts = HostParts {
-        hooks,
+        hooks: tokens.tick,
+        owner_hook: tokens.owner,
         #[cfg(feature = "slack")]
         slack: host.then(|| slack_hook(&links, &daemon, &handle)).flatten(),
     };
@@ -1308,6 +1326,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let routes = web::Web {
         owners: pages,
         hooks: host.hooks,
+        owner_hook: host.owner_hook,
         #[cfg(feature = "slack")]
         slack: host.slack,
     };

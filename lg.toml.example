@@ -287,6 +287,10 @@ bind = "127.0.0.1:3004"
 # [hooks]
 # bind = "0.0.0.0:8080"
 # token_env = "LG_HOOK_TOKEN"
+## The owner request hook, POST /hooks/owner, takes one owner request as
+## JSON. The zerg control plane forwards its pages through it. It acts as
+## the owner, so it needs a token of its own. Without this line it is off.
+# owner_token_env = "LG_OWNER_HOOK_TOKEN"
 
 ## A tenant per owner on a database fleet, shipped to a replica (ADR 0048).
 ## Needs the `fleet` feature. Each file of tenants is the config of one

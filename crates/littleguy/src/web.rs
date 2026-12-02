@@ -80,6 +80,8 @@ pub struct Web {
     pub owners: Vec<Owner>,
     /// The bearer token of the hooks, when the hooks serve.
     pub hooks: Option<HookToken>,
+    /// The bearer token of the owner request hook, when it serves (M5.6).
+    pub owner_hook: Option<HookToken>,
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackHook>,

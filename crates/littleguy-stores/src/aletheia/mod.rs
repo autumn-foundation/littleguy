@@ -19,6 +19,12 @@
 //! cost memory and time, so the owner sets how many the store keeps:
 //! `[memory] history`. Zero turns the index off.
 //!
+//! The temporal vector index of AletheiaDB keeps the vectors as they were
+//! at each write (ADR 0047, amended). A recall as of a past time reads it,
+//! so it also finds a node that a clear retracted since. Its snapshots
+//! cost memory and time, so the owner sets how many the store keeps:
+//! `[memory] history`. Zero turns the index off.
+//!
 //! One lock runs the writes one at a time. A write transaction of
 //! AletheiaDB does not refuse two writers that each create a key that the
 //! other one looks for. The embedding calls run before each write, while

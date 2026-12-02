@@ -220,7 +220,9 @@ With 256 dimensions and `history = 1000`, the writes took 25 s and the
 reopen 3.9 s. A full copy grows with the nodes of the store, and the store
 never drops an episode. So the memory, the time of a start and the time
 of a write grow as the store grows. The owner turns the index on when the
-history of cleared items is worth that cost.
+history of cleared items is worth that cost. autumn-foundation/AletheiaDB#3936
+asks the engine to keep old snapshots on disk. Then the count would cost
+no start time or write time, and the default can change.
 
 ## Consequences
 

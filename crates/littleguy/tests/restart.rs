@@ -225,23 +225,37 @@ fn send(
     body: &str,
 ) -> TestResult<(String, String)> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut stream = loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => break stream,
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(error.into()),
+    loop {
+        let mut stream = loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut text = String::new();
+        stream.read_to_string(&mut text)?;
+        let (head, answer) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        // A cold start of autumn-web accepts at once, and answers 503 until
+        // its startup hooks finish. The barrier refuses before any handler,
+        // so the request can go again.
+        if answer == STARTING && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         }
-    };
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    let mut text = String::new();
-    stream.read_to_string(&mut text)?;
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    Ok((head.to_owned(), body.to_owned()))
+        return Ok((head.to_owned(), answer.to_owned()));
+    }
 }
+
+/// The body of the startup barrier of autumn-web.
+const STARTING: &str = "Service is still starting up";
 
 /// The `name=value` of the `Set-Cookie` line of `name` in `head`.
 fn cookie_of(head: &str, name: &str) -> Option<String> {

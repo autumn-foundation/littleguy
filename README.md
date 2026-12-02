@@ -248,7 +248,7 @@ The blocks have a size limit, so an entry that an edit replaced or removed
 leaves the prompt, and so does an episode that the log evicted. AletheiaDB
 keeps them all: each version of each entry is a fact, with the time it was
 added and the time it ended. The same goes for each version of each
-note. The `recall` tool finds them by meaning, now or as of a past time,
+note, each open idea and each proposed or active goal. The `recall` tool finds them by meaning, now or as of a past time,
 and says whether each hit is still current:
 
 ```text

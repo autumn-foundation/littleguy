@@ -59,6 +59,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
             facts: scope.clone(),
             episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
             notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
+            plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),
@@ -90,16 +91,21 @@ fn round(score: f32) -> f64 {
     (f64::from(score) * 1000.0).round() / 1000.0
 }
 
-/// The `connect` tool over `stores`, for the assistant of `owner`.
+/// The `connect` tool over `stores`, for the assistant of `owner`. Each
+/// call runs `refresh` first, so the mirrors are level with `memory.db`.
 #[must_use]
-pub fn tool(stores: &Arc<AletheiaStores>, owner: &str) -> Arc<dyn Tool> {
+pub fn tool(
+    stores: &Arc<AletheiaStores>,
+    owner: &str,
+    refresh: Option<Arc<dyn crate::mirror::Refresh>>,
+) -> Arc<dyn Tool> {
     let stores = Arc::clone(stores);
     let scope = crate::recall::scope_of(owner);
     FnTool::new(
         "connect",
         "Find what links several things you know. Give two or more topics. Each topic finds its \
-         closest current fact or episode, the seed, and the tool returns the facts and episodes \
-         that sit between the seeds in meaning. A high novelty means nothing you know links \
+         closest current fact, episode, note, idea or goal, the seed, and the tool returns \
+         what sits between the seeds in meaning. A high novelty means nothing you know links \
          them yet. Use it to join threads of your memory, or before you file an idea.",
         json!({
             "type": "object",
@@ -118,8 +124,12 @@ pub fn tool(stores: &Arc<AletheiaStores>, owner: &str) -> Arc<dyn Tool> {
         move |input| {
             let stores = Arc::clone(&stores);
             let scope = scope.clone();
+            let refresh = refresh.clone();
             async move {
                 let connect = parse(&input, &scope)?;
+                if let Some(refresh) = &refresh {
+                    refresh.refresh().await;
+                }
                 let found = stores.connect(&connect).await?;
                 Ok(reply(&found))
             }
@@ -196,7 +206,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let tool = tool(&stores, "mark");
+        let tool = tool(&stores, "mark", None);
         assert_eq!(tool.name(), "connect");
         let connect = parse(
             &json!({"topics": ["green tea every morning", "runs along the river"], "limit": 1}),

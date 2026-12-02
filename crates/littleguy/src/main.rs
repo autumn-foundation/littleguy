@@ -46,6 +46,8 @@ mod fnv;
 mod guard;
 mod house_keys;
 mod memory;
+#[cfg(feature = "aletheia")]
+mod mirror;
 #[cfg(feature = "notes")]
 mod notes;
 #[cfg(feature = "oauth")]

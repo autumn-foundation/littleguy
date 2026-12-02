@@ -96,28 +96,29 @@ fn as_of(text: &str) -> Result<i64, AgentError> {
 /// The reply for `hits`.
 #[must_use]
 pub fn reply(hits: &[Recalled]) -> Value {
-    let rows: Vec<Value> = hits
-        .iter()
-        .map(|hit| {
-            let mut row = json!({
-                "kind": match hit.kind {
-                    RecallKind::Fact => "fact",
-                    RecallKind::Episode => "episode",
-                },
-                "text": hit.text,
-                "score": (f64::from(hit.score) * 1000.0).round() / 1000.0,
-                "current": hit.current,
-            });
-            if let Some(block) = &hit.block {
-                row["block"] = json!(block);
-            }
-            row["at"] = crate::stamp::from_millis(hit.at_ms).map_or(Value::Null, |at| {
-                json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
-            });
-            row
-        })
-        .collect();
+    let rows: Vec<Value> = hits.iter().map(row).collect();
     json!({ "hits": rows })
+}
+
+/// The row of one hit, as `recall` and `connect` show it.
+#[must_use]
+pub fn row(hit: &Recalled) -> Value {
+    let mut row = json!({
+        "kind": match hit.kind {
+            RecallKind::Fact => "fact",
+            RecallKind::Episode => "episode",
+        },
+        "text": hit.text,
+        "score": (f64::from(hit.score) * 1000.0).round() / 1000.0,
+        "current": hit.current,
+    });
+    if let Some(block) = &hit.block {
+        row["block"] = json!(block);
+    }
+    row["at"] = crate::stamp::from_millis(hit.at_ms).map_or(Value::Null, |at| {
+        json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    });
+    row
 }
 
 /// The `recall` tool over `stores`, for the assistant of `owner`.
@@ -209,9 +210,12 @@ mod tests {
     #[tokio::test]
     async fn the_tool_finds_a_fact_that_an_edit_replaced() {
         let stores = Arc::new(
-            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()))
-                .await
-                .unwrap(),
+            AletheiaStores::open_in_memory(
+                Arc::new(HashingEmbedder::default()),
+                littleguy_core::config::DEFAULT_HISTORY,
+            )
+            .await
+            .unwrap(),
         );
         stores
             .apply(

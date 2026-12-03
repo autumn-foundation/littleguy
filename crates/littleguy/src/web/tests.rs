@@ -860,6 +860,7 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
 
 #[cfg(feature = "slack")]
 mod slack_tests;
+mod unread_tests;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_home_page_shows_the_conversation() {

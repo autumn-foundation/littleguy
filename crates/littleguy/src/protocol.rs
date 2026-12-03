@@ -15,6 +15,7 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+pub use littleguy_stores::seen::SeenMark;
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes. A longer line is refused unread.
@@ -155,6 +156,15 @@ pub enum Request {
     /// The text turns of the conversation, oldest first. Only the owner
     /// may.
     History,
+    /// How many turns that the assistant sent on its own came after the
+    /// seen mark. Only the owner may.
+    Unread,
+    /// Keep `mark` as the point that the owner saw last. Only the owner
+    /// may.
+    MarkSeen {
+        /// The mark of the turns that the page showed.
+        mark: SeenMark,
+    },
     /// The past conversations, newest first: their web and CLI turns
     /// only. Only the owner may.
     Conversations,
@@ -798,6 +808,13 @@ pub enum Response {
         /// The turns.
         turns: Vec<Turn>,
     },
+    /// The turns that the assistant sent on its own after the seen mark.
+    Unread {
+        /// How many.
+        count: u64,
+    },
+    /// The seen mark is kept.
+    Seen,
     /// The files of the assistant workspace, by path.
     Workspace {
         /// The files.
@@ -1131,6 +1148,13 @@ mod tests {
             },
             Request::OverlayRollback,
             Request::History,
+            Request::Unread,
+            Request::MarkSeen {
+                mark: SeenMark {
+                    turns: 4,
+                    tail: vec![7, 8, 9],
+                },
+            },
             Request::NewConversation,
             Request::Skills,
             Request::AcceptSkill { draft: 2 },

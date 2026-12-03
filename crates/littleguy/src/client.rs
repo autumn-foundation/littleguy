@@ -296,11 +296,11 @@ fn render_scripts(
         lines.push(String::from("recent runs:"));
         lines.extend(runs.iter().map(|run| {
             let mut line = format!(
-                "  {} {} {:?}",
+                "  {} {} {}",
                 crate::stamp::from_millis(run.at_ms)
                     .map_or_else(String::new, crate::stamp::rfc3339),
                 run.name,
-                run.args
+                littleguy_core::argv::text(&run.args)
             );
             if let Some(stdin) = &run.stdin {
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
@@ -682,6 +682,31 @@ mod tests {
             "{shown}"
         );
         assert!(shown.ends_with("print(1)\n"), "{shown}");
+    }
+
+    /// Issue 117: `lg scripts` writes the argv as the Scripts tab does. An
+    /// invisible character shows as a JSON escape.
+    #[test]
+    fn the_run_log_writes_the_argv_as_json() {
+        let run = ScriptRunEntry {
+            name: String::from("s"),
+            args: vec![String::from("x"), String::new(), String::from("a\u{200b}")],
+            stdin: None,
+            outcome: String::from("exited 0"),
+            duration_ms: 0,
+            at_ms: 0,
+        };
+        let (text, _) = render(&Response::Scripts {
+            dir: String::from("/s"),
+            network: false,
+            drafts: Vec::new(),
+            scripts: Vec::new(),
+            runs: vec![run],
+        });
+        assert!(
+            text.contains(r#"s ["x", "", "a\u200b"]: exited 0"#),
+            "{text}"
+        );
     }
 
     #[test]

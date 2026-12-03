@@ -4,6 +4,7 @@
 //! sockets, then asks [`route`] where each inbound message goes.
 
 pub mod addr;
+pub mod argv;
 pub mod compaction;
 pub mod config;
 pub mod embed;

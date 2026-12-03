@@ -114,6 +114,12 @@ The owner settled three questions on 2026-11-23:
   an accepted name for drift goes in the log too. A retried call logs
   once. The log keeps the newest 500 rows, as the tick log does. The
   Scripts tab shows the newest 50 under the list.
+- **The log shows the arguments as one JSON array.** The Scripts tab and
+  `lg scripts` use the same text. Each argv entry is one string, so a
+  space in an entry and an empty entry show. The text escapes each
+  character that does not show, such as a zero-width space (issue 117).
+  The tab isolates each entry, so right-to-left text does not change the
+  order of the entries. A terminal can still reorder such text.
 
 ### The amended tick rule
 

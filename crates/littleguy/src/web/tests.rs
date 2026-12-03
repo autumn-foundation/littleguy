@@ -1595,6 +1595,49 @@ async fn the_scripts_tab_logs_each_run_and_retires_a_script() {
         .assert_status(404);
 }
 
+/// Issue 117: the run log keeps each argv boundary. A space in an
+/// argument, an empty argument and an invisible character all show.
+#[cfg(feature = "scripts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_run_log_shows_each_argv_entry_as_lg_scripts_does() {
+    let (rig, _folder) = scripts_rig().await;
+    let token = sign_in(&rig).await;
+    let accept_url = draft_walk(&rig).await;
+    rig.client
+        .post(&accept_url)
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await
+        .assert_status(200);
+    let calls = [
+        r#"["a b"]"#,
+        r#"["a", "b"]"#,
+        r#"["x", ""]"#,
+        r#"["a\u200b"]"#,
+        "[]",
+        "[\"\u{5d0}\", \"\u{5d1}\"]",
+    ];
+    for (index, args) in calls.iter().enumerate() {
+        let text = format!(r#"use run_script {{"name": "walk-repo", "args": {args}}}"#);
+        say(&rig, &format!("argv-{index}"), &text).await;
+    }
+    let page = rig.client.get("/workspace?tab=scripts").send().await;
+    // The newest run comes first. Each cell is the text of `lg scripts`.
+    let mut shown = page.selector_text("#plan-view .runs tbody td code.argv");
+    shown.reverse();
+    assert_eq!(shown, calls);
+    // Each entry is isolated, so Hebrew entries keep their order.
+    page.assert_selector_count("#plan-view .runs code.argv[dir='ltr']", calls.len());
+    page.assert_selector_count("#plan-view .runs code.argv bdi", 8);
+    let (cli, _) = crate::client::render(&rig.handle.ask(Request::Scripts).await.unwrap());
+    for args in calls {
+        assert!(
+            cli.contains(&format!("walk-repo {args}: exited 0")),
+            "{cli}"
+        );
+    }
+}
+
 /// Issue 118: a file that is not in the folder shows as missing, with the
 /// folder, and not as a change.
 #[cfg(feature = "scripts")]

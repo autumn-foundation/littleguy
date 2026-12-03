@@ -812,7 +812,7 @@ impl Daemon {
             boot: crate::config_view::Boot::this_process().clone(),
         };
         #[cfg(feature = "camel")]
-        replies::hold_again(&mut kit)?;
+        replies::hold_again(&mut kit, config)?;
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;

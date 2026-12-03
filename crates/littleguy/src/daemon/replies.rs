@@ -13,7 +13,7 @@
 
 use anyhow::Result;
 use autumn_harvest_agent::{AgentState, AgentStatus, ChatRole};
-use littleguy_core::Inbound;
+use littleguy_core::{Config, Inbound};
 use littleguy_stores::camel_replies::KeptReply;
 use tokio::sync::mpsc;
 
@@ -41,12 +41,19 @@ pub(super) fn asker(jobs: mpsc::WeakSender<Job>) -> Asker {
 }
 
 /// Holds again the newest runs that the store holds, so an op that ran at a
-/// crash stays read-only after the start.
+/// crash stays read-only after the start. With no reply route and no memory
+/// file, no op can have run, so it opens no store.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
-pub(super) fn hold_again(kit: &mut Kit) -> Result<()> {
+pub(super) fn hold_again(kit: &mut Kit, config: &Config) -> Result<()> {
+    let replies = config.camel.iter().any(|route| route.reply.is_some());
+    let kept =
+        kit.stores.is_some() || (kit.tenant.is_none() && crate::memory::path_for(&kit.db).exists());
+    if !replies && !kept {
+        return Ok(());
+    }
     let newest = kit
         .stores()?
         .held_camel_runs(u32::try_from(crate::guard::MAX_HELD_RUNS)?)?;

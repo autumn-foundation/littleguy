@@ -2,14 +2,15 @@
 //! (ADR 0017, ADR 0048). Feature `fleet`.
 //!
 //! Each owner has a tenant: `<root>/<owner>.db` holds the memory, the
-//! episode log, the approvals and the refine overlays. The fleet
-//! replication ships the WAL of each file to the replica, and it is the one
-//! checkpointer of the file. So the stores open a short connection per call
-//! with the checkpoint off (`littleguy_stores::connect_shared`).
+//! episode log, the approvals, the refine overlays and the OAuth
+//! connections (ADR 0052). The fleet replication ships the WAL of each
+//! file to the replica, and it is the one checkpointer of the file. So the
+//! stores open a short connection per call with the checkpoint off
+//! (`littleguy_stores::connect_shared`).
 //!
 //! The runtime of an owner is `<root>/<owner>.harvest.db`, the file name of
 //! `HarvestPlugin::sqlite_per_tenant`. It ships beside its tenant, under
-//! `<tenant key>/harvest`, the layout of the plugin (ADR 0052). The runtime
+//! `<tenant key>/harvest`, the layout of the plugin (ADR 0053). The runtime
 //! opens with its checkpoint off, and its replicator is its one
 //! checkpointer.
 //!
@@ -21,7 +22,7 @@
 //! its runtime come back from the replica before they open.
 //!
 //! With `[fleet.ownership]`, the fleet claims every slot in zerg before the
-//! first open, and renews the lease (ADR 0052). Each file then ships under
+//! first open, and renews the lease (ADR 0053). Each file then ships under
 //! the epoch of the claim, and a replicator stops at a newer epoch. A host
 //! that loses its slots, or whose replicator meets a newer epoch, is
 //! fenced: `lg serve` stops, and its next start claims again.

@@ -1,10 +1,86 @@
-// The chat of littleguy.
+// The chat of littleguy, and the news count of every page.
 //
 // The page CSP allows no inline script, so this file holds the behaviour of
 // the chat. Enter sends the message. Shift+Enter breaks the line. The message
 // shows at once. The answer then streams in, and the thread follows it.
 (() => {
   "use strict";
+
+  // Every page: the tab title starts with the count of news on the Chat
+  // badge. Each answer that brings a new badge sets the title again.
+  const base = document.title.replace(/^\(\d+\) /, "");
+  const retitle = () => {
+    const badge = document.getElementById("unread");
+    const count = Number(badge?.dataset.count ?? "0");
+    document.title = count > 0 ? `(${count}) ${base}` : base;
+  };
+  document.body.addEventListener("htmx:load", (event) => {
+    if (event.detail.elt.id === "unread") {
+      retitle();
+    }
+  });
+
+  // The chat: the news poll says whether the owner can see the tab. A tab
+  // that is hidden, or a window without the focus, gets the news, but the
+  // owner has not seen it yet.
+  const unseen = () => document.hidden || !document.hasFocus();
+  document.body.addEventListener("htmx:configRequest", (event) => {
+    if (event.detail.elt.id === "news") {
+      event.detail.parameters.hidden = unseen() ? "1" : "0";
+    }
+  });
+  // When the owner looks again, the poll runs at once and marks the news
+  // seen. A page from the back-forward cache polls at once too.
+  const look = () => {
+    const news = document.getElementById("news");
+    if (!unseen() && news) {
+      htmx.trigger(news, "lg-visible");
+    }
+  };
+  document.addEventListener("visibilitychange", look);
+  window.addEventListener("focus", look);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      look();
+    }
+  });
+
+  // An optional browser notification for news while the tab is hidden.
+  // The browser asks for the permission only on a click of the button.
+  const notify = document.getElementById("notify");
+  const canNotify = "Notification" in window;
+  if (notify && canNotify && Notification.permission === "default") {
+    notify.hidden = false;
+    notify.addEventListener("click", async () => {
+      const answer = await Notification.requestPermission();
+      notify.hidden = answer !== "default";
+      // The button can go, so the focus goes back to the message box.
+      document.querySelector("#composer textarea")?.focus();
+    });
+  }
+  document.body.addEventListener("htmx:load", (event) => {
+    const fresh = Number(event.detail.elt.dataset?.fresh ?? "0");
+    if (event.detail.elt.id !== "news" || fresh === 0) {
+      return;
+    }
+    document.querySelector("#thread > .empty")?.remove();
+    if (unseen() && canNotify && Notification.permission === "granted") {
+      // One tag, so a new notification replaces the old one. Some browsers
+      // refuse a notification from a page.
+      try {
+        const shown = new Notification("littleguy", {
+          body: `${fresh} new from littleguy`,
+          tag: "littleguy-news",
+        });
+        shown.addEventListener("click", () => {
+          window.focus();
+          shown.close();
+        });
+      } catch {
+        // The badge and the title still tell the owner.
+      }
+    }
+  });
 
   const form = document.getElementById("composer");
   const scroller = document.getElementById("scroller");

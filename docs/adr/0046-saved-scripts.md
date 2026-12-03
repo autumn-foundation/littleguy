@@ -140,6 +140,14 @@ file edited by hand, a bad copy, a sync tool, a revision that did not go
 through the tab. Such a file does not run, and the tab marks it as
 changed.
 
+A file that is not in the folder is **missing**, not changed. This occurs
+when the owner sets a new `[scripts] dir`, because no file moves with it
+(issue 118). The tab, `lg scripts` and the refusal of `run_script` name
+the folder that the daemon uses. They tell the owner to move the file to
+that folder or to set the old `dir` again. A missing file does not run either. The
+daemon does not move files, and it does not run a file from a folder that
+`memory.db` names, because code in the sandbox can write `memory.db`.
+
 The pin does **not** protect against a hostile tick. Code in the sandbox
 can write `memory.db` and the scripts folder (ADR 0032,
 autumn-harvest#2697). So it can write a new file and a matching hash, and

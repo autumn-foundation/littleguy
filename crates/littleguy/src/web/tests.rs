@@ -928,6 +928,7 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
 
 #[cfg(feature = "slack")]
 mod slack_tests;
+mod unread_tests;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_home_page_shows_the_conversation() {
@@ -1592,6 +1593,60 @@ async fn the_scripts_tab_logs_each_run_and_retires_a_script() {
         .send()
         .await
         .assert_status(404);
+}
+
+/// Issue 118: a file that is not in the folder shows as missing, with the
+/// folder, and not as a change.
+#[cfg(feature = "scripts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scripts_tab_tells_a_missing_file_from_a_changed_one() {
+    let (rig, folder) = scripts_rig().await;
+    let token = sign_in(&rig).await;
+    let accept_url = draft_walk(&rig).await;
+    rig.client
+        .post(&accept_url)
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await
+        .assert_status(200);
+    let file = folder.path().join("walk-repo.sh");
+    std::fs::remove_file(&file).unwrap();
+    let page = rig
+        .client
+        .get("/workspace?tab=scripts&name=walk-repo")
+        .send()
+        .await;
+    page.assert_text_contains("#plan-view li .size", "missing");
+    page.assert_text_contains(
+        "#file .doc .error",
+        &format!(
+            "It does not run: its file is not in {}",
+            folder.path().display()
+        ),
+    );
+    page.assert_text_contains("#file .doc .error", "[scripts] dir");
+
+    std::fs::write(&file, "echo bye\n").unwrap();
+    let page = rig
+        .client
+        .get("/workspace?tab=scripts&name=walk-repo")
+        .send()
+        .await;
+    page.assert_text_contains("#plan-view li .size", "changed");
+    page.assert_text_contains("#file .doc .error", "no longer matches the hash");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let page = rig
+        .client
+        .get("/workspace?tab=scripts&name=walk-repo")
+        .send()
+        .await;
+    page.assert_text_contains("#plan-view li .size", "unreadable");
+    page.assert_text_contains(
+        "#file .doc .error",
+        "It does not run: its file does not read",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

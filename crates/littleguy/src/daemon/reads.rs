@@ -106,6 +106,15 @@ impl View {
                     turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
                 })
             }
+            // The seen mark is page bookkeeping in one row that no run
+            // owns, so the write needs no loop. Before the stores open, the
+            // loop opens them.
+            Request::Unread => {
+                let stores = self.stores.as_deref()?;
+                let state = self.state()?;
+                state.and_then(|state| super::unread_of(state.as_ref(), stores))
+            }
+            Request::MarkSeen { mark } => super::mark_seen(self.stores.as_deref()?, mark),
             Request::Workspace => {
                 let state = self.state()?;
                 match state {

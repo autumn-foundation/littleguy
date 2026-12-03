@@ -1,4 +1,4 @@
-//! The slot ownership store of a fleet on zerg (ADR 0052).
+//! The slot ownership store of a fleet on zerg (ADR 0053).
 //!
 //! A Sprite shares no database with another host. So the ownership table
 //! of autumn-web lives in zerg, the control plane of the fleet, and this

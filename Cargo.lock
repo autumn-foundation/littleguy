@@ -4130,6 +4130,7 @@ dependencies = [
  "camel-component-file",
  "camel-component-timer",
  "camel-core",
+ "chrono",
  "clap",
  "form_urlencoded",
  "getrandom 0.4.3",
@@ -4146,7 +4147,6 @@ dependencies = [
  "rusqlite",
  "rustix",
  "san-mateo",
- "san-mateo-sqlite",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4207,19 +4207,24 @@ dependencies = [
 name = "littleguy-stores"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
  "autumn-plugin-aletheiadb",
+ "chrono",
  "littleguy-core",
  "proptest",
  "rusqlite",
  "rustix",
+ "san-mateo",
+ "san-mateo-sqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

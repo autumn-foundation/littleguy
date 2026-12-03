@@ -15,6 +15,7 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+pub use littleguy_stores::seen::SeenMark;
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes. A longer line is refused unread.
@@ -155,6 +156,15 @@ pub enum Request {
     /// The text turns of the conversation, oldest first. Only the owner
     /// may.
     History,
+    /// How many turns that the assistant sent on its own came after the
+    /// seen mark. Only the owner may.
+    Unread,
+    /// Keep `mark` as the point that the owner saw last. Only the owner
+    /// may.
+    MarkSeen {
+        /// The mark of the turns that the page showed.
+        mark: SeenMark,
+    },
     /// The past conversations, newest first: their web and CLI turns
     /// only. Only the owner may.
     Conversations,
@@ -359,10 +369,54 @@ pub struct ScriptEntry {
     pub sha256: String,
     /// The code in the file now. `None` when the file does not read.
     pub code: Option<String>,
-    /// Whether the file differs from its hash, so `run_script` refuses it.
+    /// Whether `run_script` refuses it. It is `fault.is_some()`. It stays
+    /// for an older reader. New code reads `fault`.
     pub drifted: bool,
+    /// Why `run_script` refuses it, or `None` when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<ScriptFault>,
     /// When the owner accepted it, in epoch milliseconds.
     pub accepted_ms: i64,
+}
+
+/// Why the file of an accepted script does not run (ADR 0046).
+///
+/// A missing file is not a changed file. A new `[scripts] dir` leaves each
+/// file in the old folder, so the file is missing (issue 118).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScriptFault {
+    /// The scripts folder `dir` has no file of the script.
+    Missing {
+        /// The scripts folder that the daemon uses now.
+        dir: String,
+    },
+    /// The bytes of the file differ from the hash at acceptance.
+    Changed,
+    /// The file does not read, or it is not UTF-8 text.
+    Unreadable {
+        /// The error of the read.
+        error: String,
+    },
+    /// The daemon has no scripts folder.
+    NoFolder,
+}
+
+impl std::fmt::Display for ScriptFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { dir } => write!(
+                f,
+                "its file is not in {dir}. Move the file to that folder, or set the old \
+                 `[scripts] dir` again"
+            ),
+            Self::Changed => f.write_str("its file changed since the owner accepted it"),
+            Self::Unreadable { error } => write!(f, "its file does not read ({error})"),
+            Self::NoFolder => f.write_str(
+                "scripts need a folder. Set `dir` under [scripts], or run with a config file",
+            ),
+        }
+    }
 }
 
 /// One run of a script: what ran and with what arguments (ADR 0046).
@@ -798,6 +852,13 @@ pub enum Response {
         /// The turns.
         turns: Vec<Turn>,
     },
+    /// The turns that the assistant sent on its own after the seen mark.
+    Unread {
+        /// How many.
+        count: u64,
+    },
+    /// The seen mark is kept.
+    Seen,
     /// The files of the assistant workspace, by path.
     Workspace {
         /// The files.
@@ -1092,6 +1153,62 @@ mod tests {
         assert!(matches!(back, Response::Reply { usage: Some(read), .. } if read == usage));
     }
 
+    /// Issue 118: the fault of a script goes on the wire, and a reply of
+    /// an older daemon without it still reads.
+    #[test]
+    fn a_script_carries_its_fault_and_an_older_reply_still_reads() {
+        let older = r#"{"name":"hello","runtime":"sh","description":"Says hi.","path":"/s/hello.sh","sha256":"ab","code":null,"drifted":true,"accepted_ms":0}"#;
+        let entry: ScriptEntry = serde_json::from_str(older).unwrap();
+        assert_eq!(entry.fault, None);
+        assert!(entry.drifted);
+        let missing = ScriptEntry {
+            fault: Some(ScriptFault::Missing {
+                dir: String::from("/new"),
+            }),
+            ..entry.clone()
+        };
+        let line = serde_json::to_string(&missing).unwrap();
+        assert!(
+            line.contains(r#""fault":{"kind":"missing","dir":"/new"}"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<ScriptEntry>(&line).unwrap(), missing);
+        let pinned = ScriptEntry {
+            drifted: false,
+            ..entry
+        };
+        let line = serde_json::to_string(&pinned).unwrap();
+        assert!(!line.contains("fault"), "{line}");
+        // The CLI line, the tab and the refusal show these texts.
+        for (fault, text) in [
+            (
+                ScriptFault::Missing {
+                    dir: String::from("/new"),
+                },
+                "its file is not in /new. Move the file to that folder, or set the old \
+                 `[scripts] dir` again",
+            ),
+            (
+                ScriptFault::Changed,
+                "its file changed since the owner accepted it",
+            ),
+            (
+                ScriptFault::NoFolder,
+                "scripts need a folder. Set `dir` under [scripts], or run with a config file",
+            ),
+            (
+                ScriptFault::Unreadable {
+                    error: String::from("denied"),
+                },
+                "its file does not read (denied)",
+            ),
+        ] {
+            assert_eq!(fault.to_string(), text);
+            let line = serde_json::to_string(&fault).unwrap();
+            assert_eq!(serde_json::from_str::<ScriptFault>(&line).unwrap(), fault);
+        }
+    }
+
     #[test]
     fn every_request_round_trips() {
         for request in [
@@ -1131,6 +1248,13 @@ mod tests {
             },
             Request::OverlayRollback,
             Request::History,
+            Request::Unread,
+            Request::MarkSeen {
+                mark: SeenMark {
+                    turns: 4,
+                    tail: vec![7, 8, 9],
+                },
+            },
             Request::NewConversation,
             Request::Skills,
             Request::AcceptSkill { draft: 2 },

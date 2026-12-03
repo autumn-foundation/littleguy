@@ -20,7 +20,7 @@
 //! and books it here as due now. It takes the owner hook token, because
 //! only the control plane calls it.
 //!
-//! The handoff hook (M5.8, ADR 0052) stops this host for a move to another
+//! The handoff hook (M5.9, ADR 0053) stops this host for a move to another
 //! Sprite. It writes a marker first, so the next start refuses to serve
 //! here. Then `lg serve` stops: it ships its last writes and releases its
 //! slots in zerg. zerg waits for that release before the move goes on.
@@ -167,7 +167,7 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     with_next_wake(json(&answer), next)
 }
 
-/// How this host hands off its owners for a move (M5.8).
+/// How this host hands off its owners for a move (M5.9).
 #[derive(Clone)]
 pub struct Handoff {
     /// The marker that stops the next start, beside the host database.
@@ -264,7 +264,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
 }
 
 /// Stops this host for a move: it marks the home, then stops `lg serve`,
-/// which ships and releases (M5.8).
+/// which ships and releases (M5.9).
 #[post("/hooks/handoff")]
 async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let Some(web) = state.extension::<Web>() else {

@@ -583,11 +583,13 @@ pub struct Extras {
 }
 
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
-/// folders of both first.
+/// folders of both first. A runtime in a fleet ships, so it opens with its
+/// checkpoint off.
 fn open_runtime(
     db: &Path,
     runtime: Option<std::path::PathBuf>,
 ) -> Result<(std::path::PathBuf, SqliteRuntime)> {
+    let replicated = runtime.is_some();
     let marker = crate::tenants::moved_marker(db);
     if runtime.is_none() && marker.exists() {
         let moved = std::fs::read_to_string(&marker).unwrap_or_default();
@@ -604,8 +606,14 @@ fn open_runtime(
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
     }
-    let rt =
-        SqliteRuntime::open(&runtime).with_context(|| format!("opening {}", runtime.display()))?;
+    // A runtime in the fleet ships, so its replicator is its one
+    // checkpointer (ADR 0053).
+    let rt = if replicated {
+        SqliteRuntime::open_replicated(&runtime)
+    } else {
+        SqliteRuntime::open(&runtime)
+    }
+    .with_context(|| format!("opening {}", runtime.display()))?;
     Ok((runtime, rt))
 }
 

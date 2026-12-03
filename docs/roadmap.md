@@ -28,6 +28,7 @@ use.
 | M5.6 | An owner request hook, so the zerg control plane forwards its pages to `lg serve` ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
 | M5.7 | Each hook answer says the next wake of the runtime, and `POST /hooks/wake` takes a wake that the assistant booked on zerg, so zerg wakes a paused Sprite on time ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
 | M5.8 | An unread marker on the web chat for news that littleguy sends on its own: a badge, a `(n)` title prefix, a poll that appends news, and an optional notification ([ADR 0052](adr/0052-an-unread-marker-for-news.md)) | Done (#153) |
+| M5.9 | The fleet claims its slots in zerg and ships the runtime under the epoch of the claim. `POST /hooks/handoff` ships the last frames and releases the slots for a move ([ADR 0053](adr/0053-slot-ownership-in-zerg.md)) | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |

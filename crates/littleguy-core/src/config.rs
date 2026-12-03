@@ -597,6 +597,29 @@ pub struct FleetConfig {
     /// The config file of each other owner on this host (ADR 0048). A
     /// relative path starts at the folder of this config.
     pub tenants: Vec<std::path::PathBuf>,
+    /// The slot ownership store of the fleet, in zerg (ADR 0053). `None`
+    /// fences nothing, as before.
+    pub ownership: Option<FleetOwnership>,
+}
+
+/// The variable of the fleet token, when the config names none.
+pub const DEFAULT_FLEET_TOKEN_ENV: &str = "ZERG_FLEET_TOKEN";
+
+/// The slot lease, when the config names none: the longest that
+/// autumn-web takes. A Sprite sleeps, so a long lease renews less often.
+pub const DEFAULT_FLEET_LEASE_SECS: u64 = 3_600;
+
+/// The slot ownership store of a fleet on zerg (ADR 0053).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetOwnership {
+    /// The URL of the store, such as `https://zerg.fly.dev/fleet/ownership`.
+    pub url: String,
+    /// The variable that holds the fleet token of this host.
+    pub token_env: String,
+    /// The id of this host: its Sprite name.
+    pub host: String,
+    /// The slot lease, in seconds: 3 to 3600.
+    pub lease_secs: u64,
 }
 
 /// Where the fleet ships the tenant database.
@@ -634,6 +657,16 @@ struct RawFleet {
     replica: Option<RawReplica>,
     #[serde(default)]
     tenants: Vec<String>,
+    ownership: Option<RawOwnership>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOwnership {
+    url: String,
+    token_env: Option<String>,
+    host: String,
+    lease_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -697,6 +730,44 @@ fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
         rpo_secs,
         replica,
         tenants,
+        ownership: raw.ownership.map(fleet_ownership).transpose()?,
+    })
+}
+
+/// Checks the `[fleet.ownership]` table.
+fn fleet_ownership(raw: RawOwnership) -> Result<FleetOwnership, ConfigError> {
+    let bad = |text: String| Err(ConfigError::Fleet(text));
+    let url = raw.url.trim().to_owned();
+    let loopback = url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:");
+    if !url.starts_with("https://") && !loopback {
+        return bad(String::from(
+            "[fleet.ownership] url must be https, so the fleet token stays private",
+        ));
+    }
+    let host = raw.host.trim().to_owned();
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    if host.is_empty() || host.len() > 63 || !host.chars().all(plain) {
+        return bad(format!(
+            "[fleet.ownership] host `{host}` must be a Sprite name: 1 to 63 of a-z, 0-9, - and _"
+        ));
+    }
+    let token_env = raw
+        .token_env
+        .unwrap_or_else(|| DEFAULT_FLEET_TOKEN_ENV.to_owned());
+    if !is_variable(&token_env) {
+        return bad(format!("`{token_env}` is not an environment variable name"));
+    }
+    let lease_secs = raw.lease_secs.unwrap_or(DEFAULT_FLEET_LEASE_SECS);
+    if !(3..=3_600).contains(&lease_secs) {
+        return bad(String::from(
+            "[fleet.ownership] lease_secs must be 3 to 3600",
+        ));
+    }
+    Ok(FleetOwnership {
+        url,
+        token_env,
+        host,
+        lease_secs,
     })
 }
 
@@ -2760,6 +2831,44 @@ mod tests {
             "[fleet]\nnope = 1\n[fleet.replica]\npath = \"/r\"",
         ] {
             let text = format!("owner = \"mark\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad} parsed");
+        }
+    }
+
+    #[test]
+    fn the_fleet_ownership_names_zerg_and_this_sprite() {
+        let fleet = Config::parse(
+            "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\nurl = \"https://zerg.fly.dev/fleet/ownership\"\nhost = \"lg-mark\"",
+        )
+        .unwrap()
+        .fleet
+        .unwrap();
+        assert_eq!(
+            fleet.ownership,
+            Some(FleetOwnership {
+                url: String::from("https://zerg.fly.dev/fleet/ownership"),
+                token_env: String::from(DEFAULT_FLEET_TOKEN_ENV),
+                host: String::from("lg-mark"),
+                lease_secs: DEFAULT_FLEET_LEASE_SECS,
+            })
+        );
+        let local = Config::parse(
+            "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\nurl = \"http://127.0.0.1:9/fleet/ownership\"\nhost = \"a\"\ntoken_env = \"T\"\nlease_secs = 3",
+        )
+        .unwrap();
+        assert!(local.fleet.unwrap().ownership.is_some());
+        for bad in [
+            "url = \"http://zerg.example/fleet/ownership\"\nhost = \"a\"",
+            "url = \"https://z\"\nhost = \"Lg.Mark\"",
+            "url = \"https://z\"\nhost = \" \"",
+            "url = \"https://z\"\nhost = \"a\"\ntoken_env = \"not a name\"",
+            "url = \"https://z\"\nhost = \"a\"\nlease_secs = 2",
+            "url = \"https://z\"\nhost = \"a\"\nlease_secs = 3601",
+            "url = \"https://z\"",
+        ] {
+            let text = format!(
+                "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\n{bad}"
+            );
             assert!(Config::parse(&text).is_err(), "{bad} parsed");
         }
     }

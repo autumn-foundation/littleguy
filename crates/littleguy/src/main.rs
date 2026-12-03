@@ -1041,7 +1041,16 @@ async fn open_fleet(
         .iter()
         .map(|owner| owner.config.owner.clone())
         .collect();
-    let opened = fleet::Fleet::open(section, db, &names).await?;
+    // The fleet token is a secret of the host, so it reads through the
+    // house keys of the host owner.
+    let token = match (&section.ownership, owners.first()) {
+        (Some(ownership), Some(host)) => {
+            house_keys::HouseKeys::load(&host.db, house_keys::process_env())?
+                .get(&ownership.token_env)
+        }
+        _ => None,
+    };
+    let opened = fleet::Fleet::open(section, db, &names, token).await?;
     tracing::info!(root = %opened.root().display(), tenants = names.len(), "the fleet is open");
     Ok(Some(HostFleet {
         fleet: opened,
@@ -1062,6 +1071,101 @@ async fn open_fleet(
     _owners: &[tenants::Owner],
 ) -> Result<Option<HostFleet>> {
     Ok(None)
+}
+
+/// Stops `lg serve` as `SIGTERM` does: the pages and the daemons stop, and
+/// the fleet ships and closes.
+#[cfg(feature = "fleet")]
+fn stop_self() {
+    if let Err(error) =
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+    {
+        tracing::error!(%error, "lg serve could not stop itself");
+    }
+}
+
+/// The marker of a home whose host handed off its owners (M5.9). Its host
+/// database is `db`.
+#[cfg(feature = "fleet")]
+fn handoff_marker(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(".handed-off");
+    PathBuf::from(name)
+}
+
+/// Refuses to serve a home that handed off its owners to another Sprite.
+#[cfg(feature = "fleet")]
+fn check_not_handed_off(config: &Config, db: &Path) -> Result<()> {
+    if config.fleet.is_none() {
+        return Ok(());
+    }
+    let marker = handoff_marker(db);
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        anyhow::bail!(
+            "this host {}: its owners moved to another Sprite. Remove {} to serve here again",
+            text.trim(),
+            marker.display()
+        );
+    }
+    Ok(())
+}
+
+/// The handoff of the host, when its fleet claims its slots in zerg and
+/// the owner hook serves (M5.9).
+#[cfg(feature = "fleet")]
+fn handoff_of(config: &Config, db: &Path, owner_hook: bool) -> Option<web::hooks::Handoff> {
+    let claims = config
+        .fleet
+        .as_ref()
+        .is_some_and(|fleet| fleet.ownership.is_some());
+    (claims && owner_hook).then(|| web::hooks::Handoff {
+        marker: handoff_marker(db),
+        stop: Arc::new(stop_self),
+    })
+}
+
+/// A build without `fleet` never hands off.
+#[cfg(not(feature = "fleet"))]
+const fn handoff_of(
+    _config: &Config,
+    _db: &Path,
+    _owner_hook: bool,
+) -> Option<web::hooks::Handoff> {
+    None
+}
+
+/// Stops `lg serve` when the fleet is fenced, and gives the fence.
+#[cfg(feature = "fleet")]
+fn watch_fence(host: Option<&HostFleet>) -> Option<fleet::Fence> {
+    let fence = host?.fleet.fence();
+    let watched = fence.clone();
+    tokio::spawn(async move {
+        let why = watched.wait().await;
+        tracing::error!(%why, "the fleet is fenced: lg serve stops, and its next start claims again");
+        stop_self();
+    });
+    Some(fence)
+}
+
+/// The fence of a build without `fleet`: it never rises.
+#[cfg(not(feature = "fleet"))]
+struct NoFence;
+
+#[cfg(not(feature = "fleet"))]
+impl NoFence {
+    #[expect(
+        clippy::unused_self,
+        reason = "it stands in for the fence of a build with `fleet`"
+    )]
+    const fn reason(&self) -> Option<String> {
+        None
+    }
+}
+
+/// A build without `fleet` is never fenced.
+#[cfg(not(feature = "fleet"))]
+const fn watch_fence(_host: Option<&HostFleet>) -> Option<NoFence> {
+    None
 }
 
 /// Closes the fleet, which ships the last writes of each tenant. The home
@@ -1188,6 +1292,11 @@ async fn start_owner(
             HookTokens::default()
         };
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
+        // The runtime is open now, so it can ship beside its tenant (ADR 0053).
+        #[cfg(feature = "fleet")]
+        if let Some(host) = fleet.filter(|host| host.fleet.tenant(&config.owner).is_some()) {
+            host.fleet.ship_runtime(&config.owner)?;
+        }
         // The daemon watches its config file, and `lg reload` reads it too. A
         // tenant keeps its skills and scripts in its home, apart from the host.
         let folder = (!host)
@@ -1332,9 +1441,12 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     for owner in &owners[1..] {
         features::check(&owner.config)?;
     }
+    #[cfg(feature = "fleet")]
+    check_not_handed_off(&config, &db)?;
     // The tenant databases open before the daemons, which keep their stores
     // there.
     let fleet = open_fleet(&config, &db, &owners).await?;
+    let fence = watch_fence(fleet.as_ref());
     let plan = web::Plan::of(&config);
     let (started, pages, host) = match start_all(owners, &args, &plan, fleet.as_ref()).await {
         Ok(started) => started,
@@ -1348,6 +1460,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let routes = web::Web {
         owners: pages,
         hooks: host.hooks,
+        handoff: handoff_of(&config, &db, host.owner_hook.is_some()),
         owner_hook: host.owner_hook,
         #[cfg(feature = "slack")]
         slack: host.slack,
@@ -1362,6 +1475,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // next start replaces them.
     for socket in sockets {
         let _ = std::fs::remove_file(&socket);
+    }
+    // A fenced fleet ends with an error, so the service starts it again,
+    // and the start claims again.
+    if let Some(why) = fence.and_then(|fence| fence.reason()) {
+        anyhow::bail!("the fleet was fenced: {why}");
     }
     served
 }
@@ -1496,6 +1614,31 @@ mod tests {
         };
         assert!(tenant_keys(&named, &owner).is_ok());
         assert!(tenant_keys(&house_keys::cli::KeysCommand::List, &owner).is_ok());
+    }
+
+    #[cfg(feature = "fleet")]
+    #[test]
+    fn a_home_that_handed_off_does_not_serve_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let marker = handoff_marker(&db);
+        assert_eq!(marker, dir.path().join("lg.db.handed-off"));
+        let fleet = Config::parse(
+            "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\nurl = \"https://zerg.fly.dev/fleet/ownership\"\nhost = \"lg-mark\"",
+        )
+        .unwrap();
+        let alone = Config::parse("owner = \"mark\"").unwrap();
+        assert!(check_not_handed_off(&fleet, &db).is_ok());
+        std::fs::write(&marker, "handed off at 2026-12-03T00:00:00Z").unwrap();
+        let error = check_not_handed_off(&fleet, &db).unwrap_err().to_string();
+        assert!(error.contains("moved to another Sprite"), "{error}");
+        assert!(error.contains("handed off at 2026-12-03"), "{error}");
+        // A host without a fleet never hands off, so no marker binds it.
+        assert!(check_not_handed_off(&alone, &db).is_ok());
+        // The handoff serves only with the owner hook and a zerg claim.
+        assert!(handoff_of(&fleet, &db, true).is_some());
+        assert!(handoff_of(&fleet, &db, false).is_none());
+        assert!(handoff_of(&alone, &db, true).is_none());
     }
 
     #[cfg(feature = "fleet")]

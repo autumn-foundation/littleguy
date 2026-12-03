@@ -744,6 +744,7 @@ async fn wake_call(client: &TestClient, token: &str, body: &str) -> autumn_web::
         .await
 }
 
+#[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fleet_wake_books_a_due_wake_and_says_the_next_wake() {
     let rig = rig(&owner_hooked()).await;
@@ -792,6 +793,16 @@ async fn a_fleet_wake_books_a_due_wake_and_says_the_next_wake() {
             .await
             .assert_status(status);
     }
+}
+
+#[cfg(not(feature = "followups"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_without_follow_ups_refuses_a_fleet_wake() {
+    let rig = rig(&owner_hooked()).await;
+    let body = r#"{"owner":"mark","wake":"w-1","untrusted_text":"check the deploy"}"#;
+    let refused = wake_call(&rig.client, OWNER_TOKEN, body).await;
+    refused.assert_status(422);
+    refused.assert_body_contains("no follow-ups");
 }
 
 #[tokio::test(flavor = "multi_thread")]

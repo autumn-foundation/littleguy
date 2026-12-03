@@ -519,7 +519,7 @@ refused there with "this run may only read data", rather than answering
 success for a change that the engine would not keep. It cannot act
 outside or write anything that people see. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
-the tab title gets a `(1)` prefix
+the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
 engine timer, and a brief slot always comes first.
 [ADR 0021](docs/adr/0021-the-heartbeat.md) explains the design. Each arm of
@@ -1012,7 +1012,8 @@ the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md))
 News that littleguy sends on its own puts a badge on **Chat** and a
 `(n)` prefix on the tab title. Opening the chat clears both. While the
 chat is open, it polls each minute and adds each new turn to the thread.
-A hidden tab keeps the badge until you look. **Notify me of news** asks
+A hidden tab, or a window without the focus, keeps the badge until you
+look. **Notify me of news** asks
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-16.
+Accepted, 2026-11-16. Amended 2026-12-03: `unread` reads and
+`mark_seen` writes beside the loop (ADR 0052).
 
 ## Context
 
@@ -34,7 +35,9 @@ Everything that a read needs is durable or cheap to share:
   - History, Workspace and WorkspaceFile;
   - Approvals, Plans, Skills and Notes;
   - Overlays and OverlayShow;
-  - Pairs and Connections.
+  - Pairs and Connections;
+  - Unread, and MarkSeen, which writes one row that no run owns
+    (amended 2026-12-03, ADR 0052).
 
   Every other request, each chat and each write, goes through the loop
   as before.

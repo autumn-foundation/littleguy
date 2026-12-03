@@ -43,9 +43,9 @@ fn poll_url(page: &TestResponse, hidden: bool) -> String {
     let vals: serde_json::Value = serde_json::from_str(&vals).unwrap();
     // Each value is a string, so a print keeps all of its 64 bits in JS.
     let turns = vals["turns"].as_str().unwrap();
-    let last = vals["last"].as_str().unwrap();
+    let tail = vals["tail"].as_str().unwrap();
     format!(
-        "/chat/news?turns={turns}&last={last}&hidden={}",
+        "/chat/news?turns={turns}&tail={tail}&hidden={}",
         u8::from(hidden)
     )
 }
@@ -74,6 +74,9 @@ async fn the_chat_badge_counts_news_and_opening_the_chat_clears_it() {
     polled.assert_status(200);
     assert_eq!(badge(&polled), "1");
     polled.assert_attr("#unread", "hx-get", "/chat/unread");
+    polled.assert_attr("#unread", "hx-trigger", "every 60s");
+    // A screen reader reads the count as words.
+    polled.assert_body_contains("1 new");
 
     // The chat shows the turn, and marks it seen.
     let chat = rig.client.get("/").send().await;
@@ -129,21 +132,59 @@ async fn the_chat_offers_a_notification_and_the_poll_needs_the_owner() {
         .await
         .assert_status(401);
     rig.client
-        .get("/chat/news?turns=0&last=0&hidden=0")
+        .get("/chat/news?turns=0&tail=&hidden=0")
         .send()
         .await
         .assert_status(401);
     sign_in(&rig).await;
     // A bad mark is a bad request.
+    for bad in [
+        "/chat/news?turns=x&tail=&hidden=0",
+        "/chat/news?turns=0&tail=a&hidden=0",
+        "/chat/news?turns=0&tail=1,,2&hidden=0",
+        "/chat/news?turns=4&tail=1,2,3,4&hidden=0",
+    ] {
+        rig.client.get(bad).send().await.assert_status(400);
+    }
     rig.client
-        .get("/chat/news?turns=x&last=0&hidden=0")
+        .get("/chat/news?turns=0&tail=&hidden=0")
         .send()
         .await
-        .assert_status(400);
+        .assert_status(200);
     let chat = rig.client.get("/").send().await;
     // The chat script shows the button only where the browser can notify.
     chat.assert_selector("button#notify[hidden]");
     chat.assert_attr("#news", "hx-trigger", "every 60s, lg-visible");
+    chat.assert_attr("#news", "hx-sync", "this:replace");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_conversation_starts_the_poll_over() {
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    chat_on(&rig, &token, "hi").await;
+    let chat = rig.client.get("/").send().await;
+    assert_ne!(poll_url(&chat, false), "/chat/news?turns=0&tail=&hidden=0");
+
+    // The thread starts over, and so does the mark of the poller.
+    let cleared = rig
+        .client
+        .post("/new")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    cleared.assert_status(200);
+    cleared.assert_attr("#news", "hx-swap-oob", "true");
+    assert_eq!(
+        poll_url(&cleared, false),
+        "/chat/news?turns=0&tail=&hidden=0"
+    );
+
+    // News after the new start shows once, and nothing older comes back.
+    news(&rig, "n-1").await;
+    let polled = rig.client.get(&poll_url(&cleared, false)).send().await;
+    polled.assert_selector_count("div.news .msg", 1);
+    polled.assert_selector_count(".unprompted", 1);
 }
 
 /// Sends `text` as the owner from the chat page, and waits for its answer.

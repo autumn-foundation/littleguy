@@ -1150,7 +1150,10 @@ mod tests {
             Request::History,
             Request::Unread,
             Request::MarkSeen {
-                mark: SeenMark { turns: 4, last: 9 },
+                mark: SeenMark {
+                    turns: 4,
+                    tail: vec![7, 8, 9],
+                },
             },
             Request::NewConversation,
             Request::Skills,

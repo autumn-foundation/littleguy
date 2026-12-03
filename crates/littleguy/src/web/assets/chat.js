@@ -20,19 +20,28 @@
     }
   });
 
-  // The chat: the news poll says whether the tab is hidden. A hidden tab
-  // gets the news, but the owner has not seen it yet.
+  // The chat: the news poll says whether the owner can see the tab. A tab
+  // that is hidden, or a window without the focus, gets the news, but the
+  // owner has not seen it yet.
+  const unseen = () => document.hidden || !document.hasFocus();
   document.body.addEventListener("htmx:configRequest", (event) => {
     if (event.detail.elt.id === "news") {
-      event.detail.parameters.hidden = document.hidden ? "1" : "0";
+      event.detail.parameters.hidden = unseen() ? "1" : "0";
     }
   });
-  // When the tab shows again, the poll runs at once and marks the news
-  // seen.
-  document.addEventListener("visibilitychange", () => {
+  // When the owner looks again, the poll runs at once and marks the news
+  // seen. A page from the back-forward cache polls at once too.
+  const look = () => {
     const news = document.getElementById("news");
-    if (!document.hidden && news) {
+    if (!unseen() && news) {
       htmx.trigger(news, "lg-visible");
+    }
+  };
+  document.addEventListener("visibilitychange", look);
+  window.addEventListener("focus", look);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      look();
     }
   });
 
@@ -45,6 +54,8 @@
     notify.addEventListener("click", async () => {
       const answer = await Notification.requestPermission();
       notify.hidden = answer !== "default";
+      // The button can go, so the focus goes back to the message box.
+      document.querySelector("#composer textarea")?.focus();
     });
   }
   document.body.addEventListener("htmx:load", (event) => {
@@ -53,8 +64,21 @@
       return;
     }
     document.querySelector("#thread > .empty")?.remove();
-    if (document.hidden && canNotify && Notification.permission === "granted") {
-      new Notification("littleguy", { body: `${fresh} new from littleguy` });
+    if (unseen() && canNotify && Notification.permission === "granted") {
+      // One tag, so a new notification replaces the old one. Some browsers
+      // refuse a notification from a page.
+      try {
+        const shown = new Notification("littleguy", {
+          body: `${fresh} new from littleguy`,
+          tag: "littleguy-news",
+        });
+        shown.addEventListener("click", () => {
+          window.focus();
+          shown.close();
+        });
+      } catch {
+        // The badge and the title still tell the owner.
+      }
     }
   });
 

@@ -3,7 +3,7 @@
 //! The kernel lives in `littleguy_core::unread`, and Verus proves it. This
 //! module gives each turn its print, and makes the seen mark of a thread.
 
-use littleguy_core::unread::{count_from, resume_at};
+use littleguy_core::unread::{TAIL, count_from, resume_at};
 
 use crate::protocol::{SeenMark, Speaker, Turn};
 
@@ -18,31 +18,35 @@ pub fn print(turn: &Turn) -> u64 {
     crate::fnv::fnv1a(&format!("{speaker}\n{}", turn.text))
 }
 
-/// The seen mark of a page that shows `turns`.
+/// The seen mark of a page that shows `turns`: their count, and the
+/// prints of the last [`TAIL`].
 #[must_use]
 pub fn mark_of(turns: &[Turn]) -> SeenMark {
+    let start = turns.len().saturating_sub(TAIL);
     SeenMark {
         turns: u64::try_from(turns.len()).unwrap_or(u64::MAX),
-        last: turns.last().map_or(0, print),
+        tail: turns[start..].iter().map(print).collect(),
     }
 }
 
 /// The index of the first turn after `mark`. With no mark, every turn is
 /// new.
 #[must_use]
-pub fn resume(turns: &[Turn], mark: Option<SeenMark>) -> usize {
+pub fn resume(turns: &[Turn], mark: Option<&SeenMark>) -> usize {
     let Some(mark) = mark else {
         return 0;
     };
     let prints: Vec<u64> = turns.iter().map(print).collect();
     // A count past `usize` names no turn. The kernel takes the end then.
     let seen = usize::try_from(mark.turns).unwrap_or(usize::MAX);
-    resume_at(&prints, seen, mark.last)
+    // A mark from outside can be long. Only the last prints count.
+    let tail = &mark.tail[mark.tail.len().saturating_sub(TAIL)..];
+    resume_at(&prints, seen, tail)
 }
 
 /// How many turns that the assistant sent on its own come after `mark`.
 #[must_use]
-pub fn count(turns: &[Turn], mark: Option<SeenMark>) -> u64 {
+pub fn count(turns: &[Turn], mark: Option<&SeenMark>) -> u64 {
     let news: Vec<bool> = turns
         .iter()
         .map(|turn| turn.from == Speaker::Unprompted)
@@ -89,8 +93,8 @@ mod tests {
         let turns = thread();
         let mark = mark_of(&turns);
         assert_eq!(mark.turns, 3);
-        assert_eq!(mark.last, print(&turns[2]));
-        assert_eq!(count(&turns, Some(mark)), 0);
+        assert_eq!(mark.tail, turns.iter().map(print).collect::<Vec<_>>());
+        assert_eq!(count(&turns, Some(&mark)), 0);
     }
 
     #[test]
@@ -100,13 +104,37 @@ mod tests {
         turns.push(turn(Speaker::Person, "nice"));
         turns.push(turn(Speaker::Assistant, "thanks"));
         turns.push(turn(Speaker::Unprompted, "Idea 2 needs you."));
-        assert_eq!(resume(&turns, Some(mark)), 3);
-        assert_eq!(count(&turns, Some(mark)), 1);
+        assert_eq!(resume(&turns, Some(&mark)), 3);
+        assert_eq!(count(&turns, Some(&mark)), 1);
+    }
+
+    #[test]
+    fn a_repeated_short_reply_after_a_window_drop_hides_no_news() {
+        let mut turns = vec![
+            turn(Speaker::Person, "a"),
+            turn(Speaker::Person, "save it"),
+            turn(Speaker::Assistant, "Done."),
+        ];
+        let mark = mark_of(&turns);
+        // The window drops two turns. News comes, then the same reply.
+        turns.drain(..2);
+        turns.push(turn(Speaker::Unprompted, "Goal 2 is due."));
+        turns.push(turn(Speaker::Assistant, "Done."));
+        assert_eq!(resume(&turns, Some(&mark)), 1);
+        assert_eq!(count(&turns, Some(&mark)), 1);
+    }
+
+    #[test]
+    fn a_long_tail_from_outside_counts_only_its_end() {
+        let turns = thread();
+        let mut mark = mark_of(&turns);
+        mark.tail.insert(0, 42);
+        assert_eq!(count(&turns, Some(&mark)), 0);
     }
 
     #[test]
     fn the_mark_of_an_empty_thread_is_empty() {
-        assert_eq!(mark_of(&[]), SeenMark { turns: 0, last: 0 });
-        assert_eq!(count(&thread(), Some(mark_of(&[]))), 1);
+        assert_eq!(mark_of(&[]), SeenMark::default());
+        assert_eq!(count(&thread(), Some(&mark_of(&[]))), 1);
     }
 }

@@ -114,7 +114,7 @@ impl View {
                 let state = self.state()?;
                 state.and_then(|state| super::unread_of(state.as_ref(), stores))
             }
-            Request::MarkSeen { mark } => super::mark_seen(self.stores.as_deref()?, *mark),
+            Request::MarkSeen { mark } => super::mark_seen(self.stores.as_deref()?, mark),
             Request::Workspace => {
                 let state = self.state()?;
                 match state {

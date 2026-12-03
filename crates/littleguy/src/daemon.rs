@@ -1007,7 +1007,7 @@ impl Daemon {
             Request::MarkSeen { mark } => self
                 .kit
                 .stores()
-                .and_then(|stores| mark_seen(&stores, mark)),
+                .and_then(|stores| mark_seen(&stores, &mark)),
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
@@ -1020,7 +1020,7 @@ impl Daemon {
                     })
                 })
             }
-            Request::NewConversation => self.new_conversation().await,
+            Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
@@ -1356,6 +1356,23 @@ impl Daemon {
         let stores = self.kit.stores()?;
         let state = self.state().await?;
         unread_of(state.as_ref(), &stores)
+    }
+
+    /// Starts a new conversation, and marks its empty thread as seen. The
+    /// old marks name turns that are gone. A copy of the last seen turn in
+    /// the new thread must not hide its news.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the clear fails, or the stores cannot write.
+    async fn new_conversation_and_mark(&mut self) -> Result<Response> {
+        let answer = self.new_conversation().await?;
+        if matches!(answer, Response::Cleared) {
+            self.kit
+                .stores()?
+                .mark_seen(&crate::protocol::SeenMark::default())?;
+        }
+        Ok(answer)
     }
 
     /// Starts a new conversation: the assistant forgets its transcript. The
@@ -2628,7 +2645,7 @@ fn unread_of(
     let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
     let mark = stores.seen_mark()?;
     Ok(Response::Unread {
-        count: crate::unread::count(&turns, mark),
+        count: crate::unread::count(&turns, mark.as_ref()),
     })
 }
 
@@ -2637,7 +2654,7 @@ fn unread_of(
 /// # Errors
 ///
 /// Returns an error when the stores cannot write.
-fn mark_seen(stores: &SqliteStores, mark: crate::protocol::SeenMark) -> Result<Response> {
+fn mark_seen(stores: &SqliteStores, mark: &crate::protocol::SeenMark) -> Result<Response> {
     stores.mark_seen(mark)?;
     Ok(Response::Seen)
 }
@@ -2648,8 +2665,9 @@ fn mark_seen(stores: &SqliteStores, mark: crate::protocol::SeenMark) -> Result<R
 fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
     use autumn_harvest_agent::ChatRole;
     let mut turns = Vec::new();
-    // A tick prompt is not a person. The next answer is the assistant on
-    // its own.
+    // A tick prompt is not a person. Each answer after it, up to the next
+    // person, is the assistant on its own. A tick can write text beside a
+    // tool call before its news.
     let mut after_tick = false;
     for message in transcript {
         let text = message_text(message);
@@ -2665,7 +2683,7 @@ fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
                 after_tick = false;
                 Speaker::Person
             }
-            ChatRole::Assistant if std::mem::take(&mut after_tick) => Speaker::Unprompted,
+            ChatRole::Assistant if after_tick => Speaker::Unprompted,
             ChatRole::Assistant => Speaker::Assistant,
             ChatRole::System | ChatRole::Tool => continue,
         };
@@ -2994,15 +3012,24 @@ mod tests {
                 arguments: serde_json::json!({}),
             }],
         };
+        // A tick can write text beside a tool call before its news.
+        let mut preamble = call.clone();
+        preamble
+            .content
+            .insert(0, ContentPart::Text(String::from("Checking goals.")));
         let transcript = vec![
             ChatMessage::text(ChatRole::User, "hi"),
             ChatMessage::text(ChatRole::Assistant, "hello"),
-            ChatMessage::text(ChatRole::User, tick),
+            ChatMessage::text(ChatRole::User, tick.clone()),
             call,
             ChatMessage::text(ChatRole::Tool, "{}"),
             ChatMessage::text(ChatRole::Assistant, "Goal 1 shipped."),
             ChatMessage::text(ChatRole::User, "nice"),
             ChatMessage::text(ChatRole::Assistant, "thanks"),
+            ChatMessage::text(ChatRole::User, tick),
+            preamble,
+            ChatMessage::text(ChatRole::Tool, "{}"),
+            ChatMessage::text(ChatRole::Assistant, "Goal 2 is due."),
         ];
         let from: Vec<Speaker> = turns(&transcript).iter().map(|turn| turn.from).collect();
         assert_eq!(
@@ -3012,7 +3039,9 @@ mod tests {
                 Speaker::Assistant,
                 Speaker::Unprompted,
                 Speaker::Person,
-                Speaker::Assistant
+                Speaker::Assistant,
+                Speaker::Unprompted,
+                Speaker::Unprompted
             ]
         );
     }
@@ -4780,10 +4809,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_conversation_resets_the_seen_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("c-1", "hello")).await;
+        see_all(&mut daemon).await;
+        assert_eq!(
+            daemon.handle_request(UID, Request::NewConversation).await,
+            Response::Cleared
+        );
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        assert_eq!(
+            stores.seen_mark().unwrap(),
+            Some(crate::protocol::SeenMark::default())
+        );
+        // News, then the same greeting as the last seen turn. The copy
+        // does not hide the news.
+        let tick = format!("{}\nany news", crate::wake::HEARTBEAT_MARK);
+        daemon.handle_request(UID, request("c-2", &tick)).await;
+        daemon.handle_request(UID, request("c-3", "hello")).await;
+        assert_eq!(unread_count(&mut daemon).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_seen_mark_is_the_owners_and_lives_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
-        let mark = crate::protocol::SeenMark { turns: 2, last: 5 };
+        let mark = crate::protocol::SeenMark {
+            turns: 2,
+            tail: vec![5],
+        };
         {
             let mut daemon = open(&db, Arc::new(OfflineModel::new()));
             // No conversation yet: nothing is unread.
@@ -4792,7 +4847,7 @@ mod tests {
             daemon.handle_request(UID, request("s-1", "hello")).await;
             see_all(&mut daemon).await;
             assert_eq!(unread_count(&mut daemon).await, 0);
-            for stranger in [Request::Unread, Request::MarkSeen { mark }] {
+            for stranger in [Request::Unread, Request::MarkSeen { mark: mark.clone() }] {
                 assert!(matches!(
                     daemon.handle_request(UID + 1, stranger.clone()).await,
                     Response::Error { .. }
@@ -4800,7 +4855,9 @@ mod tests {
                 assert_eq!(daemon.reads().answer(UID + 1, &stranger).await, None);
             }
             assert_eq!(
-                daemon.handle_request(UID, Request::MarkSeen { mark }).await,
+                daemon
+                    .handle_request(UID, Request::MarkSeen { mark: mark.clone() })
+                    .await,
                 Response::Seen
             );
         }

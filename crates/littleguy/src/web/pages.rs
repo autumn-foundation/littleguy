@@ -266,7 +266,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         Answer::History { turns } => crate::unread::mark_of(turns),
         _ => crate::unread::mark_of(&[]),
     };
-    let seen = matches!(history, Answer::History { .. }) && unread::see(&web, mark).await;
+    let seen = matches!(history, Answer::History { .. }) && unread::see(&web, &mark).await;
     let count = if seen { 0 } else { unread::count(&web).await };
     let pending = pending(&web).await;
     let body = html! {
@@ -285,7 +285,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                     span.dot {} span.dot {} span.dot {}
                     span.label { "littleguy is thinking…" }
                 }
-                (unread::poller(mark, 0))
+                (unread::poller(&mark, 0, false))
             }
             div.composer-wrap {
                 // The chat script shows the dots and locks the button until
@@ -1424,7 +1424,13 @@ async fn new_conversation(State(state): State<AppState>, session: Session) -> Re
         Err(refused) => return *refused,
     };
     match ask(&web, Request::NewConversation).await {
-        Answer::Cleared => html! { p.empty { "Say hi to littleguy." } }.into_response(),
+        // The poller of the page names turns that are gone, so it starts
+        // over with the empty thread.
+        Answer::Cleared => html! {
+            p.empty { "Say hi to littleguy." }
+            (unread::poller(&crate::protocol::SeenMark::default(), 0, true))
+        }
+        .into_response(),
         other => note(&other).into_response(),
     }
 }

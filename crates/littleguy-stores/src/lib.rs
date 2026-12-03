@@ -241,7 +241,7 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     turns INTEGER NOT NULL,
-    last  INTEGER NOT NULL
+    tail  TEXT NOT NULL
 );
 ";
 
@@ -260,6 +260,9 @@ pub enum StoreError {
 }
 
 /// The tables of the stores, in the order an import copies them.
+///
+/// Some rows change after a copy, such as the one row of `seen_marks`.
+/// Then [`holds_rows`] is false, and the daemon keeps the old file.
 const TABLES: [&str; 21] = [
     "memory_scopes",
     "memory_edits",

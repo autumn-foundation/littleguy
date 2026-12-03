@@ -13,7 +13,7 @@
 //! that point leaves it for the next poll. The idempotency key of the
 //! signal comes from a stable message id, so a redelivery runs once.
 //!
-//! A route with `reply` does not use the stream (ADR 0053). Its last step
+//! A route with `reply` does not use the stream (ADR 0054). Its last step
 //! sends the message to the job loop of the daemon as an [`Ask`], and waits
 //! for the answer. The answer becomes the exchange body. The message id is
 //! the idempotency key of the op, and the daemon keeps the reply by that

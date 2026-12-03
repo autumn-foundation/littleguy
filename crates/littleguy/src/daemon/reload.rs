@@ -112,7 +112,7 @@ pub(super) struct Kit {
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
     /// The runs that may only read: the ops of camel reply routes. They
-    /// live across reloads (ADR 0053).
+    /// live across reloads (ADR 0054).
     pub(super) held: Arc<crate::guard::Unattended>,
     /// The boot of this process. The daemon captures it once at its start,
     /// so a reload keeps it.

@@ -1,4 +1,4 @@
-//! Camel reply routes, end to end on the daemon (ADR 0053).
+//! Camel reply routes, end to end on the daemon (ADR 0054).
 
 use camel_api::{BoxProcessor, Exchange, Message, Value};
 use littleguy_core::{CamelReply, CamelRoute, ChannelId, Inbound, MessageId};

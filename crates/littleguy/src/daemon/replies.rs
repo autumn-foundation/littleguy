@@ -1,4 +1,4 @@
-//! The answers to camel reply routes (ADR 0053).
+//! The answers to camel reply routes (ADR 0054).
 //!
 //! A reply route sends each message to the job loop as an [`Ask`]. The
 //! daemon runs it as it runs a chat message, through [`Daemon::handle`].

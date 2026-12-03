@@ -82,6 +82,9 @@ pub struct Web {
     pub hooks: Option<HookToken>,
     /// The bearer token of the owner request hook, when it serves (M5.6).
     pub owner_hook: Option<HookToken>,
+    /// How the host hands off for a move, when its fleet claims its slots
+    /// in zerg (M5.9).
+    pub handoff: Option<hooks::Handoff>,
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackHook>,

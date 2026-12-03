@@ -206,7 +206,7 @@ impl Guard {
 pub const MAX_HELD_RUNS: usize = 64;
 
 /// The runs that stay read-only: the runs of the ops that a camel reply
-/// route sends with no person there (ADR 0053).
+/// route sends with no person there (ADR 0054).
 ///
 /// The engine runs each message op attended, and it cannot mark one op
 /// read-only. So the daemon holds the run id of such an op before it runs.

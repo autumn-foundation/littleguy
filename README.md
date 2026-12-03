@@ -207,7 +207,7 @@ reply = { timeout_secs = 120, actions = false }
 - After `timeout_secs`, the exchange fails. The op runs on, and a
   redelivery gets its reply. A `direct:` caller waits 30 s by default, so
   set its `timeout_ms` to more than `timeout_secs`.
-- [ADR 0053](docs/adr/0053-camel-request-and-reply.md) explains the
+- [ADR 0054](docs/adr/0054-camel-request-and-reply.md) explains the
   design.
 
 ## Memory
@@ -1120,9 +1120,30 @@ first start moves the rows of `memory.db` into the tenant database. With a
 `[san_mateo]` section, it also moves the rows of `san-mateo.db`, still
 sealed under `LG_SAN_MATEO_KEY`. Each old file then gets the suffix
 `.imported`. The start also moves `lg.db` to
-`<owner>.harvest.db`, and `lg.db.moved` names the new place. Serve an owner
-from one host only: nothing fences a second host yet. The runtime file
-does not ship yet.
+`<owner>.harvest.db`, and `lg.db.moved` names the new place. The runtime
+ships beside its tenant, under `<tenant key>/harvest`.
+
+Without `[fleet.ownership]`, serve an owner from one host only: nothing
+fences a second host. With it, the fleet claims its slots in the zerg
+control plane before it opens a file, and each file ships under the epoch
+of the claim:
+
+```toml
+[fleet.replica]
+path = "/mnt/replica"           # as above
+
+[fleet.ownership]
+url = "https://zerg.example/fleet/ownership"
+host = "lg-mark"                # the Sprite name
+# token_env = "ZERG_FLEET_TOKEN"  # the default; a house key name
+# lease_secs = 3600               # 3 to 3600
+```
+
+A host that loses its slots stops, and its next start claims again. A
+move through zerg calls `POST /hooks/handoff`: the host ships its last
+frames, releases its slots and does not serve that home again until an
+operator removes `<db>.handed-off`.
+[ADR 0053](docs/adr/0053-slot-ownership-in-zerg.md) explains the design.
 
 One `lg serve` serves each owner of `tenants`. A relative path starts at
 the folder of the host config. Each owner gets its own daemon, its own

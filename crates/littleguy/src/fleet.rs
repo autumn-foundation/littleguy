@@ -9,34 +9,51 @@
 //! (`littleguy_stores::connect_shared`).
 //!
 //! The runtime of an owner is `<root>/<owner>.harvest.db`, the file name of
-//! `HarvestPlugin::sqlite_per_tenant`. It does not ship yet
-//! (autumn-harvest #2649).
+//! `HarvestPlugin::sqlite_per_tenant`. It ships beside its tenant, under
+//! `<tenant key>/harvest`, the layout of the plugin (ADR 0053). The runtime
+//! opens with its checkpoint off, and its replicator is its one
+//! checkpointer.
 //!
 //! The fleet names the replica of a tenant `<base>/fleet/tenant/<owner>`.
 //! [`F1Keys`] maps that key to the F1 key `littleguy/tenants/<owner>`, so
 //! an F1 replica stays the replica of its owner.
 //!
-//! A new volume has no tenant file. With `restore_missing`, the file comes
-//! back from the replica before the fleet opens it. Nothing fences another
-//! host yet, so only one host may serve an owner (F5).
+//! A new volume has no tenant file. With `restore_missing`, the file and
+//! its runtime come back from the replica before they open.
+//!
+//! With `[fleet.ownership]`, the fleet claims every slot in zerg before the
+//! first open, and renews the lease (ADR 0053). Each file then ships under
+//! the epoch of the claim, and a replicator stops at a newer epoch. A host
+//! that loses its slots, or whose replicator meets a newer epoch, is
+//! fenced: `lg serve` stops, and its next start claims again.
+
+mod ownership;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use autumn_web::config::{DatabaseFleetConfig, ReplicationConfig, ReplicationS3Config};
 use autumn_web::db::fleet::{DatabaseFleet, FleetDatabase};
+use autumn_web::db::fleet_ownership::{FleetOwnership, OwnerId, SlotOwnershipStore, SlotRange};
 use autumn_web::db::fleet_replication::{FleetReplication, replica_root};
+use autumn_web::fleet_layout::FleetDbKey;
 use autumn_web::replication::restore::restore;
+use autumn_web::replication::segment::{epochs_prefix, parse_epoch_marker_key};
 use autumn_web::replication::{
-    DestinationError, ReplicaDestination, ReplicationSettings, RestoreError,
+    DestinationError, ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator,
+    RestoreError,
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::tenant_name::is_tenant_name;
 use littleguy_core::{FleetConfig, OwnerName, Replica};
+use tokio_util::sync::CancellationToken;
+
 use littleguy_stores::SqliteStores;
+pub use ownership::ZergOwnership;
 
 /// The directory of the tenant databases when the config names none,
 /// beside the database.
@@ -61,9 +78,22 @@ const FINAL_FLUSH: Duration = Duration::from_secs(30);
 /// The lag at which the fleet replication reports itself down.
 const LAG_ALERT: Duration = Duration::from_secs(300);
 
+/// The engine name of the runtime under its tenant key, as the plugin of
+/// autumn-harvest names it.
+const RUNTIME_ENGINE: &str = "harvest";
+
+/// How often the fence watch reads the epochs of the tenants.
+const FENCE_POLL: Duration = Duration::from_secs(5);
+
+/// The pause of a runtime shipper between two checks of its stop flag.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
 /// The open tenant database of one owner.
 pub struct Tenant {
     owner: OwnerName,
+    key: FleetDbKey,
+    /// The epoch the tenant opened under. `None` without ownership.
+    epoch: Option<u64>,
     path: PathBuf,
     runtime: PathBuf,
     /// Holds the database open while its daemon runs.
@@ -99,13 +129,86 @@ impl Tenant {
     }
 }
 
-/// The fleet of a host: one tenant per owner, and the thread that ships
+/// The thread that ships the runtime of one owner.
+struct RuntimeShipper {
+    owner: OwnerName,
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// The renew loop of the slot ownership.
+struct OwnershipLoop {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Why a fleet stopped serving: it lost its slots, or a newer epoch took
+/// its replica. Clones share one signal.
+#[derive(Clone, Default)]
+pub struct Fence {
+    why: Arc<Mutex<Option<String>>>,
+    told: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for Fence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fence")
+            .field("why", &self.reason())
+            .finish()
+    }
+}
+
+impl Fence {
+    /// Marks the fleet fenced, for `why`. The first reason stays.
+    pub fn raise(&self, why: String) {
+        let first = {
+            let mut slot = self.why.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = slot.is_none();
+            if first {
+                *slot = Some(why);
+            }
+            first
+        };
+        if first {
+            self.told.notify_waiters();
+            self.told.notify_one();
+        }
+    }
+
+    /// Why the fleet is fenced, if it is.
+    #[must_use]
+    pub fn reason(&self) -> Option<String> {
+        self.why
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Waits until the fleet is fenced, and says why.
+    pub async fn wait(&self) -> String {
+        loop {
+            let told = self.told.notified();
+            if let Some(why) = self.reason() {
+                return why;
+            }
+            told.await;
+        }
+    }
+}
+
+/// The fleet of a host: one tenant per owner, and the threads that ship
 /// them.
 pub struct Fleet {
     databases: DatabaseFleet,
     replication: Arc<FleetReplication>,
     shipper: Option<std::thread::JoinHandle<()>>,
     tenants: Vec<Tenant>,
+    destination: Arc<dyn ReplicaDestination>,
+    settings: ReplicationSettings,
+    runtimes: Mutex<Vec<RuntimeShipper>>,
+    ownership: Option<OwnershipLoop>,
+    watch: Option<tokio::task::JoinHandle<()>>,
+    fence: Fence,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -119,14 +222,46 @@ impl std::fmt::Debug for Fleet {
 
 impl Fleet {
     /// Opens a tenant for each of `owners`. The fleet lives in
-    /// `config.root`, or in `fleet` beside `db`.
+    /// `config.root`, or in `fleet` beside `db`. With `[fleet.ownership]`,
+    /// it first claims its slots in zerg with `fleet_token`.
     ///
     /// # Errors
     ///
     /// Returns an error when an owner name is no tenant name or comes twice,
-    /// the replica is not usable, for example a missing key variable, or a
-    /// file does not restore or open.
-    pub async fn open(config: &FleetConfig, db: &Path, owners: &[OwnerName]) -> Result<Self> {
+    /// the replica is not usable, for example a missing key variable, the
+    /// fleet token is missing, zerg refuses the claim, or a file does not
+    /// restore or open.
+    pub async fn open(
+        config: &FleetConfig,
+        db: &Path,
+        owners: &[OwnerName],
+        fleet_token: Option<String>,
+    ) -> Result<Self> {
+        let store: Option<Arc<dyn SlotOwnershipStore>> = match &config.ownership {
+            Some(section) => {
+                let token = fleet_token
+                    .filter(|token| !token.trim().is_empty())
+                    .with_context(|| {
+                        format!(
+                            "[fleet.ownership] needs the fleet token in {}",
+                            section.token_env
+                        )
+                    })?;
+                Some(Arc::new(ZergOwnership::new(section.url.clone(), token)))
+            }
+            None => None,
+        };
+        Self::open_with(config, db, owners, store).await
+    }
+
+    /// As [`open`](Self::open), with the ownership store `store` in place
+    /// of zerg. Tests hold the table in memory.
+    async fn open_with(
+        config: &FleetConfig,
+        db: &Path,
+        owners: &[OwnerName],
+        store: Option<Arc<dyn SlotOwnershipStore>>,
+    ) -> Result<Self> {
         for (index, owner) in owners.iter().enumerate() {
             let name = owner.as_str();
             if !is_tenant_name(name) {
@@ -170,6 +305,12 @@ impl Fleet {
         fleet
             .install_replication(Arc::clone(&replication))
             .map_err(|_| anyhow!("the fleet replicates already"))?;
+        // The claim comes before the first open, so each file opens under
+        // the epoch of this host.
+        let ownership = match (&config.ownership, store) {
+            (Some(section), Some(store)) => Some(claim_slots(&fleet, section, store).await?),
+            _ => None,
+        };
         let shipper = replication
             .spawn_loop()
             .context("starting the fleet replication")?;
@@ -178,6 +319,12 @@ impl Fleet {
             replication,
             shipper: Some(shipper),
             tenants: Vec::new(),
+            destination: Arc::clone(&destination),
+            settings: replication_settings(config, &root),
+            runtimes: Mutex::new(Vec::new()),
+            ownership,
+            watch: None,
+            fence: Fence::default(),
         };
         for owner in owners {
             match opened
@@ -191,7 +338,69 @@ impl Fleet {
                 }
             }
         }
+        if opened.ownership.is_some() {
+            opened.watch = Some(tokio::spawn(watch_epochs(
+                opened.databases.clone(),
+                opened
+                    .tenants
+                    .iter()
+                    .map(|tenant| (tenant.key.clone(), tenant.epoch))
+                    .collect(),
+                opened.fence.clone(),
+            )));
+        }
         Ok(opened)
+    }
+
+    /// The fence of the fleet. It rises when the fleet loses its slots, or
+    /// when a newer epoch takes a replica.
+    #[must_use]
+    pub fn fence(&self) -> Fence {
+        self.fence.clone()
+    }
+
+    /// Starts to ship the runtime of `owner`. Call it once the daemon of
+    /// the owner opened its runtime with `SqliteRuntime::open_replicated`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fleet has no tenant of `owner`, or the
+    /// thread does not start.
+    pub fn ship_runtime(&self, owner: &OwnerName) -> Result<()> {
+        let tenant = self
+            .tenant(owner)
+            .with_context(|| format!("the fleet has no tenant of {owner}"))?;
+        let settings = ReplicationSettings {
+            database_path: tenant.runtime.clone(),
+            root: runtime_root(&tenant.key),
+            // A verification restores the whole file. An operator starts
+            // it. No timer starts it.
+            verify_interval: None,
+            ..self.settings.clone()
+        };
+        let status = Arc::new(ReplicationStatus::new(self.destination.describe()));
+        let replicator = Replicator::new(settings, Arc::clone(&self.destination), status)
+            .with_epoch(tenant.epoch);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            let fence = self.fence.clone();
+            let interval = self.settings.sync_interval;
+            let owner = owner.clone();
+            std::thread::Builder::new()
+                .name(format!("lg-runtime-{owner}"))
+                .spawn(move || ship_runtime_loop(replicator, &stop, interval, &fence, &owner))
+                .context("starting the runtime shipper")?
+        };
+        self.runtimes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(RuntimeShipper {
+                owner: owner.clone(),
+                stop,
+                thread,
+            });
+        Ok(())
     }
 
     /// Restores the file of `owner` when it is missing, opens it, and gives
@@ -234,9 +443,23 @@ impl Fleet {
             .context("preparing the tenant database")?
             .with_context(|| format!("preparing {}", path.display()))?;
         tracing::info!(path = %path.display(), "the tenant database is open");
+        let epoch = self
+            .databases
+            .ownership()
+            .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
+            .map(autumn_web::lock::FencingToken::get);
+        let runtime = runtime_of(&path);
+        let (root, file, replica) = (runtime_root(&key), runtime.clone(), Arc::clone(destination));
+        tokio::task::spawn_blocking(move || {
+            settle_runtime(&replica, &root, &file, epoch, restore_missing)
+        })
+        .await
+        .context("preparing the runtime")??;
         Ok(Tenant {
             owner: owner.clone(),
-            runtime: runtime_of(&path),
+            key,
+            epoch,
+            runtime,
             path,
             _lease: lease,
         })
@@ -258,6 +481,23 @@ impl Fleet {
     /// fails at close gets more tries until [`FINAL_FLUSH`] ends. Then the
     /// replication stops.
     pub async fn close(mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+        // The daemons closed their runtimes, so each shipper ships the last
+        // frames and stops.
+        let runtimes =
+            std::mem::take(&mut *self.runtimes.lock().unwrap_or_else(PoisonError::into_inner));
+        for runtime in runtimes {
+            runtime.stop.store(true, Ordering::Release);
+            let owner = runtime.owner;
+            if tokio::task::spawn_blocking(move || runtime.thread.join())
+                .await
+                .map_or(true, |joined| joined.is_err())
+            {
+                tracing::error!(%owner, "the runtime shipper did not end cleanly");
+            }
+        }
         let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
         // The leases go first, or the close waits for them.
@@ -277,6 +517,204 @@ impl Fleet {
         if let Some(shipper) = self.shipper.take() {
             let _ = tokio::task::spawn_blocking(move || shipper.join()).await;
         }
+        // The release comes last. It ends the lease only when nothing that
+        // committed is left unshipped. A move in zerg waits for it.
+        if let Some(ownership) = self.ownership.take() {
+            ownership.stop.cancel();
+            let _ = ownership.task.await;
+            if self.fence.reason().is_none() && self.databases.release_ownership().await {
+                tracing::info!("the fleet released its slots");
+            }
+        }
+    }
+}
+
+/// The replica root of the runtime of the tenant `key`: the layout of the
+/// plugin of autumn-harvest (`tenant_harvest_replica_root`).
+fn runtime_root(key: &FleetDbKey) -> String {
+    format!("{}/{RUNTIME_ENGINE}", replica_root(REPLICA_BASE, key))
+}
+
+/// Claims every slot for this host in zerg, and starts the renew loop.
+async fn claim_slots(
+    fleet: &DatabaseFleet,
+    section: &littleguy_core::FleetOwnership,
+    store: Arc<dyn SlotOwnershipStore>,
+) -> Result<OwnershipLoop> {
+    let owner = OwnerId::new(section.host.clone())
+        .map_err(|error| anyhow!("[fleet.ownership] host: {error}"))?;
+    let ownership = Arc::new(
+        FleetOwnership::new(
+            store,
+            owner,
+            vec![SlotRange::ALL],
+            Duration::from_secs(section.lease_secs),
+        )
+        .map_err(|error| anyhow!("[fleet.ownership]: {error}"))?,
+    );
+    let report = fleet
+        .start_ownership(Arc::clone(&ownership))
+        .await
+        .map_err(|error| anyhow!("the fleet ownership did not start: {error}"))?;
+    if let Some((_, error)) = report.failed.first() {
+        bail!("zerg did not grant the slots of this host: {error}");
+    }
+    if !report.waiting.is_empty() {
+        bail!(
+            "another host holds the slots of this fleet in zerg; move the tenant there, or wait for its lease"
+        );
+    }
+    tracing::info!(host = %section.host, "the fleet claimed its slots in zerg");
+    let stop = CancellationToken::new();
+    let task = fleet.spawn_ownership(stop.clone());
+    Ok(OwnershipLoop { stop, task })
+}
+
+/// Raises `fence` when a tenant can no longer serve under the epoch that it
+/// opened under: the fleet lost the slot, or its local lease ran out.
+async fn watch_epochs(fleet: DatabaseFleet, tenants: Vec<(FleetDbKey, Option<u64>)>, fence: Fence) {
+    let mut every = tokio::time::interval(FENCE_POLL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        let Some(ownership) = fleet.ownership() else {
+            return;
+        };
+        for (key, opened) in &tenants {
+            let now = ownership
+                .epoch_for(key.routing_slot())
+                .map(autumn_web::lock::FencingToken::get);
+            if now != *opened {
+                fence.raise(format!(
+                    "the tenant {key} opened under epoch {opened:?} and holds {now:?} now"
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// Ships one runtime every `interval` until `stop`, then ships what is
+/// left. A newer epoch at the replica raises `fence`.
+fn ship_runtime_loop(
+    mut replicator: Replicator,
+    stop: &AtomicBool,
+    interval: Duration,
+    fence: &Fence,
+    owner: &OwnerName,
+) {
+    while !stop.load(Ordering::Acquire) {
+        if let Err(error) = replicator.tick() {
+            tracing::warn!(%owner, %error, "the runtime did not ship");
+        }
+        if let Some(newest) = replicator.fenced_by() {
+            fence.raise(format!(
+                "epoch {newest} took the runtime replica of {owner}"
+            ));
+            return;
+        }
+        let mut slept = Duration::ZERO;
+        while slept < interval && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(STOP_POLL);
+            slept += STOP_POLL;
+        }
+    }
+    // The final ship: one segment a tick, until the WAL is caught up.
+    let deadline = std::time::Instant::now() + FINAL_FLUSH;
+    loop {
+        match replicator.tick() {
+            Ok(report) if report.segments == 0 && report.pending_bytes == 0 => return,
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%owner, %error, "the last runtime frames did not ship"),
+        }
+        if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {
+            tracing::error!(%owner, "the last frames of the runtime did not all ship");
+            return;
+        }
+    }
+}
+
+/// Makes the runtime at `file` current before its daemon opens it.
+///
+/// Without an `epoch`, a missing file comes back from the replica at
+/// `root` when `restore_missing` is set. Nothing else changes.
+///
+/// Under an `epoch`, the file records the newest epoch that it opened
+/// under. A host that gets its tenant back after a move still holds its own
+/// older file. When the replica holds a newer epoch of another host, that
+/// file is stale, so it comes back from the replica in full. A newer epoch
+/// than this claim, on the file or at the replica, means that another host
+/// owns the tenant now: the open fails. Last, the file records `epoch`. The
+/// checks follow `check_epoch_stamp` of the autumn-web fleet, which guards
+/// the tenant file the same way.
+fn settle_runtime(
+    destination: &Arc<dyn ReplicaDestination>,
+    root: &str,
+    file: &Path,
+    epoch: Option<u64>,
+    restore_missing: bool,
+) -> Result<()> {
+    let Some(epoch) = epoch else {
+        if restore_missing && !file.exists() && restore_missing_file(destination, root, file)? {
+            tracing::info!(path = %file.display(), "the runtime came back from the replica");
+        }
+        return Ok(());
+    };
+    let stamp = if file.exists() {
+        autumn_harvest_sqlite::fleet_epoch::read(file)
+            .with_context(|| format!("reading the epoch of {}", file.display()))?
+    } else {
+        0
+    };
+    if stamp > epoch {
+        bail!(
+            "the runtime {} opened under epoch {stamp}, newer than the claim {epoch}",
+            file.display()
+        );
+    }
+    if stamp < epoch {
+        let newest = destination
+            .list(&epochs_prefix(root))
+            .map_err(|error| anyhow!("reading the epochs of {root}: {error}"))?
+            .iter()
+            .filter_map(|marker| parse_epoch_marker_key(root, marker))
+            .max();
+        if let Some(found) = newest.filter(|newest| *newest > epoch) {
+            bail!("epoch {found} took the runtime replica {root}; this host holds {epoch}");
+        }
+        let stale = file.exists() && newest.is_some_and(|newest| newest > stamp && newest != epoch);
+        if stale {
+            tracing::warn!(
+                path = %file.display(),
+                stamp,
+                epoch,
+                "the runtime is older than its replica; another host held it, so it comes back"
+            );
+            for suffix in ["", "-wal", "-shm"] {
+                remove_if_present(&with_suffix(file, suffix))?;
+            }
+        }
+        if (stale || restore_missing)
+            && !file.exists()
+            && restore_missing_file(destination, root, file)?
+        {
+            tracing::info!(path = %file.display(), "the runtime came back from the replica");
+        }
+        // The open creates a missing runtime. The checkpoint stays off, so
+        // the replicator stays the one checkpointer.
+        autumn_harvest_sqlite::SqliteRuntime::open_replicated(file)
+            .and_then(|runtime| runtime.raise_fleet_epoch(epoch))
+            .with_context(|| format!("recording epoch {epoch} in {}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// Removes `path`, when it exists.
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
     }
 }
 

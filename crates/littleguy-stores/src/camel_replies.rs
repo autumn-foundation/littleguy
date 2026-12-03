@@ -1,4 +1,4 @@
-//! The replies of the camel reply routes, by message id (ADR 0053).
+//! The replies of the camel reply routes, by message id (ADR 0054).
 //!
 //! A reply route waits for the answer of the assistant. The message id of
 //! the op is its idempotency key, so a redelivered exchange runs no op. It

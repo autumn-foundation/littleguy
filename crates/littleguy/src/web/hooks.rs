@@ -19,6 +19,11 @@
 //! assistant booked on the control plane, with its note as untrusted text,
 //! and books it here as due now. It takes the owner hook token, because
 //! only the control plane calls it.
+//!
+//! The handoff hook (M5.9, ADR 0053) stops this host for a move to another
+//! Sprite. It writes a marker first, so the next start refuses to serve
+//! here. Then `lg serve` stops: it ships its last writes and releases its
+//! slots in zerg. zerg waits for that release before the move goes on.
 
 use autumn_web::AppState;
 use autumn_web::prelude::*;
@@ -102,7 +107,7 @@ impl HookToken {
 
 /// The routes of the hooks.
 pub fn routes() -> Vec<autumn_web::Route> {
-    routes![tick, owner, fleet_wake]
+    routes![tick, owner, fleet_wake, handoff]
 }
 
 /// The body of an owner request hook.
@@ -160,6 +165,31 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     // A request can book or end a timer, so the answer says the next wake.
     let next = owner.handle.next_wake().await.ok().flatten();
     with_next_wake(json(&answer), next)
+}
+
+/// How this host hands off its owners for a move (M5.9).
+#[derive(Clone)]
+pub struct Handoff {
+    /// The marker that stops the next start, beside the host database.
+    pub marker: std::path::PathBuf,
+    /// Stops `lg serve`, as a signal does.
+    pub stop: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for Handoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handoff")
+            .field("marker", &self.marker)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The body of a handoff hook.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffCall {
+    /// An owner of this host. The whole host hands off.
+    pub owner: String,
 }
 
 /// The body of a fleet wake hook.
@@ -231,6 +261,42 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
             ticked.next_wake_ms,
         ),
     }
+}
+
+/// Stops this host for a move: it marks the home, then stops `lg serve`,
+/// which ships and releases (M5.9).
+#[post("/hooks/handoff")]
+async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    let Some(web) = state.extension::<Web>() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (Some(token), Some(handoff)) = (web.owner_hook.as_ref(), web.handoff.as_ref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !token.admits(&headers) {
+        return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
+    }
+    let call = match serde_json::from_str::<HandoffCall>(&body) {
+        Ok(call) => call,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, format!("not a handoff: {error}\n")).into_response();
+        }
+    };
+    if web.owner(&call.owner).is_none() {
+        return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
+    }
+    let at = jiff::Timestamp::now().to_string();
+    if let Err(error) = std::fs::write(&handoff.marker, format!("handed off at {at}\n")) {
+        tracing::error!(%error, "the handoff marker could not be written");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the handoff marker could not be written\n",
+        )
+            .into_response();
+    }
+    tracing::warn!(owner = %call.owner, "this host hands off: it ships, releases its slots and stops");
+    (handoff.stop)();
+    (StatusCode::OK, "handing off\n").into_response()
 }
 
 /// The answer while the daemon stops.

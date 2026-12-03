@@ -129,6 +129,9 @@ littleguy keeps the parts that run inside `lg serve`:
   timer in the runtime, and a paused Sprite fires no timer. On a fleet,
   an `[[mcp.server]]` entry names the zerg MCP server, with the effect
   `internal`, so an unattended tick may book a wake.
+- **Slot ownership in zerg (M5.8).** The fleet claims its slots in zerg,
+  ships the runtime under the epoch of the claim, and hands off for a
+  move. [ADR 0052](0052-slot-ownership-in-zerg.md) holds the design.
 - **The service, the task and the reconnects** of the decision above.
 
 ## Consequences

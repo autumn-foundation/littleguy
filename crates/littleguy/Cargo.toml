@@ -154,6 +154,8 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # tenant holds the memory, the episodes, the approvals and the refine
 # overlays. The fleet ships each tenant to a directory or an S3-compatible
 # store. One `lg serve` serves each owner of `tenants` (ADR 0048). The
+# runtime ships beside each tenant. With `[fleet.ownership]`, the fleet
+# claims its slots in zerg and ships under the epoch (ADR 0052). The
 # fleet needs the `sqlite` backend of autumn-web. The plugin of `camel`
 # then needs it too.
 fleet = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "dep:tokio-util"]

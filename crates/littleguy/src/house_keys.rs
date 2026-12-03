@@ -243,14 +243,23 @@ impl HouseKeys {
     }
 }
 
-/// The variables of `config` that hold a secret: the hook token, each
-/// client secret, and each MCP variable. `lg keys import` seals them.
+/// The variables of `config` that hold a secret: the hook tokens, the
+/// fleet token, each client secret, and each MCP variable. `lg keys
+/// import` seals them.
 #[must_use]
 #[cfg(feature = "sealed-keys")]
 pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     if let Some(hooks) = &config.hooks {
         names.push(hooks.token_env.clone());
+        names.extend(hooks.owner_token_env.iter().cloned());
+    }
+    if let Some(ownership) = config
+        .fleet
+        .as_ref()
+        .and_then(|fleet| fleet.ownership.as_ref())
+    {
+        names.push(ownership.token_env.clone());
     }
     if let Some(section) = &config.san_mateo {
         names.extend(

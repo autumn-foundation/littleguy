@@ -26,6 +26,10 @@ struct Rig {
     handle: Handle,
     logins: Logins,
     stop: Arc<Notify>,
+    /// The handoff marker of the rig, beside its database.
+    marker: std::path::PathBuf,
+    /// How often the handoff hook stopped the rig.
+    handoffs: Arc<std::sync::atomic::AtomicUsize>,
     _dir: tempfile::TempDir,
 }
 
@@ -117,6 +121,19 @@ async fn rig_extras(
         .as_ref()
         .and_then(|hooks| hooks.owner_token_env.as_ref())
         .map(|_| HookToken::new("O", Some(OWNER_TOKEN.to_owned())).unwrap());
+    let marker = dir.path().join("lg.db.handed-off");
+    let handoffs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // A rig with an owner hook can hand off. The stop only counts, so the
+    // test process lives on.
+    let handoff = owner_hook.as_ref().map(|_| {
+        let counted = Arc::clone(&handoffs);
+        hooks::Handoff {
+            marker: marker.clone(),
+            stop: Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        }
+    });
     let web = Web {
         owners: vec![Owner::new(
             config.owner.as_str(),
@@ -125,6 +142,7 @@ async fn rig_extras(
         )],
         hooks,
         owner_hook,
+        handoff,
         #[cfg(feature = "slack")]
         slack,
     };
@@ -140,6 +158,8 @@ async fn rig_extras(
         handle,
         logins,
         stop,
+        marker,
+        handoffs,
         _dir: dir,
     }
 }
@@ -742,6 +762,54 @@ async fn wake_call(client: &TestClient, token: &str, body: &str) -> autumn_web::
         .body(body.to_owned())
         .send()
         .await
+}
+
+/// Posts `body` to the handoff hook with `token`.
+async fn handoff_call(
+    client: &TestClient,
+    token: &str,
+    body: &str,
+) -> autumn_web::test::TestResponse {
+    client
+        .post("/hooks/handoff")
+        .header("Content-Type", "application/json")
+        .header("X-Lg-Hook-Token", token)
+        .body(body.to_owned())
+        .send()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_marks_the_home_then_stops_the_host() {
+    let rig = rig(&owner_hooked()).await;
+    let body = r#"{"owner":"mark"}"#;
+    handoff_call(&rig.client, TOKEN, body)
+        .await
+        .assert_status(401);
+    handoff_call(&rig.client, OWNER_TOKEN, r#"{"owner":"mark","now":true}"#)
+        .await
+        .assert_status(400);
+    handoff_call(&rig.client, OWNER_TOKEN, r#"{"owner":"ana"}"#)
+        .await
+        .assert_status(404);
+    let count = || rig.handoffs.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(count(), 0);
+    assert!(!rig.marker.exists());
+    let handed = handoff_call(&rig.client, OWNER_TOKEN, body).await;
+    handed.assert_status(200);
+    handed.assert_body_contains("handing off");
+    assert_eq!(count(), 1);
+    let marked = std::fs::read_to_string(&rig.marker).unwrap();
+    assert!(marked.starts_with("handed off at "), "{marked}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_owner_token_the_handoff_does_not_serve() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    handoff_call(&rig.client, TOKEN, r#"{"owner":"mark"}"#)
+        .await
+        .assert_status(404);
+    assert!(!rig.marker.exists());
 }
 
 #[cfg(feature = "followups")]
@@ -1872,6 +1940,7 @@ async fn pair() -> Pair {
             .collect(),
         hooks: Some(HookToken::new("T", Some(TOKEN.to_owned())).unwrap()),
         owner_hook: Some(HookToken::new("O", Some(OWNER_TOKEN.to_owned())).unwrap()),
+        handoff: None,
         #[cfg(feature = "slack")]
         slack: None,
     };

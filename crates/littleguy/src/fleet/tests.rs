@@ -3,6 +3,9 @@ use littleguy_core::S3Replica;
 use littleguy_stores::SqliteStores;
 use serde_json::json;
 
+use autumn_web::db::fleet_ownership::{Grant, OwnershipError, OwnershipRow, OwnershipTable};
+use autumn_web::lock::FencingToken;
+
 use super::*;
 
 fn owner(name: &str) -> OwnerName {
@@ -20,6 +23,7 @@ fn config(volume: &Path, replica: &Path, restore_missing: bool) -> FleetConfig {
         rpo_secs: 2,
         replica: Replica::Path(replica.to_path_buf()),
         tenants: Vec::new(),
+        ownership: None,
     }
 }
 
@@ -81,6 +85,7 @@ async fn one_fleet_holds_a_tenant_for_each_owner() {
         &config(&volume, &replica, false),
         &volume.join("lg.db"),
         &owners,
+        None,
     )
     .await
     .unwrap();
@@ -143,6 +148,7 @@ async fn the_memory_comes_back_from_the_replica_on_a_new_volume() {
         &config(&first, &replica, true),
         &first.join("lg.db"),
         &owners,
+        None,
     )
     .await
     .unwrap();
@@ -166,6 +172,7 @@ async fn the_memory_comes_back_from_the_replica_on_a_new_volume() {
         &config(&second, &replica, true),
         &second.join("lg.db"),
         &owners,
+        None,
     )
     .await
     .unwrap();
@@ -231,6 +238,7 @@ async fn an_f1_tenant_file_opens_without_a_migration_step() {
         &config(&volume, &replica, false),
         &volume.join("lg.db"),
         &[mark()],
+        None,
     )
     .await
     .unwrap();
@@ -257,6 +265,7 @@ async fn an_f1_replica_restores_on_a_new_volume() {
         &config(&second, &replica, true),
         &second.join("lg.db"),
         &[mark()],
+        None,
     )
     .await
     .unwrap();
@@ -288,13 +297,13 @@ async fn a_reopen_on_the_same_volume_keeps_the_rows() {
         ..config(&volume, &replica, false)
     };
     let db = volume.join("lg.db");
-    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    let opened = Fleet::open(&fleet, &db, &[mark()], None).await.unwrap();
     let path = opened.tenant(&mark()).unwrap().path().to_path_buf();
     assert!(path.starts_with(volume.join(FLEET_DIR)));
     remember(&path, &mark(), "Mark drinks tea").await;
     opened.close().await;
 
-    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    let opened = Fleet::open(&fleet, &db, &[mark()], None).await.unwrap();
     let stores = SqliteStores::open_shared(&path).unwrap();
     assert!(stores.was_sent("brief:1").unwrap());
     drop(stores);
@@ -310,6 +319,7 @@ async fn without_restore_a_new_volume_starts_empty() {
         &config(&first, &replica, false),
         &first.join("lg.db"),
         &[mark()],
+        None,
     )
     .await
     .unwrap();
@@ -321,6 +331,7 @@ async fn without_restore_a_new_volume_starts_empty() {
         &config(&second, &replica, false),
         &second.join("lg.db"),
         &[mark()],
+        None,
     )
     .await
     .unwrap();
@@ -346,8 +357,9 @@ async fn a_replica_without_its_keys_fails_the_open() {
             force_path_style: true,
         }),
         tenants: Vec::new(),
+        ownership: None,
     };
-    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark()])
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark()], None)
         .await
         .unwrap_err();
     assert!(
@@ -382,7 +394,7 @@ fn the_replica_settings_follow_the_config() {
 async fn an_owner_that_is_no_tenant_name_fails_the_open() {
     let dir = tempfile::tempdir().unwrap();
     let fleet = config(dir.path(), &dir.path().join("replica"), false);
-    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("Mark")])
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("Mark")], None)
         .await
         .unwrap_err();
     assert!(
@@ -395,7 +407,7 @@ async fn an_owner_that_is_no_tenant_name_fails_the_open() {
 async fn two_tenants_with_one_owner_fail_the_open() {
     let dir = tempfile::tempdir().unwrap();
     let fleet = config(dir.path(), &dir.path().join("replica"), false);
-    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark(), mark()])
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[mark(), mark()], None)
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("two tenants"), "{error:#}");
@@ -475,7 +487,7 @@ async fn a_fleet_in_the_home_folder_is_refused() {
         root: Some(dir.path().to_path_buf()),
         ..config(dir.path(), &dir.path().join("replica"), false)
     };
-    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("lg")])
+    let error = Fleet::open(&fleet, &dir.path().join("lg.db"), &[owner("lg")], None)
         .await
         .unwrap_err()
         .to_string();
@@ -490,12 +502,12 @@ async fn a_tenant_that_does_not_open_closes_the_others() {
     std::fs::create_dir_all(dir.path().join("fleet").join("ana.db").join("x")).unwrap();
     let db = dir.path().join("lg.db");
     assert!(
-        Fleet::open(&fleet, &db, &[mark(), owner("ana")])
+        Fleet::open(&fleet, &db, &[mark(), owner("ana")], None)
             .await
             .is_err()
     );
     // The tenant of `mark` closed, so it opens again.
-    let opened = Fleet::open(&fleet, &db, &[mark()]).await.unwrap();
+    let opened = Fleet::open(&fleet, &db, &[mark()], None).await.unwrap();
     opened.close().await;
 }
 
@@ -514,6 +526,7 @@ async fn a_bad_replica_fails_the_restore() {
         &config(&second, &replica, true),
         &second.join("lg.db"),
         &[mark()],
+        None,
     )
     .await
     .unwrap_err();
@@ -643,7 +656,7 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     local.activate(1, None, "mark").await.unwrap();
     drop(local);
 
-    let fleet = Fleet::open(&config(&first, &replica, true), &db, &owners)
+    let fleet = Fleet::open(&config(&first, &replica, true), &db, &owners, None)
         .await
         .unwrap();
     let refine = opened(&db, Some(fleet.tenant(&mark()).unwrap().path())).unwrap();
@@ -658,7 +671,7 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     // The volume is lost. A new one has no fleet and no overlays.db.
     let second = dir.path().join("volume-b");
     let db = second.join("lg.db");
-    let fleet = Fleet::open(&config(&second, &replica, true), &db, &owners)
+    let fleet = Fleet::open(&config(&second, &replica, true), &db, &owners, None)
         .await
         .unwrap();
     let refine = opened(&db, Some(fleet.tenant(&mark()).unwrap().path())).unwrap();
@@ -682,4 +695,265 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     assert_eq!(ana.list().await.unwrap().1, Vec::new());
     drop(ana);
     fleet.close().await;
+}
+
+/// The ownership table of zerg, in memory, at the time of the system clock.
+#[derive(Default)]
+struct Table(Mutex<OwnershipTable>);
+
+type Decided<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+impl Table {
+    fn decide<T>(
+        &self,
+        decide: impl FnOnce(&mut OwnershipTable, i64) -> Result<T, OwnershipError>,
+    ) -> Result<T, OwnershipError> {
+        let now = SystemClock.now().as_millisecond();
+        let mut table = self.0.lock().unwrap();
+        let mut after = table.clone();
+        let decided = decide(&mut after, now);
+        if decided.is_ok() {
+            *table = after;
+        }
+        decided
+    }
+
+    /// Ends every lease, and gives every slot to `host`: a move that
+    /// skipped this host.
+    fn give_to(&self, host: &str) {
+        let mut table = self.0.lock().unwrap();
+        let rows = table
+            .rows()
+            .iter()
+            .cloned()
+            .map(|row| OwnershipRow {
+                lease_expires_ms: 0,
+                ..row
+            })
+            .collect();
+        *table = OwnershipTable::from_parts(rows, table.last_epoch());
+        let now = SystemClock.now().as_millisecond();
+        table
+            .claim(
+                SlotRange::ALL,
+                &OwnerId::new(host).unwrap(),
+                now,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+    }
+
+    fn live(&self) -> Vec<String> {
+        let now = SystemClock.now().as_millisecond();
+        self.0
+            .lock()
+            .unwrap()
+            .rows()
+            .iter()
+            .filter(|row| row.lease_expires_ms > now)
+            .map(|row| row.owner.to_string())
+            .collect()
+    }
+}
+
+impl SlotOwnershipStore for Table {
+    fn claim<'a>(
+        &'a self,
+        range: SlotRange,
+        owner: &'a OwnerId,
+        ttl: Duration,
+        floor: u64,
+    ) -> Decided<'a, Result<Grant, OwnershipError>> {
+        let decided = self.decide(|table, now| table.claim_above(range, owner, now, ttl, floor));
+        Box::pin(std::future::ready(decided))
+    }
+
+    fn renew<'a>(
+        &'a self,
+        range: SlotRange,
+        owner: &'a OwnerId,
+        epoch: FencingToken,
+        ttl: Duration,
+    ) -> Decided<'a, Result<Grant, OwnershipError>> {
+        let decided = self.decide(|table, now| table.renew(range, owner, epoch, now, ttl));
+        Box::pin(std::future::ready(decided))
+    }
+
+    fn release<'a>(
+        &'a self,
+        range: SlotRange,
+        owner: &'a OwnerId,
+        epoch: FencingToken,
+    ) -> Decided<'a, Result<bool, OwnershipError>> {
+        let decided = self.decide(|table, now| Ok(table.release(range, owner, epoch, now)));
+        Box::pin(std::future::ready(decided))
+    }
+
+    fn rows(&self) -> Decided<'_, Result<Vec<OwnershipRow>, OwnershipError>> {
+        let decided = self.decide(|table, _| Ok(table.rows().to_vec()));
+        Box::pin(std::future::ready(decided))
+    }
+}
+
+/// A fleet on `volume` of the host `host`, with its slots in zerg.
+fn owned(volume: &Path, replica: &Path, host: &str) -> FleetConfig {
+    FleetConfig {
+        ownership: Some(littleguy_core::FleetOwnership {
+            url: String::from("http://127.0.0.1:1/fleet/ownership"),
+            token_env: String::from("ZERG_FLEET_TOKEN"),
+            host: host.to_owned(),
+            lease_secs: 3,
+        }),
+        ..config(volume, replica, true)
+    }
+}
+
+async fn open_owned(
+    volume: &Path,
+    replica: &Path,
+    host: &str,
+    table: &Arc<Table>,
+) -> Result<Fleet> {
+    let store: Arc<dyn SlotOwnershipStore> = Arc::clone(table) as Arc<dyn SlotOwnershipStore>;
+    Fleet::open_with(
+        &owned(volume, replica, host),
+        &volume.join("lg.db"),
+        &[mark()],
+        Some(store),
+    )
+    .await
+}
+
+/// Writes `value` as the one row of the test table of the open runtime at
+/// `path`. The checkpoint stays off, as the daemon keeps it.
+fn write_runtime(path: &Path, value: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS lg_test (v TEXT); DELETE FROM lg_test;",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO lg_test VALUES (?1)", [value])
+        .unwrap();
+}
+
+/// Serves one host until its runtime ships: opens the fleet, writes
+/// `value` in the runtime, ships it and closes.
+async fn serve_once(
+    volume: &Path,
+    replica: &Path,
+    host: &str,
+    table: &Arc<Table>,
+    value: &str,
+) -> u64 {
+    let fleet = open_owned(volume, replica, host, table).await.unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap();
+    let (epoch, runtime) = (tenant.epoch.unwrap(), tenant.runtime().to_path_buf());
+    assert_eq!(
+        autumn_harvest_sqlite::fleet_epoch::read(&runtime).unwrap(),
+        epoch
+    );
+    let daemon = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&runtime).unwrap();
+    write_runtime(&runtime, value);
+    fleet.ship_runtime(&mark()).unwrap();
+    drop(daemon);
+    fleet.close().await;
+    epoch
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runtime_follows_its_tenant_from_host_to_host_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+
+    // Host A claims the slots, and B cannot open while A holds them.
+    let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    assert_eq!(fleet.tenant(&mark()).unwrap().epoch, Some(1));
+    let error = open_owned(&b, &replica, "lg-b", &table).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another host holds"),
+        "{error:#}"
+    );
+    fleet.close().await;
+    // A releases at close, so B gets the slots without a wait.
+    assert!(table.live().is_empty(), "{:?}", table.live());
+    assert_eq!(serve_once(&b, &replica, "lg-b", &table, "from b").await, 2);
+
+    // A takes the tenant back. Its own runtime is older than the replica,
+    // so the runtime of B replaces it.
+    assert_eq!(serve_once(&a, &replica, "lg-a", &table, "from a").await, 3);
+    let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap();
+    assert_eq!(tenant.epoch, Some(4));
+    assert_eq!(runtime_row(tenant.runtime()), "from a");
+    fleet.close().await;
+
+    let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap();
+    assert_eq!(runtime_row(tenant.runtime()), "from a");
+    fleet.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_comes_back_to_a_stale_runtime_restores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+    assert_eq!(serve_once(&a, &replica, "lg-a", &table, "old").await, 1);
+    assert_eq!(serve_once(&b, &replica, "lg-b", &table, "new").await, 2);
+
+    // The file of A still holds "old" under epoch 1. B shipped epoch 2.
+    let runtime = a.join("fleet").join("mark.harvest.db");
+    assert_eq!(runtime_row(&runtime), "old");
+    let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    assert_eq!(fleet.tenant(&mark()).unwrap().epoch, Some(3));
+    assert_eq!(runtime_row(&runtime), "new");
+    assert_eq!(
+        autumn_harvest_sqlite::fleet_epoch::read(&runtime).unwrap(),
+        3
+    );
+    fleet.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_loses_its_slots_is_fenced_and_keeps_them_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+    assert!(fleet.fence().reason().is_none());
+
+    // zerg moved the tenant without this host.
+    table.give_to("lg-z");
+    let why = tokio::time::timeout(Duration::from_secs(30), fleet.fence().wait())
+        .await
+        .expect("the fence rises");
+    assert!(why.contains("epoch"), "{why}");
+    fleet.close().await;
+    // A fenced host releases nothing: the slots stay with the new host.
+    assert_eq!(table.live(), vec![String::from("lg-z")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_stamped_by_a_newer_claim_fails_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let runtime = volume.join("fleet").join("mark.harvest.db");
+    std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    autumn_harvest_sqlite::SqliteRuntime::open_replicated(&runtime)
+        .unwrap()
+        .raise_fleet_epoch(9)
+        .unwrap();
+    let table = Arc::new(Table::default());
+    let error = open_owned(&volume, &replica, "lg-a", &table)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("newer than the claim"),
+        "{error:#}"
+    );
 }

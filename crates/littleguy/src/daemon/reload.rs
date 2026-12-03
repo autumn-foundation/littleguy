@@ -111,6 +111,9 @@ pub(super) struct Kit {
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
+    /// The runs that may only read: the ops of camel reply routes. They
+    /// live across reloads (ADR 0054).
+    pub(super) held: Arc<crate::guard::Unattended>,
     /// The boot of this process. The daemon captures it once at its start,
     /// so a reload keeps it.
     #[cfg(feature = "self-debug")]
@@ -449,7 +452,15 @@ impl Kit {
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
         let tools = tools.traced(self.live.traces());
-        let assistant = harness(config, Arc::clone(&model), memory, delivery, tools, guard);
+        let assistant = harness(
+            config,
+            Arc::clone(&model),
+            memory,
+            delivery,
+            tools,
+            guard,
+            Arc::clone(&self.held),
+        );
         #[cfg(feature = "refine")]
         let (assistant, refine) =
             super::refine::attach(assistant, config, &self.db, self.tenant.as_deref(), model)?;
@@ -778,7 +789,8 @@ async fn reload_camel(
     if mapper.routes.is_empty() {
         return Ok(());
     }
-    let started = crate::camel::Camel::start(mapper, &db).await?;
+    let asker = super::replies::asker(jobs.clone());
+    let started = crate::camel::Camel::start(mapper, &db, asker).await?;
     if let Some(tx) = jobs.upgrade() {
         let pump = crate::camel::pump(started.inbound(), tx, super::Job::Camel);
         tasks.push(tokio::spawn(pump));

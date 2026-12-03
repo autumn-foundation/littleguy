@@ -281,6 +281,12 @@ bind = "127.0.0.1:3004"
 # id = "inbox"
 # from = "file:/home/mark/lg-inbox?delete=true"
 # prompt = "A file arrived. Summarize it."
+## A reply route returns the answer to its caller. Its run may only read,
+## unless actions = true (ADR 0054).
+# [[camel.route]]
+# id = "ask"
+# from = "direct:ask"
+# reply = { timeout_secs = 120, actions = false }
 
 ## Public hooks, such as a tick from an outside cron on a host that sleeps.
 ## The bearer token comes from the variable that token_env names.

@@ -123,8 +123,10 @@ research = []
 # `[refine]` and `lg refine`: profile overlays that the model proposes and
 # the owner activates. It adds no crate.
 refine = []
-# `[[camel.route]]`: Apache Camel routes that feed the assistant.
+# `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
+# with `reply` waits for the answer and returns it (ADR 0054).
 camel = [
+    "littleguy-stores/camel",
     "dep:autumn-harvest-plugin",
     "dep:camel-api",
     "dep:camel-builder",
@@ -171,6 +173,7 @@ littleguy-channels = { workspace = true, features = ["testing"] }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 tokio-util = "0.7"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints]
 workspace = true

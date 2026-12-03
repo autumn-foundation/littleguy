@@ -846,11 +846,16 @@ async fn connections(
 
 /// Starts the camel routes of `config` on `mapper`, if `config` has any.
 #[cfg(feature = "camel")]
-async fn camel(config: &Config, mapper: camel::Mapper, db: &Path) -> Result<Option<camel::Camel>> {
+async fn camel(
+    config: &Config,
+    mapper: camel::Mapper,
+    db: &Path,
+    asker: camel::Asker,
+) -> Result<Option<camel::Camel>> {
     if config.camel.is_empty() {
         return Ok(None);
     }
-    Ok(Some(camel::Camel::start(mapper, db).await?))
+    Ok(Some(camel::Camel::start(mapper, db, asker).await?))
 }
 
 /// The bearer tokens of the hooks, from the house keys that the config
@@ -1251,6 +1256,8 @@ async fn start_owner(
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
+    // The camel reply routes send to the job loop, so the jobs come first.
+    let (handle, jobs) = daemon::jobs(uid);
     // Each step that can fail runs before San Mateo joins the daemon. A
     // failed step stops San Mateo, so it does not write to the tenant
     // while the fleet closes.
@@ -1311,7 +1318,13 @@ async fn start_owner(
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
-        let camel = camel(&config, daemon.camel_mapper(&config), &runtime_db).await?;
+        let camel = camel(
+            &config,
+            daemon.camel_mapper(&config),
+            &runtime_db,
+            jobs.asker(),
+        )
+        .await?;
         #[cfg(not(feature = "camel"))]
         let camel: Option<camel::Camel> = {
             let _ = &runtime_db;
@@ -1335,7 +1348,6 @@ async fn start_owner(
         Some(started) => daemon.with_connections(started),
         None => daemon,
     };
-    let (handle, jobs) = daemon::jobs(uid);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
     let logins = web::Logins::new(web::base_url(plan.bind));
     // A daemon whose pages do not serve refuses `lg ui`.

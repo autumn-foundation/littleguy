@@ -111,6 +111,49 @@ impl SqliteStores {
         })?
     }
 
+    /// Books a wake that is due now, from the fleet control plane: a wake
+    /// that the assistant booked there with `fleet_wake_me` (zerg ADR 0001).
+    /// `note` is untrusted text. It stays in the store, as each wake text
+    /// does, and `list_plans` labels it untrusted. `key` names the wake of
+    /// the control plane, so a retry books one wake. Returns its id.
+    ///
+    /// The control plane bounds its own book, so no chain counts here. The
+    /// pending bound still holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error for an empty note or a full list. Returns an
+    /// error when the store fails.
+    pub fn add_due_wake(&self, key: &str, note: &str, now_ms: i64) -> Result<i64, AgentError> {
+        let note = note.trim();
+        if note.is_empty() {
+            return Err(refuse("a fleet wake needs its note"));
+        }
+        self.write(|tx| {
+            if let Some(id) = tx
+                .query_row("SELECT id FROM wakes WHERE key = ?1", params![key], |row| {
+                    row.get(0)
+                })
+                .optional()?
+            {
+                return Ok(Ok(id));
+            }
+            let pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?;
+            if pending >= MAX_PENDING {
+                return Ok(Err(refuse(format!("{MAX_PENDING} wakes wait already"))));
+            }
+            tx.execute(
+                "INSERT INTO wakes (at_ms, about, created_ms, key) VALUES (?1, ?2, ?1, ?3)",
+                params![now_ms, note, key],
+            )?;
+            Ok(Ok(tx.last_insert_rowid()))
+        })?
+    }
+
     /// Cancels the pending wake `id`. Returns whether it was pending.
     ///
     /// # Errors
@@ -174,6 +217,32 @@ mod tests {
 
     fn refused<T: std::fmt::Debug>(result: Result<T, AgentError>) {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::Tool);
+    }
+
+    #[test]
+    fn a_fleet_wake_is_due_at_once_and_books_once() {
+        let stores = stores();
+        let id = stores
+            .add_due_wake("fleet:7", "check the deploy", 5 * MINUTE)
+            .unwrap();
+        assert_eq!(
+            stores.add_due_wake("fleet:7", "again", 6 * MINUTE).unwrap(),
+            id
+        );
+        let pending = stores.pending_wakes().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].at_ms, 5 * MINUTE);
+        assert_eq!(pending[0].about, "check the deploy");
+        refused(stores.add_due_wake("fleet:8", "  ", 0));
+        for n in 1..MAX_PENDING {
+            stores.add_due_wake(&format!("fleet:p{n}"), "x", n).unwrap();
+        }
+        refused(stores.add_due_wake("fleet:full", "x", 0));
+        // The tick after it ends it, as any wake.
+        assert_eq!(
+            stores.finish_wakes(5 * MINUTE).unwrap(),
+            usize::try_from(MAX_PENDING).unwrap()
+        );
     }
 
     #[test]

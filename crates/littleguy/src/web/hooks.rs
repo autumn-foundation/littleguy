@@ -12,6 +12,13 @@
 //! pages through it, because the pages of `lg serve` serve only on loopback.
 //! It acts as the owner, so it takes a token of its own, apart from the
 //! tick token. Without `owner_token_env`, the route answers 404.
+//!
+//! Each hook answer carries [`NEXT_WAKE_HEADER`] when the runtime has a
+//! timer or a schedule slot ahead (M5.7). So the control plane knows when
+//! to tick a paused host next. The fleet wake hook takes a wake that the
+//! assistant booked on the control plane, with its note as untrusted text,
+//! and books it here as due now. It takes the owner hook token, because
+//! only the control plane calls it.
 
 use autumn_web::AppState;
 use autumn_web::prelude::*;
@@ -26,6 +33,10 @@ use crate::protocol::{Request, Response as Answer};
 /// The header that carries a hook token beside an `Authorization` header
 /// that the host proxy takes for itself.
 pub const TOKEN_HEADER: &str = "x-lg-hook-token";
+
+/// The header of a hook answer that holds the next wake of the runtime, in
+/// epoch milliseconds. It is absent when nothing waits.
+pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
 
 /// The shortest token that a hook accepts.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -91,7 +102,7 @@ impl HookToken {
 
 /// The routes of the hooks.
 pub fn routes() -> Vec<autumn_web::Route> {
-    routes![tick, owner]
+    routes![tick, owner, fleet_wake]
 }
 
 /// The body of an owner request hook.
@@ -143,10 +154,98 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    owner.handle.ask(call.request).await.map_or_else(
-        |_| (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response(),
-        |answer| json(&answer),
-    )
+    let Ok(answer) = owner.handle.ask(call.request).await else {
+        return stopping();
+    };
+    // A request can book or end a timer, so the answer says the next wake.
+    let next = owner.handle.next_wake().await.ok().flatten();
+    with_next_wake(json(&answer), next)
+}
+
+/// The body of a fleet wake hook.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetWakeCall {
+    /// The owner whose assistant booked the wake.
+    pub owner: String,
+    /// The id of the wake on the control plane. A retry sends the same id.
+    pub wake: String,
+    /// The note of the wake. The assistant wrote it, maybe after it read a
+    /// page, so it is untrusted text.
+    pub untrusted_text: String,
+}
+
+/// The longest wake id, in bytes.
+const MAX_WAKE_ID: usize = 64;
+
+/// Whether `id` is a plain wake id: 1 to 64 letters, digits, `-` or `_`.
+fn is_wake_id(id: &str) -> bool {
+    (1..=MAX_WAKE_ID).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Books a wake of the control plane as due now, ticks, and answers with
+/// the next wake (M5.7).
+#[post("/hooks/wake")]
+async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    let Some(web) = state.extension::<Web>() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(token) = web.owner_hook.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !token.admits(&headers) {
+        return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
+    }
+    let call = match serde_json::from_str::<FleetWakeCall>(&body) {
+        Ok(call) if is_wake_id(&call.wake) => call,
+        Ok(_) => {
+            return (StatusCode::BAD_REQUEST, "not a wake id\n").into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("not a fleet wake: {error}\n"),
+            )
+                .into_response();
+        }
+    };
+    let Some(owner) = web.owner(&call.owner) else {
+        return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
+    };
+    match owner
+        .handle
+        .fleet_wake(call.wake, call.untrusted_text)
+        .await
+    {
+        Err(_) => stopping(),
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n")).into_response(),
+        Ok(Ok(ticked)) if ticked.worked => with_next_wake(
+            (StatusCode::OK, "woken\n").into_response(),
+            ticked.next_wake_ms,
+        ),
+        Ok(Ok(ticked)) => with_next_wake(
+            (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
+            ticked.next_wake_ms,
+        ),
+    }
+}
+
+/// The answer while the daemon stops.
+fn stopping() -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response()
+}
+
+/// `response` with the next wake `next` in [`NEXT_WAKE_HEADER`].
+fn with_next_wake(mut response: Response, next: Option<i64>) -> Response {
+    if let Some(next) = next {
+        response
+            .headers_mut()
+            .insert(NEXT_WAKE_HEADER, header::HeaderValue::from(next));
+    }
+    response
 }
 
 /// The answer as a JSON body.
@@ -177,20 +276,29 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    let (mut failed, mut stopping) = (false, false);
+    let (mut failed, mut halted) = (false, false);
+    let mut next: Option<i64> = None;
     for owner in &web.owners {
         match owner.handle.tick().await {
-            Ok(true) => {}
-            Ok(false) => failed = true,
-            Err(_) => stopping = true,
+            Ok(ticked) => {
+                failed |= !ticked.worked;
+                next = match (next, ticked.next_wake_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            Err(_) => halted = true,
         }
     }
-    if stopping {
-        (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response()
+    if halted {
+        stopping()
     } else if failed {
-        (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response()
+        with_next_wake(
+            (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
+            next,
+        )
     } else {
-        (StatusCode::OK, "ticked\n").into_response()
+        with_next_wake((StatusCode::OK, "ticked\n").into_response(), next)
     }
 }
 
@@ -216,6 +324,24 @@ mod tests {
         );
         let token = HookToken::new("T", Some(GOOD.to_owned())).unwrap();
         assert_eq!(format!("{token:?}"), "HookToken(..)");
+    }
+
+    #[test]
+    fn a_wake_id_is_plain_and_short() {
+        for good in ["7", "w-1_a", &"a".repeat(MAX_WAKE_ID)] {
+            assert!(is_wake_id(good), "{good}");
+        }
+        for bad in ["", "a b", "a/b", "a.b", &"a".repeat(MAX_WAKE_ID + 1)] {
+            assert!(!is_wake_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_next_wake_rides_in_its_header() {
+        let plain = with_next_wake(StatusCode::OK.into_response(), None);
+        assert!(plain.headers().get(NEXT_WAKE_HEADER).is_none());
+        let next = with_next_wake(StatusCode::OK.into_response(), Some(1_700_000_000_000));
+        assert_eq!(next.headers()[NEXT_WAKE_HEADER], "1700000000000");
     }
 
     #[test]

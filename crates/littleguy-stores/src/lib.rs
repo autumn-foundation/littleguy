@@ -18,6 +18,9 @@
 //! engine delivers a report at least once, so a delivery that checks the
 //! key sends it once.
 //!
+//! The file also keeps the reply of each camel reply route by message id
+//! (`camel_replies`, with the `camel` feature).
+//!
 //! The file also keeps each tool call that waits for an approval
 //! ([`approvals`]), and the goals and ideas of the assistant (`plans`,
 //! with the `plans` feature).
@@ -41,6 +44,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
 pub mod approvals;
+#[cfg(feature = "camel")]
+pub mod camel_replies;
 #[cfg(feature = "history")]
 pub mod conversations;
 #[cfg(feature = "council")]
@@ -68,7 +73,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -237,6 +242,14 @@ CREATE TABLE IF NOT EXISTS wakes (
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS camel_replies (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    run_id     TEXT,
+    ok         INTEGER,
+    text       TEXT,
+    at_ms      INTEGER NOT NULL
+);
 ";
 
 /// An error that opens no store.
@@ -254,7 +267,7 @@ pub enum StoreError {
 }
 
 /// The tables of the stores, in the order an import copies them.
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 21] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -275,6 +288,7 @@ const TABLES: [&str; 20] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "camel_replies",
 ];
 
 /// Where the stores get a connection.

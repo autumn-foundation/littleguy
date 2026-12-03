@@ -843,11 +843,16 @@ async fn connections(
 
 /// Starts the camel routes of `config` on `mapper`, if `config` has any.
 #[cfg(feature = "camel")]
-async fn camel(config: &Config, mapper: camel::Mapper, db: &Path) -> Result<Option<camel::Camel>> {
+async fn camel(
+    config: &Config,
+    mapper: camel::Mapper,
+    db: &Path,
+    asker: camel::Asker,
+) -> Result<Option<camel::Camel>> {
     if config.camel.is_empty() {
         return Ok(None);
     }
-    Ok(Some(camel::Camel::start(mapper, db).await?))
+    Ok(Some(camel::Camel::start(mapper, db, asker).await?))
 }
 
 /// The bearer tokens of the hooks, from the house keys that the config
@@ -1199,14 +1204,20 @@ async fn start_owner(
     };
     let listener = daemon::bind(&socket).await?;
     let runtime_db = runtime.unwrap_or_else(|| db.clone());
+    let (handle, jobs) = daemon::jobs(uid);
     #[cfg(feature = "camel")]
-    let camel = camel(&config, daemon.camel_mapper(&config), &runtime_db).await?;
+    let camel = camel(
+        &config,
+        daemon.camel_mapper(&config),
+        &runtime_db,
+        jobs.asker(),
+    )
+    .await?;
     #[cfg(not(feature = "camel"))]
     let camel: Option<camel::Camel> = {
         let _ = &runtime_db;
         None
     };
-    let (handle, jobs) = daemon::jobs(uid);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
     let logins = web::Logins::new(web::base_url(plan.bind));
     // A daemon whose pages do not serve refuses `lg ui`.

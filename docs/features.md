@@ -45,7 +45,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `url` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
-| `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel` |
+| `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0052). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel` |
 | `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2` |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide clean proposals of goals and skills for the owner (ADR 0027). | none |
@@ -96,6 +96,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
+| `camel` | no | The replies of the camel reply routes, by message id (`camel_replies`, ADR 0052). | none |
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |
 | `followups` | no | The wakes that the assistant books (`wakes`). | none |
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |

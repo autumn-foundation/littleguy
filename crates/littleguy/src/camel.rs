@@ -12,8 +12,16 @@
 //! A message is acked only after its write is durable, so a crash before
 //! that point leaves it for the next poll. The idempotency key of the
 //! signal comes from a stable message id, so a redelivery runs once.
+//!
+//! A route with `reply` does not use the stream (ADR 0052). Its last step
+//! sends the message to the job loop of the daemon as an [`Ask`], and waits
+//! for the answer. The answer becomes the exchange body. The message id is
+//! the idempotency key of the op, and the daemon keeps the reply by that
+//! id, so a redelivery gets the same reply.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,7 +34,7 @@ use autumn_harvest_plugin::connector::{
     SourceBinding,
 };
 use autumn_harvest_sqlite::SqliteAuthStore;
-use camel_api::{Exchange, RuntimeCommand, Value};
+use camel_api::{Body, CamelError, Exchange, RuntimeCommand, Value};
 use camel_builder::{RouteBuilder, StepAccumulator};
 use camel_component_direct::DirectComponent;
 use camel_component_file::FileComponent;
@@ -35,7 +43,8 @@ use camel_core::CamelContext;
 use harvest_camel::sqlite::{AppliedBatch, InboundBatch, SqliteDeadLetters, SqliteInbound};
 use harvest_camel::{CamelSource, HarvestBridge, check_route};
 use littleguy_core::{
-    CamelRoute, ChannelId, Inbound, MessageId, Route, Routing, SenderId, ids::MAX_ID_BYTES, route,
+    CamelReply, CamelRoute, ChannelId, Inbound, MessageId, Route, Routing, SenderId,
+    ids::MAX_ID_BYTES, route,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -59,6 +68,24 @@ pub const ROUTE_HEADER: &str = "LittleguyRoute";
 
 /// How long one receive waits for a message.
 const RECEIVE_WAIT: Duration = Duration::from_millis(500);
+
+/// The largest body that a reply route takes: 2 MiB, the input cap of
+/// harvest.
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Whether a route of `routes` waits for a reply.
+#[must_use]
+pub fn any_reply(routes: &[CamelRoute]) -> bool {
+    routes.iter().any(|route| route.reply.is_some())
+}
+
+/// The text of one message: the prompt of its route, then the body.
+fn text_of(config: &CamelRoute, body: &str) -> String {
+    config
+        .prompt
+        .as_deref()
+        .map_or_else(|| body.to_owned(), |prompt| format!("{prompt}\n\n{body}"))
+}
 
 /// The id of the camel route of the config route `id`.
 #[must_use]
@@ -154,10 +181,7 @@ impl Mapper {
         };
         let body = std::str::from_utf8(&ctx.raw_body)
             .map_err(|_| MappingError::Deserialize(String::from("the body is not UTF-8 text")))?;
-        let text = config
-            .prompt
-            .as_deref()
-            .map_or_else(|| body.to_owned(), |prompt| format!("{prompt}\n\n{body}"));
+        let text = text_of(config, body);
         let message_id = agent_message_id(route_id, id)?;
         let inbound = Inbound {
             channel: ChannelId::new(CAMEL_CHANNEL)
@@ -198,13 +222,126 @@ pub fn binding(mapper: Arc<RwLock<Mapper>>) -> SourceBinding {
         })
 }
 
-/// The camel route of the config route `config`.
-fn definition(config: &CamelRoute) -> Result<camel_core::route::RouteDefinition> {
-    let definition = RouteBuilder::from(&config.from)
+/// One message of a reply route, for the job loop of the daemon.
+#[derive(Debug)]
+pub struct Ask {
+    /// The message, on the camel channel.
+    pub inbound: Inbound,
+    /// Whether the run may write or act outside. With `false`, it may only
+    /// read.
+    pub actions: bool,
+    /// Where the answer goes: the reply text, or why there is none.
+    pub reply: oneshot::Sender<Result<String, String>>,
+}
+
+/// The future of one send of an [`Asker`].
+type Sending = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// How a reply route reaches the job loop. A send returns `false` when the
+/// loop is gone.
+#[derive(Clone)]
+pub struct Asker(Arc<dyn Fn(Ask) -> Sending + Send + Sync>);
+
+impl std::fmt::Debug for Asker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Asker(..)")
+    }
+}
+
+impl Asker {
+    /// An asker that sends each ask with `send`.
+    pub fn new(send: impl Fn(Ask) -> Sending + Send + Sync + 'static) -> Self {
+        Self(Arc::new(send))
+    }
+
+    /// An asker with no job loop. Each send fails. A check of the routes
+    /// uses it, because it runs no route.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::new(|_| Box::pin(std::future::ready(false)))
+    }
+
+    /// Sends `ask`. Returns `false` when the job loop is gone.
+    async fn send(&self, ask: Ask) -> bool {
+        (self.0)(ask).await
+    }
+}
+
+/// The message that the exchange of the reply route `config` carries.
+/// The error says why the exchange fails.
+async fn inbound_of(config: &CamelRoute, exchange: &mut Exchange) -> Result<Inbound, String> {
+    let id = exchange
+        .input
+        .header(ID_HEADER)
+        .map(plain)
+        .ok_or_else(|| format!("the message has no {ID_HEADER}"))?;
+    let body = std::mem::take(&mut exchange.input.body)
+        .into_bytes(MAX_BODY_BYTES)
+        .await
+        .map_err(|error| error.to_string())?;
+    let body = std::str::from_utf8(&body).map_err(|_| "the body is not UTF-8 text")?;
+    Ok(Inbound {
+        channel: ChannelId::new(CAMEL_CHANNEL).map_err(|error| error.to_string())?,
+        sender: config.sender().map_err(|error| error.to_string())?,
+        message_id: agent_message_id(&config.id, &id).map_err(|error| error.to_string())?,
+        text: text_of(config, body),
+    })
+}
+
+/// Sends the exchange of the reply route `config` to the job loop, and
+/// waits for the answer. The answer becomes the body. The wait ends after
+/// `reply.timeout_secs`. The error says why the exchange fails.
+async fn ask(
+    config: &CamelRoute,
+    reply: CamelReply,
+    asker: &Asker,
+    exchange: &mut Exchange,
+) -> Result<(), String> {
+    let inbound = inbound_of(config, exchange).await?;
+    let (tx, rx) = oneshot::channel();
+    let request = Ask {
+        inbound,
+        actions: reply.actions,
+        reply: tx,
+    };
+    let wait = Duration::from_secs(reply.timeout_secs);
+    let answer = tokio::time::timeout(wait, async move {
+        if !asker.send(request).await {
+            return Err(String::from("the daemon is stopping"));
+        }
+        rx.await
+            .unwrap_or_else(|_| Err(String::from("the daemon is stopping")))
+    })
+    .await
+    .map_err(|_| format!("no answer within {} s", reply.timeout_secs))??;
+    exchange.input.body = Body::Text(answer);
+    Ok(())
+}
+
+/// The camel route of the config route `config`. A reply route sends each
+/// exchange to `asker`.
+fn definition(config: &CamelRoute, asker: &Asker) -> Result<camel_core::route::RouteDefinition> {
+    let builder = RouteBuilder::from(&config.from)
         .route_id(camel_route_id(&config.id))
         .set_header(ROUTE_HEADER, Value::String(config.id.clone()))
-        .set_header_fn(ID_HEADER, message_id_of)
-        .to(format!("harvest:{STREAM}?idHeader={ID_HEADER}"))
+        .set_header_fn(ID_HEADER, message_id_of);
+    let builder = match config.reply {
+        Some(reply) => {
+            let (config, asker) = (Arc::new(config.clone()), asker.clone());
+            builder.process(move |exchange| {
+                let (config, asker) = (Arc::clone(&config), asker.clone());
+                async move {
+                    let mut exchange = exchange;
+                    match ask(&config, reply, &asker, &mut exchange).await {
+                        Ok(()) => Ok(exchange),
+                        Err(why) => Err(CamelError::ProcessorError(why)),
+                    }
+                }
+            })
+        }
+        None => builder.to(format!("harvest:{STREAM}?idHeader={ID_HEADER}")),
+    };
+    let definition = builder
         .build()
         .with_context(|| format!("building camel route `{}`", config.id))?;
     check_route(&definition).with_context(|| format!("camel route `{}`", config.id))?;
@@ -218,9 +355,10 @@ fn definition(config: &CamelRoute) -> Result<camel_core::route::RouteDefinition>
 ///
 /// Returns the error of the first route that does not build.
 pub fn check_routes(routes: &[CamelRoute]) -> Result<()> {
+    let asker = Asker::none();
     routes
         .iter()
-        .try_for_each(|config| definition(config).map(drop))
+        .try_for_each(|config| definition(config, &asker).map(drop))
 }
 
 /// The senders of the camel channel.
@@ -251,6 +389,7 @@ pub struct Camel {
     inbound: Arc<SqliteInbound>,
     mapper: Arc<RwLock<Mapper>>,
     routes: Vec<CamelRoute>,
+    asker: Asker,
 }
 
 impl std::fmt::Debug for Camel {
@@ -263,13 +402,14 @@ impl std::fmt::Debug for Camel {
 
 impl Camel {
     /// Starts every route of `mapper`. Dead letters go to the database at
-    /// `db`, in `harvest_connector_dead_letters`.
+    /// `db`, in `harvest_connector_dead_letters`. A reply route sends each
+    /// message to `asker`.
     ///
     /// # Errors
     ///
     /// Returns an error when a route does not build or start, or the dead
     /// letter store does not open.
-    pub async fn start(mapper: Mapper, db: &Path) -> Result<Self> {
+    pub async fn start(mapper: Mapper, db: &Path, asker: Asker) -> Result<Self> {
         let routes = mapper.routes.clone();
         let mapper = Arc::new(RwLock::new(mapper));
         let (source, component) = HarvestBridge::new(STREAM);
@@ -291,7 +431,7 @@ impl Camel {
         context.register_component(component);
         for config in &routes {
             context
-                .add_route_definition(definition(config)?)
+                .add_route_definition(definition(config, &asker)?)
                 .await
                 .with_context(|| format!("adding camel route `{}`", config.id))?;
         }
@@ -303,6 +443,7 @@ impl Camel {
             inbound: Arc::new(inbound),
             mapper,
             routes,
+            asker,
         })
     }
 
@@ -352,7 +493,7 @@ impl Camel {
             .collect();
         for config in &added {
             self.context
-                .add_route_definition(definition(config)?)
+                .add_route_definition(definition(config, &self.asker)?)
                 .await
                 .with_context(|| format!("adding camel route `{}`", config.id))?;
             runtime
@@ -370,6 +511,17 @@ impl Camel {
         self.routes = next;
         tracing::info!(routes = self.routes.len(), "camel routes reloaded");
         Ok(())
+    }
+
+    /// A producer for the `direct:` endpoint `uri`, for a test. It stays
+    /// usable while the context runs.
+    #[cfg(test)]
+    pub fn producer(&self, uri: &str) -> Result<camel_api::BoxProcessor> {
+        use camel_component_api::{NoOpComponentContext, RuntimeObservability};
+        let direct = self.context.registry().get_or_err("direct")?;
+        let endpoint = direct.create_endpoint(uri, &self.context)?;
+        let observe: Arc<dyn RuntimeObservability> = Arc::new(NoOpComponentContext);
+        Ok(endpoint.create_producer(observe, &self.context.producer_context())?)
     }
 
     /// The bridge, for the loop that receives and settles.
@@ -444,6 +596,7 @@ mod tests {
             id: id.to_owned(),
             from: String::from("file:/in"),
             prompt: prompt.map(ToOwned::to_owned),
+            reply: None,
         }
     }
 

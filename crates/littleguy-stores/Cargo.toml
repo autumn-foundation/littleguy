@@ -30,6 +30,9 @@ patches = []
 # The saved scripts that the assistant proposes and the owner accepts, and
 # their run log (`scripts`, ADR 0046).
 scripts = []
+# The replies of the camel reply routes, by message id (`camel_replies`,
+# ADR 0052).
+camel = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
 aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:tracing"]

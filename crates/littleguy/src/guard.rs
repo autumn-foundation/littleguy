@@ -15,7 +15,7 @@
 //! rule names. A record whose call never waits is never claimed, and the
 //! store drops it later.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,7 +23,7 @@ use std::time::Duration;
 use autumn_harvest_agent::flow::{FlowRules, effect_label, labels};
 use autumn_harvest_agent::{
     AgentHarness, AgentProfile, BoxFuture, ChatMessage, ContentPart, Rule, RunInfo, Tool, ToolCall,
-    ToolDecision, ToolPolicy,
+    ToolDecision, ToolPolicy, ToolRules,
 };
 use littleguy_stores::SqliteStores;
 
@@ -175,14 +175,14 @@ impl Guard {
             })
     }
 
-    /// Gives the harness the `run_code` tool, the gate and the flow rules,
-    /// and the profile the wait.
+    /// Gives the harness the `run_code` tool and the flow rules, and the
+    /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
     pub fn apply(
         self,
         mut harness: AgentHarness,
         profile: AgentProfile,
-    ) -> (AgentHarness, AgentProfile) {
+    ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, None) => Code::Always,
@@ -194,9 +194,115 @@ impl Guard {
             harness = harness.flow_rules(self.flow);
         }
         (
-            harness.policy(Arc::new(gate)),
+            harness,
             profile.approval_timeout(self.timeout),
+            Arc::new(gate),
         )
+    }
+}
+
+/// The most read-only runs that [`Unattended`] holds. A run that ended
+/// asks no policy again, so the newest few are enough.
+pub const MAX_HELD_RUNS: usize = 64;
+
+/// [`MAX_HELD_RUNS`], for a store query.
+pub const MAX_HELD_RUNS_U32: u32 = 64;
+
+/// The runs that stay read-only: the runs of the ops that a camel reply
+/// route sends with no person there (ADR 0052).
+///
+/// The engine runs each message op attended, and it cannot mark one op
+/// read-only. So the daemon holds the run id of such an op before it runs.
+/// With no run yet, the run id is not known. Then the daemon sets
+/// [`Unattended::learn`], and each run that calls a tool while it is set is
+/// held.
+#[derive(Debug, Default)]
+pub struct Unattended {
+    held: Mutex<VecDeque<String>>,
+    learning: AtomicBool,
+    learned: Mutex<Vec<String>>,
+}
+
+impl Unattended {
+    /// Holds `run_id` read-only.
+    pub fn hold(&self, run_id: &str) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|id| id == run_id) {
+            return;
+        }
+        held.push_back(run_id.to_owned());
+        while held.len() > MAX_HELD_RUNS {
+            held.pop_front();
+        }
+        drop(held);
+    }
+
+    /// Holds each run that calls a tool while `on` is set.
+    pub fn learn(&self, on: bool) {
+        self.learning.store(on, Ordering::SeqCst);
+    }
+
+    /// The runs that [`Unattended::learn`] held since the last call.
+    pub fn take_learned(&self) -> Vec<String> {
+        std::mem::take(&mut *self.learned.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Whether `run_id` is read-only. While learning, it holds the run.
+    pub fn holds(&self, run_id: &str) -> bool {
+        if self.learning.load(Ordering::SeqCst) {
+            self.hold(run_id);
+            let mut learned = self.learned.lock().unwrap_or_else(PoisonError::into_inner);
+            if !learned.iter().any(|id| id == run_id) {
+                learned.push(run_id.to_owned());
+            }
+            drop(learned);
+            return true;
+        }
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|id| id == run_id)
+    }
+}
+
+/// A policy that refuses each call that writes or acts outside in a held
+/// run, with the read-only rule of the engine. `inner` decides the rest.
+#[derive(Debug)]
+pub struct ReadOnlyRuns {
+    inner: Arc<dyn ToolPolicy>,
+    runs: Arc<Unattended>,
+    rules: ToolRules,
+}
+
+impl ReadOnlyRuns {
+    /// `inner`, with the read-only rule for each run that `runs` holds.
+    #[must_use]
+    pub fn new(inner: Arc<dyn ToolPolicy>, runs: Arc<Unattended>) -> Self {
+        Self {
+            inner,
+            runs,
+            rules: ToolRules::read_only(),
+        }
+    }
+}
+
+impl ToolPolicy for ReadOnlyRuns {
+    fn decide<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        tool: Option<&'a dyn Tool>,
+        info: &'a RunInfo,
+    ) -> BoxFuture<'a, ToolDecision> {
+        Box::pin(async move {
+            if self.runs.holds(info.run_id.as_str()) {
+                let decision = self.rules.decide(call, tool, info).await;
+                if matches!(decision, ToolDecision::Deny { .. }) {
+                    return decision;
+                }
+            }
+            self.inner.decide(call, tool, info).await
+        })
     }
 }
 
@@ -402,6 +508,118 @@ mod tests {
         assert!(mark.seen(), "a call in the op marks it at once");
         mark.reset(&[]);
         assert!(!mark.seen(), "a new conversation starts clean");
+    }
+
+    fn info(run_id: &str) -> RunInfo {
+        RunInfo {
+            run_id: autumn_harvest_agent::RunId::new(run_id),
+            session_id: None,
+            steps_used: 0,
+            max_steps: 8,
+            usage: autumn_harvest_agent::TokenUsage::default(),
+        }
+    }
+
+    fn call_of(name: &str) -> ToolCall {
+        ToolCall {
+            id: format!("c-{name}"),
+            name: name.to_owned(),
+            arguments: json!({}),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_run_may_only_read() {
+        let runs = Arc::new(Unattended::default());
+        let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), Arc::clone(&runs));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        let note = tool("note", ToolEffect::Internal, &[]);
+        let write = tool("write", ToolEffect::Write, &[]);
+        let send = tool("send", ToolEffect::External, &[]);
+        let decide = |tool: &Arc<dyn Tool>, run: &str| {
+            let call = call_of(tool.name());
+            let info = info(run);
+            let policy = &policy;
+            let tool = Arc::clone(tool);
+            async move { policy.decide(&call, Some(tool.as_ref()), &info).await }
+        };
+        assert_eq!(
+            decide(&send, "life:s1").await,
+            ToolDecision::Allow,
+            "not held"
+        );
+        runs.hold("life:s1");
+        assert_eq!(decide(&read, "life:s1").await, ToolDecision::Allow);
+        assert_eq!(decide(&note, "life:s1").await, ToolDecision::Allow);
+        assert!(matches!(
+            decide(&write, "life:s1").await,
+            ToolDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            decide(&send, "life:s1").await,
+            ToolDecision::Deny { .. }
+        ));
+        assert_eq!(
+            decide(&send, "life:s2").await,
+            ToolDecision::Allow,
+            "another run acts"
+        );
+        let unknown = policy
+            .decide(&call_of("nope"), None, &info("life:s1"))
+            .await;
+        assert!(matches!(unknown, ToolDecision::Deny { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_held_run_still_asks_the_gate() {
+        #[derive(Debug)]
+        struct Ask;
+        impl ToolPolicy for Ask {
+            fn decide<'a>(
+                &'a self,
+                _call: &'a ToolCall,
+                _tool: Option<&'a dyn Tool>,
+                _info: &'a RunInfo,
+            ) -> BoxFuture<'a, ToolDecision> {
+                Box::pin(std::future::ready(ToolDecision::RequireApproval {
+                    reason: String::from("ask"),
+                }))
+            }
+        }
+        let runs = Arc::new(Unattended::default());
+        runs.hold("life:s1");
+        let policy = ReadOnlyRuns::new(Arc::new(Ask), runs);
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        let decision = policy
+            .decide(&call_of("read"), Some(read.as_ref()), &info("life:s1"))
+            .await;
+        assert!(matches!(decision, ToolDecision::RequireApproval { .. }));
+    }
+
+    #[test]
+    fn learning_holds_each_run_that_calls_a_tool() {
+        let runs = Unattended::default();
+        assert!(!runs.holds("life:s0"));
+        runs.learn(true);
+        assert!(runs.holds("life:s0"));
+        assert!(runs.holds("life:s0"));
+        runs.learn(false);
+        assert!(runs.holds("life:s0"), "a learned run stays held");
+        assert!(!runs.holds("life:s1"));
+        assert_eq!(runs.take_learned(), ["life:s0"]);
+        assert_eq!(runs.take_learned(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_newest_runs_stay_held() {
+        let runs = Unattended::default();
+        for n in 0..=MAX_HELD_RUNS {
+            runs.hold(&format!("life:s{n}"));
+        }
+        runs.hold("life:s5");
+        assert!(!runs.holds("life:s0"), "the oldest went");
+        assert!(runs.holds("life:s1"));
+        assert!(runs.holds(&format!("life:s{MAX_HELD_RUNS}")));
     }
 
     #[test]

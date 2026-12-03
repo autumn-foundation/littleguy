@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-11-08.
+Accepted, 2026-11-08. Amended 2026-12-03:
+[ADR 0052](0052-camel-request-and-reply.md) adds routes that wait for the
+reply. Such a route does not end in `harvest:littleguy`.
 
 ## Context
 
@@ -57,6 +59,7 @@ sequenceDiagram
 - The answer stays in the assistant state and the log. Sending it somewhere,
   such as a Discord DM, is later work.
 - Request and reply (`harvest-external:`) is not available on SQLite until
-  autumn-harvest#2607.
+  autumn-harvest#2607. A reply route waits for the answer through the job
+  loop instead ([ADR 0052](0052-camel-request-and-reply.md)).
 - harvest-camel links autumn-harvest-plugin, which builds autumn-web with its
   default features. The build is larger and slower.

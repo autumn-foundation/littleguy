@@ -180,8 +180,9 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// answer of each heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
-/// approval gate. With `[compaction]`, the assistant saves progress notes
-/// near the request cap, and the engine resets its window (ADR 0043).
+/// approval gate. Each run that `held` holds may only read (ADR 0052).
+/// With `[compaction]`, the assistant saves progress notes near the request
+/// cap, and the engine resets its window (ADR 0043).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -190,6 +191,7 @@ pub fn harness(
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
+    held: Arc<crate::guard::Unattended>,
 ) -> AgentHarness {
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
@@ -218,8 +220,10 @@ pub fn harness(
     if let Some(section) = &config.research {
         (harness, profile) = crate::research::apply(harness, profile, section);
     }
+    let mut policy: Arc<dyn autumn_harvest_agent::ToolPolicy> =
+        Arc::new(autumn_harvest_agent::AllowAll);
     if let Some(guard) = guard {
-        (harness, profile) = guard.apply(harness, profile);
+        (harness, profile, policy) = guard.apply(harness, profile);
     } else {
         #[cfg(feature = "council")]
         if config.council.is_some() {
@@ -233,6 +237,7 @@ pub fn harness(
             }
         }
     }
+    harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(policy, held)));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
         profile = crate::memory::profile(profile, &config.memory);
@@ -337,6 +342,26 @@ fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
         AgentStop::ReplyTooLarge => String::from("my answer was too large to send"),
         AgentStop::Interrupted => String::from("the op was interrupted"),
         other => format!("the op stopped early ({other:?})"),
+    }
+}
+
+/// The chat services that run: Discord with `discord`, Slack with `slack`.
+fn chat_services(discord: bool, slack: bool) -> Vec<Service> {
+    [(Service::Discord, discord), (Service::Slack, slack)]
+        .into_iter()
+        .filter_map(|(service, on)| on.then_some(service))
+        .collect()
+}
+
+/// Whether a person wrote `inbound`. A camel route is no person.
+#[cfg(feature = "followups")]
+fn from_person(inbound: &Inbound) -> bool {
+    #[cfg(feature = "camel")]
+    return inbound.channel.as_str() != crate::camel::CAMEL_CHANNEL;
+    #[cfg(not(feature = "camel"))]
+    {
+        let _ = inbound;
+        true
     }
 }
 
@@ -726,10 +751,7 @@ impl Daemon {
         extras: Extras,
     ) -> Result<Self> {
         let (runtime, mut rt) = open_runtime(db, extras.runtime.clone())?;
-        let services: Vec<Service> = [(Service::Discord, discord), (Service::Slack, extras.slack)]
-            .into_iter()
-            .filter_map(|(service, on)| on.then_some(service))
-            .collect();
+        let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         #[cfg(feature = "auto-approve")]
@@ -778,9 +800,12 @@ impl Daemon {
             #[cfg(feature = "skills")]
             skills_dir: crate::plans::SkillsDir::default(),
             untrusted: Arc::default(),
+            held: Arc::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
         };
+        #[cfg(feature = "camel")]
+        replies::hold_again(&mut kit, config)?;
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
@@ -1087,22 +1112,36 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot record, run or read the op.
     pub async fn handle(&mut self, inbound: &Inbound, reply_to: &str) -> Result<Response> {
+        self.handle_op(inbound, reply_to, false).await
+    }
+
+    /// Issues a pairing code to the stranger that sent `inbound`.
+    fn issue_code(&mut self, inbound: &Inbound, reply_to: &str) -> Response {
+        let pending = Pending {
+            channel: inbound.channel.clone(),
+            sender: inbound.sender.clone(),
+            reply_to: reply_to.to_owned(),
+            message_id: inbound.message_id.clone(),
+            issued_at: now_secs(),
+        };
+        let code = self.pending.issue(pending, fresh_code);
+        tracing::info!(sender = %inbound.sender, issued = code.is_some(), "a stranger asked to pair");
+        Response::Pairing {
+            code: code.map(|code| code.to_string()),
+        }
+    }
+
+    /// Runs one message as [`Self::handle`] does. With `held`, the run of
+    /// its op may only read (ADR 0052).
+    async fn handle_op(
+        &mut self,
+        inbound: &Inbound,
+        reply_to: &str,
+        held: bool,
+    ) -> Result<Response> {
         let id = match route(&self.routing, inbound) {
             Route::Agent(id) => id,
-            Route::Pairing => {
-                let pending = Pending {
-                    channel: inbound.channel.clone(),
-                    sender: inbound.sender.clone(),
-                    reply_to: reply_to.to_owned(),
-                    message_id: inbound.message_id.clone(),
-                    issued_at: now_secs(),
-                };
-                let code = self.pending.issue(pending, fresh_code);
-                tracing::info!(sender = %inbound.sender, issued = code.is_some(), "a stranger asked to pair");
-                return Ok(Response::Pairing {
-                    code: code.map(|code| code.to_string()),
-                });
-            }
+            Route::Pairing => return Ok(self.issue_code(inbound, reply_to)),
             Route::Drop => {
                 tracing::info!(channel = %inbound.channel, sender = %inbound.sender, "dropped a message");
                 return Ok(Response::Dropped);
@@ -1113,10 +1152,12 @@ impl Daemon {
         }
         // A person wrote, so a new chain of wakes may start.
         #[cfg(feature = "followups")]
-        self.kit.wake_links.last_person_ms.store(
-            (self.clock)().as_millisecond(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        if from_person(inbound) {
+            self.kit.wake_links.last_person_ms.store(
+                (self.clock)().as_millisecond(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before this message.
@@ -1137,6 +1178,12 @@ impl Daemon {
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
+        #[cfg(feature = "camel")]
+        if held {
+            self.hold_next_run(before.as_ref(), &inbound.message_id)?;
+        }
+        #[cfg(not(feature = "camel"))]
+        let _ = held;
         let key = inbound.message_id.as_str();
         let mark = usage::mark(&self.rt, &id)?;
         let op = AgentOp::message_with_id(inbound.text.as_str(), key);
@@ -1908,6 +1955,9 @@ enum Job {
     /// A batch of the camel routes.
     #[cfg(feature = "camel")]
     Camel(crate::camel::Apply),
+    /// One message of a camel reply route, which waits for its answer.
+    #[cfg(feature = "camel")]
+    Ask(crate::camel::Ask),
     /// A press of an approval button.
     Press {
         press: Press,
@@ -2087,6 +2137,16 @@ impl Handle {
     }
 }
 
+impl Jobs {
+    /// The asker of the camel reply routes: it sends each message to this
+    /// job loop.
+    #[cfg(feature = "camel")]
+    #[must_use]
+    pub fn asker(&self) -> crate::camel::Asker {
+        replies::asker(self.tx.downgrade())
+    }
+}
+
 /// A job queue, and a handle on it that speaks as `owner_uid`.
 #[must_use]
 pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
@@ -2137,6 +2197,8 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
         }
         #[cfg(feature = "camel")]
         Job::Camel(apply) => daemon.camel(apply).await,
+        #[cfg(feature = "camel")]
+        Job::Ask(ask) => daemon.ask(ask).await,
         Job::Cursors { service, reply } => {
             let _ = reply.send(daemon.cursors(service));
         }
@@ -2583,6 +2645,8 @@ mod reads;
 #[cfg(feature = "refine")]
 mod refine;
 mod reload;
+#[cfg(feature = "camel")]
+mod replies;
 #[cfg(feature = "auto-approve")]
 mod review;
 mod runs;
@@ -3799,6 +3863,7 @@ mod tests {
             id: String::from("inbox"),
             from,
             prompt: Some(String::from("A file arrived.")),
+            reply: None,
         });
         config
     }
@@ -3821,7 +3886,10 @@ mod tests {
             false,
         )
         .unwrap();
-        let camel = Camel::start(daemon.camel_mapper(config), db).await.unwrap();
+        let jobs = jobs(UID).1;
+        let camel = Camel::start(daemon.camel_mapper(config), db, jobs.asker())
+            .await
+            .unwrap();
         let listener = bind(&dir.join("lg.sock")).await.unwrap();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let stop = async {
@@ -3840,14 +3908,7 @@ mod tests {
             held
         };
         let (served, held) = tokio::join!(
-            run(
-                daemon,
-                listener,
-                Links::default(),
-                Some(camel),
-                jobs(UID).1,
-                stop
-            ),
+            run(daemon, listener, Links::default(), Some(camel), jobs, stop),
             watch
         );
         served.unwrap();
@@ -6821,6 +6882,8 @@ mod tests {
     mod google;
     #[cfg(feature = "patches")]
     mod patches;
+    #[cfg(feature = "camel")]
+    mod replies;
     #[cfg(feature = "research")]
     mod research;
     #[cfg(feature = "sandbox")]

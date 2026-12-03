@@ -26,6 +26,7 @@ use.
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
 | M5.5 | Hold a Sprite task while a run is in flight or a hook is open, so a pause never cuts a run ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | M5.6 | An owner request hook, so the zerg control plane forwards its pages to `lg serve` ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
+| M5.7 | Camel reply routes: `reply = { timeout_secs, actions }` on a `direct:` route, the reply kept by message id, a read-only run by default, a reload in place ([ADR 0052](adr/0052-camel-request-and-reply.md)). A network caller is later work | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |

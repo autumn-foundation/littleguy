@@ -26,6 +26,11 @@
 //! from = "file:/home/mark/lg-inbox?delete=true"
 //! prompt = "A file arrived. Summarize it."
 //!
+//! [[camel.route]]
+//! id = "ask"
+//! from = "direct:ask"
+//! reply = { timeout_secs = 120, actions = false }
+//!
 //! [memory]
 //! consolidate = "0 3 * * *"
 //! timezone = "Europe/London"
@@ -114,7 +119,9 @@
 //! `SLACK_APP_TOKEN` only.
 //!
 //! Each `[[camel.route]]` is a camel route that feeds the assistant. The
-//! owner writes it, so its messages need no pairing.
+//! owner writes it, so its messages need no pairing. A route with `reply`
+//! waits for the answer and returns it to the caller (ADR 0052). It reads
+//! from `direct:`, and its run is read-only unless `actions = true`.
 //!
 //! The `[memory]` section is optional. The assistant keeps notes across
 //! runs by default. Each night a consolidation pass turns its recent answers
@@ -395,6 +402,14 @@ pub enum ConfigError {
         id: String,
         /// The `from` URI.
         from: String,
+    },
+    /// The reply option of a camel route is not valid.
+    #[error("camel route `{id}`: {why}")]
+    CamelReply {
+        /// The route id.
+        id: String,
+        /// What is wrong.
+        why: String,
     },
 }
 
@@ -1678,7 +1693,17 @@ fn patches(
 pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 
 /// The camel components that a route may read from.
-pub const CAMEL_SCHEMES: [&str; 2] = ["file", "timer"];
+pub const CAMEL_SCHEMES: [&str; 3] = ["file", "timer", "direct"];
+
+/// The camel components that have a caller to answer. A reply route reads
+/// from one of them, and each of them needs a reply.
+pub const CAMEL_REPLY_SCHEMES: [&str; 1] = ["direct"];
+
+/// How long a reply route waits for the answer, by default.
+pub const DEFAULT_CAMEL_REPLY_SECS: u64 = 120;
+
+/// The longest wait of a reply route: one hour.
+pub const MAX_CAMEL_REPLY_SECS: u64 = 3600;
 
 /// The longest camel route id, in bytes.
 pub const MAX_CAMEL_ROUTE_ID: usize = 32;
@@ -2297,6 +2322,26 @@ struct RawCamelRoute {
     id: String,
     from: String,
     prompt: Option<String>,
+    reply: Option<RawCamelReply>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCamelReply {
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    actions: bool,
+}
+
+/// The reply option of a camel route. The route waits for the answer of
+/// the assistant, and returns it to the caller as the exchange body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CamelReply {
+    /// How long the route waits for the answer, in seconds.
+    pub timeout_secs: u64,
+    /// Whether the run of the message may write or act outside. The run is
+    /// unattended, so it is read-only by default.
+    pub actions: bool,
 }
 
 /// One camel route that feeds the assistant.
@@ -2308,6 +2353,8 @@ pub struct CamelRoute {
     pub from: String,
     /// Text that goes before each message body.
     pub prompt: Option<String>,
+    /// The reply option. `None` is a one-way route.
+    pub reply: Option<CamelReply>,
 }
 
 impl CamelRoute {
@@ -2345,13 +2392,52 @@ fn camel_routes(raw: Vec<RawCamelRoute>) -> Result<Vec<CamelRoute>, ConfigError>
                     from: route.from,
                 });
             }
+            let reply = camel_reply(&route.id, &route.from, route.reply)?;
             Ok(CamelRoute {
                 id: route.id,
                 from: route.from,
                 prompt: route.prompt.filter(|prompt| !prompt.trim().is_empty()),
+                reply,
             })
         })
         .collect()
+}
+
+/// Checks the reply option of the camel route `id`, which reads from
+/// `from`. A reply route needs a caller, and a caller needs a reply.
+fn camel_reply(
+    id: &str,
+    from: &str,
+    raw: Option<RawCamelReply>,
+) -> Result<Option<CamelReply>, ConfigError> {
+    let bad = |why: String| ConfigError::CamelReply {
+        id: id.to_owned(),
+        why,
+    };
+    let scheme = from.split_once(':').map_or(from, |(scheme, _)| scheme);
+    let caller = CAMEL_REPLY_SCHEMES.contains(&scheme);
+    let Some(raw) = raw else {
+        if caller {
+            return Err(bad(format!("a `{scheme}:` route needs `reply`")));
+        }
+        return Ok(None);
+    };
+    if !caller {
+        return Err(bad(format!(
+            "a `{scheme}:` route has no caller to answer: `reply` needs one of {}",
+            CAMEL_REPLY_SCHEMES.join(", ")
+        )));
+    }
+    let timeout_secs = raw.timeout_secs.unwrap_or(DEFAULT_CAMEL_REPLY_SECS);
+    if !(1..=MAX_CAMEL_REPLY_SECS).contains(&timeout_secs) {
+        return Err(bad(format!(
+            "`reply.timeout_secs` must be 1 to {MAX_CAMEL_REPLY_SECS}"
+        )));
+    }
+    Ok(Some(CamelReply {
+        timeout_secs,
+        actions: raw.actions,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3866,11 +3952,13 @@ mod tests {
                     id: String::from("inbox"),
                     from: String::from("file:/in?delete=true"),
                     prompt: Some(String::from("Read it.")),
+                    reply: None,
                 },
                 CamelRoute {
                     id: String::from("tick-1"),
                     from: String::from("timer:t?period=60000"),
                     prompt: None,
+                    reply: None,
                 },
             ]
         );
@@ -3901,6 +3989,64 @@ mod tests {
         );
         assert!(matches!(twice, Err(ConfigError::CamelRouteTwice(_))));
         assert!(Config::parse("owner = \"m\"\n[camel]\nother = 1\n").is_err());
+    }
+
+    fn reply_route(from: &str, reply: &str) -> Result<Config, ConfigError> {
+        Config::parse(&format!(
+            "owner = \"m\"\n[[camel.route]]\nid = \"ask\"\nfrom = \"{from}\"\nreply = {reply}\n"
+        ))
+    }
+
+    #[test]
+    fn a_reply_route_is_read_with_its_defaults() {
+        let config = reply_route("direct:ask", "{}").unwrap();
+        assert_eq!(
+            config.camel[0].reply,
+            Some(CamelReply {
+                timeout_secs: DEFAULT_CAMEL_REPLY_SECS,
+                actions: false,
+            })
+        );
+        let config = reply_route("direct:ask", "{ timeout_secs = 30, actions = true }").unwrap();
+        assert_eq!(
+            config.camel[0].reply,
+            Some(CamelReply {
+                timeout_secs: 30,
+                actions: true,
+            })
+        );
+        let plain =
+            Config::parse("owner = \"m\"\n[[camel.route]]\nid = \"a\"\nfrom = \"file:/x\"\n");
+        assert_eq!(plain.unwrap().camel[0].reply, None, "a route is one-way");
+    }
+
+    #[test]
+    fn a_reply_timeout_is_bounded() {
+        for secs in [0, MAX_CAMEL_REPLY_SECS + 1] {
+            let error = reply_route("direct:ask", &format!("{{ timeout_secs = {secs} }}"));
+            assert!(
+                matches!(error, Err(ConfigError::CamelReply { .. })),
+                "{secs}"
+            );
+        }
+        let longest = reply_route(
+            "direct:ask",
+            &format!("{{ timeout_secs = {MAX_CAMEL_REPLY_SECS} }}"),
+        );
+        assert!(longest.is_ok());
+        assert!(reply_route("direct:ask", "{ other = 1 }").is_err());
+    }
+
+    #[test]
+    fn a_reply_route_needs_a_caller_and_direct_needs_a_reply() {
+        for from in ["file:/in", "timer:t?period=1000"] {
+            let error = reply_route(from, "{}").unwrap_err();
+            assert!(matches!(error, ConfigError::CamelReply { .. }), "{from}");
+            assert!(error.to_string().contains("direct"), "{error}");
+        }
+        let one_way =
+            Config::parse("owner = \"m\"\n[[camel.route]]\nid = \"a\"\nfrom = \"direct:a\"\n");
+        assert!(matches!(one_way, Err(ConfigError::CamelReply { .. })));
     }
 
     #[test]

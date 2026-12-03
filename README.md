@@ -659,7 +659,9 @@ Three things to know:
   It never builds a shell command from them, so a page that littleguy read
   cannot turn an argument into a command. Write your scripts the same way.
 - **The hash stops drift, not an attack.** A script whose file changed since
-  you accepted it does not run, and the tab marks it. Code in the sandbox
+  you accepted it does not run, and the tab marks it. A file that is not in
+  the folder does not run either. If you set a new `[scripts] dir`, move
+  the files to it, because the daemon does not. Code in the sandbox
   can still write `memory.db` and the scripts folder, so the hash cannot
   stop a hostile run.
 

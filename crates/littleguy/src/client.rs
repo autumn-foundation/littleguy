@@ -587,6 +587,7 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ScriptFault;
 
     #[test]
     fn the_scripts_listing_names_drafts_drift_and_runs() {
@@ -608,6 +609,7 @@ mod tests {
             sha256: String::from("cd"),
             code: None,
             drifted: true,
+            fault: Some(ScriptFault::Changed),
             accepted_ms: 0,
         };
         let run = ScriptRunEntry {
@@ -622,12 +624,14 @@ mod tests {
             dir: String::from("/s"),
             network: false,
             drafts: vec![draft.clone()],
-            scripts: vec![script],
+            scripts: vec![script.clone()],
             runs: vec![run],
         });
         assert!(ok);
         assert!(
-            text.contains("walk-repo [python3]: Walk a repository. (its file changed"),
+            text.contains(
+                "walk-repo [python3]: Walk a repository. (it does not run: its file changed"
+            ),
             "{text}"
         );
         assert!(
@@ -646,6 +650,26 @@ mod tests {
             runs: Vec::new(),
         });
         assert_eq!(empty.0, "no scripts in /s yet");
+        // Issue 118: a missing file names the folder, not a change.
+        let moved = ScriptEntry {
+            fault: Some(ScriptFault::Missing {
+                dir: String::from("/new"),
+            }),
+            ..script.clone()
+        };
+        let line = render_scripts("/new", &[], &[moved], &[]);
+        assert!(
+            line.contains("(it does not run: its file is not in /new. If `[scripts] dir`"),
+            "{line}"
+        );
+        assert!(!line.contains("changed"), "{line}");
+        // An older daemon sends no fault.
+        let older = ScriptEntry {
+            fault: None,
+            ..script
+        };
+        let line = render_scripts("/s", &[], &[older], &[]);
+        assert!(line.ends_with("Walk a repository. (it does not run)"), "{line}");
         let shown = render_script_draft(&draft);
         assert!(
             shown.starts_with("draft 2: walk-repo [python3]\nreplaces"),

@@ -1092,6 +1092,44 @@ mod tests {
         assert!(matches!(back, Response::Reply { usage: Some(read), .. } if read == usage));
     }
 
+    /// Issue 118: the fault of a script goes on the wire, and a reply of
+    /// an older daemon without it still reads.
+    #[test]
+    fn a_script_carries_its_fault_and_an_older_reply_still_reads() {
+        let older = r#"{"name":"hello","runtime":"sh","description":"Says hi.","path":"/s/hello.sh","sha256":"ab","code":null,"drifted":true,"accepted_ms":0}"#;
+        let entry: ScriptEntry = serde_json::from_str(older).unwrap();
+        assert_eq!(entry.fault, None);
+        assert!(entry.drifted);
+        let missing = ScriptEntry {
+            fault: Some(ScriptFault::Missing {
+                dir: String::from("/new"),
+            }),
+            ..entry.clone()
+        };
+        let line = serde_json::to_string(&missing).unwrap();
+        assert!(
+            line.contains(r#""fault":{"kind":"missing","dir":"/new"}"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<ScriptEntry>(&line).unwrap(), missing);
+        let pinned = ScriptEntry {
+            drifted: false,
+            ..entry
+        };
+        let line = serde_json::to_string(&pinned).unwrap();
+        assert!(!line.contains("fault"), "{line}");
+        for fault in [
+            ScriptFault::Changed,
+            ScriptFault::NoFolder,
+            ScriptFault::Unreadable {
+                error: String::from("denied"),
+            },
+        ] {
+            let line = serde_json::to_string(&fault).unwrap();
+            assert_eq!(serde_json::from_str::<ScriptFault>(&line).unwrap(), fault);
+        }
+    }
+
     #[test]
     fn every_request_round_trips() {
         for request in [

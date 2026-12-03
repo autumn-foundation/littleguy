@@ -26,6 +26,8 @@ use.
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
 | M5.5 | Hold a Sprite task while a run is in flight or a hook is open, so a pause never cuts a run ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | M5.6 | An owner request hook, so the zerg control plane forwards its pages to `lg serve` ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
+| M5.7 | Each hook answer says the next wake of the runtime, and `POST /hooks/wake` takes a wake that the assistant booked on zerg, so zerg wakes a paused Sprite on time ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
+| M5.8 | An unread marker on the web chat for news that littleguy sends on its own: a badge, a `(n)` title prefix, a poll that appends news, and an optional notification ([ADR 0052](adr/0052-an-unread-marker-for-news.md)) | Done (#153) |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
@@ -33,14 +35,17 @@ use.
 | M2.6 | The skills and the accepted scripts mirrored into AletheiaDB, the scripts without their code ([ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md), step 3) | Done (#146) |
 | M2.7 | The research kept in AletheiaDB: each answered `sweep` row as a finding and the first window of each fetched page, a finding linked to the page it read, and the `recall` kinds `findings` and `pages` ([ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md), option C) | Done (#148) |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
+| F2.1 | The OAuth connections in the tenant database: a copy of the San Mateo store with a connection per call, and a move of `san-mateo.db` at the first start ([ADR 0052](adr/0052-san-mateo-in-the-tenant-database.md)) | Done |
 | F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [wheelhorsedev/zerg](https://github.com/wheelhorsedev/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
 | M5 | Postgres mode and camel request and reply | Planned |
 
 The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:
 design". The rest moved to zerg. The refine overlay log is in the tenant database from
-autumn-harvest 0.11 on. The San Mateo store stays out and waits on san-mateo
-#10. It keeps one connection open, which the replicator of the fleet cannot
-allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
+autumn-harvest 0.11 on. The San Mateo store is in the tenant database too,
+on a copy of the store that opens a connection per call. The published
+store keeps one connection open, which the replicator of the fleet cannot
+allow. The copy goes when san-mateo #10 ships
+([ADR 0052](adr/0052-san-mateo-in-the-tenant-database.md)).
 F2 keeps a job loop per owner. The plugin refuses the agent with
 `sqlite_per_tenant`, so the plugin driver waits on the engine
 ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)).

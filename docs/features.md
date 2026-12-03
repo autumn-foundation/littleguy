@@ -43,25 +43,25 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
-| `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `url` |
+| `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel` |
 | `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2` |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide clean proposals of goals and skills for the owner (ADR 0027). | none |
 | `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `reqwest`, `rustls` |
-| `fleet` | no | `[fleet]`: a tenant per owner on the database fleet of autumn-web. The tenant holds the memory, the episodes, the approvals and the refine overlays. The fleet ships each tenant to a directory or an S3-compatible store. One `lg serve` serves each owner of `tenants` (ADR 0048). The fleet needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-web/http-client`, `autumn-web/sqlite` |
+| `fleet` | no | `[fleet]`: a tenant per owner on the database fleet of autumn-web. The tenant holds the memory, the episodes, the approvals, the refine overlays and the OAuth connections. The fleet ships each tenant to a directory or an S3-compatible store. One `lg serve` serves each owner of `tenants` (ADR 0048). The fleet needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-web/http-client`, `autumn-web/sqlite` |
 | `followups` | yes | `wake_me` and `cancel_wake`: the assistant books a wake to look at something again later. | none |
-| `full` | no | Every integration. | `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `futures-util`, `harvest-camel`, `littleguy-core`, `regex`, `reqwest`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tracing`, `url`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite` |
-| `google` | no | `[google]`: the Gmail and Google Calendar tools. Needs `oauth`. | `axum`, `base64`, `san-mateo`, `san-mateo-sqlite` |
+| `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-core`, `regex`, `reqwest`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tracing`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite` |
+| `google` | no | `[google]`: the Gmail and Google Calendar tools. Needs `oauth`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls` |
 | `notes` | yes | `write_note` and the other note tools: notes in memory.db that a tick can write too (ADR 0029). | none |
-| `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. | `axum`, `san-mateo`, `san-mateo-sqlite` |
+| `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On a fleet, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `openai` | yes | `--model openai` and `--model openrouter`. | `littleguy-core`, `reqwest`, `rustls` |
-| `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `axum`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `url` |
+| `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
 | `reflection` | yes | The reflection after a memory consolidation pass: the assistant files ideas and drafts skills from what the pass learned. | none |
@@ -100,6 +100,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `followups` | no | The wakes that the assistant books (`wakes`). | none |
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |
 | `notes` | no | The notes of the assistant (`notes`, ADR 0029). | none |
+| `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |

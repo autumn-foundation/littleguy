@@ -518,7 +518,9 @@ workspace is read-only on a tick: `write_file` and `delete_file` are
 refused there with "this run may only read data", rather than answering
 success for a change that the engine would not keep. It cannot act
 outside or write anything that people see. When it has news, the answer waits in the web chat, labelled
-"littleguy, on its own". The heartbeat and the morning brief share the
+"littleguy, on its own". Each page then shows a badge on **Chat**, and
+the tab title gets a `(n)` prefix
+([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
 engine timer, and a brief slot always comes first.
 [ADR 0021](docs/adr/0021-the-heartbeat.md) explains the design. Each arm of
 the timer has a key that names what it sets, so a second arm at the same
@@ -807,7 +809,8 @@ Feature `oauth`, off by default.
 littleguy embeds [San Mateo](https://github.com/autumn-foundation/san-mateo)
 to keep OAuth tokens for later tools, such as mail and calendar. San Mateo
 seals each token with AES-256-GCM in `san-mateo.db`, next to `lg.db`, and
-refreshes it before it expires. Name each integration in `lg.toml`:
+refreshes it before it expires. On a fleet, the tokens live in the tenant
+database. Name each integration in `lg.toml`:
 
 ```toml
 [san_mateo]
@@ -1009,6 +1012,13 @@ that hold them, `[runs] keep_days`, and the page says so. `lg history`
 lists them too, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The pages answer while
 the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
+News that littleguy sends on its own puts a badge on **Chat** and a
+`(n)` prefix on the tab title. Opening the chat clears both. While the
+chat is open, it polls each minute and adds each new turn to the thread.
+A hidden tab, or a window without the focus, keeps the badge until you
+look. **Notify me of news** asks
+the browser to notify you while the tab is hidden
+([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
 calls that wait for approval, who can talk to the assistant, the refine
 overlays and the OAuth connections. An Approve or Deny button answers at
@@ -1061,10 +1071,10 @@ that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 ## Fleet
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
-section, the memory, the episode log, the approvals and the refine
-overlays live in a tenant database, `<owner>.db`, on the database fleet of
-autumn-web. The fleet ships the WAL of each file to a replica. The runtime
-of the owner moves to `<owner>.harvest.db` beside it:
+section, the memory, the episode log, the approvals, the refine overlays
+and the OAuth connections live in a tenant database, `<owner>.db`, on the
+database fleet of autumn-web. The fleet ships the WAL of each file to a
+replica. The runtime of the owner moves to `<owner>.harvest.db` beside it:
 
 ```toml
 [fleet]
@@ -1085,12 +1095,13 @@ force_path_style = true
 Any S3-compatible store fits: R2, S3 or Tigris. Each tenant ships under
 `littleguy/tenants/<owner>`, the key of F1, so an F1 replica restores. The
 first start moves the rows of `memory.db` into the tenant database. With a
-`[refine]` section, it also moves the rows of `overlays.db`. Each old file
-then gets the suffix `.imported`. The start also moves `lg.db` to
+`[refine]` section, it also moves the rows of `overlays.db`. With a
+`[san_mateo]` section, it also moves the rows of `san-mateo.db`, still
+sealed under `LG_SAN_MATEO_KEY`. Each old file then gets the suffix
+`.imported`. The start also moves `lg.db` to
 `<owner>.harvest.db`, and `lg.db.moved` names the new place. Serve an owner
-from one host only: nothing fences a second host yet. The OAuth
-connections stay on the volume for now. The runtime file does not ship
-yet.
+from one host only: nothing fences a second host yet. The runtime file
+does not ship yet.
 
 One `lg serve` serves each owner of `tenants`. A relative path starts at
 the folder of the host config. Each owner gets its own daemon, its own
@@ -1108,8 +1119,9 @@ lg --tenant ana ui                       # a sign-in link of ana
 lg --tenant ana keys set OPENAI_API_KEY < key.txt  # a house key of ana
 ```
 
-[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) and
-[ADR 0048](docs/adr/0048-an-agent-per-tenant-on-a-database-fleet.md)
+[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md),
+[ADR 0048](docs/adr/0048-an-agent-per-tenant-on-a-database-fleet.md) and
+[ADR 0052](docs/adr/0052-san-mateo-in-the-tenant-database.md)
 explain the design.
 
 ## Refine loop

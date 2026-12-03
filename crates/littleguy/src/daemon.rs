@@ -847,6 +847,24 @@ impl Daemon {
         self
     }
 
+    /// Stops the parts of a daemon that never ran: the refresh loop and
+    /// the pages of San Mateo.
+    #[cfg_attr(
+        not(feature = "oauth"),
+        expect(
+            clippy::unused_async,
+            reason = "only San Mateo needs an await, and this build has none"
+        )
+    )]
+    pub async fn stop_unrun(self) {
+        #[cfg(feature = "oauth")]
+        if let Some(connections) = self.connections {
+            connections.stop().await;
+        }
+        #[cfg(not(feature = "oauth"))]
+        drop(self);
+    }
+
     /// Hands out sign-in links of the web pages with `logins`.
     #[must_use]
     pub fn with_logins(mut self, logins: crate::web::Logins) -> Self {
@@ -1003,6 +1021,11 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::Unread => self.unread().await,
+            Request::MarkSeen { mark } => self
+                .kit
+                .stores()
+                .and_then(|stores| mark_seen(&stores, &mark)),
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
@@ -1015,7 +1038,7 @@ impl Daemon {
                     })
                 })
             }
-            Request::NewConversation => self.new_conversation().await,
+            Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
@@ -1338,6 +1361,36 @@ impl Daemon {
             let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
             Ok(Response::History { turns })
         }
+    }
+
+    /// How many turns that the assistant sent on its own came after the
+    /// seen mark.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stores do not open, or the runtime cannot
+    /// read the state.
+    async fn unread(&mut self) -> Result<Response> {
+        let stores = self.kit.stores()?;
+        let state = self.state().await?;
+        unread_of(state.as_ref(), &stores)
+    }
+
+    /// Starts a new conversation, and marks its empty thread as seen. The
+    /// old marks name turns that are gone. A copy of the last seen turn in
+    /// the new thread must not hide its news.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the clear fails, or the stores cannot write.
+    async fn new_conversation_and_mark(&mut self) -> Result<Response> {
+        let answer = self.new_conversation().await?;
+        if matches!(answer, Response::Cleared) {
+            self.kit
+                .stores()?
+                .mark_seen(&crate::protocol::SeenMark::default())?;
+        }
+        Ok(answer)
     }
 
     /// Starts a new conversation: the assistant forgets its transcript. The
@@ -1756,6 +1809,55 @@ impl Daemon {
         Ok(())
     }
 
+    /// The time of the next wake of the runtime, in epoch milliseconds. A
+    /// failed read logs and gives none, so a hook still answers.
+    #[must_use]
+    pub fn next_wake_ms(&self) -> Option<i64> {
+        self.rt.next_wake_at().unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "the next wake could not be read");
+            None
+        })
+    }
+
+    /// Books a fleet wake that is due now (M5.7). The next tick arms it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this build or config keeps no wakes, the store
+    /// refuses the wake, or the store fails.
+    #[cfg(feature = "followups")]
+    pub fn book_fleet_wake(&self, key: &str, note: &str) -> Result<()> {
+        let Some(stores) = self
+            .kit
+            .stores
+            .as_ref()
+            .filter(|_| self.kit.config.tools.plans)
+        else {
+            bail!("fleet wakes need `[tools] plans`, where the wakes live");
+        };
+        let now = (self.clock)().as_millisecond();
+        stores.add_due_wake(&format!("fleet:{key}"), note, now)?;
+        self.kit
+            .wake_links
+            .changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// A build without follow-ups keeps no wakes.
+    ///
+    /// # Errors
+    ///
+    /// Always: this build has no follow-ups.
+    #[cfg(not(feature = "followups"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with follow-ups reads the daemon"
+    )]
+    pub fn book_fleet_wake(&self, _key: &str, _note: &str) -> Result<()> {
+        bail!("this build has no follow-ups, so it keeps no fleet wakes")
+    }
+
     /// Drives the assistant until it blocks, so a due timer fires. Then it
     /// arms the next brief slot.
     ///
@@ -1916,7 +2018,27 @@ enum Job {
     /// A tick from outside, such as a hook that wakes a sleeping host. The
     /// answer comes once the runs block, so the caller holds the host
     /// awake while they work.
-    Tick { reply: oneshot::Sender<bool> },
+    Tick { reply: oneshot::Sender<Ticked> },
+    /// The time of the next wake of the runtime, for a hook answer.
+    NextWake { reply: oneshot::Sender<Option<i64>> },
+    /// A wake that the fleet control plane booked is due (M5.7). The daemon
+    /// books it as a wake due now, then ticks.
+    FleetWake {
+        key: String,
+        note: String,
+        reply: oneshot::Sender<Result<Ticked, String>>,
+    },
+}
+
+/// What a tick from outside did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticked {
+    /// Whether the tick worked.
+    pub worked: bool,
+    /// When the runtime wakes next, in epoch milliseconds: the first
+    /// unfired timer or schedule slot (autumn-harvest #2650). A host that
+    /// sleeps needs a tick from outside then.
+    pub next_wake_ms: Option<i64>,
 }
 
 /// One button press, as each chat service gives it.
@@ -2071,13 +2193,43 @@ impl Handle {
         receiver
     }
 
-    /// Ticks the daemon now, as its own timer does, and waits until the
-    /// runs block. Returns whether the tick worked.
+    /// The time of the next wake of the runtime, in epoch milliseconds.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn tick(&self) -> Result<bool> {
+    pub async fn next_wake(&self) -> Result<Option<i64>> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Job::NextWake { reply })
+            .await
+            .context("the daemon is stopping")?;
+        answer.await.context("the daemon dropped the request")
+    }
+
+    /// Books the fleet wake `key` with its untrusted `note` as due now,
+    /// then ticks. The outer error says the daemon stops. The inner one
+    /// says why the wake was not booked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before it answers.
+    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Job::FleetWake { key, note, reply })
+            .await
+            .context("the daemon is stopping")?;
+        answer.await.context("the daemon dropped the wake")
+    }
+
+    /// Ticks the daemon now, as its own timer does, and waits until the
+    /// runs block. Returns whether the tick worked, and the next wake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before it answers.
+    pub async fn tick(&self) -> Result<Ticked> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Job::Tick { reply })
@@ -2160,15 +2312,36 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             daemon.release_held().await;
         }
         Job::Tick { reply } => {
-            let worked = match daemon.tick().await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "a hook tick failed");
-                    false
-                }
-            };
-            let _ = reply.send(worked);
+            let _ = reply.send(hook_tick(daemon).await);
         }
+        Job::NextWake { reply } => {
+            let _ = reply.send(daemon.next_wake_ms());
+        }
+        Job::FleetWake { key, note, reply } => {
+            let booked = daemon
+                .book_fleet_wake(&key, &note)
+                .map_err(|error| format!("{error:#}"));
+            let answer = match booked {
+                Ok(()) => Ok(hook_tick(daemon).await),
+                Err(error) => Err(error),
+            };
+            let _ = reply.send(answer);
+        }
+    }
+}
+
+/// One tick from a hook, and the next wake after it.
+async fn hook_tick(daemon: &mut Daemon) -> Ticked {
+    let worked = match daemon.tick().await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "a hook tick failed");
+            false
+        }
+    };
+    Ticked {
+        worked,
+        next_wake_ms: daemon.next_wake_ms(),
     }
 }
 
@@ -2597,14 +2770,42 @@ mod slack;
 #[cfg(feature = "slack")]
 pub use slack::SlackInbox;
 
+/// The unread answer for the conversation at `state`, against the seen
+/// mark in `stores`.
+///
+/// # Errors
+///
+/// Returns an error when the stores cannot read the mark.
+fn unread_of(
+    state: Option<&autumn_harvest_agent::AgentState>,
+    stores: &SqliteStores,
+) -> Result<Response> {
+    let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
+    let mark = stores.seen_mark()?;
+    Ok(Response::Unread {
+        count: crate::unread::count(&turns, mark.as_ref()),
+    })
+}
+
+/// Keeps `mark` as the point that the owner saw last.
+///
+/// # Errors
+///
+/// Returns an error when the stores cannot write.
+fn mark_seen(stores: &SqliteStores, mark: &crate::protocol::SeenMark) -> Result<Response> {
+    stores.mark_seen(mark)?;
+    Ok(Response::Seen)
+}
+
 /// The text turns of `transcript`, oldest first. A turn joins the text
 /// parts of one message. Tool calls, tool results and system text are not
 /// turns, and a message with no text is left out.
 fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
     use autumn_harvest_agent::ChatRole;
     let mut turns = Vec::new();
-    // A tick prompt is not a person. The next answer is the assistant on
-    // its own.
+    // A tick prompt is not a person. Each answer after it, up to the next
+    // person, is the assistant on its own. A tick can write text beside a
+    // tool call before its news.
     let mut after_tick = false;
     for message in transcript {
         let text = message_text(message);
@@ -2620,7 +2821,7 @@ fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
                 after_tick = false;
                 Speaker::Person
             }
-            ChatRole::Assistant if std::mem::take(&mut after_tick) => Speaker::Unprompted,
+            ChatRole::Assistant if after_tick => Speaker::Unprompted,
             ChatRole::Assistant => Speaker::Assistant,
             ChatRole::System | ChatRole::Tool => continue,
         };
@@ -2949,15 +3150,24 @@ mod tests {
                 arguments: serde_json::json!({}),
             }],
         };
+        // A tick can write text beside a tool call before its news.
+        let mut preamble = call.clone();
+        preamble
+            .content
+            .insert(0, ContentPart::Text(String::from("Checking goals.")));
         let transcript = vec![
             ChatMessage::text(ChatRole::User, "hi"),
             ChatMessage::text(ChatRole::Assistant, "hello"),
-            ChatMessage::text(ChatRole::User, tick),
+            ChatMessage::text(ChatRole::User, tick.clone()),
             call,
             ChatMessage::text(ChatRole::Tool, "{}"),
             ChatMessage::text(ChatRole::Assistant, "Goal 1 shipped."),
             ChatMessage::text(ChatRole::User, "nice"),
             ChatMessage::text(ChatRole::Assistant, "thanks"),
+            ChatMessage::text(ChatRole::User, tick),
+            preamble,
+            ChatMessage::text(ChatRole::Tool, "{}"),
+            ChatMessage::text(ChatRole::Assistant, "Goal 2 is due."),
         ];
         let from: Vec<Speaker> = turns(&transcript).iter().map(|turn| turn.from).collect();
         assert_eq!(
@@ -2967,7 +3177,9 @@ mod tests {
                 Speaker::Assistant,
                 Speaker::Unprompted,
                 Speaker::Person,
-                Speaker::Assistant
+                Speaker::Assistant,
+                Speaker::Unprompted,
+                Speaker::Unprompted
             ]
         );
     }
@@ -4664,6 +4876,133 @@ mod tests {
             !turns.iter().any(|turn| turn.text.contains("[littleguy")),
             "a tick prompt shows in the history"
         );
+    }
+
+    /// The unread count, from the loop and from the reads beside it. Both
+    /// must agree.
+    async fn unread_count(daemon: &mut Daemon) -> u64 {
+        let looped = daemon.handle_request(UID, Request::Unread).await;
+        // As the run loop does after each job.
+        daemon.publish();
+        let beside = daemon.reads().answer(UID, &Request::Unread).await;
+        assert_eq!(beside.as_ref(), Some(&looped), "the reads disagree");
+        let Response::Unread { count } = looped else {
+            panic!("no unread count");
+        };
+        count
+    }
+
+    /// Marks the whole thread as seen, as the chat page does.
+    async fn see_all(daemon: &mut Daemon) {
+        let Response::History { turns } = daemon.handle_request(UID, Request::History).await else {
+            panic!("no history");
+        };
+        let mark = crate::unread::mark_of(&turns);
+        assert_eq!(
+            daemon.handle_request(UID, Request::MarkSeen { mark }).await,
+            Response::Seen
+        );
+    }
+
+    #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_with_news_raises_the_unread_count_and_a_mark_clears_it() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at("2026-11-14T12:00:00Z");
+        let hand = clock.clone();
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &heartbeat_config(),
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_clock(move || hand.now());
+        daemon.tick().await.unwrap();
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "u-1",
+                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                ),
+            )
+            .await;
+        // The owner saw the thread. A person turn is no news.
+        see_all(&mut daemon).await;
+        assert_eq!(unread_count(&mut daemon).await, 0);
+
+        // The heartbeat has news: the count goes up.
+        let before = model.calls.load(Ordering::SeqCst);
+        clock.set("2026-11-14T13:00:02Z");
+        tick_until(&mut daemon, || model.calls.load(Ordering::SeqCst) > before).await;
+        assert_eq!(unread_count(&mut daemon).await, 1);
+
+        // The owner opens the chat: the count clears.
+        see_all(&mut daemon).await;
+        assert_eq!(unread_count(&mut daemon).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_conversation_resets_the_seen_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("c-1", "hello")).await;
+        see_all(&mut daemon).await;
+        assert_eq!(
+            daemon.handle_request(UID, Request::NewConversation).await,
+            Response::Cleared
+        );
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        assert_eq!(
+            stores.seen_mark().unwrap(),
+            Some(crate::protocol::SeenMark::default())
+        );
+        // News, then the same greeting as the last seen turn. The copy
+        // does not hide the news.
+        let tick = format!("{}\nany news", crate::wake::HEARTBEAT_MARK);
+        daemon.handle_request(UID, request("c-2", &tick)).await;
+        daemon.handle_request(UID, request("c-3", "hello")).await;
+        assert_eq!(unread_count(&mut daemon).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_seen_mark_is_the_owners_and_lives_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mark = crate::protocol::SeenMark {
+            turns: 2,
+            tail: vec![5],
+        };
+        {
+            let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+            // No conversation yet: nothing is unread.
+            assert_eq!(unread_count(&mut daemon).await, 0);
+            // A turn of the owner and its answer are no news.
+            daemon.handle_request(UID, request("s-1", "hello")).await;
+            see_all(&mut daemon).await;
+            assert_eq!(unread_count(&mut daemon).await, 0);
+            for stranger in [Request::Unread, Request::MarkSeen { mark: mark.clone() }] {
+                assert!(matches!(
+                    daemon.handle_request(UID + 1, stranger.clone()).await,
+                    Response::Error { .. }
+                ));
+                assert_eq!(daemon.reads().answer(UID + 1, &stranger).await, None);
+            }
+            assert_eq!(
+                daemon
+                    .handle_request(UID, Request::MarkSeen { mark: mark.clone() })
+                    .await,
+                Response::Seen
+            );
+        }
+        let daemon = open(&db, Arc::new(OfflineModel::new()));
+        let stores = crate::memory::open(&db, None).unwrap();
+        assert_eq!(stores.seen_mark().unwrap(), Some(mark));
+        drop(daemon);
     }
 
     /// A model whose consolidation replies do not parse, and that answers

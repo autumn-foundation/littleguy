@@ -733,6 +733,41 @@ async fn the_oauth_connections_come_back_from_the_replica() {
         access_token(&back, "google", "c-1").await.unwrap(),
         "at-google"
     );
+    // The mail and calendar tools send with the token that came back.
+    #[cfg(feature = "google")]
+    {
+        use littleguy_tools::google::{ApiRequest, GoogleApi};
+        let base = crate::oauth::tests::GOOGLE;
+        let mail = format!("{base}/gmail/v1/users/me/messages");
+        let calendar = format!("{base}/calendar/v3/calendars/primary/events");
+        for url in [&mail, &calendar] {
+            fake.reply(
+                "GET",
+                url,
+                san_mateo::transport::HttpResponse::json(200, &json!({})),
+            );
+        }
+        let api = back.google("google");
+        for endpoint in [
+            "/gmail/v1/users/me/messages",
+            "/calendar/v3/calendars/primary/events",
+        ] {
+            let request = ApiRequest {
+                method: "GET",
+                endpoint: endpoint.to_owned(),
+                params: Vec::new(),
+                body: None,
+            };
+            assert_eq!(api.send(request).await.unwrap().status, 200);
+        }
+        for url in [&mail, &calendar] {
+            let sent = fake.requests_to(url);
+            assert_eq!(
+                sent[0].header_value("authorization"),
+                Some("Bearer at-google")
+            );
+        }
+    }
     back.stop().await;
     fleet.close().await;
 }

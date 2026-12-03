@@ -19,7 +19,8 @@
 //! key sends it once.
 //!
 //! The file also keeps the reply of each camel reply route by message id
-//! (`camel_replies`, with the `camel` feature).
+//! (`camel_replies`), and the run of each op (`camel_runs`), with the
+//! `camel` feature.
 //!
 //! The file also keeps each tool call that waits for an approval
 //! ([`approvals`]), and the goals and ideas of the assistant (`plans`,
@@ -245,9 +246,15 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE TABLE IF NOT EXISTS camel_replies (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
-    run_id     TEXT,
-    ok         INTEGER,
-    text       TEXT,
+    ok         INTEGER NOT NULL,
+    text       TEXT NOT NULL,
+    at_ms      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS camel_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id     TEXT NOT NULL UNIQUE,
+    message_id TEXT NOT NULL,
+    held       INTEGER NOT NULL,
     at_ms      INTEGER NOT NULL
 );
 ";
@@ -267,7 +274,7 @@ pub enum StoreError {
 }
 
 /// The tables of the stores, in the order an import copies them.
-const TABLES: [&str; 21] = [
+const TABLES: [&str; 22] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -289,6 +296,7 @@ const TABLES: [&str; 21] = [
     "scripts",
     "script_runs",
     "camel_replies",
+    "camel_runs",
 ];
 
 /// Where the stores get a connection.

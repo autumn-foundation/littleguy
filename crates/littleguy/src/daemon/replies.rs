@@ -12,14 +12,14 @@
 //! keeps the rule.
 
 use anyhow::Result;
-use autumn_harvest_agent::AgentState;
-use littleguy_core::{Config, Inbound, MessageId};
+use autumn_harvest_agent::{AgentState, AgentStatus, ChatRole};
+use littleguy_core::Inbound;
 use littleguy_stores::camel_replies::KeptReply;
 use tokio::sync::mpsc;
 
 use super::reload::Kit;
-use super::{Daemon, Job, answer_in, run_id};
-use crate::camel::{Ask, Asker};
+use super::{Daemon, Job, answer_in, message_text, run_id};
+use crate::camel::{Ask, Asker, CAMEL_CHANNEL};
 use crate::protocol::Response;
 
 /// The reply when the assistant failed in a way that the caller cannot
@@ -40,16 +40,13 @@ pub(super) fn asker(jobs: mpsc::WeakSender<Job>) -> Asker {
     })
 }
 
-/// Holds again the newest runs that the store holds, so a reply op that
-/// ran at a crash stays read-only after the start.
+/// Holds again the newest runs that the store holds, so an op that ran at a
+/// crash stays read-only after the start.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
-pub(super) fn hold_again(kit: &mut Kit, config: &Config) -> Result<()> {
-    if !crate::camel::any_reply(&config.camel) {
-        return Ok(());
-    }
+pub(super) fn hold_again(kit: &mut Kit) -> Result<()> {
     let newest = kit
         .stores()?
         .held_camel_runs(u32::try_from(crate::guard::MAX_HELD_RUNS)?)?;
@@ -60,8 +57,13 @@ pub(super) fn hold_again(kit: &mut Kit, config: &Config) -> Result<()> {
 }
 
 impl Daemon {
-    /// Answers one ask of a reply route. The answer goes to its caller.
+    /// Answers one ask of a reply route. The answer goes to its caller. An
+    /// ask whose caller left runs no op: a redelivery runs it later.
     pub(super) async fn ask(&mut self, ask: Ask) {
+        if ask.reply.is_closed() {
+            tracing::info!(message = %ask.inbound.message_id, "a camel caller left before its op");
+            return;
+        }
         let answer = match self.camel_reply(&ask.inbound, ask.actions).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -69,7 +71,7 @@ impl Daemon {
                 Err(String::from(FAILED))
             }
         };
-        // A caller that timed out gets no answer. The reply is kept.
+        // A caller that timed out gets no answer. The store keeps the reply.
         let _ = ask.reply.send(answer);
     }
 
@@ -89,27 +91,38 @@ impl Daemon {
         if let Some(kept) = stores.camel_reply(key)? {
             return Ok(outcome(kept));
         }
+        // A paused assistant holds the op and runs it later, in a run that
+        // nobody can know now.
+        if let Some(state) = self.state().await?
+            && !matches!(state.status, AgentStatus::Open)
+        {
+            return Ok(Err(String::from(
+                "the assistant does not take work now: send the message again later",
+            )));
+        }
         let response = self.handle_op(inbound, "", !actions).await;
         // The learn mode ends with the op, also when the op failed.
         self.kit.held.learn(false);
         let now = (self.clock)().as_millisecond();
         for run in self.kit.held.take_learned() {
-            stores.hold_camel_run(key, &run, now)?;
+            stores.record_camel_run(key, &run, true, now)?;
         }
         let kept = match response? {
             Response::Reply { text, .. } => KeptReply { ok: true, text },
-            Response::Waiting { approval } => KeptReply {
-                ok: true,
-                text: crate::approvals::waiting_text(approval),
-            },
             Response::NoAnswer { reason } => KeptReply {
                 ok: false,
                 text: reason,
             },
-            Response::Duplicate { .. } => answer_again(self.state().await?, inbound),
-            Response::Busy { approval } => {
+            Response::Duplicate { .. } => answer_again(
+                self.state().await?,
+                stores.camel_run_of(key)?.as_deref(),
+                inbound,
+            ),
+            Response::Waiting { approval } | Response::Busy { approval } => {
+                // The answer comes after the decision. A redelivery then
+                // gets it.
                 return Ok(Err(format!(
-                    "the assistant waits for a decision on request {approval}: send it again later"
+                    "the assistant waits for a decision on request {approval}: send the message again later"
                 )));
             }
             Response::Dropped => {
@@ -124,38 +137,78 @@ impl Daemon {
         Ok(outcome(kept))
     }
 
-    /// Holds the run of the next op read-only. `before` is the state before
-    /// the op. With no state, the run id is not known, so each run that
-    /// calls a tool in the op is held.
+    /// Prepares the op of `inbound` before its send. Camel text comes from
+    /// outside, so it marks untrusted input. Before a camel op, it records
+    /// the run that the op is to take, and returns it. With no state, that
+    /// run is not known. With `held`, the run may only read, and so may each
+    /// run that calls a tool in the op.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub(super) fn hold_next_run(
+    pub(super) fn hold_op(
         &mut self,
+        inbound: &Inbound,
+        held: bool,
         before: Option<&AgentState>,
-        message_id: &MessageId,
-    ) -> Result<()> {
-        let Some(state) = before else {
+    ) -> Result<Option<String>> {
+        if inbound.channel.as_str() != CAMEL_CHANNEL {
+            return Ok(None);
+        }
+        self.kit.untrusted.see();
+        if held {
+            // A tick that falls due before the op takes the next run. The
+            // learn mode holds the run of the op also then.
             self.kit.held.learn(true);
-            return Ok(());
+        }
+        let Some(state) = before else {
+            return Ok(None);
         };
         let run = run_id(state, state.segments);
         // The store first: a crash after this line keeps the hold.
         let now = (self.clock)().as_millisecond();
         self.kit
             .stores()?
-            .hold_camel_run(message_id.as_str(), &run, now)?;
-        self.kit.held.hold(&run);
+            .record_camel_run(inbound.message_id.as_str(), &run, held, now)?;
+        if held {
+            self.kit.held.hold(&run);
+        }
+        Ok(Some(run))
+    }
+
+    /// Frees `run`, which no op took.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub(super) fn release_run(&mut self, run: &str) -> Result<()> {
+        self.kit.held.release(run);
+        self.kit.stores()?.release_camel_run(run)?;
         Ok(())
     }
 }
 
 /// The answer of an op that ran before, but whose reply is not kept: a
-/// crash came between the op and the keep. The transcript in `state` holds
-/// it.
-fn answer_again(state: Option<AgentState>, inbound: &Inbound) -> KeptReply {
-    match state.map(|state| answer_in(&state.transcript, &inbound.text)) {
+/// failure or a crash came between the op and the keep. `run` is the run
+/// that the op took. The transcript in `state` holds the answer while that
+/// run is the last run. After a later run, nobody can tell which answer is
+/// the answer of the op.
+fn answer_again(state: Option<AgentState>, run: Option<&str>, inbound: &Inbound) -> KeptReply {
+    let found = state.and_then(|state| {
+        let last = state
+            .segments
+            .checked_sub(1)
+            .map(|segment| run_id(&state, segment));
+        let asked = state
+            .transcript
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::User)
+            .is_some_and(|message| message_text(message) == inbound.text.trim());
+        (run.is_some() && last.as_deref() == run && asked)
+            .then(|| answer_in(&state.transcript, &inbound.text))
+    });
+    match found {
         Some(Response::Reply { text, .. }) => KeptReply { ok: true, text },
         _ => KeptReply {
             ok: false,

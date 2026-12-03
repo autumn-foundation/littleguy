@@ -23,7 +23,7 @@ use std::time::Duration;
 use autumn_harvest_agent::flow::{FlowRules, effect_label, labels};
 use autumn_harvest_agent::{
     AgentHarness, AgentProfile, BoxFuture, ChatMessage, ContentPart, Rule, RunInfo, Tool, ToolCall,
-    ToolDecision, ToolPolicy, ToolRules,
+    ToolDecision, ToolEffect, ToolPolicy, ToolRules,
 };
 use littleguy_stores::SqliteStores;
 
@@ -233,6 +233,15 @@ impl Unattended {
         drop(held);
     }
 
+    /// Releases `run_id`, when no op ran in it.
+    #[cfg(feature = "camel")]
+    pub fn release(&self, run_id: &str) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id| id != run_id);
+    }
+
     /// Holds each run that calls a tool while `on` is set.
     #[cfg(feature = "camel")]
     pub fn learn(&self, on: bool) {
@@ -245,7 +254,8 @@ impl Unattended {
         std::mem::take(&mut *self.learned.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Whether `run_id` is read-only. While learning, it holds the run.
+    /// Whether `run_id`, or the run that started it, is read-only. While
+    /// learning, it holds the run.
     pub fn holds(&self, run_id: &str) -> bool {
         if self.learning.load(Ordering::SeqCst) {
             self.hold(run_id);
@@ -260,12 +270,21 @@ impl Unattended {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|id| id == run_id)
+            .any(|id| starts(id, run_id))
     }
 }
 
-/// A policy that refuses each call that writes or acts outside in a held
-/// run, with the read-only rule of the engine. `inner` decides the rest.
+/// Whether `held` is `run_id`, or a run that started it. The engine names
+/// a child run `<parent>:<name>`.
+fn starts(held: &str, run_id: &str) -> bool {
+    run_id
+        .strip_prefix(held)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
+/// A policy that lets a held run call only the tools that read. It refuses
+/// each other call, also each `internal` call, such as a memory note.
+/// `inner` decides the rest.
 #[derive(Debug)]
 pub struct ReadOnlyRuns {
     inner: Arc<dyn ToolPolicy>,
@@ -280,7 +299,7 @@ impl ReadOnlyRuns {
         Self {
             inner,
             runs,
-            rules: ToolRules::read_only(),
+            rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
         }
     }
 }
@@ -548,7 +567,19 @@ mod tests {
         );
         runs.hold("life:s1");
         assert_eq!(decide(&read, "life:s1").await, ToolDecision::Allow);
-        assert_eq!(decide(&note, "life:s1").await, ToolDecision::Allow);
+        assert!(
+            matches!(decide(&note, "life:s1").await, ToolDecision::Deny { .. }),
+            "a held run keeps no note"
+        );
+        assert!(
+            matches!(decide(&send, "life:s1:d0").await, ToolDecision::Deny { .. }),
+            "a child run of a held run is held"
+        );
+        assert_eq!(
+            decide(&send, "life:s10").await,
+            ToolDecision::Allow,
+            "only the run and its children"
+        );
         assert!(matches!(
             decide(&write, "life:s1").await,
             ToolDecision::Deny { .. }
@@ -607,6 +638,17 @@ mod tests {
         assert!(!runs.holds("life:s1"));
         assert_eq!(runs.take_learned(), ["life:s0"]);
         assert_eq!(runs.take_learned(), Vec::<String>::new());
+    }
+
+    #[cfg(feature = "camel")]
+    #[test]
+    fn a_released_run_is_free() {
+        let runs = Unattended::default();
+        runs.hold("life:s1");
+        runs.hold("life:s2");
+        runs.release("life:s1");
+        assert!(!runs.holds("life:s1"));
+        assert!(runs.holds("life:s2"));
     }
 
     #[test]

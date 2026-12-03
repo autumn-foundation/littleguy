@@ -209,8 +209,14 @@ async fn a_reply_route_fails_after_its_timeout_and_keeps_the_late_reply() {
             .is_err_and(|error| error.contains("no answer within 1 s")),
         "{late:?}"
     );
-    // The op runs on. Its reply is kept, and a redelivery gets it.
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    // The op runs on. The store keeps its reply, and a redelivery gets it.
+    let stores = crate::memory::open(&db, None).unwrap();
+    for _ in 0..200 {
+        if stores.camel_reply("camel:ask:q-1").unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let kept = call(&serving.producer, "q-1", "slow").await;
     assert_eq!(kept.as_deref(), Ok("littleguy (offline): you said 'slow'"));
     serving.stop().await;
@@ -272,6 +278,70 @@ async fn a_reload_changes_a_reply_route_in_place() {
     assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
     let gone = call(&serving.producer, "q-3", "hi").await;
     assert!(gone.is_err(), "a removed route answered: {gone:?}");
+    serving.stop().await;
+}
+
+/// A reload that stops a reply route fails its waiting exchange at once.
+/// The job loop does not wait for it, and its op never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_fails_a_waiting_exchange_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let file = dir.path().join("lg.toml");
+    let routed = |prompt: &str| {
+        format!(
+            "owner = \"mark\"\n[[camel.route]]\nid = \"{ROUTE}\"\nfrom = \"direct:{ROUTE}\"\n\
+             prompt = \"{prompt}\"\nreply = {{ timeout_secs = 30 }}\n"
+        )
+    };
+    std::fs::write(&file, routed("One.")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Slow {
+        pause: Duration::from_millis(1_500),
+        inner: OfflineModel::new(),
+    });
+    let daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone());
+    let serving = Serving::start_daemon(&db, &config, daemon).await;
+    // An owner op keeps the job loop busy. The reload and then the ask
+    // wait behind it.
+    let busy = serving.handle.clone();
+    let chat = tokio::spawn(async move { busy.ask(request("m-1", "busy")).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(&file, routed("Two.")).unwrap();
+    let reloads = serving.handle.clone();
+    let reload = tokio::spawn(async move { reloads.ask(Request::Reload).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = std::time::Instant::now();
+    let waiting = call(&serving.producer, "q-1", "hi").await;
+    assert!(
+        waiting
+            .as_ref()
+            .is_err_and(|error| error.contains("the route stops")),
+        "{waiting:?}"
+    );
+    let answer = reload.await.unwrap().unwrap();
+    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the reload waited for the exchange: {:?}",
+        started.elapsed()
+    );
+    chat.await.unwrap().unwrap();
+    let two = call(&serving.producer, "q-2", "hi").await.unwrap();
+    assert!(two.contains("Two.\n\nhi"), "{two}");
+    assert_eq!(
+        model.inner.calls(),
+        2,
+        "the op of the failed exchange never ran"
+    );
     serving.stop().await;
 }
 
@@ -338,6 +408,94 @@ async fn a_reply_route_is_no_person() {
         before,
         "the owner does"
     );
+}
+
+/// A failure after the op loses the reply. A redelivery finds the answer
+/// of its own run, while that run is the last run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redelivery_after_a_lost_reply_gets_its_own_answer_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let config = ask_config(None, read_only(30));
+    let model = Arc::new(Counting::default());
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("m-0", "start")).await;
+    // The op runs, and its reply is not kept.
+    let lost = inbound("camel:ask", "camel:ask:1", "same");
+    daemon.handle(&lost, "").await.unwrap();
+    assert!(daemon.kit.untrusted.seen(), "camel text is outside text");
+    let again = daemon.camel_reply(&lost, false).await.unwrap();
+    assert_eq!(again.as_deref(), Ok("answer 2"));
+    assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // A later op with the same text hides the answer of an earlier one.
+    let hidden = inbound("camel:ask", "camel:ask:2", "same");
+    daemon.handle(&hidden, "").await.unwrap();
+    daemon.handle_request(UID, request("m-3", "same")).await;
+    let gone = daemon.camel_reply(&hidden, false).await.unwrap();
+    assert!(
+        gone.as_ref()
+            .is_err_and(|why| why.contains("answer is gone")),
+        "{gone:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_assistant_runs_no_reply_op_and_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let config = ask_config(None, read_only(30));
+    let model = Arc::new(OfflineModel::new());
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("m-0", "start")).await;
+    let id = daemon.routing.assistant().clone();
+    let pause = AgentOp::Control(Control::Pause { reason: None });
+    sqlite::send(&mut daemon.rt, &id, &pause, Some("pause-1")).unwrap();
+    sqlite::drive(&mut daemon.rt, &id).await.unwrap();
+    let said = daemon
+        .camel_reply(&inbound("camel:ask", "camel:ask:1", "hi"), false)
+        .await
+        .unwrap();
+    assert!(
+        said.as_ref().is_err_and(|why| why.contains("again later")),
+        "{said:?}"
+    );
+    assert_eq!(model.calls(), 1, "only the owner op ran");
+    let stores = daemon.kit.stores().unwrap();
+    assert_eq!(stores.camel_reply("camel:ask:1").unwrap(), None);
+    assert_eq!(stores.held_camel_runs(10).unwrap(), Vec::<String>::new());
+}
+
+/// A start holds the stored runs again, also with no reply route in the
+/// config: an op may still run in a held run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_holds_the_runs_of_a_crash_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let daemon = Daemon::open(&db, &config(), Arc::new(OfflineModel::new()), UID, false).unwrap();
+    daemon
+        .kit
+        .stores
+        .as_ref()
+        .map_or_else(|| crate::memory::open(&db, None).unwrap(), Arc::clone)
+        .record_camel_run("camel:ask:9", "life:s7", true, 1)
+        .unwrap();
+    drop(daemon);
+    let daemon = Daemon::open(&db, &config(), Arc::new(OfflineModel::new()), UID, false).unwrap();
+    assert!(daemon.kit.held.holds("life:s7"));
 }
 
 #[cfg(feature = "mcp")]
@@ -437,6 +595,26 @@ mod read_only {
         assert_eq!(web.count.load(Ordering::SeqCst), 1);
     }
 
+    /// A redelivery whose op ran already runs no op, so it holds no run.
+    /// The next op of the owner may act.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_redelivery_with_no_op_holds_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut daemon, web) = open_acting(&dir.path().join("lg.db"), false).await;
+        daemon.handle_request(UID, request("m-0", "start")).await;
+        let lost = inbound("camel:ask", "camel:ask:1", "hi");
+        daemon.handle(&lost, "").await.unwrap();
+        let again = daemon.camel_reply(&lost, false).await.unwrap();
+        assert!(again.is_ok(), "{again:?}");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.held_camel_runs(10).unwrap(), Vec::<String>::new());
+        let owner = daemon
+            .handle_request(UID, request("m-1", "use act__count"))
+            .await;
+        assert_eq!(reply_text(&owner), "got: 1");
+        assert_eq!(web.count.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_route_with_actions_may_act() {
         let dir = tempfile::tempdir().unwrap();
@@ -449,22 +627,5 @@ mod read_only {
         assert_eq!(web.count.load(Ordering::SeqCst), 1);
         let stores = daemon.kit.stores().unwrap();
         assert_eq!(stores.held_camel_runs(10).unwrap(), Vec::<String>::new());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_start_holds_the_runs_of_a_crash_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lg.db");
-        let (daemon, _web) = open_acting(&db, false).await;
-        daemon
-            .kit
-            .stores
-            .as_ref()
-            .map_or_else(|| crate::memory::open(&db, None).unwrap(), Arc::clone)
-            .hold_camel_run("camel:ask:9", "life:s7", 1)
-            .unwrap();
-        drop(daemon);
-        let (daemon, _web) = open_acting(&db, false).await;
-        assert!(daemon.kit.held.holds("life:s7"));
     }
 }

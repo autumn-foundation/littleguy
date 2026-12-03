@@ -46,7 +46,7 @@ use littleguy_core::{
     CamelReply, CamelRoute, ChannelId, Inbound, MessageId, Route, Routing, SenderId,
     ids::MAX_ID_BYTES, route,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::fnv::fnv1a;
 
@@ -72,12 +72,6 @@ const RECEIVE_WAIT: Duration = Duration::from_millis(500);
 /// The largest body that a reply route takes: 2 MiB, the input cap of
 /// harvest.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-
-/// Whether a route of `routes` waits for a reply.
-#[must_use]
-pub fn any_reply(routes: &[CamelRoute]) -> bool {
-    routes.iter().any(|route| route.reply.is_some())
-}
 
 /// The text of one message: the prompt of its route, then the body.
 fn text_of(config: &CamelRoute, body: &str) -> String {
@@ -290,49 +284,62 @@ async fn inbound_of(config: &CamelRoute, exchange: &mut Exchange) -> Result<Inbo
 
 /// Sends the exchange of the reply route `config` to the job loop, and
 /// waits for the answer. The answer becomes the body. The wait ends after
-/// `reply.timeout_secs`. The error says why the exchange fails.
+/// `reply.timeout_secs`, or when the route stops. The error says why the
+/// exchange fails.
 async fn ask(
     config: &CamelRoute,
     reply: CamelReply,
     asker: &Asker,
+    mut stop: watch::Receiver<bool>,
     exchange: &mut Exchange,
 ) -> Result<(), String> {
-    let inbound = inbound_of(config, exchange).await?;
-    let (tx, rx) = oneshot::channel();
-    let request = Ask {
-        inbound,
-        actions: reply.actions,
-        reply: tx,
-    };
     let wait = Duration::from_secs(reply.timeout_secs);
-    let answer = tokio::time::timeout(wait, async move {
+    let answer = async {
+        let inbound = inbound_of(config, exchange).await?;
+        let (tx, rx) = oneshot::channel();
+        let request = Ask {
+            inbound,
+            actions: reply.actions,
+            reply: tx,
+        };
         if !asker.send(request).await {
-            return Err(String::from("the daemon is stopping"));
+            return Err(String::from(STOPPING));
         }
-        rx.await
-            .unwrap_or_else(|_| Err(String::from("the daemon is stopping")))
-    })
-    .await
-    .map_err(|_| format!("no answer within {} s", reply.timeout_secs))??;
+        rx.await.unwrap_or_else(|_| Err(String::from(STOPPING)))
+    };
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(wait, answer) => answer
+            .map_err(|_| format!("no answer within {} s", reply.timeout_secs))??,
+        _ = stop.wait_for(|stop| *stop) => {
+            return Err(String::from("the route stops: send the message again"));
+        }
+    };
     exchange.input.body = Body::Text(answer);
     Ok(())
 }
 
+/// Why a reply route fails while the daemon stops.
+const STOPPING: &str = "the daemon is stopping";
+
 /// The camel route of the config route `config`. A reply route sends each
-/// exchange to `asker`.
-fn definition(config: &CamelRoute, asker: &Asker) -> Result<camel_core::route::RouteDefinition> {
+/// exchange to `asker`, and stops to wait when `stop` turns true.
+fn definition(
+    config: &CamelRoute,
+    asker: &Asker,
+    stop: &watch::Receiver<bool>,
+) -> Result<camel_core::route::RouteDefinition> {
     let builder = RouteBuilder::from(&config.from)
         .route_id(camel_route_id(&config.id))
         .set_header(ROUTE_HEADER, Value::String(config.id.clone()))
         .set_header_fn(ID_HEADER, message_id_of);
     let builder = match config.reply {
         Some(reply) => {
-            let (config, asker) = (Arc::new(config.clone()), asker.clone());
+            let (config, asker, stop) = (Arc::new(config.clone()), asker.clone(), stop.clone());
             builder.process(move |exchange| {
-                let (config, asker) = (Arc::clone(&config), asker.clone());
+                let (config, asker, stop) = (Arc::clone(&config), asker.clone(), stop.clone());
                 async move {
                     let mut exchange = exchange;
-                    match ask(&config, reply, &asker, &mut exchange).await {
+                    match ask(&config, reply, &asker, stop, &mut exchange).await {
                         Ok(()) => Ok(exchange),
                         Err(why) => Err(CamelError::ProcessorError(why)),
                     }
@@ -355,10 +362,10 @@ fn definition(config: &CamelRoute, asker: &Asker) -> Result<camel_core::route::R
 ///
 /// Returns the error of the first route that does not build.
 pub fn check_routes(routes: &[CamelRoute]) -> Result<()> {
-    let asker = Asker::none();
+    let (asker, (_, stop)) = (Asker::none(), watch::channel(false));
     routes
         .iter()
-        .try_for_each(|config| definition(config, &asker).map(drop))
+        .try_for_each(|config| definition(config, &asker, &stop).map(drop))
 }
 
 /// The senders of the camel channel.
@@ -390,6 +397,36 @@ pub struct Camel {
     mapper: Arc<RwLock<Mapper>>,
     routes: Vec<CamelRoute>,
     asker: Asker,
+    /// The stop signal of each route, by route id.
+    stops: Stops,
+}
+
+/// The stop signals of the routes, by route id. A reply route that waits
+/// fails at once when its route stops, so a stop does not wait for it.
+#[derive(Debug, Default)]
+struct Stops(std::collections::HashMap<String, watch::Sender<bool>>);
+
+impl Stops {
+    /// A new stop signal for the route `id`.
+    fn start(&mut self, id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.0.insert(id.to_owned(), tx);
+        rx
+    }
+
+    /// Stops the waits of the route `id`.
+    fn stop(&mut self, id: &str) {
+        if let Some(tx) = self.0.remove(id) {
+            tx.send_replace(true);
+        }
+    }
+
+    /// Stops the waits of each route.
+    fn stop_all(&mut self) {
+        for (_, tx) in self.0.drain() {
+            tx.send_replace(true);
+        }
+    }
 }
 
 impl std::fmt::Debug for Camel {
@@ -429,9 +466,10 @@ impl Camel {
         context.register_component(TimerComponent::new());
         context.register_component(DirectComponent::new());
         context.register_component(component);
+        let mut stops = Stops::default();
         for config in &routes {
             context
-                .add_route_definition(definition(config, &asker)?)
+                .add_route_definition(definition(config, &asker, &stops.start(&config.id))?)
                 .await
                 .with_context(|| format!("adding camel route `{}`", config.id))?;
         }
@@ -444,6 +482,7 @@ impl Camel {
             mapper,
             routes,
             asker,
+            stops,
         })
     }
 
@@ -465,6 +504,8 @@ impl Camel {
             .cloned()
             .collect();
         for config in &gone {
+            // A reply that waits fails now, so the stop does not wait.
+            self.stops.stop(&config.id);
             let route_id = camel_route_id(&config.id);
             for command in [
                 RuntimeCommand::StopRoute {
@@ -492,8 +533,9 @@ impl Camel {
             .cloned()
             .collect();
         for config in &added {
+            let stop = self.stops.start(&config.id);
             self.context
-                .add_route_definition(definition(config, &self.asker)?)
+                .add_route_definition(definition(config, &self.asker, &stop)?)
                 .await
                 .with_context(|| format!("adding camel route `{}`", config.id))?;
             runtime
@@ -533,6 +575,7 @@ impl Camel {
     /// Stops the routes and closes the bridge. A message in flight is not
     /// acked, so the next start reads it again.
     pub async fn stop(mut self) {
+        self.stops.stop_all();
         if let Err(error) = self.context.stop().await {
             tracing::warn!(%error, "the camel routes did not stop cleanly");
         }
@@ -598,6 +641,53 @@ mod tests {
             prompt: prompt.map(ToOwned::to_owned),
             reply: None,
         }
+    }
+
+    const REPLY: CamelReply = CamelReply {
+        timeout_secs: 5,
+        actions: false,
+    };
+
+    fn asked(body: camel_api::Body, id: Option<&str>) -> Exchange {
+        let mut message = Message::new(body);
+        if let Some(id) = id {
+            message.set_header(ID_HEADER, Value::from(id));
+        }
+        Exchange::new(message)
+    }
+
+    #[tokio::test]
+    async fn a_reply_route_fails_with_a_reason_for_its_caller() {
+        let config = route("ask", None);
+        let (stop_tx, stop) = watch::channel(false);
+        let text = || camel_api::Body::Text(String::from("hi"));
+        let mut exchange = asked(text(), None);
+        let none = ask(&config, REPLY, &Asker::none(), stop.clone(), &mut exchange).await;
+        assert_eq!(none, Err(format!("the message has no {ID_HEADER}")));
+        let mut exchange = asked(text(), Some("1"));
+        let gone = ask(&config, REPLY, &Asker::none(), stop.clone(), &mut exchange).await;
+        assert_eq!(gone, Err(String::from(STOPPING)), "no job loop");
+        let big = camel_api::Body::Text("x".repeat(MAX_BODY_BYTES + 1));
+        let mut exchange = asked(big, Some("2"));
+        let large = ask(&config, REPLY, &Asker::none(), stop.clone(), &mut exchange).await;
+        assert!(
+            large.is_err() && large != Err(String::from(STOPPING)),
+            "{large:?}"
+        );
+        // An asker that never answers waits until the route stops.
+        let silent = Asker::new(|ask| {
+            Box::pin(async move {
+                std::mem::forget(ask);
+                true
+            })
+        });
+        let mut exchange = asked(text(), Some("3"));
+        let waits = ask(&config, REPLY, &silent, stop, &mut exchange);
+        stop_tx.send_replace(true);
+        assert_eq!(
+            waits.await,
+            Err(String::from("the route stops: send the message again"))
+        );
     }
 
     fn table(routes: Vec<CamelRoute>, allowed: &[&str]) -> Mapper {

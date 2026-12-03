@@ -355,6 +355,13 @@ fn chat_services(discord: bool, slack: bool) -> Vec<Service> {
 
 /// Whether a person wrote `inbound`. A camel route is no person.
 #[cfg(feature = "followups")]
+#[cfg_attr(
+    not(feature = "camel"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "with the camel feature, the check reads the channel at run time"
+    )
+)]
 fn from_person(inbound: &Inbound) -> bool {
     #[cfg(feature = "camel")]
     return inbound.channel.as_str() != crate::camel::CAMEL_CHANNEL;
@@ -805,7 +812,7 @@ impl Daemon {
             boot: crate::config_view::Boot::this_process().clone(),
         };
         #[cfg(feature = "camel")]
-        replies::hold_again(&mut kit, config)?;
+        replies::hold_again(&mut kit)?;
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
@@ -1115,6 +1122,36 @@ impl Daemon {
         self.handle_op(inbound, reply_to, false).await
     }
 
+    /// Sends the op of `inbound` to the assistant `id`. Returns the usage
+    /// mark before the op, and whether the engine took the op. A duplicate
+    /// is not taken. With `held`, the run of the op may only read, and a
+    /// run that no op takes is free again.
+    fn send_op(
+        &mut self,
+        id: &AgentId,
+        inbound: &Inbound,
+        held: bool,
+        before: Option<&autumn_harvest_agent::AgentState>,
+    ) -> Result<(usage::Mark, bool)> {
+        #[cfg(feature = "camel")]
+        let taken = self.hold_op(inbound, held, before)?;
+        #[cfg(not(feature = "camel"))]
+        let _ = (held, before);
+        let key = inbound.message_id.as_str();
+        let sent = usage::mark(&self.rt, id).and_then(|mark| {
+            let op = AgentOp::message_with_id(inbound.text.as_str(), key);
+            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
+            Ok((mark, outcome.signal_delivered))
+        });
+        #[cfg(feature = "camel")]
+        if let Some(run) = taken
+            && !sent.as_ref().is_ok_and(|(_, delivered)| *delivered)
+        {
+            self.release_run(&run)?;
+        }
+        sent
+    }
+
     /// Issues a pairing code to the stranger that sent `inbound`.
     fn issue_code(&mut self, inbound: &Inbound, reply_to: &str) -> Response {
         let pending = Pending {
@@ -1178,18 +1215,9 @@ impl Daemon {
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
-        #[cfg(feature = "camel")]
-        if held {
-            self.hold_next_run(before.as_ref(), &inbound.message_id)?;
-        }
-        #[cfg(not(feature = "camel"))]
-        let _ = held;
-        let key = inbound.message_id.as_str();
-        let mark = usage::mark(&self.rt, &id)?;
-        let op = AgentOp::message_with_id(inbound.text.as_str(), key);
-        let outcome = sqlite::send(&mut self.rt, &id, &op, Some(key))?;
+        let (mark, delivered) = self.send_op(&id, inbound, held, before.as_ref())?;
         self.op_words = Some(inbound.text.clone());
-        if !outcome.signal_delivered {
+        if !delivered {
             return Ok(Response::Duplicate {
                 last_answer: before.and_then(|state| state.last_answer),
             });
@@ -2338,6 +2366,8 @@ async fn serve(
     for task in tasks {
         task.abort();
     }
+    // No job runs now. A reply route that waits fails at once.
+    drop(rx);
     #[cfg(feature = "camel")]
     if let Some(camel) = camel {
         camel.stop().await;

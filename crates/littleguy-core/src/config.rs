@@ -121,7 +121,9 @@
 //! Each `[[camel.route]]` is a camel route that feeds the assistant. The
 //! owner writes it, so its messages need no pairing. A route with `reply`
 //! waits for the answer and returns it to the caller (ADR 0052). It reads
-//! from `direct:`, and its run is read-only unless `actions = true`.
+//! from `direct:`, and its run is read-only unless `actions = true`. A
+//! `direct:` caller waits 30 s by default: set its `timeout_ms` to more
+//! than `timeout_secs`.
 //!
 //! The `[memory]` section is optional. The assistant keeps notes across
 //! runs by default. Each night a consolidation pass turns its recent answers
@@ -1695,8 +1697,9 @@ pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 /// The camel components that a route may read from.
 pub const CAMEL_SCHEMES: [&str; 3] = ["file", "timer", "direct"];
 
-/// The camel components that have a caller to answer. A reply route reads
-/// from one of them, and each of them needs a reply.
+/// The camel components that have a caller to answer. A reply route must
+/// read from one of them. A route that reads from one of them must set
+/// `reply`.
 pub const CAMEL_REPLY_SCHEMES: [&str; 1] = ["direct"];
 
 /// How long a reply route waits for the answer, by default.
@@ -2371,6 +2374,8 @@ impl CamelRoute {
 /// Checks the camel routes of a config.
 fn camel_routes(raw: Vec<RawCamelRoute>) -> Result<Vec<CamelRoute>, ConfigError> {
     let mut seen = std::collections::BTreeSet::new();
+    // One reply route per endpoint, so each caller has one answer.
+    let mut ends = std::collections::BTreeSet::new();
     raw.into_iter()
         .map(|route| {
             let plain = !route.id.is_empty()
@@ -2393,6 +2398,13 @@ fn camel_routes(raw: Vec<RawCamelRoute>) -> Result<Vec<CamelRoute>, ConfigError>
                 });
             }
             let reply = camel_reply(&route.id, &route.from, route.reply)?;
+            let end = route.from.split('?').next().unwrap_or_default();
+            if reply.is_some() && !ends.insert(end.to_owned()) {
+                return Err(ConfigError::CamelReply {
+                    id: route.id,
+                    why: format!("another reply route reads from `{end}`"),
+                });
+            }
             Ok(CamelRoute {
                 id: route.id,
                 from: route.from,
@@ -3480,6 +3492,11 @@ mod tests {
         assert_eq!(config.mcp.len(), 2);
         assert!(config.approvals.approver.is_some());
         assert!(config.sandbox.is_some());
+        assert!(config.camel.iter().any(|route| route.reply
+            == Some(CamelReply {
+                timeout_secs: 120,
+                actions: false,
+            })));
     }
 
     /// `lg.toml.example` with every setting that is off turned on: each
@@ -3517,6 +3534,7 @@ mod tests {
         );
         assert!(all.google.is_some() && all.api.is_some() && all.patches.is_some());
         assert!(!all.camel.is_empty() && all.hooks.is_some());
+        assert!(all.camel.iter().any(|route| route.reply.is_some()));
         assert!(all.fleet.is_some_and(|fleet| fleet.tenants.len() == 1));
         assert_eq!(all.max_request_bytes, Some(600_000));
         assert!(all.compaction.is_some_and(|c| c.max_resets == Some(20)));
@@ -4047,6 +4065,16 @@ mod tests {
         let one_way =
             Config::parse("owner = \"m\"\n[[camel.route]]\nid = \"a\"\nfrom = \"direct:a\"\n");
         assert!(matches!(one_way, Err(ConfigError::CamelReply { .. })));
+        let twice = Config::parse(
+            "owner = \"m\"\n[[camel.route]]\nid = \"a\"\nfrom = \"direct:x\"\nreply = {}\n\
+             [[camel.route]]\nid = \"b\"\nfrom = \"direct:x?timeout=1\"\nreply = {}\n",
+        );
+        assert!(
+            matches!(&twice, Err(ConfigError::CamelReply { id, .. }) if id == "b"),
+            "{twice:?}"
+        );
+        let colonless = reply_route("direct", "{}").unwrap_err();
+        assert!(matches!(colonless, ConfigError::CamelScheme { .. }));
     }
 
     #[test]

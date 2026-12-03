@@ -37,33 +37,46 @@ The engine facts:
    `timeout_secs` is 1 to 3600, 120 by default. A reply route reads from
    a component that has a caller: `direct:` today. `direct:` is for a
    reply route only, and a reply route on `file:` or `timer:` is an
-   error.
+   error. Two reply routes cannot read from one endpoint.
 2. **A reply route does not use the `harvest:` stream.** Its last step
    sends the message to the job loop of the daemon and waits. The daemon
    runs it through `Daemon::handle`, as it runs a chat message. The
-   answer becomes the exchange body. A failure, a busy assistant or a
-   timeout fails the exchange, and the caller sees the error.
+   answer becomes the exchange body. A failure, a busy or paused
+   assistant, or a timeout fails the exchange, and the caller sees the
+   error. A message whose caller left before its op runs no op.
 3. **The message id stays the idempotency key.** The id is
    `camel:<route>:<id>`, from the `LittleguyMessageId` header as before.
    The engine dedupes the op on it. The daemon keeps each reply in
-   `camel_replies` in `memory.db` (schema 12), by the message id. A redelivered
-   exchange gets the kept reply, and the model does not run again. A kept
-   reply survives a restart. The newest 4,096 replies stay.
+   `camel_replies` in `memory.db` (schema 12), by the message id. A
+   redelivered exchange gets the kept reply, and the model does not run
+   again. A kept reply survives a restart. The newest 4,096 replies stay.
+   - Before the op, the daemon records the run that the op is to take in
+     `camel_runs`. When a failure or a crash loses the reply, the engine
+     reports a duplicate on the redelivery. The transcript then gives the
+     answer, but only while the run of the op is the last run.
+   - An op that waits for an approval keeps no reply. A redelivery after
+     the decision gets the answer.
 4. **An unattended run stays read-only by default.** No person is there
-   when a reply route asks. So the run of its op refuses each tool call
-   that writes or acts outside, as a heartbeat does. `actions = true`
-   lets the route act. The engine cannot mark one op read-only, so the
-   daemon does it:
+   when a reply route asks. So the run of its op may call only the tools
+   that read (`read-only`). `actions = true` lets the route act, and the
+   approval gate still decides. The engine cannot mark one op read-only,
+   so the daemon does it:
    - Before the op, the daemon knows its run id and holds it in
-     `guard::Unattended`. With no run yet, the daemon holds each run
-     that calls a tool in the op.
-   - A policy around the approval gate refuses `write` and `external`
-     calls of a held run, with the read-only rule of the engine.
-   - The held run id goes into the reply row. A start holds the newest
-     ids again, so a crash in the op keeps the rule.
+     `guard::Unattended`. A policy around the approval gate refuses each
+     other call of a held run, and of each run that it starts.
+   - While the op runs, the daemon also holds each run that calls a
+     tool. So a tick that takes the run first changes nothing, and the
+     first op of the assistant, with no run id yet, is held too.
+   - The held runs go into `camel_runs`. Each start holds the newest
+     runs again, so a crash in the op keeps the rule.
+   - When the engine takes no op, the daemon frees the run again, so the
+     next op of the owner may act.
+   - Camel text comes from outside, so the op marks untrusted input for
+     `approve = "untrusted"` (ADR 0033).
 5. **A reload changes reply routes in place** (ADR 0018). A changed
-   route stops and starts with its new option. A reply that waits keeps
-   its own timeout.
+   route stops and starts with its new option. A stop fails each
+   exchange of the route that waits, at once, so the job loop does not
+   wait for it.
 
 ```mermaid
 sequenceDiagram
@@ -77,7 +90,8 @@ sequenceDiagram
   alt kept
     S-->>L: reply
   else new
-    L->>L: hold run id, handle(op, key = message id)
+    L->>S: record run id (camel_runs)
+    L->>L: handle(op, key = message id)
     L->>S: keep reply
   end
   L-->>R: reply or error
@@ -88,15 +102,21 @@ sequenceDiagram
 
 - A reply route has no dead letters and no ack. The caller gets each
   error and can send again with the same id.
-- An op that waits for an approval answers with the waiting text. That
-  text is the kept reply. The answer after the decision does not reach
-  the caller.
-- A held run can still change the workspace and the notes (`internal`).
-  The engine discards those changes in a read-only run, and this policy
-  does not.
+- A held run cannot keep a memory note or propose a goal, a skill or a
+  patch (`internal`). The engine read-only mode discards those changes.
+  This policy refuses them.
 - A crash before the first tool call of the first op of the assistant
   loses the hold. Each later op has its run id before it starts.
-- No component that takes calls from the network is on. `direct:` takes
+- A `direct:` caller waits 30 s by default. It sets `timeout_ms` to more
+  than `timeout_secs`, or it stops to wait first.
+- The caller text stays in the transcript of the owner. A later run
+  reads it, and the untrusted mark covers only the op itself.
+- A route with `actions = true` can make the assistant wait for an
+  approval. Until the decision, each other message gets `Busy`.
+- Read-only is not private. The run reads the notes and the tools of the
+  owner, and its answer goes to the caller. A kept reply is found by its
+  message id only. Before a component takes calls from the network, a
+  reply route needs its own agent, or a caller check. `direct:` takes
   calls in the process only. A hook on `lg serve`, or a messaging
   component, is later work. A second HTTP server is not allowed (ADR
   0014).

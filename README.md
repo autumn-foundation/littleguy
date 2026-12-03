@@ -179,7 +179,7 @@ hands each message to the assistant. Add one per source in `lg.toml`:
 ```toml
 [[camel.route]]
 id = "inbox"                                  # the sender is camel:inbox
-from = "file:/home/mark/lg-inbox?delete=true" # file or timer
+from = "file:/home/mark/lg-inbox?delete=true" # file, timer or direct
 prompt = "A file arrived. Summarize it."      # goes before each body
 ```
 
@@ -189,6 +189,26 @@ prompt = "A file arrived. Summarize it."      # goes before each body
   `harvest_connector_dead_letters`, in `lg.db`. It never reaches the model.
 - The owner writes the routes, so their messages need no pairing.
   [ADR 0003](docs/adr/0003-camel-routes.md) explains the design.
+
+A route that reads from `direct:` waits for the answer and returns it to
+its caller as the exchange body:
+
+```toml
+[[camel.route]]
+id = "ask"
+from = "direct:ask"
+reply = { timeout_secs = 120, actions = false }
+```
+
+- The message id is the key of the op. A redelivery with the same
+  `LittleguyMessageId` gets the kept reply, and the model does not run
+  again.
+- No person is there, so the run may only read, unless `actions = true`.
+- After `timeout_secs`, the exchange fails. The op runs on, and a
+  redelivery gets its reply. A `direct:` caller waits 30 s by default, so
+  set its `timeout_ms` to more than `timeout_secs`.
+- [ADR 0052](docs/adr/0052-camel-request-and-reply.md) explains the
+  design.
 
 ## Memory
 

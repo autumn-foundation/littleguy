@@ -35,14 +35,17 @@ use.
 | M2.6 | The skills and the accepted scripts mirrored into AletheiaDB, the scripts without their code ([ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md), step 3) | Done (#146) |
 | M2.7 | The research kept in AletheiaDB: each answered `sweep` row as a finding and the first window of each fetched page, a finding linked to the page it read, and the `recall` kinds `findings` and `pages` ([ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md), option C) | Done (#148) |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
+| F2.1 | The OAuth connections in the tenant database: a copy of the San Mateo store with a connection per call, and a move of `san-mateo.db` at the first start ([ADR 0052](adr/0052-san-mateo-in-the-tenant-database.md)) | Done |
 | F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [wheelhorsedev/zerg](https://github.com/wheelhorsedev/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
 | M5 | Postgres mode (camel request and reply is M5.8) | Planned |
 
 The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:
 design". The rest moved to zerg. The refine overlay log is in the tenant database from
-autumn-harvest 0.11 on. The San Mateo store stays out and waits on san-mateo
-#10. It keeps one connection open, which the replicator of the fleet cannot
-allow ([ADR 0017](adr/0017-the-tenant-database-on-a-fleet.md)).
+autumn-harvest 0.11 on. The San Mateo store is in the tenant database too,
+on a copy of the store that opens a connection per call. The published
+store keeps one connection open, which the replicator of the fleet cannot
+allow. The copy goes when san-mateo #10 ships
+([ADR 0052](adr/0052-san-mateo-in-the-tenant-database.md)).
 F2 keeps a job loop per owner. The plugin refuses the agent with
 `sqlite_per_tenant`, so the plugin driver waits on the engine
 ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)).

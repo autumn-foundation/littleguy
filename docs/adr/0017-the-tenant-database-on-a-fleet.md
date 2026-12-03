@@ -7,7 +7,9 @@ the database fleet. The replica key stays. Three lines below are no longer
 true, and each one names ADR 0048. Amended 2026-11-30: the refine overlay
 log moves into the tenant database. Amended 2026-12-01: the disk of a
 Sprite is durable ([ADR 0051](0051-littleguy-on-a-sprite.md)). The first
-line of the context is not true of a Sprite.
+line of the context is not true of a Sprite. Amended 2026-12-03: San Mateo
+moves into the tenant database
+([ADR 0052](0052-san-mateo-in-the-tenant-database.md)).
 
 ## Context
 
@@ -86,9 +88,10 @@ overlay log can now follow the rules.
   is in use. Its `-wal` and `-shm` files move with it. A failed copy
   stops the start, copies no row and keeps the old name.
 - **One store stays out.** San Mateo stays in `san-mateo.db`
-  (san-mateo #10). `lg.db` stays on its own until F2 runs the agent per
-  tenant (autumn-harvest #2649). ADR 0048 moves it to
-  `<owner>.harvest.db` in the fleet.
+  (san-mateo #10). ADR 0052 moves it into the tenant database, on a copy
+  of the store that opens a connection per call. `lg.db` stays on its own
+  until F2 runs the agent per tenant (autumn-harvest #2649). ADR 0048
+  moves it to `<owner>.harvest.db` in the fleet.
 
 ```mermaid
 flowchart LR
@@ -111,8 +114,8 @@ flowchart LR
   `HarvestPlugin::sqlite_per_tenant` on 0.11. The file name stays. ADR 0048
   keeps a job loop per owner, because the plugin cannot host the agent per
   tenant yet.
-- The OAuth connections and the runtime state still live on the volume
-  only, until the engine asks land.
+- The runtime state still lives on the volume only, until the engine asks
+  land. ADR 0052 moves the OAuth connections into the tenant database.
 - A crash after the copy and before the rename leaves `overlays.db` in
   place. The next start finds each of its rows in the tenant database,
   and it renames the file then. A file with other rows stays, and the

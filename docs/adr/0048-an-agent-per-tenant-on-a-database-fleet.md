@@ -122,8 +122,9 @@ flowchart LR
 - One `lg serve` serves many owners. Each owner has its own files, its own
   locks and its own socket.
 - The runtime file does not ship yet. A lost volume keeps the memory, the
-  episodes, the approvals and the refine overlays of each owner, and loses
-  the runs (ADR 0017, amended 2026-11-30). The engine
+  episodes, the approvals, the refine overlays and, from ADR 0052, the
+  OAuth connections of each owner, and loses the runs (ADR 0017, amended
+  2026-11-30). The engine
   has the parts to ship it: `SqliteRuntime::open_replicated` and the
   plugin layout `tenant_harvest_replica_root`. F5 ships it with the
   fencing of autumn-harvest #2649.

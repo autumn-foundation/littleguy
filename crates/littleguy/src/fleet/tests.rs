@@ -683,3 +683,91 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     drop(ana);
     fleet.close().await;
 }
+
+/// A restored tenant keeps its mail and calendar connections.
+#[cfg(feature = "oauth")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_oauth_connections_come_back_from_the_replica() {
+    use crate::oauth::tests::{access_token, assert_sealed, import, section, start, start_in};
+    use san_mateo::MemoryTransport;
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let first = dir.path().join("volume-a");
+    let db = first.join("lg.db");
+    let mut google = section("google", Some("LG_ACME_SECRET"));
+    google.integrations[0].key = String::from("google");
+    let fake = MemoryTransport::new();
+    // The home of mark holds a san-mateo.db from before the fleet.
+    std::fs::create_dir_all(&first).unwrap();
+    let local = start(&db, &google, &fake).await.unwrap();
+    import(&local, "google", "at-google", "mark").await;
+    local.stop().await;
+
+    let fleet = Fleet::open(&config(&first, &replica, true), &db, &[mark()])
+        .await
+        .unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
+    let moved = start_in(&db, &tenant, &google, &fake).await.unwrap();
+    assert_eq!(
+        access_token(&moved, "google", "c-1").await.unwrap(),
+        "at-google"
+    );
+    moved.stop().await;
+    assert!(!crate::oauth::path_for(&db).exists());
+    fleet.close().await;
+
+    // The volume is lost. A new one has no fleet and no san-mateo.db.
+    let second = dir.path().join("volume-b");
+    let db = second.join("lg.db");
+    let fleet = Fleet::open(&config(&second, &replica, true), &db, &[mark()])
+        .await
+        .unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
+    // The restored file holds each secret sealed, never in plain text.
+    assert_sealed(&tenant, "at-google");
+    let back = start_in(&db, &tenant, &google, &fake).await.unwrap();
+    let entries = back.list().await.unwrap();
+    assert_eq!(entries.len(), 1, "the connection came back");
+    assert_eq!(entries[0].integration, "google");
+    assert_eq!(
+        access_token(&back, "google", "c-1").await.unwrap(),
+        "at-google"
+    );
+    // The mail and calendar tools send with the token that came back.
+    #[cfg(feature = "google")]
+    {
+        use littleguy_tools::google::{ApiRequest, GoogleApi};
+        let base = crate::oauth::tests::GOOGLE;
+        let mail = format!("{base}/gmail/v1/users/me/messages");
+        let calendar = format!("{base}/calendar/v3/calendars/primary/events");
+        for url in [&mail, &calendar] {
+            fake.reply(
+                "GET",
+                url,
+                san_mateo::transport::HttpResponse::json(200, &json!({})),
+            );
+        }
+        let api = back.google("google");
+        for endpoint in [
+            "/gmail/v1/users/me/messages",
+            "/calendar/v3/calendars/primary/events",
+        ] {
+            let request = ApiRequest {
+                method: "GET",
+                endpoint: endpoint.to_owned(),
+                params: Vec::new(),
+                body: None,
+            };
+            assert_eq!(api.send(request).await.unwrap().status, 200);
+        }
+        for url in [&mail, &calendar] {
+            let sent = fake.requests_to(url);
+            assert_eq!(
+                sent[0].header_value("authorization"),
+                Some("Bearer at-google")
+            );
+        }
+    }
+    back.stop().await;
+    fleet.close().await;
+}

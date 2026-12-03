@@ -879,6 +879,24 @@ impl Daemon {
         self
     }
 
+    /// Stops the parts of a daemon that never ran: the refresh loop and
+    /// the pages of San Mateo.
+    #[cfg_attr(
+        not(feature = "oauth"),
+        expect(
+            clippy::unused_async,
+            reason = "only San Mateo needs an await, and this build has none"
+        )
+    )]
+    pub async fn stop_unrun(self) {
+        #[cfg(feature = "oauth")]
+        if let Some(connections) = self.connections {
+            connections.stop().await;
+        }
+        #[cfg(not(feature = "oauth"))]
+        drop(self);
+    }
+
     /// Hands out sign-in links of the web pages with `logins`.
     #[must_use]
     pub fn with_logins(mut self, logins: crate::web::Logins) -> Self {

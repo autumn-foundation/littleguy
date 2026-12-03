@@ -1,8 +1,9 @@
 //! OAuth connections, kept by an embedded San Mateo on SQLite.
 //!
 //! San Mateo seals each token with AES-256-GCM and refreshes it before it
-//! expires. Its data lives in `san-mateo.db` next to `lg.db`. The sealing
-//! key comes from `LG_SAN_MATEO_KEY` only, so the file alone opens nothing.
+//! expires. Its data lives in `san-mateo.db` next to `lg.db`, or in the
+//! tenant database of a fleet (ADR 0052). The sealing key comes from
+//! `LG_SAN_MATEO_KEY` only, so the file alone opens nothing.
 //! The same ring seals the house keys ([`crate::house_keys`], ADR 0040), and
 //! its retired keys open the tokens that they sealed.
 //!
@@ -17,12 +18,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use littleguy_core::{Integration, SanMateoConfig};
+use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::store::ConnectionFilter;
 use san_mateo::{
     AuthMode, Background, BackgroundSettings, Catalog, ConnectSessionInput, ConnectionKey, EndUser,
     EnvironmentConfig, HttpTransport, IntegrationPatch, KeyRing, NewIntegration, SanMateo, Secret,
 };
-use san_mateo_sqlite::SqliteStore;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -40,6 +41,9 @@ pub const ENVIRONMENT: &str = "lg";
 
 /// The San Mateo database, next to `lg.db`.
 pub const DB_FILE: &str = "san-mateo.db";
+
+/// The name of `san-mateo.db` after its rows move into a tenant database.
+pub const IMPORTED_FILE: &str = "san-mateo.db.imported";
 
 /// The San Mateo database next to `db`.
 #[must_use]
@@ -149,8 +153,10 @@ pub const NO_CONNECTIONS: &str =
     "this daemon keeps no OAuth connections. Add a [san_mateo] section";
 
 impl Connections {
-    /// Opens the store next to `db`, puts each integration of `config`,
-    /// and serves the connect pages on `config.bind`.
+    /// Opens the store, puts each integration of `config`, and serves the
+    /// connect pages on `config.bind`. The store is in the `tenant`
+    /// database of a fleet, or in `san-mateo.db` next to `db`
+    /// ([`open_store`]).
     ///
     /// `keys` is the ring of `LG_SAN_MATEO_KEY` ([`crate::house_keys::ring`]).
     /// `secret` reads one secret by its variable name, for the client
@@ -164,17 +170,12 @@ impl Connections {
         config: &SanMateoConfig,
         owner: &str,
         db: &Path,
+        tenant: Option<&Path>,
         keys: KeyRing,
         secret: impl Fn(&str) -> Option<String> + Sync,
         hooks: Hooks,
     ) -> Result<Self> {
-        let path = path_for(db);
-        let store =
-            SqliteStore::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        store
-            .migrate()
-            .await
-            .context("migrating the San Mateo store")?;
+        let store = open_store(db, tenant).await?;
         let listener = TcpListener::bind(config.bind)
             .await
             .with_context(|| format!("binding {}", config.bind))?;
@@ -323,6 +324,80 @@ impl Connections {
         let _ = self.serving.await;
         self.san.flush().await;
     }
+}
+
+/// Opens the San Mateo store: in the `tenant` database of a fleet, or in
+/// `san-mateo.db` next to `db`.
+///
+/// The replicator of the fleet is the one checkpointer of the tenant file.
+/// So the store opens a connection per call with the checkpoint off.
+///
+/// When the tenant holds no San Mateo row, the rows of `san-mateo.db` move
+/// into it, still sealed under `LG_SAN_MATEO_KEY`. The old file then gets
+/// the name [`IMPORTED_FILE`], so the owner can go back. A crash after the
+/// copy leaves `san-mateo.db` in place. The next start finds its rows in
+/// the tenant, and renames it then.
+///
+/// # Errors
+///
+/// Returns an error when a file does not open or migrate, or the move
+/// fails, or `san-mateo.db` is a symbolic link. A failed copy copies no
+/// row and keeps the old name.
+pub async fn open_store(db: &Path, tenant: Option<&Path>) -> Result<SanMateoStore> {
+    let old = path_for(db);
+    let store = match tenant {
+        Some(tenant) => SanMateoStore::open_shared(tenant)
+            .with_context(|| format!("opening San Mateo in {}", tenant.display()))?,
+        None => SanMateoStore::open(&old).with_context(|| format!("opening {}", old.display()))?,
+    };
+    store
+        .migrate()
+        .await
+        .context("migrating the San Mateo store")?;
+    if tenant.is_some() && old.exists() {
+        // A rename moves a link, not its file, and the move writes to the
+        // file. So a link stays where it is.
+        if std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!(
+                "{} is a symbolic link: move the file it names into its place, then start again",
+                old.display()
+            );
+        }
+        move_old(&store, &old).await?;
+    }
+    Ok(store)
+}
+
+/// Moves the rows of `old` into `store`, and renames `old`.
+async fn move_old(store: &SanMateoStore, old: &Path) -> Result<()> {
+    let moved = store.import(old).await.with_context(|| {
+        format!(
+            "moving {} into the tenant database. Repair the file or move it away, then start again",
+            old.display()
+        )
+    })?;
+    if moved {
+        crate::paths::retire(old, IMPORTED_FILE)?;
+        tracing::info!(from = %old.display(), "the OAuth connections moved into the tenant database");
+        return Ok(());
+    }
+    // The tenant holds connections, so the daemon does not need `old`. A
+    // file that does not read stays, and the start goes on.
+    let held = store.holds(old).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, file = %old.display(), "the daemon cannot read this file");
+        false
+    });
+    if held {
+        // A crash stopped an earlier move after the copy.
+        crate::paths::retire(old, IMPORTED_FILE)?;
+        tracing::info!(from = %old.display(), "an earlier move of the OAuth connections is complete");
+    } else {
+        tracing::warn!(
+            file = %old.display(),
+            "the tenant database already holds OAuth connections, so the daemon keeps this file and copies none of its rows"
+        );
+    }
+    Ok(())
 }
 
 /// The catalog of San Mateo: `base`, or the built-in one, with the
@@ -483,12 +558,11 @@ keyed:
 
     /// Stores a connection of `integration` with the access token `token`
     /// for `owner`, as a finished connect would.
-    #[cfg(any(feature = "google", feature = "api"))]
     pub async fn import(connections: &Connections, integration: &str, token: &str, owner: &str) {
         let credentials =
             san_mateo::Credentials::OAuth2(san_mateo::credentials::OAuth2Credentials {
                 access_token: Secret::new(token.to_owned()),
-                refresh_token: None,
+                refresh_token: Some(Secret::new(format!("refresh-{token}"))),
                 expires_at: None,
                 raw: serde_json::Value::Null,
             });
@@ -673,6 +747,10 @@ widgets:
         assert!(format!("{:#}", broken.unwrap_err()).contains("bad.yaml"));
     }
 
+    /// The client secret of `LG_ACME_SECRET`. It is long, so a search of
+    /// the file bytes finds no false match.
+    pub const CLIENT_SECRET: &str = "client-secret-of-acme-7f3a";
+
     /// 32 zero bytes in base64. Tests only.
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -711,8 +789,52 @@ widgets:
         fake: &MemoryTransport,
         keys: KeyRing,
     ) -> Result<Connections> {
-        let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from("shh"));
-        Connections::start(config, "mark", db, keys, secret, hooks(fake)).await
+        start_full(db, None, config, fake, keys).await
+    }
+
+    /// [`start`] with the store in the `tenant` database of a fleet.
+    pub async fn start_in(
+        db: &Path,
+        tenant: &Path,
+        config: &SanMateoConfig,
+        fake: &MemoryTransport,
+    ) -> Result<Connections> {
+        let keys = KeyRing::from_base64("k1", KEY).unwrap();
+        start_full(db, Some(tenant), config, fake, keys).await
+    }
+
+    async fn start_full(
+        db: &Path,
+        tenant: Option<&Path>,
+        config: &SanMateoConfig,
+        fake: &MemoryTransport,
+        keys: KeyRing,
+    ) -> Result<Connections> {
+        let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from(CLIENT_SECRET));
+        Connections::start(config, "mark", db, tenant, keys, secret, hooks(fake)).await
+    }
+
+    /// The access token of the connection `id` of `integration`. It opens
+    /// only with the key that sealed it.
+    pub async fn access_token(
+        connections: &Connections,
+        integration: &str,
+        id: &str,
+    ) -> Result<String> {
+        let options = san_mateo::GetOptions {
+            refresh_if_needed: false,
+            ..san_mateo::GetOptions::default()
+        };
+        let connection = connections
+            .san
+            .get_connection(ENVIRONMENT, &ConnectionKey::new(integration, id), options)
+            .await?;
+        match connection.credentials {
+            san_mateo::Credentials::OAuth2(credentials) => {
+                Ok(credentials.access_token.expose().to_owned())
+            }
+            _ => bail!("not an OAuth connection"),
+        }
     }
 
     fn query(url: &reqwest::Url, name: &str) -> Option<String> {
@@ -769,7 +891,7 @@ widgets:
         assert_eq!(token_calls.len(), 1);
         let form = String::from_utf8_lossy(&token_calls[0].body).into_owned();
         assert!(
-            form.contains("client_secret=shh"),
+            form.contains(&format!("client_secret={CLIENT_SECRET}")),
             "the secret comes from its variable"
         );
         connections.stop().await;
@@ -885,6 +1007,232 @@ widgets:
         // The key is stored with provider acme. Another provider is refused.
         let moved = start(&db, &section("github", None), &fake).await;
         assert!(format!("{:#}", moved.unwrap_err()).contains("Use a new key"));
+    }
+
+    /// A tenant file in WAL mode, and the connection of its keeper. The
+    /// keeper stands for the replicator of the fleet.
+    pub fn tenant(dir: &Path) -> (PathBuf, rusqlite::Connection) {
+        let path = dir.join("fleet").join("mark.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        littleguy_stores::SqliteStores::create_shared(&path).unwrap();
+        let keeper = rusqlite::Connection::open(&path).unwrap();
+        keeper.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        (path, keeper)
+    }
+
+    /// Whether `text` is in the file at `path` or in its WAL.
+    pub fn file_holds(path: &Path, text: &str) -> bool {
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        [path.to_path_buf(), wal]
+            .iter()
+            .filter_map(|file| std::fs::read(file).ok())
+            .any(|bytes| bytes.windows(text.len()).any(|w| w == text.as_bytes()))
+    }
+
+    /// Makes `san-mateo.db` next to `db` with one connection of `acme`.
+    async fn old_file(db: &Path, fake: &MemoryTransport) {
+        let connections = start(db, &acme(), fake).await.unwrap();
+        import(&connections, "acme", "at-acme", "mark").await;
+        connections.stop().await;
+    }
+
+    /// The `acme` section with a client secret, which San Mateo seals.
+    fn acme() -> SanMateoConfig {
+        section("acme", Some("LG_ACME_SECRET"))
+    }
+
+    /// The number of rows of `table` in the tenant of `keeper`.
+    fn rows(keeper: &rusqlite::Connection, table: &str) -> i64 {
+        keeper
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// Asserts that the tenant at `path` holds the plain values and none of
+    /// the secrets.
+    pub fn assert_sealed(path: &Path, token: &str) {
+        // The plain values are there, so the search reads the right bytes.
+        assert!(file_holds(path, "client-1"), "the client id is plain");
+        // The message names the kind, not the value, so no log holds it.
+        let refresh = format!("refresh-{token}");
+        for (kind, value) in [
+            ("the token", token),
+            ("the refresh token", refresh.as_str()),
+            ("the client secret", CLIENT_SECRET),
+        ] {
+            assert!(!file_holds(path, value), "{kind} is in plain text");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn san_mateo_db_moves_into_the_tenant_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let fake = MemoryTransport::new();
+        old_file(&db, &fake).await;
+        let (tenant, keeper) = tenant(dir.path());
+
+        let moved = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
+        let entries = moved.list().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].connection, "c-1");
+        assert_eq!(
+            access_token(&moved, "acme", "c-1").await.unwrap(),
+            "at-acme"
+        );
+        moved.stop().await;
+        assert!(!path_for(&db).exists(), "the old file has its new name");
+        assert!(dir.path().join(IMPORTED_FILE).exists());
+        assert_sealed(&tenant, "at-acme");
+
+        // The next start finds the rows in the tenant, and makes no file.
+        let again = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
+        assert_eq!(again.list().await.unwrap(), entries);
+        again.stop().await;
+        assert!(!path_for(&db).exists());
+        assert_eq!(rows(&keeper, "sm_connections"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crash_after_the_copy_renames_the_old_file_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        // The test closes this store itself. A San Mateo that stops can
+        // close its store a moment later, and a copy of the file at that
+        // moment is torn.
+        let old = SanMateoStore::open(path_for(&db)).unwrap();
+        old.migrate().await.unwrap();
+        let row = san_mateo::store::IntegrationRow {
+            environment: String::from(ENVIRONMENT),
+            unique_key: String::from("acme"),
+            provider: String::from("acme"),
+            display_name: None,
+            client_id: Some(String::from("client-1")),
+            client_secret: None,
+            scopes: Vec::new(),
+            custom: std::collections::BTreeMap::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        san_mateo::store::Store::insert_integration(&old, row)
+            .await
+            .unwrap();
+        drop(old);
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(path_for(&db), &copy).unwrap();
+        let (tenant, keeper) = tenant(dir.path());
+        drop(open_store(&db, Some(&tenant)).await.unwrap());
+        // A crash after the copy and before the rename leaves the old file.
+        std::fs::rename(&copy, path_for(&db)).unwrap();
+        drop(open_store(&db, Some(&tenant)).await.unwrap());
+        assert!(!path_for(&db).exists());
+        assert!(dir.path().join(format!("{IMPORTED_FILE}.2")).exists());
+        assert_eq!(rows(&keeper, "sm_integrations"), 1, "no row came twice");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_old_file_with_other_rows_stays_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let fake = MemoryTransport::new();
+        old_file(&db, &fake).await;
+        let (tenant, keeper) = tenant(dir.path());
+        drop(open_store(&db, Some(&tenant)).await.unwrap());
+        // A new san-mateo.db with the connection of another person.
+        let other = start(&db, &acme(), &fake).await.unwrap();
+        import(&other, "acme", "at-other", "zed").await;
+        other.stop().await;
+        drop(open_store(&db, Some(&tenant)).await.unwrap());
+        assert!(path_for(&db).exists(), "the file keeps its name");
+        let theirs: i64 = keeper
+            .query_row(
+                "SELECT COUNT(*) FROM sm_connections WHERE end_user_id = 'zed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(theirs, 0, "no row of it moved");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_file_that_does_not_read_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        std::fs::write(
+            path_for(&db),
+            "not a database, but long enough to fail the header check",
+        )
+        .unwrap();
+        let (tenant, keeper) = tenant(dir.path());
+        let fake = MemoryTransport::new();
+        let failed = start_in(&db, &tenant, &acme(), &fake).await;
+        let message = format!("{:#}", failed.unwrap_err());
+        assert!(message.contains(DB_FILE), "{message}");
+        assert!(path_for(&db).exists(), "the file keeps its name");
+        assert_eq!(rows(&keeper, "sm_integrations"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_with_rows_starts_beside_an_old_file_that_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (tenant, keeper) = tenant(dir.path());
+        let fake = MemoryTransport::new();
+        start_in(&db, &tenant, &acme(), &fake)
+            .await
+            .unwrap()
+            .stop()
+            .await;
+        std::fs::write(
+            path_for(&db),
+            "not a database, but long enough to fail the header check",
+        )
+        .unwrap();
+        // The tenant holds rows, so the start needs nothing of the file.
+        let again = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
+        again.stop().await;
+        assert!(path_for(&db).exists(), "the file keeps its name");
+        assert_eq!(rows(&keeper, "sm_integrations"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_old_file_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let fake = MemoryTransport::new();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        old_file(&elsewhere.join("lg.db"), &fake).await;
+        std::os::unix::fs::symlink(path_for(&elsewhere.join("lg.db")), path_for(&db)).unwrap();
+        let (tenant, keeper) = tenant(dir.path());
+        let failed = start_in(&db, &tenant, &acme(), &fake).await;
+        let message = format!("{:#}", failed.unwrap_err());
+        assert!(message.contains("symbolic link"), "{message}");
+        assert!(
+            std::fs::symlink_metadata(path_for(&db)).is_ok(),
+            "the link stays"
+        );
+        assert_eq!(rows(&keeper, "sm_connections"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_store_needs_no_file_beside_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (tenant, keeper) = tenant(dir.path());
+        let fake = MemoryTransport::new();
+        let connections = start_in(&db, &tenant, &section("acme", None), &fake)
+            .await
+            .unwrap();
+        import(&connections, "acme", "at-acme", "mark").await;
+        connections.stop().await;
+        assert!(!path_for(&db).exists(), "no san-mateo.db beside lg.db");
+        let rows: i64 = keeper
+            .query_row("SELECT COUNT(*) FROM sm_connections", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

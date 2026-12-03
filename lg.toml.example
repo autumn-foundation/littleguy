@@ -282,7 +282,7 @@ bind = "127.0.0.1:3004"
 # from = "file:/home/mark/lg-inbox?delete=true"
 # prompt = "A file arrived. Summarize it."
 ## A reply route returns the answer to its caller. Its run may only read,
-## unless actions = true (ADR 0052).
+## unless actions = true (ADR 0053).
 # [[camel.route]]
 # id = "ask"
 # from = "direct:ask"

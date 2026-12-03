@@ -64,6 +64,7 @@ pub mod runtime_state;
 pub mod san_mateo;
 #[cfg(feature = "scripts")]
 pub mod scripts;
+pub mod seen;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
 #[cfg(feature = "self-debug")]
@@ -76,7 +77,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -245,6 +246,11 @@ CREATE TABLE IF NOT EXISTS wakes (
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS seen_marks (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    turns INTEGER NOT NULL,
+    tail  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS camel_replies (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
@@ -276,7 +282,10 @@ pub enum StoreError {
 }
 
 /// The tables of the stores, in the order an import copies them.
-const TABLES: [&str; 22] = [
+///
+/// Some rows change after a copy, such as the one row of `seen_marks`.
+/// Then [`holds_rows`] is false, and the daemon keeps the old file.
+const TABLES: [&str; 23] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -297,6 +306,7 @@ const TABLES: [&str; 22] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "seen_marks",
     "camel_replies",
     "camel_runs",
 ];

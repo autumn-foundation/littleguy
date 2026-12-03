@@ -31,7 +31,7 @@ patches = []
 # their run log (`scripts`, ADR 0046).
 scripts = []
 # The replies of the camel reply routes, by message id, and the run of each
-# op (`camel_replies`, `camel_runs`, ADR 0052).
+# op (`camel_replies`, `camel_runs`, ADR 0053).
 camel = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).

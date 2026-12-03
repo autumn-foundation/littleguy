@@ -124,7 +124,7 @@ research = []
 # the owner activates. It adds no crate.
 refine = []
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
-# with `reply` waits for the answer and returns it (ADR 0052).
+# with `reply` waits for the answer and returns it (ADR 0053).
 camel = [
     "littleguy-stores/camel",
     "dep:autumn-harvest-plugin",

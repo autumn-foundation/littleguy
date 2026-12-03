@@ -1,4 +1,4 @@
-# ADR 0052: Camel routes that wait for the reply
+# ADR 0053: Camel routes that wait for the reply
 
 ## Status
 
@@ -47,7 +47,7 @@ The engine facts:
 3. **The message id stays the idempotency key.** The id is
    `camel:<route>:<id>`, from the `LittleguyMessageId` header as before.
    The engine dedupes the op on it. The daemon keeps each reply in
-   `camel_replies` in `memory.db` (schema 12), by the message id. A
+   `camel_replies` in `memory.db` (schema 13), by the message id. A
    redelivered exchange gets the kept reply, and the model does not run
    again. A kept reply survives a restart. The newest 4,096 replies stay.
    - Before the op, the daemon records the run that the op is to take in

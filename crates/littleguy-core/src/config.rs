@@ -120,7 +120,7 @@
 //!
 //! Each `[[camel.route]]` is a camel route that feeds the assistant. The
 //! owner writes it, so its messages need no pairing. A route with `reply`
-//! waits for the answer and returns it to the caller (ADR 0052). It reads
+//! waits for the answer and returns it to the caller (ADR 0053). It reads
 //! from `direct:`, and its run is read-only unless `actions = true`. A
 //! `direct:` caller waits 30 s by default: set its `timeout_ms` to more
 //! than `timeout_secs`.

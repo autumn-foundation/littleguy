@@ -52,7 +52,7 @@ pub(super) fn hold_again(kit: &mut Kit, config: &Config) -> Result<()> {
     }
     let newest = kit
         .stores()?
-        .held_camel_runs(crate::guard::MAX_HELD_RUNS_U32)?;
+        .held_camel_runs(u32::try_from(crate::guard::MAX_HELD_RUNS)?)?;
     for run_id in newest.iter().rev() {
         kit.held.hold(run_id);
     }

@@ -46,7 +46,7 @@ The engine facts:
 3. **The message id stays the idempotency key.** The id is
    `camel:<route>:<id>`, from the `LittleguyMessageId` header as before.
    The engine dedupes the op on it. The daemon keeps each reply in
-   `camel_replies` in `memory.db`, by the message id. A redelivered
+   `camel_replies` in `memory.db` (schema 12), by the message id. A redelivered
    exchange gets the kept reply, and the model does not run again. A kept
    reply survives a restart. The newest 4,096 replies stay.
 4. **An unattended run stays read-only by default.** No person is there
@@ -55,8 +55,8 @@ The engine facts:
    lets the route act. The engine cannot mark one op read-only, so the
    daemon does it:
    - Before the op, the daemon knows its run id and holds it in
-     `guard::Unattended`. With no run yet, the first run that calls a
-     tool in the op is held.
+     `guard::Unattended`. With no run yet, the daemon holds each run
+     that calls a tool in the op.
    - A policy around the approval gate refuses `write` and `external`
      calls of a held run, with the read-only rule of the engine.
    - The held run id goes into the reply row. A start holds the newest

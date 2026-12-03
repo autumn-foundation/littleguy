@@ -205,17 +205,13 @@ impl Guard {
 /// asks no policy again, so the newest few are enough.
 pub const MAX_HELD_RUNS: usize = 64;
 
-/// [`MAX_HELD_RUNS`], for a store query.
-pub const MAX_HELD_RUNS_U32: u32 = 64;
-
 /// The runs that stay read-only: the runs of the ops that a camel reply
 /// route sends with no person there (ADR 0052).
 ///
 /// The engine runs each message op attended, and it cannot mark one op
 /// read-only. So the daemon holds the run id of such an op before it runs.
-/// With no run yet, the run id is not known. Then the daemon sets
-/// [`Unattended::learn`], and each run that calls a tool while it is set is
-/// held.
+/// With no run yet, the run id is not known. Then the daemon sets the
+/// learn mode, and holds each run that calls a tool while it is set.
 #[derive(Debug, Default)]
 pub struct Unattended {
     held: Mutex<VecDeque<String>>,
@@ -238,11 +234,13 @@ impl Unattended {
     }
 
     /// Holds each run that calls a tool while `on` is set.
+    #[cfg(feature = "camel")]
     pub fn learn(&self, on: bool) {
         self.learning.store(on, Ordering::SeqCst);
     }
 
     /// The runs that [`Unattended::learn`] held since the last call.
+    #[cfg(feature = "camel")]
     pub fn take_learned(&self) -> Vec<String> {
         std::mem::take(&mut *self.learned.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -596,6 +594,7 @@ mod tests {
         assert!(matches!(decision, ToolDecision::RequireApproval { .. }));
     }
 
+    #[cfg(feature = "camel")]
     #[test]
     fn learning_holds_each_run_that_calls_a_tool() {
         let runs = Unattended::default();

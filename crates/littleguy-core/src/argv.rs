@@ -1,26 +1,55 @@
 //! The argv text of a script run (ADR 0046, issue 117).
 //!
-//! `lg scripts` and the Scripts tab show the arguments of each run with
-//! [`text`]. The text is a JSON array of strings. Each argv entry is one
-//! string, so a space in an entry, an empty entry and two entries all look
-//! different.
+//! `lg scripts` shows the arguments of each run with [`text`]. The text is
+//! a JSON array of strings. Each argv entry is one string, so a space in an
+//! entry, an empty entry and two entries all look different. The Scripts
+//! tab shows the same text, with each [`entry`] in its own `bdi`.
 //!
 //! The text escapes each quote, backslash and control character. It also
 //! escapes each character that does not show, such as a zero-width space
-//! or a bidi override, as `\uXXXX`. So no character can hide in the text
-//! or move other text. The standard library decides which characters
-//! show.
+//! or a bidi override, as `\uXXXX`. So no character can hide in the text,
+//! and no control character can change the order of other text. The
+//! standard library decides which characters show. [`is_hidden`] adds
+//! the characters that it lets through but that draw nothing.
 //!
 //! `formal/verus/src/argv.rs` proves the escape kernel. Each body between
 //! the mirror markers matches the proof.
 
 use std::fmt::Write as _;
 
-/// The escape of the code point `c`. `shows` tells if `c` is visible.
+/// Whether `c` draws nothing: a `Default_Ignorable_Code_Point` of
+/// Unicode, or the Braille blank `U+2800`. Some are letters, such as the
+/// Hangul fillers, so `escape_debug` does not escape them.
+#[must_use]
+pub const fn is_hidden(c: u32) -> bool {
+    // mirror-begin is_hidden
+    c == 0xAD
+        || c == 0x34F
+        || c == 0x61C
+        || (0x115F <= c && c <= 0x1160)
+        || (0x17B4 <= c && c <= 0x17B5)
+        || (0x180B <= c && c <= 0x180F)
+        || (0x200B <= c && c <= 0x200F)
+        || (0x202A <= c && c <= 0x202E)
+        || (0x2060 <= c && c <= 0x206F)
+        || c == 0x2800
+        || c == 0x3164
+        || (0xFE00 <= c && c <= 0xFE0F)
+        || c == 0xFEFF
+        || c == 0xFFA0
+        || (0xFFF0 <= c && c <= 0xFFF8)
+        || (0x1_BCA0 <= c && c <= 0x1_BCA3)
+        || (0x1_D173 <= c && c <= 0x1_D17A)
+        || (0xE_0000 <= c && c <= 0xE_0FFF)
+    // mirror-end is_hidden
+}
+
+/// The escape of the code point `c`. `shows` is true when the standard
+/// library reports `c` as visible.
 ///
-/// The result is `0` for a plain code point that shows as itself. It is
-/// the letter of a short escape (`"`, `\`, `n`, `t`, `r`) or `u` for a
-/// `\uXXXX` escape.
+/// The result is `0` for a plain code point that shows as itself.
+/// Otherwise it is the ASCII byte after the backslash: `"`, `\`, `n`, `t`
+/// or `r` for a short escape, or `u` for a `\uXXXX` escape.
 const fn escape(c: u32, shows: bool) -> u8 {
     // mirror-begin escape
     if c == 34 {
@@ -33,7 +62,7 @@ const fn escape(c: u32, shows: bool) -> u8 {
         116
     } else if c == 13 {
         114
-    } else if c < 32 || c == 127 || !shows {
+    } else if c < 32 || c == 127 || is_hidden(c) || !shows {
         117
     } else {
         0
@@ -52,11 +81,11 @@ const fn surrogates(c: u32) -> (u32, u32) {
     // mirror-end surrogates
 }
 
-/// Whether `c` is visible. `after_plain` tells if the character before
+/// Whether `c` is visible. `after_plain` is true when the character before
 /// `c` shows as itself.
 ///
-/// A combining mark shows only after a plain character. Elsewhere it
-/// joins a quote or an escape, so it escapes.
+/// A combining mark shows only after a plain character. After a quote or
+/// an escape, the mark joins that character. So the text escapes the mark.
 fn shows(c: char, after_plain: bool) -> bool {
     // `escape_debug` escapes `'`, but `'` shows.
     if c == '\'' {
@@ -67,10 +96,9 @@ fn shows(c: char, after_plain: bool) -> bool {
     }
     // Put a base letter before `c`. Then `escape_debug` does not escape a
     // combining mark.
-    let mut probe = [0_u8; 5];
-    probe[0] = b'a';
-    let len = c.encode_utf8(&mut probe[1..]).len();
-    std::str::from_utf8(&probe[..=len]).is_ok_and(|s| s.escape_debug().nth(2).is_none())
+    let mut probe = String::from("a");
+    probe.push(c);
+    probe.escape_debug().nth(2).is_none()
 }
 
 /// Adds `c` to `out`, escaped as the kernel says. Returns whether `c`
@@ -95,6 +123,17 @@ fn push(out: &mut String, c: char, after_plain: bool) -> bool {
     letter == 0
 }
 
+/// One argv entry `arg` as the body of a JSON string, with no quotes.
+#[must_use]
+pub fn entry(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut after_plain = false;
+    for c in arg.chars() {
+        after_plain = push(&mut out, c, after_plain);
+    }
+    out
+}
+
 /// The argv `args` as a JSON array, such as `["a b", ""]`.
 #[must_use]
 pub fn text(args: &[String]) -> String {
@@ -104,10 +143,7 @@ pub fn text(args: &[String]) -> String {
             out.push_str(", ");
         }
         out.push('"');
-        let mut after_plain = false;
-        for c in arg.chars() {
-            after_plain = push(&mut out, c, after_plain);
-        }
+        out.push_str(&entry(arg));
         out.push('"');
     }
     out.push(']');
@@ -117,6 +153,7 @@ pub fn text(args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::collection::vec;
     use proptest::prelude::*;
 
     fn argv(args: &[&str]) -> String {
@@ -165,6 +202,23 @@ mod tests {
     }
 
     #[test]
+    fn characters_that_draw_nothing_escape() {
+        assert_eq!(argv(&["\u{3164}"]), r#"["\u3164"]"#);
+        assert_eq!(argv(&["\u{2800}"]), r#"["\u2800"]"#);
+        assert_eq!(argv(&["a\u{34f}"]), r#"["a\u034f"]"#);
+        assert_eq!(argv(&["a\u{fe00}"]), r#"["a\ufe00"]"#);
+        assert_eq!(argv(&["a\u{e0100}"]), r#"["a\udb40\udd00"]"#);
+        let hidden = ('\0'..=char::MAX).filter(|&c| is_hidden(u32::from(c)));
+        let mut count = 0;
+        for c in hidden {
+            let shown = argv(&[&format!("a{c}")]);
+            assert!(shown.starts_with(r#"["a\u"#), "{c:?} shows as {shown}");
+            count += 1;
+        }
+        assert_eq!(count, 4_175);
+    }
+
+    #[test]
     fn a_combining_mark_escapes_after_a_quote_or_an_escape() {
         assert_eq!(argv(&["\u{301}e"]), r#"["\u0301e"]"#);
         assert_eq!(argv(&["\"\u{301}"]), r#"["\"\u0301"]"#);
@@ -182,26 +236,28 @@ mod tests {
         /// The text is JSON that reads back as the same argv. So two
         /// different argvs never show the same text.
         #[test]
-        fn the_text_reads_back_as_the_argv(args in proptest::collection::vec(any::<String>(), 0..6)) {
+        fn the_text_reads_back_as_the_argv(args in vec(any::<String>(), 0..6)) {
             let shown = text(&args);
-            let back: Vec<String> = serde_json::from_str(&shown).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let back: Vec<String> = serde_json::from_str(&shown)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
             prop_assert_eq!(back, args);
         }
 
         /// Each character of the text shows, and no combining mark
         /// joins a quote or an escape.
         #[test]
-        fn no_character_hides_in_the_text(args in proptest::collection::vec(any::<String>(), 0..6)) {
+        fn no_character_hides_in_the_text(args in vec(any::<String>(), 0..6)) {
             let shown: Vec<char> = text(&args).chars().collect();
             let mut at = 0;
             let mut after_plain = false;
             while let Some(&c) = shown.get(at) {
+                prop_assert!(!is_hidden(u32::from(c)), "{c:?} draws nothing");
                 if c == '\\' {
                     at += if shown.get(at + 1) == Some(&'u') { 6 } else { 2 };
                     after_plain = false;
                     continue;
                 }
-                prop_assert!(c == '"' || shows(c, after_plain), "{:?} hides in {:?}", c, shown);
+                prop_assert!(c == '"' || shows(c, after_plain), "{c:?} hides in {shown:?}");
                 after_plain = c != '"';
                 at += 1;
             }
@@ -210,7 +266,7 @@ mod tests {
         /// Text with no character to escape stays as `Debug` writes it,
         /// so `lg scripts` reads as before.
         #[test]
-        fn plain_text_matches_debug(args in proptest::collection::vec("[ -!#-\\[\\]-~]*", 0..6)) {
+        fn plain_text_matches_debug(args in vec("[ -!#-\\[\\]-~]*", 0..6)) {
             prop_assert_eq!(text(&args), format!("{args:?}"));
         }
     }

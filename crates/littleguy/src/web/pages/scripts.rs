@@ -107,8 +107,23 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
     }
 }
 
+/// The argv of a run, with the text of `lg scripts` (issue 117). Each
+/// entry is in a `bdi`, so right-to-left text in one entry does not change
+/// the order of the entries.
+fn argv(args: &[String]) -> Markup {
+    html! {
+        code.argv dir="ltr" {
+            "["
+            @for (index, arg) in args.iter().enumerate() {
+                @if index > 0 { ", " }
+                "\"" bdi { (littleguy_core::argv::entry(arg)) } "\""
+            }
+            "]"
+        }
+    }
+}
+
 /// The run log: what ran, when, with what arguments, and how it ended.
-/// The arguments show as `lg scripts` shows them (issue 117).
 fn run_log(runs: &[ScriptRunEntry]) -> Markup {
     html! {
         section.runs aria-label="Script runs" {
@@ -123,7 +138,7 @@ fn run_log(runs: &[ScriptRunEntry]) -> Markup {
                             tr {
                                 td { (when(run.at_ms)) }
                                 td { a href=(script_url(&run.name)) { (run.name) } }
-                                td { code.argv { (littleguy_core::argv::text(&run.args)) } }
+                                td { (argv(&run.args)) }
                                 td {
                                     @match &run.stdin {
                                         Some(stdin) => details { summary { (stdin.chars().count()) " chars" } pre { (stdin) } },

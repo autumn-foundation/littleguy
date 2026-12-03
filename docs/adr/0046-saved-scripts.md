@@ -118,6 +118,8 @@ The owner settled three questions on 2026-11-23:
   `lg scripts` use the same text. Each argv entry is one string, so a
   space in an entry and an empty entry show. The text escapes each
   character that does not show, such as a zero-width space (issue 117).
+  The tab isolates each entry, so right-to-left text does not change the
+  order of the entries. A terminal can still reorder such text.
 
 ### The amended tick rule
 

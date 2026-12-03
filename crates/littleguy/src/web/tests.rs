@@ -1434,6 +1434,7 @@ async fn the_run_log_shows_each_argv_entry_as_lg_scripts_does() {
         r#"["x", ""]"#,
         r#"["a\u200b"]"#,
         "[]",
+        "[\"\u{5d0}\", \"\u{5d1}\"]",
     ];
     for (index, args) in calls.iter().enumerate() {
         let text = format!(r#"use run_script {{"name": "walk-repo", "args": {args}}}"#);
@@ -1444,6 +1445,9 @@ async fn the_run_log_shows_each_argv_entry_as_lg_scripts_does() {
     let mut shown = page.selector_text("#plan-view .runs tbody td code.argv");
     shown.reverse();
     assert_eq!(shown, calls);
+    // Each entry is isolated, so Hebrew entries keep their order.
+    page.assert_selector_count("#plan-view .runs code.argv[dir='ltr']", calls.len());
+    page.assert_selector_count("#plan-view .runs code.argv bdi", 8);
     let (cli, _) = crate::client::render(&rig.handle.ask(Request::Scripts).await.unwrap());
     for args in calls {
         assert!(

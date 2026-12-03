@@ -724,6 +724,118 @@ async fn the_owner_hook_asks_as_the_owner_with_its_own_token() {
     }
 }
 
+/// A config with public hooks and an owner hook token.
+fn owner_hooked() -> Config {
+    let mut config = hooked("0.0.0.0:0");
+    if let Some(hooks) = config.hooks.as_mut() {
+        hooks.owner_token_env = Some(String::from("LG_OWNER_HOOK_TOKEN"));
+    }
+    config
+}
+
+/// Posts `body` to the fleet wake hook with `token`.
+async fn wake_call(client: &TestClient, token: &str, body: &str) -> autumn_web::test::TestResponse {
+    client
+        .post("/hooks/wake")
+        .header("Content-Type", "application/json")
+        .header("X-Lg-Hook-Token", token)
+        .body(body.to_owned())
+        .send()
+        .await
+}
+
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fleet_wake_books_a_due_wake_and_says_the_next_wake() {
+    let rig = rig(&owner_hooked()).await;
+    let body = r#"{"owner":"mark","wake":"w-1","untrusted_text":"check the deploy"}"#;
+    wake_call(&rig.client, TOKEN, body).await.assert_status(401);
+    let woken = wake_call(&rig.client, OWNER_TOKEN, body).await;
+    woken.assert_status(200);
+    woken.assert_body_contains("woken");
+    // The wake arms a follow-up tick, so the runtime has a timer ahead.
+    let next: i64 = woken
+        .header(hooks::NEXT_WAKE_HEADER)
+        .expect("a next wake")
+        .parse()
+        .unwrap();
+    assert!(next > 0);
+    // A retry books no second wake, and still answers.
+    wake_call(&rig.client, OWNER_TOKEN, body)
+        .await
+        .assert_status(200);
+    // The tick hook and the owner hook say the next wake too.
+    let ticked = rig
+        .client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await;
+    ticked.assert_status(200);
+    assert!(ticked.header(hooks::NEXT_WAKE_HEADER).is_some());
+    let asked = owner_call(
+        &rig.client,
+        Some(OWNER_TOKEN),
+        r#"{"owner":"mark","request":{"kind":"history"}}"#,
+    )
+    .await;
+    assert!(asked.header(hooks::NEXT_WAKE_HEADER).is_some());
+    for (bad, status) in [
+        (r#"{"owner":"ana","wake":"w-2","untrusted_text":"x"}"#, 404),
+        (r#"{"owner":"mark","wake":"a b","untrusted_text":"x"}"#, 400),
+        (r#"{"owner":"mark","wake":"w-3"}"#, 400),
+        (
+            r#"{"owner":"mark","wake":"w-4","untrusted_text":"  "}"#,
+            422,
+        ),
+    ] {
+        wake_call(&rig.client, OWNER_TOKEN, bad)
+            .await
+            .assert_status(status);
+    }
+}
+
+#[cfg(not(feature = "followups"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_without_follow_ups_refuses_a_fleet_wake() {
+    let rig = rig(&owner_hooked()).await;
+    let body = r#"{"owner":"mark","wake":"w-1","untrusted_text":"check the deploy"}"#;
+    let refused = wake_call(&rig.client, OWNER_TOKEN, body).await;
+    refused.assert_status(422);
+    refused.assert_body_contains("no follow-ups");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_host_says_its_next_schedule_slot() {
+    let rig = rig(&owner_hooked()).await;
+    let ticked = rig
+        .client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await;
+    ticked.assert_status(200);
+    // The nightly consolidation is a schedule, so a slot always waits.
+    let next: i64 = ticked
+        .header(hooks::NEXT_WAKE_HEADER)
+        .expect("a next wake")
+        .parse()
+        .unwrap();
+    assert!(next > jiff::Timestamp::now().as_millisecond());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_owner_token_the_fleet_wake_does_not_serve() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    wake_call(
+        &rig.client,
+        OWNER_TOKEN,
+        r#"{"owner":"mark","wake":"w-1","untrusted_text":"x"}"#,
+    )
+    .await
+    .assert_status(404);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_hook_reaches_only_the_named_owner() {
     let pair = pair().await;

@@ -359,8 +359,8 @@ pub struct ScriptEntry {
     pub sha256: String,
     /// The code in the file now. `None` when the file does not read.
     pub code: Option<String>,
-    /// Whether `run_script` refuses it. It is `fault.is_some()`. An older
-    /// reader reads only this field.
+    /// Whether `run_script` refuses it. It is `fault.is_some()`. It stays
+    /// for an older reader. New code reads `fault`.
     pub drifted: bool,
     /// Why `run_script` refuses it, or `None` when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,13 +397,13 @@ impl std::fmt::Display for ScriptFault {
         match self {
             Self::Missing { dir } => write!(
                 f,
-                "its file is not in {dir}. If `[scripts] dir` changed, move the file to this \
-                 folder or set `dir` back"
+                "its file is not in {dir}. Move the file to that folder, or set the old \
+                 `[scripts] dir` again"
             ),
             Self::Changed => f.write_str("its file changed since the owner accepted it"),
             Self::Unreadable { error } => write!(f, "its file does not read ({error})"),
             Self::NoFolder => f.write_str(
-                "scripts need a folder: set `dir` under [scripts], or run with a config file",
+                "scripts need a folder. Set `dir` under [scripts], or run with a config file",
             ),
         }
     }
@@ -1162,13 +1162,31 @@ mod tests {
         };
         let line = serde_json::to_string(&pinned).unwrap();
         assert!(!line.contains("fault"), "{line}");
-        for fault in [
-            ScriptFault::Changed,
-            ScriptFault::NoFolder,
-            ScriptFault::Unreadable {
-                error: String::from("denied"),
-            },
+        // The CLI line, the tab and the refusal show these texts.
+        for (fault, text) in [
+            (
+                ScriptFault::Missing {
+                    dir: String::from("/new"),
+                },
+                "its file is not in /new. Move the file to that folder, or set the old \
+                 `[scripts] dir` again",
+            ),
+            (
+                ScriptFault::Changed,
+                "its file changed since the owner accepted it",
+            ),
+            (
+                ScriptFault::NoFolder,
+                "scripts need a folder. Set `dir` under [scripts], or run with a config file",
+            ),
+            (
+                ScriptFault::Unreadable {
+                    error: String::from("denied"),
+                },
+                "its file does not read (denied)",
+            ),
         ] {
+            assert_eq!(fault.to_string(), text);
             let line = serde_json::to_string(&fault).unwrap();
             assert_eq!(serde_json::from_str::<ScriptFault>(&line).unwrap(), fault);
         }

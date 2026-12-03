@@ -332,9 +332,9 @@ impl Scripts {
             .map(|script| {
                 let path = dir.as_ref().map(|dir| dir.join(&script.file));
                 // The tab shows a changed file too, so read it apart from the pin.
-                let (code, fault) = match (&dir, &path) {
-                    (Some(dir), Some(path)) => {
-                        let read = std::fs::read(path);
+                let (code, fault) = match &dir {
+                    Some(dir) => {
+                        let read = std::fs::read(dir.join(&script.file));
                         let code = read
                             .as_ref()
                             .ok()
@@ -342,7 +342,7 @@ impl Scripts {
                             .map(str::to_owned);
                         (code, pin(read, dir, &script.sha256).err())
                     }
-                    _ => (None, Some(ScriptFault::NoFolder)),
+                    None => (None, Some(ScriptFault::NoFolder)),
                 };
                 ScriptEntry {
                     drifted: fault.is_some(),
@@ -428,11 +428,13 @@ impl Scripts {
             Ok(code) => code,
             Err(fault) => {
                 log(&format!("refused: {fault}"), 0)?;
-                // A move or a config fix repairs a missing file or folder.
+                // The owner, not the model, moves a file or fixes the config.
                 let next = match fault {
-                    ScriptFault::Missing { .. } | ScriptFault::NoFolder => "Tell the owner",
+                    ScriptFault::Missing { .. } | ScriptFault::NoFolder => {
+                        "Ask the owner to fix this."
+                    }
                     ScriptFault::Changed | ScriptFault::Unreadable { .. } => {
-                        "Ask the owner to accept it again"
+                        "Ask the owner to accept it again."
                     }
                 };
                 return Err(refuse(format!("`{name}` does not run: {fault}. {next}")));

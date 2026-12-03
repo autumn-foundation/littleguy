@@ -1438,7 +1438,10 @@ async fn the_scripts_tab_tells_a_missing_file_from_a_changed_one() {
     page.assert_text_contains("#plan-view li .size", "missing");
     page.assert_text_contains(
         "#file .doc .error",
-        &format!("Its file is not in {}", folder.path().display()),
+        &format!(
+            "It does not run: its file is not in {}",
+            folder.path().display()
+        ),
     );
     page.assert_text_contains("#file .doc .error", "[scripts] dir");
 
@@ -1450,6 +1453,19 @@ async fn the_scripts_tab_tells_a_missing_file_from_a_changed_one() {
         .await;
     page.assert_text_contains("#plan-view li .size", "changed");
     page.assert_text_contains("#file .doc .error", "no longer matches the hash");
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let page = rig
+        .client
+        .get("/workspace?tab=scripts&name=walk-repo")
+        .send()
+        .await;
+    page.assert_text_contains("#plan-view li .size", "unreadable");
+    page.assert_text_contains(
+        "#file .doc .error",
+        "It does not run: its file does not read",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

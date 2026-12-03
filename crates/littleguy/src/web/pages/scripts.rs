@@ -102,11 +102,6 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                         "Its file no longer matches the hash that you accepted, so it does not "
                         "run. Retire it, or let littleguy propose it again."
                     },
-                    Some(ScriptFault::Missing { dir }) => p.error {
-                        "Its file is not in " code { (dir) } ", so it does not run. If "
-                        code { "[scripts] dir" } " changed, move the file to this folder, or "
-                        "set " code { "dir" } " back."
-                    },
                     Some(fault) => p.error { "It does not run: " (fault) "." },
                     None => {},
                 }
@@ -238,5 +233,26 @@ pub(super) fn view(
             }
             (run_log(runs))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_fault_has_its_own_tag() {
+        let tags = [
+            ScriptFault::Missing {
+                dir: String::from("/s"),
+            },
+            ScriptFault::Changed,
+            ScriptFault::Unreadable {
+                error: String::from("denied"),
+            },
+            ScriptFault::NoFolder,
+        ]
+        .map(|fault| fault_tag(&fault));
+        assert_eq!(tags, ["missing", "changed", "unreadable", "no folder"]);
     }
 }

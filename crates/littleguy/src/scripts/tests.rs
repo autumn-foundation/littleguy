@@ -289,17 +289,16 @@ async fn a_file_that_drifted_from_its_hash_does_not_run() {
         .call("run_script", json!({"name": "echo-args"}), "r1")
         .await
         .unwrap_err();
-    assert!(
-        error.message().contains("changed since"),
-        "{}",
-        error.message()
+    assert_eq!(
+        error.message(),
+        "`echo-args` does not run: its file changed since the owner accepted it. Ask the \
+         owner to accept it again."
     );
     assert_eq!(bench.jobs(), 0, "nothing ran");
     let (_, _, runs) = bench.listing();
-    assert!(
-        runs[0].outcome.starts_with("refused:"),
-        "{}",
-        runs[0].outcome
+    assert_eq!(
+        runs[0].outcome,
+        "refused: its file changed since the owner accepted it"
     );
     // A deleted file is missing, not changed.
     std::fs::remove_file(bench.folder().join("echo-args.sh")).unwrap();
@@ -342,14 +341,14 @@ async fn a_moved_folder_names_the_missing_file_and_not_a_change() {
         .call("run_script", json!({"name": "echo-args"}), "r1")
         .await
         .unwrap_err();
-    let message = error.message();
-    assert!(
-        message.contains(&format!("its file is not in {}", moved.display())),
-        "{message}"
+    assert_eq!(
+        error.message(),
+        format!(
+            "`echo-args` does not run: its file is not in {}. Move the file to that folder, \
+             or set the old `[scripts] dir` again. Ask the owner to fix this.",
+            moved.display()
+        )
     );
-    assert!(message.contains("`[scripts] dir`"), "{message}");
-    assert!(!message.contains("changed since"), "{message}");
-    assert!(!message.contains("accept it again"), "{message}");
     assert_eq!(bench.jobs(), 0, "nothing ran");
     let (_, _, runs) = bench.listing();
     assert_eq!(runs[0].outcome, format!("refused: {missing}"));
@@ -387,11 +386,44 @@ async fn a_script_without_a_folder_says_so() {
         .call("run_script", json!({"name": "echo-args"}), "r1")
         .await
         .unwrap_err();
-    assert!(
-        error.message().contains("scripts need a folder"),
-        "{}",
-        error.message()
+    assert_eq!(
+        error.message(),
+        format!(
+            "`echo-args` does not run: {}. Ask the owner to fix this.",
+            ScriptFault::NoFolder
+        )
     );
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_read_is_unreadable() {
+    let bench = Bench::new(false);
+    bench.accepted("echo-args", ECHO).await;
+    // A folder in the place of the file fails the read, and not as missing.
+    let file = bench.folder().join("echo-args.sh");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let (_, scripts, _) = bench.listing();
+    assert!(
+        matches!(scripts[0].fault, Some(ScriptFault::Unreadable { .. })),
+        "{:?}",
+        scripts[0].fault
+    );
+    assert_eq!(scripts[0].code, None);
+    let error = bench
+        .call("run_script", json!({"name": "echo-args"}), "r1")
+        .await
+        .unwrap_err();
+    let message = error.message();
+    assert!(
+        message.starts_with("`echo-args` does not run: its file does not read ("),
+        "{message}"
+    );
+    assert!(
+        message.ends_with("Ask the owner to accept it again."),
+        "{message}"
+    );
+    assert_eq!(bench.jobs(), 0, "nothing ran");
 }
 
 #[test]
@@ -407,7 +439,7 @@ fn the_pin_tells_each_fault_apart() {
     );
     let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
     let Err(ScriptFault::Unreadable { error }) = pin(Err(denied), dir, &pinned) else {
-        panic!("a denied read is not unreadable");
+        panic!("a denied read must be Unreadable");
     };
     assert!(error.contains("permission denied"), "{error}");
     assert_eq!(

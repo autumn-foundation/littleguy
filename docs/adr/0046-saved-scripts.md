@@ -144,7 +144,7 @@ A file that is not in the folder is **missing**, not changed. This occurs
 when the owner sets a new `[scripts] dir`, because no file moves with it
 (issue 118). The tab, `lg scripts` and the refusal of `run_script` name
 the folder that the daemon uses. They tell the owner to move the file to
-that folder or to set `dir` back. A missing file does not run either. The
+that folder or to set the old `dir` again. A missing file does not run either. The
 daemon does not move files, and it does not run a file from a folder that
 `memory.db` names, because code in the sandbox can write `memory.db`.
 

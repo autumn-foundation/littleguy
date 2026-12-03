@@ -660,7 +660,7 @@ mod tests {
         };
         let line = render_scripts("/new", &[], &[moved], &[]);
         assert!(
-            line.contains("(it does not run: its file is not in /new. If `[scripts] dir`"),
+            line.contains("(it does not run: its file is not in /new. Move the file"),
             "{line}"
         );
         assert!(!line.contains("its file changed"), "{line}");

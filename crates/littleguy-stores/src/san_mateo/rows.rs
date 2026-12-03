@@ -114,7 +114,7 @@ impl ConnectionDb {
     }
 
     /// Returns the values `?1` to `?21`, in the column order of
-    /// `CONNECTION_COLUMNS` in `lib.rs`.
+    /// `CONNECTION_COLUMNS` in `sql.rs`.
     pub fn params(&self) -> Vec<&dyn ToSql> {
         vec![
             &self.id,
@@ -143,7 +143,7 @@ impl ConnectionDb {
 }
 
 /// The JSON part of a connect session row. It is the same as in the
-/// Postgres store.
+/// Postgres store of San Mateo.
 #[derive(Serialize, Deserialize)]
 pub struct SessionData {
     end_user: Option<EndUser>,
@@ -194,7 +194,7 @@ impl SessionData {
 }
 
 /// The JSON part of a sync state row. It is the same as in the Postgres
-/// store.
+/// store of San Mateo.
 #[derive(Serialize, Deserialize)]
 pub struct SyncData {
     pub status: SyncStatus,

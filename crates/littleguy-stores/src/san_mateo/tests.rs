@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeZone, Utc};
 use san_mateo::store::{
-    ConnectionRow, IntegrationRow, RecordWrite, Store, SyncCounts, SyncStateRow, SyncStatus,
+    ConnectSessionRow, ConnectionRow, IntegrationRow, OAuthSessionRow, RecordWrite, Store,
+    SyncCounts, SyncStateRow, SyncStatus,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -71,6 +72,38 @@ fn sync_state(conn: Uuid) -> SyncStateRow {
     }
 }
 
+fn connect_session() -> ConnectSessionRow {
+    ConnectSessionRow {
+        id: Uuid::new_v4(),
+        environment: ENV.to_owned(),
+        token_hash: String::from("token-hash"),
+        end_user: None,
+        organization: None,
+        allowed_integrations: vec![String::from("google")],
+        integrations_config_defaults: BTreeMap::new(),
+        tags: BTreeMap::new(),
+        webhook_url_override: None,
+        reconnect: None,
+        created_at: Utc::now(),
+        expires_at: Utc::now() + chrono::Duration::minutes(30),
+    }
+}
+
+fn oauth_session() -> OAuthSessionRow {
+    OAuthSessionRow {
+        state_hash: String::from("state-hash"),
+        environment: ENV.to_owned(),
+        provider_config_key: String::from("google"),
+        connection_id: String::from("c-2"),
+        connect_session_id: None,
+        code_verifier: Some(String::from("sm1.k1.sealed-verifier")),
+        connection_config: json!({}),
+        redirect_uri: String::from("http://127.0.0.1:3003/oauth/callback"),
+        created_at: Utc::now(),
+        expires_at: Utc::now() + chrono::Duration::minutes(30),
+    }
+}
+
 /// A tenant file in WAL mode, and the connection of its keeper. The keeper
 /// stands for the replicator: it holds the file open with the checkpoint
 /// off.
@@ -117,6 +150,8 @@ async fn old_file(dir: &Path) -> (PathBuf, Uuid) {
         .await
         .unwrap();
     old.put_sync_state(sync_state(id)).await.unwrap();
+    old.insert_connect_session(connect_session()).await.unwrap();
+    old.insert_oauth_session(oauth_session()).await.unwrap();
     assert!(
         old.try_lease("refresh", "old", Utc::now(), 60_000)
             .await
@@ -265,6 +300,23 @@ async fn the_rows_of_an_old_file_move_once_with_their_seals() {
     );
     assert_eq!(store.list_sync_states(id).await.unwrap().len(), 1);
     assert_eq!(count(&keeper, "sm_records"), 1);
+    assert_eq!(count(&keeper, "sm_connect_sessions"), 1);
+    assert!(
+        store
+            .get_connect_session("token-hash")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let session = store
+        .take_oauth_session("state-hash")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.code_verifier.as_deref(),
+        Some("sm1.k1.sealed-verifier")
+    );
     // The lease of the old process stays behind.
     assert_eq!(count(&keeper, "sm_leases"), 0);
     assert!(
@@ -318,4 +370,17 @@ async fn an_old_file_without_tables_gets_them_first() {
     let store = shared(&path).await;
     assert!(store.import(&old).await.unwrap());
     assert!(store.holds(&old).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holds_only_reads_the_old_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("san-mateo.db");
+    drop(Connection::open(&old).unwrap());
+    let before = std::fs::read(&old).unwrap();
+    let (path, _keeper) = tenant(dir.path());
+    let store = shared(&path).await;
+    // A file without the tables is no match, and stays as it was.
+    assert!(store.holds(&old).await.is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), before);
 }

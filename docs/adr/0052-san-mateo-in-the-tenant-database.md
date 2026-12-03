@@ -18,7 +18,7 @@ its whole life, with the default checkpoint. It has no connection factory
 (san-mateo #10). No setting of the published store can turn the checkpoint
 off.
 
-We looked at these options:
+These are the options:
 
 | Option | Result |
 |---|---|
@@ -46,12 +46,21 @@ We looked at these options:
   move runs before San Mateo starts, so no write comes between the copy
   and the rename.
 - **A crash after the copy.** The next start finds each row of the old
-  file in the tenant, and renames the file then. A file with other rows
-  stays, and the daemon logs a warning. A file that does not read stops
-  the start, and keeps its name.
-- **The seal stays.** The copy moves the sealed values as they are. The
-  tenant file and its replica hold only ciphertext. Only the ring of
-  `LG_SAN_MATEO_KEY` opens a token.
+  file in the tenant, and renames the file then. This check only reads the
+  old file.
+- **An old file that the daemon does not use.** When the tenant holds
+  rows, a file with other rows stays, and the daemon logs a warning. When
+  the tenant is empty, a file that does not read stops the start, and
+  keeps its name. When the tenant holds rows, such a file stays, and the
+  start goes on. A symbolic link stops the start, because the move writes
+  to the file that it names.
+- **The seal stays.** The copy moves the sealed values as they are. Each
+  token, refresh token, client secret, code verifier and record stays
+  sealed. The other columns, such as the client id and the end user, are
+  plain, as before. Only the ring of `LG_SAN_MATEO_KEY` opens a secret.
+- **A failed start stops San Mateo.** When a later step of a start fails,
+  the daemon stops San Mateo before the fleet closes. So no refresh writes
+  to the tenant after its last ship.
 
 ```mermaid
 flowchart LR
@@ -71,5 +80,18 @@ flowchart LR
 - A call opens a connection. San Mateo makes few calls, so the cost is
   small.
 - The owner can go back. Rename `san-mateo.db.imported` to `san-mateo.db`
-  and start without `[fleet]`. A connection made after the move stays in
-  the tenant only.
+  and start without `[fleet]`. A connection that the owner makes after the
+  move stays in the tenant only. A provider that rotates its refresh
+  tokens can refuse the old token of a connection that the tenant
+  refreshed. The owner then runs `lg connect` for that connection.
+- `san-mateo.db.imported` keeps the sealed tokens of the move, also of a
+  connection that the owner deletes later. The owner deletes the file when
+  the fleet works.
+- Each owner of a host uses the same key ring and the same San Mateo
+  environment. A seal does not name the owner. So a person who can write
+  to the replica, but has no key, can copy the segments of one tenant to
+  another. That person can already change the memory of a tenant. Keep
+  write access to the replica as tight as the key.
+- San Mateo now shares the tenant with other writers. A write waits up to
+  5 s for the lock. A refresh whose write fails after the provider rotated
+  the token loses that token. The owner then runs `lg connect` again.

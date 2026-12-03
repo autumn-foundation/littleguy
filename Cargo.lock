@@ -4130,6 +4130,7 @@ dependencies = [
  "camel-component-file",
  "camel-component-timer",
  "camel-core",
+ "chrono",
  "clap",
  "form_urlencoded",
  "getrandom 0.4.3",

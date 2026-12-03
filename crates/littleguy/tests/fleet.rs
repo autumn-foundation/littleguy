@@ -299,13 +299,14 @@ fn the_oauth_store_moves_into_the_tenant_at_the_first_start() -> TestResult {
     stop(second)?;
     assert!(!exists(&old), "san-mateo.db moved");
     assert!(exists(&host.path("san-mateo.db.imported")));
+    // Each start writes the integration again, but keeps its first time.
+    // The same time in both files shows that the row moved.
+    let made = "SELECT created_at FROM sm_integrations WHERE unique_key = 'google'";
     let tenant = rusqlite::Connection::open(host.path("fleet/mark.db"))?;
-    let key: String = tenant.query_row(
-        "SELECT unique_key FROM sm_integrations WHERE environment = 'lg'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(key, "google");
+    let imported = rusqlite::Connection::open(host.path("san-mateo.db.imported"))?;
+    let moved: i64 = tenant.query_row(made, [], |row| row.get(0))?;
+    let first: i64 = imported.query_row(made, [], |row| row.get(0))?;
+    assert_eq!(moved, first);
     Ok(())
 }
 

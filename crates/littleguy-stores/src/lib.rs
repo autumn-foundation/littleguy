@@ -849,8 +849,9 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
 /// - One `IMMEDIATE` transaction checks that the tables are empty and
 ///   copies them. A failure copies no row.
 ///
-/// The memory of `memory.db` and the overlay log of `overlays.db` move into
-/// a tenant database this way.
+/// The memory of `memory.db`, the overlay log of `overlays.db` and the
+/// OAuth connections of `san-mateo.db` move into a tenant database this
+/// way.
 ///
 /// # Errors
 ///

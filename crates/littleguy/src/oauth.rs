@@ -341,7 +341,8 @@ impl Connections {
 /// # Errors
 ///
 /// Returns an error when a file does not open or migrate, or the move
-/// fails. A failed copy copies no row and keeps the old name.
+/// fails, or `san-mateo.db` is a symbolic link. A failed copy copies no
+/// row and keeps the old name.
 pub async fn open_store(db: &Path, tenant: Option<&Path>) -> Result<SanMateoStore> {
     let old = path_for(db);
     let store = match tenant {
@@ -354,6 +355,14 @@ pub async fn open_store(db: &Path, tenant: Option<&Path>) -> Result<SanMateoStor
         .await
         .context("migrating the San Mateo store")?;
     if tenant.is_some() && old.exists() {
+        // A rename moves a link, not its file, and the move writes to the
+        // file. So a link stays where it is.
+        if std::fs::symlink_metadata(&old).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            bail!(
+                "{} is a symbolic link: move the file it names into its place, then start again",
+                old.display()
+            );
+        }
         move_old(&store, &old).await?;
     }
     Ok(store)
@@ -385,7 +394,7 @@ async fn move_old(store: &SanMateoStore, old: &Path) -> Result<()> {
     } else {
         tracing::warn!(
             file = %old.display(),
-            "the tenant database already holds OAuth connections, so the daemon does not read this file"
+            "the tenant database already holds OAuth connections, so the daemon keeps this file and copies none of its rows"
         );
     }
     Ok(())
@@ -553,7 +562,7 @@ keyed:
         let credentials =
             san_mateo::Credentials::OAuth2(san_mateo::credentials::OAuth2Credentials {
                 access_token: Secret::new(token.to_owned()),
-                refresh_token: None,
+                refresh_token: Some(Secret::new(format!("refresh-{token}"))),
                 expires_at: None,
                 raw: serde_json::Value::Null,
             });
@@ -738,6 +747,10 @@ widgets:
         assert!(format!("{:#}", broken.unwrap_err()).contains("bad.yaml"));
     }
 
+    /// The client secret of `LG_ACME_SECRET`. It is long, so a search of
+    /// the file bytes finds no false match.
+    pub const CLIENT_SECRET: &str = "client-secret-of-acme-7f3a";
+
     /// 32 zero bytes in base64. Tests only.
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
@@ -797,7 +810,7 @@ widgets:
         fake: &MemoryTransport,
         keys: KeyRing,
     ) -> Result<Connections> {
-        let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from("shh"));
+        let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from(CLIENT_SECRET));
         Connections::start(config, "mark", db, tenant, keys, secret, hooks(fake)).await
     }
 
@@ -878,7 +891,7 @@ widgets:
         assert_eq!(token_calls.len(), 1);
         let form = String::from_utf8_lossy(&token_calls[0].body).into_owned();
         assert!(
-            form.contains("client_secret=shh"),
+            form.contains(&format!("client_secret={CLIENT_SECRET}")),
             "the secret comes from its variable"
         );
         connections.stop().await;
@@ -1018,9 +1031,33 @@ widgets:
 
     /// Makes `san-mateo.db` next to `db` with one connection of `acme`.
     async fn old_file(db: &Path, fake: &MemoryTransport) {
-        let connections = start(db, &section("acme", None), fake).await.unwrap();
+        let connections = start(db, &acme(), fake).await.unwrap();
         import(&connections, "acme", "at-acme", "mark").await;
         connections.stop().await;
+    }
+
+    /// The `acme` section with a client secret, which San Mateo seals.
+    fn acme() -> SanMateoConfig {
+        section("acme", Some("LG_ACME_SECRET"))
+    }
+
+    /// The number of rows of `table` in the tenant of `keeper`.
+    fn rows(keeper: &rusqlite::Connection, table: &str) -> i64 {
+        keeper
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// Asserts that the tenant at `path` holds the plain values and none of
+    /// the secrets.
+    pub fn assert_sealed(path: &Path, token: &str) {
+        // The plain values are there, so the search reads the right bytes.
+        assert!(file_holds(path, "client-1"), "the client id is plain");
+        for secret in [token, &format!("refresh-{token}"), CLIENT_SECRET] {
+            assert!(!file_holds(path, secret), "{secret} is in plain text");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1029,11 +1066,9 @@ widgets:
         let db = dir.path().join("lg.db");
         let fake = MemoryTransport::new();
         old_file(&db, &fake).await;
-        let (tenant, _keeper) = tenant(dir.path());
+        let (tenant, keeper) = tenant(dir.path());
 
-        let moved = start_in(&db, &tenant, &section("acme", None), &fake)
-            .await
-            .unwrap();
+        let moved = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
         let entries = moved.list().await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].connection, "c-1");
@@ -1044,33 +1079,51 @@ widgets:
         moved.stop().await;
         assert!(!path_for(&db).exists(), "the old file has its new name");
         assert!(dir.path().join(IMPORTED_FILE).exists());
-        // The tenant holds the token sealed, never in plain text.
-        assert!(!file_holds(&tenant, "at-acme"));
+        assert_sealed(&tenant, "at-acme");
 
         // The next start finds the rows in the tenant, and makes no file.
-        let again = start_in(&db, &tenant, &section("acme", None), &fake)
-            .await
-            .unwrap();
+        let again = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
         assert_eq!(again.list().await.unwrap(), entries);
         again.stop().await;
         assert!(!path_for(&db).exists());
+        assert_eq!(rows(&keeper, "sm_connections"), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_crash_after_the_copy_renames_the_old_file_at_the_next_start() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
-        let fake = MemoryTransport::new();
-        old_file(&db, &fake).await;
+        // The test closes this store itself. A San Mateo that stops can
+        // close its store a moment later, and a copy of the file at that
+        // moment is torn.
+        let old = SanMateoStore::open(path_for(&db)).unwrap();
+        old.migrate().await.unwrap();
+        let row = san_mateo::store::IntegrationRow {
+            environment: String::from(ENVIRONMENT),
+            unique_key: String::from("acme"),
+            provider: String::from("acme"),
+            display_name: None,
+            client_id: Some(String::from("client-1")),
+            client_secret: None,
+            scopes: Vec::new(),
+            custom: std::collections::BTreeMap::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        san_mateo::store::Store::insert_integration(&old, row)
+            .await
+            .unwrap();
+        drop(old);
         let copy = dir.path().join("copy.db");
         std::fs::copy(path_for(&db), &copy).unwrap();
-        let (tenant, _keeper) = tenant(dir.path());
+        let (tenant, keeper) = tenant(dir.path());
         drop(open_store(&db, Some(&tenant)).await.unwrap());
         // A crash after the copy and before the rename leaves the old file.
         std::fs::rename(&copy, path_for(&db)).unwrap();
         drop(open_store(&db, Some(&tenant)).await.unwrap());
         assert!(!path_for(&db).exists());
         assert!(dir.path().join(format!("{IMPORTED_FILE}.2")).exists());
+        assert_eq!(rows(&keeper, "sm_integrations"), 1, "no row came twice");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1082,7 +1135,7 @@ widgets:
         let (tenant, keeper) = tenant(dir.path());
         drop(open_store(&db, Some(&tenant)).await.unwrap());
         // A new san-mateo.db with the connection of another person.
-        let other = start(&db, &section("acme", None), &fake).await.unwrap();
+        let other = start(&db, &acme(), &fake).await.unwrap();
         import(&other, "acme", "at-other", "zed").await;
         other.stop().await;
         drop(open_store(&db, Some(&tenant)).await.unwrap());
@@ -1106,12 +1159,56 @@ widgets:
             "not a database, but long enough to fail the header check",
         )
         .unwrap();
-        let (tenant, _keeper) = tenant(dir.path());
+        let (tenant, keeper) = tenant(dir.path());
         let fake = MemoryTransport::new();
-        let failed = start_in(&db, &tenant, &section("acme", None), &fake).await;
+        let failed = start_in(&db, &tenant, &acme(), &fake).await;
         let message = format!("{:#}", failed.unwrap_err());
         assert!(message.contains(DB_FILE), "{message}");
         assert!(path_for(&db).exists(), "the file keeps its name");
+        assert_eq!(rows(&keeper, "sm_integrations"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tenant_with_rows_starts_beside_an_old_file_that_does_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (tenant, keeper) = tenant(dir.path());
+        let fake = MemoryTransport::new();
+        start_in(&db, &tenant, &acme(), &fake)
+            .await
+            .unwrap()
+            .stop()
+            .await;
+        std::fs::write(
+            path_for(&db),
+            "not a database, but long enough to fail the header check",
+        )
+        .unwrap();
+        // The tenant holds rows, so the start needs nothing of the file.
+        let again = start_in(&db, &tenant, &acme(), &fake).await.unwrap();
+        again.stop().await;
+        assert!(path_for(&db).exists(), "the file keeps its name");
+        assert_eq!(rows(&keeper, "sm_integrations"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_linked_old_file_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let fake = MemoryTransport::new();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        old_file(&elsewhere.join("lg.db"), &fake).await;
+        std::os::unix::fs::symlink(path_for(&elsewhere.join("lg.db")), path_for(&db)).unwrap();
+        let (tenant, keeper) = tenant(dir.path());
+        let failed = start_in(&db, &tenant, &acme(), &fake).await;
+        let message = format!("{:#}", failed.unwrap_err());
+        assert!(message.contains("symbolic link"), "{message}");
+        assert!(
+            std::fs::symlink_metadata(path_for(&db)).is_ok(),
+            "the link stays"
+        );
+        assert_eq!(rows(&keeper, "sm_connections"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

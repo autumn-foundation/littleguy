@@ -1061,9 +1061,9 @@ that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 
 A host can lose its volume. With the `fleet` feature and a `[fleet]`
 section, the memory, the episode log, the approvals, the refine overlays
-and the OAuth connections live in a tenant database, `<owner>.db`, on the database fleet of
-autumn-web. The fleet ships the WAL of each file to a replica. The runtime
-of the owner moves to `<owner>.harvest.db` beside it:
+and the OAuth connections live in a tenant database, `<owner>.db`, on the
+database fleet of autumn-web. The fleet ships the WAL of each file to a
+replica. The runtime of the owner moves to `<owner>.harvest.db` beside it:
 
 ```toml
 [fleet]

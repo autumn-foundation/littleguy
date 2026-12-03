@@ -9,8 +9,8 @@
 //! values do not change.
 //!
 //! [`SanMateoStore::import`] moves the rows of `san-mateo.db` into a tenant
-//! database once. The values stay sealed under `LG_SAN_MATEO_KEY`, so the
-//! tenant file and its replica hold only ciphertext.
+//! database once. Each secret stays sealed under `LG_SAN_MATEO_KEY`, so the
+//! tenant file and its replica hold no plain token or client secret.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -127,7 +127,7 @@ impl SanMateoStore {
         let source = Arc::clone(&self.source);
         tokio::task::spawn_blocking(move || {
             // A panic in `f` drops its transaction, which rolls back. So the
-            // source is still good after a poison.
+            // source stays usable after a poisoned lock.
             let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
             match &mut *source {
                 Source::Held(conn) => f(conn).map_err(db),
@@ -198,13 +198,13 @@ impl SanMateoStore {
 
     /// Whether this store holds each row of [`TABLES`] in the file at
     /// `old`, with the same values. It finds a move that a crash stopped
-    /// before the rename of `old`.
+    /// before the rename of `old`. It only reads `old`.
     ///
     /// # Errors
     ///
-    /// [`Error::Store`] when `old` does not open, or the compare fails.
+    /// [`Error::Store`] when `old` does not open, a table is missing, or the
+    /// compare fails.
     pub async fn holds(&self, old: &Path) -> Result<bool> {
-        migrate_old(old).await?;
         let old = old.to_path_buf();
         self.call(move |c| crate::holds_rows(c, &old, &TABLES))
             .await

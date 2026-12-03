@@ -688,13 +688,13 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
 #[cfg(feature = "oauth")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_oauth_connections_come_back_from_the_replica() {
-    use crate::oauth::tests::{access_token, file_holds, import, section, start, start_in};
+    use crate::oauth::tests::{access_token, assert_sealed, import, section, start, start_in};
     use san_mateo::MemoryTransport;
     let dir = tempfile::tempdir().unwrap();
     let replica = dir.path().join("replica");
     let first = dir.path().join("volume-a");
     let db = first.join("lg.db");
-    let mut google = section("google", None);
+    let mut google = section("google", Some("LG_ACME_SECRET"));
     google.integrations[0].key = String::from("google");
     let fake = MemoryTransport::new();
     // The home of mark holds a san-mateo.db from before the fleet.
@@ -723,8 +723,8 @@ async fn the_oauth_connections_come_back_from_the_replica() {
         .await
         .unwrap();
     let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
-    // The replica holds the token sealed, never in plain text.
-    assert!(!file_holds(&tenant, "at-google"));
+    // The restored file holds each secret sealed, never in plain text.
+    assert_sealed(&tenant, "at-google");
     let back = start_in(&db, &tenant, &google, &fake).await.unwrap();
     let entries = back.list().await.unwrap();
     assert_eq!(entries.len(), 1, "the connection came back");

@@ -90,8 +90,8 @@ overlay log can now follow the rules.
 - **One store stays out.** San Mateo stays in `san-mateo.db`
   (san-mateo #10). ADR 0052 moves it into the tenant database, on a copy
   of the store that opens a connection per call. `lg.db` stays on its own
-  until F2 runs the agent per tenant (autumn-harvest #2649). ADR 0048 moves it to
-  `<owner>.harvest.db` in the fleet.
+  until F2 runs the agent per tenant (autumn-harvest #2649). ADR 0048
+  moves it to `<owner>.harvest.db` in the fleet.
 
 ```mermaid
 flowchart LR
@@ -114,9 +114,8 @@ flowchart LR
   `HarvestPlugin::sqlite_per_tenant` on 0.11. The file name stays. ADR 0048
   keeps a job loop per owner, because the plugin cannot host the agent per
   tenant yet.
-- The OAuth connections and the runtime state still live on the volume
-  only, until the engine asks land. ADR 0052 moves the OAuth connections
-  into the tenant database.
+- The runtime state still lives on the volume only, until the engine asks
+  land. ADR 0052 moves the OAuth connections into the tenant database.
 - A crash after the copy and before the rename leaves `overlays.db` in
   place. The next start finds each of its rows in the tenant database,
   and it renames the file then. A file with other rows stays, and the

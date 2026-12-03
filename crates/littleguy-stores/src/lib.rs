@@ -54,6 +54,8 @@ pub mod plans;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_state;
+#[cfg(feature = "oauth")]
+pub mod san_mateo;
 #[cfg(feature = "scripts")]
 pub mod scripts;
 #[cfg(feature = "skills")]

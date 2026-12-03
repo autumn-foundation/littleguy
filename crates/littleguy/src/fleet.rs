@@ -2,7 +2,8 @@
 //! (ADR 0017, ADR 0048). Feature `fleet`.
 //!
 //! Each owner has a tenant: `<root>/<owner>.db` holds the memory, the
-//! episode log, the approvals and the refine overlays. The fleet
+//! episode log, the approvals, the refine overlays and the OAuth
+//! connections (ADR 0052). The fleet
 //! replication ships the WAL of each file to the replica, and it is the one
 //! checkpointer of the file. So the stores open a short connection per call
 //! with the checkpoint off (`littleguy_stores::connect_shared`).

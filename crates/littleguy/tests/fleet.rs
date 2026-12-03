@@ -75,15 +75,26 @@ fn serve_command(host: &Host) -> Command {
 
 /// Starts `lg serve` and waits until the socket of each owner answers.
 fn serve(host: &Host, sockets: &[PathBuf]) -> TestResult<Running> {
+    serve_with(host, &host.config, sockets, &[])
+}
+
+/// [`serve`] with the config file `config` and the variables `vars`.
+fn serve_with(
+    host: &Host,
+    config: &Path,
+    sockets: &[PathBuf],
+    vars: &[(&str, &str)],
+) -> TestResult<Running> {
     let child = Command::new(LG)
         .arg("--socket")
         .arg(&host.socket)
         .arg("serve")
         .arg("--config")
-        .arg(&host.config)
+        .arg(config)
         .arg("--db")
         .arg(&host.db)
         .env("LG_LOG", "warn")
+        .envs(vars.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -249,6 +260,52 @@ fn an_f1_host_moves_its_runtime_into_the_fleet_and_keeps_its_runs() -> TestResul
     stop(running)?;
     assert!(exists(&harvest));
     assert!(!exists(&host.db));
+    Ok(())
+}
+
+/// The OAuth connections of the host owner move into its tenant at the
+/// first start on a fleet.
+#[cfg(feature = "oauth")]
+#[test]
+fn the_oauth_store_moves_into_the_tenant_at_the_first_start() -> TestResult {
+    // 32 zero bytes in base64. Tests only.
+    let key = [(
+        "LG_SAN_MATEO_KEY",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )];
+    let host = host()?;
+    let oauth = "[san_mateo]\nbind = \"127.0.0.1:0\"\n[[san_mateo.integration]]\n\
+                 key = \"google\"\nprovider = \"google\"\nclient_id = \"client-1\"\n";
+    let fleet = std::fs::read_to_string(&host.config)?.replace("tenants = [\"ana.toml\"]\n", "");
+    let (start, rest) = fleet
+        .split_once("[fleet]")
+        .ok_or("no [fleet] in the config")?;
+    // Before the fleet: San Mateo keeps its rows in san-mateo.db.
+    let alone = host.path("alone.toml");
+    std::fs::write(&alone, format!("{start}{oauth}"))?;
+    let first = serve_with(&host, &alone, std::slice::from_ref(&host.socket), &key)?;
+    // An answer shows that the daemon runs, and so takes a SIGTERM.
+    answer(&chat(&host, None, "m-1", "tea")?)?;
+    stop(first)?;
+    let old = host.path("san-mateo.db");
+    assert!(exists(&old), "san-mateo.db beside lg.db");
+
+    // On the fleet: the rows move into the tenant, and the old file stays
+    // under its new name.
+    let on_fleet = host.path("fleet.toml");
+    std::fs::write(&on_fleet, format!("{start}{oauth}[fleet]{rest}"))?;
+    let second = serve_with(&host, &on_fleet, std::slice::from_ref(&host.socket), &key)?;
+    answer(&chat(&host, None, "m-2", "tea")?)?;
+    stop(second)?;
+    assert!(!exists(&old), "san-mateo.db moved");
+    assert!(exists(&host.path("san-mateo.db.imported")));
+    let tenant = rusqlite::Connection::open(host.path("fleet/mark.db"))?;
+    let key: String = tenant.query_row(
+        "SELECT unique_key FROM sm_integrations WHERE environment = 'lg'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(key, "google");
     Ok(())
 }
 

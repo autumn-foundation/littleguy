@@ -40,7 +40,6 @@ littleguy-stores = { workspace = true }
 littleguy-tools = { workspace = true }
 rustix = { workspace = true }
 san-mateo = { version = "0.1", optional = true }
-san-mateo-sqlite = { version = "0.2", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.11", optional = true }
@@ -139,8 +138,9 @@ camel = [
 # `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in
 # house-keys.json, so the environment holds one secret (ADR 0040).
 sealed-keys = ["dep:san-mateo"]
-# `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo.
-oauth = ["sealed-keys", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:axum"]
+# `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
+# a fleet, the connections live in the tenant database (ADR 0052).
+oauth = ["sealed-keys", "dep:san-mateo", "littleguy-stores/oauth", "dep:axum"]
 # `[google]`: the Gmail and Google Calendar tools. Needs `oauth`.
 google = ["oauth", "littleguy-tools/google"]
 # `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031).
@@ -151,8 +151,8 @@ api = ["oauth", "littleguy-tools/api"]
 # Needs `api`.
 patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # `[fleet]`: a tenant per owner on the database fleet of autumn-web. The
-# tenant holds the memory, the episodes, the approvals and the refine
-# overlays. The fleet ships each tenant to a directory or an S3-compatible
+# tenant holds the memory, the episodes, the approvals, the refine
+# overlays and the OAuth connections. The fleet ships each tenant to a directory or an S3-compatible
 # store. One `lg serve` serves each owner of `tenants` (ADR 0048). The
 # fleet needs the `sqlite` backend of autumn-web. The plugin of `camel`
 # then needs it too.

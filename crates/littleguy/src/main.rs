@@ -813,11 +813,12 @@ fn api_link(config: &Config, connections: Option<&oauth::Connections>) -> Option
 
 /// Starts San Mateo for the `[san_mateo]` section of `config`, if any.
 /// Its ring comes from the environment, and each client secret from
-/// `keys`.
+/// `keys`. On a fleet, its store is in the `tenant` database.
 #[cfg(feature = "oauth")]
 async fn connections(
     config: &Config,
     db: &Path,
+    tenant: Option<&Path>,
     keys: &house_keys::HouseKeys,
 ) -> Result<Option<oauth::Connections>> {
     let Some(section) = &config.san_mateo else {
@@ -833,6 +834,7 @@ async fn connections(
         section,
         config.owner.as_str(),
         db,
+        tenant,
         ring,
         |var| keys.get(var),
         oauth::Hooks::default(),
@@ -1143,7 +1145,7 @@ async fn start_owner(
     let uid = rustix::process::getuid().as_raw();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
-    let connections = connections(&config, &db, &keys).await?;
+    let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
     let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]

@@ -579,8 +579,8 @@ pub const DEFAULT_REPLICA_SECRET_ENV: &str = "LG_REPLICA_SECRET_ACCESS_KEY";
 
 /// The tenant database of the owner on an autumn-web fleet (ADR 0017).
 ///
-/// The memory, the episode log, the approvals and the refine overlays live
-/// in it, and the fleet ships its WAL to the replica. A new volume restores
+/// The memory, the episode log, the approvals, the refine overlays and the
+/// OAuth connections live in it, and the fleet ships its WAL to the replica. A new volume restores
 /// the file from the replica when `restore_missing` is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetConfig {

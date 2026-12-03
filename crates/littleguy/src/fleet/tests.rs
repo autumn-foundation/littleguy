@@ -683,3 +683,56 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
     drop(ana);
     fleet.close().await;
 }
+
+/// A restored tenant keeps its mail and calendar connections.
+#[cfg(feature = "oauth")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_oauth_connections_come_back_from_the_replica() {
+    use crate::oauth::tests::{access_token, file_holds, import, section, start, start_in};
+    use san_mateo::MemoryTransport;
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let first = dir.path().join("volume-a");
+    let db = first.join("lg.db");
+    let mut google = section("google", None);
+    google.integrations[0].key = String::from("google");
+    let fake = MemoryTransport::new();
+    // The home of mark holds a san-mateo.db from before the fleet.
+    std::fs::create_dir_all(&first).unwrap();
+    let local = start(&db, &google, &fake).await.unwrap();
+    import(&local, "google", "at-google", "mark").await;
+    local.stop().await;
+
+    let fleet = Fleet::open(&config(&first, &replica, true), &db, &[mark()])
+        .await
+        .unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
+    let moved = start_in(&db, &tenant, &google, &fake).await.unwrap();
+    assert_eq!(
+        access_token(&moved, "google", "c-1").await.unwrap(),
+        "at-google"
+    );
+    moved.stop().await;
+    assert!(!crate::oauth::path_for(&db).exists());
+    fleet.close().await;
+
+    // The volume is lost. A new one has no fleet and no san-mateo.db.
+    let second = dir.path().join("volume-b");
+    let db = second.join("lg.db");
+    let fleet = Fleet::open(&config(&second, &replica, true), &db, &[mark()])
+        .await
+        .unwrap();
+    let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
+    // The replica holds the token sealed, never in plain text.
+    assert!(!file_holds(&tenant, "at-google"));
+    let back = start_in(&db, &tenant, &google, &fake).await.unwrap();
+    let entries = back.list().await.unwrap();
+    assert_eq!(entries.len(), 1, "the connection came back");
+    assert_eq!(entries[0].integration, "google");
+    assert_eq!(
+        access_token(&back, "google", "c-1").await.unwrap(),
+        "at-google"
+    );
+    back.stop().await;
+    fleet.close().await;
+}

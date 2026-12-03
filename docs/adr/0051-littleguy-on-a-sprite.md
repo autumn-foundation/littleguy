@@ -114,6 +114,17 @@ littleguy keeps the parts that run inside `lg serve`:
   retry deliver once. A private Sprite URL takes the org token in
   `Authorization`, so each hook also takes its token in the
   `X-Lg-Hook-Token` header.
+- **The next wake rides on each hook answer (M5.7).** A hook answer
+  carries `X-Lg-Next-Wake`, the first unfired timer or schedule slot of the
+  runtime in epoch milliseconds (`SqliteRuntime::next_wake_at`,
+  autumn-harvest #2650). zerg keeps it, and ticks the Sprite then. Each
+  wake of littleguy aims the one engine timer, so this covers the brief,
+  the heartbeat and each follow-up.
+- **A fleet wake arrives through a hook (M5.7).** `POST /hooks/wake` takes
+  `{"owner", "wake", "untrusted_text"}` with the owner hook token. It
+  books the note as a wake due now, keyed by the zerg wake id, so a retry
+  books once. Then it ticks. The note stays in the store, and
+  `list_plans` labels it untrusted, as ADR 0023 does for each wake text.
 - **`fleet_wake_me` through the MCP client.** The local `wake_me` arms a
   timer in the runtime, and a paused Sprite fires no timer. On a fleet,
   an `[[mcp.server]]` entry names the zerg MCP server, with the effect

@@ -1831,6 +1831,55 @@ impl Daemon {
         Ok(())
     }
 
+    /// The time of the next wake of the runtime, in epoch milliseconds. A
+    /// failed read logs and gives none, so a hook still answers.
+    #[must_use]
+    pub fn next_wake_ms(&self) -> Option<i64> {
+        self.rt.next_wake_at().unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "the next wake could not be read");
+            None
+        })
+    }
+
+    /// Books a fleet wake that is due now (M5.7). The next tick arms it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this build or config keeps no wakes, the store
+    /// refuses the wake, or the store fails.
+    #[cfg(feature = "followups")]
+    pub fn book_fleet_wake(&self, key: &str, note: &str) -> Result<()> {
+        let Some(stores) = self
+            .kit
+            .stores
+            .as_ref()
+            .filter(|_| self.kit.config.tools.plans)
+        else {
+            bail!("fleet wakes need `[tools] plans`, where the wakes live");
+        };
+        let now = (self.clock)().as_millisecond();
+        stores.add_due_wake(&format!("fleet:{key}"), note, now)?;
+        self.kit
+            .wake_links
+            .changed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// A build without follow-ups keeps no wakes.
+    ///
+    /// # Errors
+    ///
+    /// Always: this build has no follow-ups.
+    #[cfg(not(feature = "followups"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with follow-ups reads the daemon"
+    )]
+    pub fn book_fleet_wake(&self, _key: &str, _note: &str) -> Result<()> {
+        bail!("this build has no follow-ups, so it keeps no fleet wakes")
+    }
+
     /// Drives the assistant until it blocks, so a due timer fires. Then it
     /// arms the next brief slot.
     ///
@@ -1994,7 +2043,27 @@ enum Job {
     /// A tick from outside, such as a hook that wakes a sleeping host. The
     /// answer comes once the runs block, so the caller holds the host
     /// awake while they work.
-    Tick { reply: oneshot::Sender<bool> },
+    Tick { reply: oneshot::Sender<Ticked> },
+    /// The time of the next wake of the runtime, for a hook answer.
+    NextWake { reply: oneshot::Sender<Option<i64>> },
+    /// A wake that the fleet control plane booked is due (M5.7). The daemon
+    /// books it as a wake due now, then ticks.
+    FleetWake {
+        key: String,
+        note: String,
+        reply: oneshot::Sender<Result<Ticked, String>>,
+    },
+}
+
+/// What a tick from outside did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ticked {
+    /// Whether the tick worked.
+    pub worked: bool,
+    /// When the runtime wakes next, in epoch milliseconds: the first
+    /// unfired timer or schedule slot (autumn-harvest #2650). A host that
+    /// sleeps needs a tick from outside then.
+    pub next_wake_ms: Option<i64>,
 }
 
 /// One button press, as each chat service gives it.
@@ -2149,13 +2218,43 @@ impl Handle {
         receiver
     }
 
-    /// Ticks the daemon now, as its own timer does, and waits until the
-    /// runs block. Returns whether the tick worked.
+    /// The time of the next wake of the runtime, in epoch milliseconds.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn tick(&self) -> Result<bool> {
+    pub async fn next_wake(&self) -> Result<Option<i64>> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Job::NextWake { reply })
+            .await
+            .context("the daemon is stopping")?;
+        answer.await.context("the daemon dropped the request")
+    }
+
+    /// Books the fleet wake `key` with its untrusted `note` as due now,
+    /// then ticks. The outer error says the daemon stops. The inner one
+    /// says why the wake was not booked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before it answers.
+    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
+        let (reply, answer) = oneshot::channel();
+        self.tx
+            .send(Job::FleetWake { key, note, reply })
+            .await
+            .context("the daemon is stopping")?;
+        answer.await.context("the daemon dropped the wake")
+    }
+
+    /// Ticks the daemon now, as its own timer does, and waits until the
+    /// runs block. Returns whether the tick worked, and the next wake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before it answers.
+    pub async fn tick(&self) -> Result<Ticked> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Job::Tick { reply })
@@ -2250,15 +2349,36 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             daemon.release_held().await;
         }
         Job::Tick { reply } => {
-            let worked = match daemon.tick().await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "a hook tick failed");
-                    false
-                }
-            };
-            let _ = reply.send(worked);
+            let _ = reply.send(hook_tick(daemon).await);
         }
+        Job::NextWake { reply } => {
+            let _ = reply.send(daemon.next_wake_ms());
+        }
+        Job::FleetWake { key, note, reply } => {
+            let booked = daemon
+                .book_fleet_wake(&key, &note)
+                .map_err(|error| format!("{error:#}"));
+            let answer = match booked {
+                Ok(()) => Ok(hook_tick(daemon).await),
+                Err(error) => Err(error),
+            };
+            let _ = reply.send(answer);
+        }
+    }
+}
+
+/// One tick from a hook, and the next wake after it.
+async fn hook_tick(daemon: &mut Daemon) -> Ticked {
+    let worked = match daemon.tick().await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "a hook tick failed");
+            false
+        }
+    };
+    Ticked {
+        worked,
+        next_wake_ms: daemon.next_wake_ms(),
     }
 }
 

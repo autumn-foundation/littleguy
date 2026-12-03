@@ -26,7 +26,8 @@ use.
 | M5.4 | Slack over the Events API, as a hook, for a host that sleeps | Done (#18) |
 | M5.5 | Hold a Sprite task while a run is in flight or a hook is open, so a pause never cuts a run ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Planned |
 | M5.6 | An owner request hook, so the zerg control plane forwards its pages to `lg serve` ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
-| M5.7 | Camel reply routes: `reply = { timeout_secs, actions }` on a `direct:` route, the reply kept by message id, a read-only run by default, a reload in place ([ADR 0052](adr/0052-camel-request-and-reply.md)). A network caller is later work | Done |
+| M5.7 | Each hook answer says the next wake of the runtime, and `POST /hooks/wake` takes a wake that the assistant booked on zerg, so zerg wakes a paused Sprite on time ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Done |
+| M5.8 | Camel reply routes: `reply = { timeout_secs, actions }` on a `direct:` route, the reply kept by message id, a read-only run by default, a reload in place ([ADR 0052](adr/0052-camel-request-and-reply.md)). A network caller is later work | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |
@@ -35,7 +36,7 @@ use.
 | M2.7 | The research kept in AletheiaDB: each answered `sweep` row as a finding and the first window of each fetched page, a finding linked to the page it read, and the `recall` kinds `findings` and `pages` ([ADR 0050](adr/0050-more-than-memory-in-aletheiadb.md), option C) | Done (#148) |
 | F2 | An agent per tenant on `DatabaseFleet`: one `lg serve` serves many owners, the runtime in `<owner>.harvest.db` ([ADR 0048](adr/0048-an-agent-per-tenant-on-a-database-fleet.md)). The plugin driver per tenant waits on the engine asks of ADR 0048 | Done (#133) |
 | F3–F6 | The control plane, the wake sweep, the move drill and the operator tools moved to [wheelhorsedev/zerg](https://github.com/wheelhorsedev/zerg) ([ADR 0051](adr/0051-littleguy-on-a-sprite.md)) | Moved |
-| M5 | Postgres mode (camel request and reply is M5.7) | Planned |
+| M5 | Postgres mode (camel request and reply is M5.8) | Planned |
 
 The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:
 design". The rest moved to zerg. The refine overlay log is in the tenant database from

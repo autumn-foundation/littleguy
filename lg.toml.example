@@ -287,6 +287,21 @@ bind = "127.0.0.1:3004"
 # id = "ask"
 # from = "direct:ask"
 # reply = { timeout_secs = 120, actions = false }
+## A step calls a provider through San Mateo (feature camel-san-mateo).
+## A timer route with steps feeds each new answer once (ADR 0055).
+# [[camel.route]]
+# id = "notifications"
+# from = "timer:gh?period=900000"
+# to = ["san-mateo:github?path=/notifications"]
+# prompt = "New GitHub notifications. Tell me what needs me."
+## A direct: route with tool is a route that the assistant calls. A route
+## that only reads is call_route. Any other is send_route, and each call
+## waits for the owner.
+# [[camel.route]]
+# id = "repos"
+# from = "direct:repos"
+# to = ["san-mateo:github?path=/user/repos"]
+# tool = { description = "List my GitHub repositories.", timeout_secs = 60 }
 
 ## Public hooks, such as a tick from an outside cron on a host that sleeps.
 ## The bearer token comes from the variable that token_env names.

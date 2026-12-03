@@ -593,6 +593,10 @@ pub struct Extras {
     /// The API of the providers, for the `[api]` tools.
     #[cfg(feature = "api")]
     pub api: Option<crate::tools::ApiLink>,
+    /// What the camel routes share with the tools: the producers of the
+    /// tool routes, and the `san-mateo:` steps (ADR 0055).
+    #[cfg(feature = "camel")]
+    pub camel: crate::camel::Links,
     /// The Slack channel takes messages.
     pub slack: bool,
     /// The tenant database of a fleet, which holds the stores instead of
@@ -783,6 +787,8 @@ impl Daemon {
             google: extras.google,
             #[cfg(feature = "api")]
             api: extras.api,
+            #[cfg(feature = "camel")]
+            camel: extras.camel,
             #[cfg(feature = "patches")]
             patches: None,
             #[cfg(feature = "scripts")]
@@ -969,6 +975,7 @@ impl Daemon {
             assistant: self.routing.assistant().clone(),
             routing: self.routing.clone(),
             routes: config.camel.clone(),
+            links: self.kit.camel.clone(),
         }
     }
 
@@ -4114,6 +4121,8 @@ mod tests {
             from,
             prompt: Some(String::from("A file arrived.")),
             reply: None,
+            to: Vec::new(),
+            tool: None,
         });
         config
     }
@@ -4402,6 +4411,7 @@ mod tests {
                 "script",
                 "script_draft",
                 "scripts",
+                "route",
             ]
             .iter()
             .any(|key| result.get(key).is_some())
@@ -7263,6 +7273,8 @@ mod tests {
     mod replies;
     #[cfg(feature = "research")]
     mod research;
+    #[cfg(feature = "camel-san-mateo")]
+    mod routes;
     #[cfg(feature = "sandbox")]
     mod sandboxed;
     #[cfg(feature = "scripts")]

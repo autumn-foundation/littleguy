@@ -64,7 +64,7 @@ cargo run --bin lg -- serve --model openrouter --model-name <vendor>/<model> --r
 
 Each integration is a cargo feature, so a build carries only the crates it
 uses. The default set is `discord`, `slack`, `claude`, `openai`, `web`,
-`mcp`, `sandbox` and `refine`. `camel`, `oauth`, `google` and `api` are
+`mcp`, `sandbox` and `refine`. `camel`, `camel-san-mateo`, `oauth`, `google` and `api` are
 opt-in, and `full` turns on every one:
 
 ```sh
@@ -209,6 +209,52 @@ reply = { timeout_secs = 120, actions = false }
   set its `timeout_ms` to more than `timeout_secs`.
 - [ADR 0054](docs/adr/0054-camel-request-and-reply.md) explains the
   design.
+
+### Steps that call a provider
+
+Feature `camel-san-mateo`, off by default. It needs `[san_mateo]`.
+
+A route can call a provider API on the way. Each URI in `to` is a step.
+A `san-mateo:` step sends the body through the San Mateo proxy, with the
+stored credential of the owner, and the reply becomes the body:
+
+```toml
+# Poll GitHub, and tell the assistant only when the answer changes.
+[[camel.route]]
+id = "notifications"
+from = "timer:gh?period=900000"
+to = ["san-mateo:github?path=/notifications"]
+prompt = "New GitHub notifications. Tell me what needs me."
+```
+
+A `direct:` route with `tool` is a route that the assistant calls:
+
+```toml
+[[camel.route]]
+id = "repos"
+from = "direct:repos"
+to = ["san-mateo:github?path=/user/repos"]
+tool = { description = "List my GitHub repositories.", timeout_secs = 60 }
+
+[[camel.route]]
+id = "issue"
+from = "direct:issue"
+to = ["san-mateo:github?path=/repos/mark/lg/issues&method=POST"]
+tool = { description = "File an issue on lg. The body is the issue JSON." }
+```
+
+- A route whose steps only `GET`, `HEAD` or `OPTIONS` is `call_route`. It
+  runs at once, also in a read-only run.
+- Any other route is `send_route`. Each call waits for the owner, and its
+  run and call ids go upstream as `Idempotency-Key`.
+- A step with no `connectionId` takes the newest connection of the owner,
+  as `api_get` does. A step may not set `environment` or
+  `allowHeaderOverrides`, so the model never picks a host, a path or a
+  method.
+- A timer route with steps keys each message by its body. The same answer
+  twice runs one op.
+- [ADR 0055](docs/adr/0055-camel-routes-call-providers-through-san-mateo.md)
+  explains the design.
 
 ## Memory
 

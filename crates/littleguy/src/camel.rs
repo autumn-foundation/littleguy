@@ -18,6 +18,17 @@
 //! for the answer. The answer becomes the exchange body. The message id is
 //! the idempotency key of the op, and the daemon keeps the reply by that
 //! id, so a redelivery gets the same reply.
+//!
+//! A route has steps too (ADR 0055). Each URI of `to` runs after `from` and
+//! before the end of the route. A `san-mateo:` step calls a provider through
+//! San Mateo. A route with `tool` is a route that the assistant calls: the
+//! tools in [`tools`] send to its `direct:` endpoint.
+
+#[cfg(feature = "camel-san-mateo")]
+pub mod san_mateo;
+pub mod tools;
+
+pub use tools::{Calls, route_tools};
 
 use std::future::Future;
 use std::path::Path;
@@ -141,6 +152,8 @@ fn agent_message_id(route_id: &str, message_id: &str) -> Result<MessageId, Mappi
 }
 
 /// What the mapper needs: the assistant, the routing table and the routes.
+/// It also carries what the routes share with the daemon: the producers
+/// of the tool routes, and the `san-mateo:` steps.
 #[derive(Debug, Clone)]
 pub struct Mapper {
     /// The assistant that each message goes to.
@@ -149,6 +162,20 @@ pub struct Mapper {
     pub routing: Routing,
     /// The routes of the config.
     pub routes: Vec<CamelRoute>,
+    /// What the routes share with the daemon.
+    pub links: Links,
+}
+
+/// What the camel routes share with the daemon: the producers of the tool
+/// routes, and the `san-mateo:` steps (ADR 0055).
+#[derive(Debug, Clone, Default)]
+pub struct Links {
+    /// The producers of the tool routes, which the route tools read.
+    pub calls: Calls,
+    /// The `san-mateo:` steps on the San Mateo of the daemon. `None` when
+    /// the config has no `[san_mateo]` section.
+    #[cfg(feature = "camel-san-mateo")]
+    pub san_mateo: Option<san_mateo::SanMateoSteps>,
 }
 
 impl Mapper {
@@ -321,6 +348,35 @@ async fn ask(
 /// Why a reply route fails while the daemon stops.
 const STOPPING: &str = "the daemon is stopping";
 
+/// Whether the route `config` keys each message by its body. A timer route
+/// with steps polls, so the same answer twice is one message.
+fn keyed_by_body(config: &CamelRoute) -> bool {
+    config.reply.is_none()
+        && config.tool.is_none()
+        && !config.to.is_empty()
+        && config.from.starts_with("timer:")
+}
+
+/// Keys the exchange by its body, and keeps the body as text or bytes.
+#[expect(
+    clippy::result_large_err,
+    reason = "a camel processor returns CamelError by value"
+)]
+async fn key_by_body(exchange: &mut Exchange) -> Result<(), CamelError> {
+    let bytes = std::mem::take(&mut exchange.input.body)
+        .into_bytes(MAX_BODY_BYTES)
+        .await?;
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(text) => {
+            let id = format!("body:{:016x}", fnv1a(&text));
+            exchange.input.set_header(ID_HEADER, Value::String(id));
+            exchange.input.body = Body::Text(text);
+        }
+        Err(_) => exchange.input.body = Body::Bytes(bytes),
+    }
+    Ok(())
+}
+
 /// The camel route of the config route `config`. A reply route sends each
 /// exchange to `asker`, and stops to wait when `stop` turns true.
 fn definition(
@@ -328,11 +384,16 @@ fn definition(
     asker: &Asker,
     stop: &watch::Receiver<bool>,
 ) -> Result<camel_core::route::RouteDefinition> {
-    let builder = RouteBuilder::from(&config.from)
+    let mut builder = RouteBuilder::from(&config.from)
         .route_id(camel_route_id(&config.id))
         .set_header(ROUTE_HEADER, Value::String(config.id.clone()))
         .set_header_fn(ID_HEADER, message_id_of);
+    for step in &config.to {
+        builder = builder.to(step);
+    }
     let builder = match config.reply {
+        // A tool route answers its caller with the body of its last step.
+        None if config.tool.is_some() => builder,
         Some(reply) => {
             let (config, asker, stop) = (Arc::new(config.clone()), asker.clone(), stop.clone());
             builder.process(move |exchange| {
@@ -346,6 +407,13 @@ fn definition(
                 }
             })
         }
+        None if keyed_by_body(config) => builder
+            .process(|exchange| async move {
+                let mut exchange = exchange;
+                key_by_body(&mut exchange).await?;
+                Ok(exchange)
+            })
+            .to(format!("harvest:{STREAM}?idHeader={ID_HEADER}")),
         None => builder.to(format!("harvest:{STREAM}?idHeader={ID_HEADER}")),
     };
     let definition = builder
@@ -399,6 +467,8 @@ pub struct Camel {
     asker: Asker,
     /// The stop signal of each route, by route id.
     stops: Stops,
+    /// The producers of the tool routes.
+    calls: Calls,
 }
 
 /// The stop signals of the routes, by route id. A reply route that waits
@@ -466,6 +536,16 @@ impl Camel {
         context.register_component(TimerComponent::new());
         context.register_component(DirectComponent::new());
         context.register_component(component);
+        let links = {
+            let mapper = mapper.read().unwrap_or_else(PoisonError::into_inner);
+            needs_steps(&mapper)?;
+            mapper.links.clone()
+        };
+        #[cfg(feature = "camel-san-mateo")]
+        if let Some(steps) = &links.san_mateo {
+            context.register_component(steps.component());
+        }
+        let calls = links.calls;
         let mut stops = Stops::default();
         for config in &routes {
             context
@@ -474,8 +554,7 @@ impl Camel {
                 .with_context(|| format!("adding camel route `{}`", config.id))?;
         }
         context.start().await.context("starting the camel routes")?;
-        tracing::info!(routes = routes.len(), "camel routes are running");
-        Ok(Self {
+        let camel = Self {
             context,
             source,
             inbound: Arc::new(inbound),
@@ -483,7 +562,13 @@ impl Camel {
             routes,
             asker,
             stops,
-        })
+            calls,
+        };
+        for config in &camel.routes {
+            camel.serve_tool(config)?;
+        }
+        tracing::info!(routes = camel.routes.len(), "camel routes are running");
+        Ok(camel)
     }
 
     /// Runs the routes of `mapper` in place of the routes that run. A route
@@ -495,6 +580,7 @@ impl Camel {
     ///
     /// Returns an error when a route does not stop, build or start.
     pub async fn reload(&mut self, mapper: Mapper) -> Result<()> {
+        needs_steps(&mapper)?;
         let next = mapper.routes.clone();
         let runtime = self.context.runtime();
         let gone: Vec<CamelRoute> = self
@@ -506,6 +592,7 @@ impl Camel {
         for config in &gone {
             // A reply that waits fails now, so the stop does not wait.
             self.stops.stop(&config.id);
+            self.calls.remove(&config.id);
             let route_id = camel_route_id(&config.id);
             for command in [
                 RuntimeCommand::StopRoute {
@@ -549,15 +636,27 @@ impl Camel {
             // A later failure leaves this route in the list, so the next
             // reload does not add it twice.
             self.routes.push(config.clone());
+            self.serve_tool(config)?;
         }
         self.routes = next;
         tracing::info!(routes = self.routes.len(), "camel routes reloaded");
         Ok(())
     }
 
-    /// A producer for the `direct:` endpoint `uri`, for a test. It stays
-    /// usable while the context runs.
-    #[cfg(test)]
+    /// Puts the producer of the tool route `config` into the calls, so the
+    /// route tools reach it. Another route needs none.
+    fn serve_tool(&self, config: &CamelRoute) -> Result<()> {
+        if config.tool.is_some() {
+            let producer = self
+                .producer(&config.from)
+                .with_context(|| format!("calling camel route `{}`", config.id))?;
+            self.calls.insert(&config.id, producer);
+        }
+        Ok(())
+    }
+
+    /// A producer for the `direct:` endpoint `uri`. It stays usable while
+    /// the context runs.
     pub fn producer(&self, uri: &str) -> Result<camel_api::BoxProcessor> {
         use camel_component_api::{NoOpComponentContext, RuntimeObservability};
         let direct = self.context.registry().get_or_err("direct")?;
@@ -576,11 +675,41 @@ impl Camel {
     /// acked, so the next start reads it again.
     pub async fn stop(mut self) {
         self.stops.stop_all();
+        self.calls.clear();
         if let Err(error) = self.context.stop().await {
             tracing::warn!(%error, "the camel routes did not stop cleanly");
         }
         self.source.close().await;
     }
+}
+
+/// Whether a route of `mapper` has a `san-mateo:` step.
+fn calls_san_mateo(mapper: &Mapper) -> bool {
+    mapper
+        .routes
+        .iter()
+        .flat_map(|route| &route.to)
+        .any(|step| littleguy_core::san_mateo_integration(step).is_some())
+}
+
+/// Checks that the steps of `mapper` have their component.
+///
+/// # Errors
+///
+/// Returns an error when a route has a `san-mateo:` step, and the daemon
+/// runs no San Mateo.
+fn needs_steps(mapper: &Mapper) -> Result<()> {
+    #[cfg(feature = "camel-san-mateo")]
+    let runs = mapper.links.san_mateo.is_some();
+    #[cfg(not(feature = "camel-san-mateo"))]
+    let runs = false;
+    if calls_san_mateo(mapper) && !runs {
+        anyhow::bail!(
+            "a camel route has a `san-mateo:` step, but San Mateo does not run: add a \
+             [san_mateo] section, and build lg with the `camel-san-mateo` feature"
+        );
+    }
+    Ok(())
 }
 
 /// A fresh id for one command of the camel runtime.
@@ -638,8 +767,10 @@ mod tests {
         CamelRoute {
             id: id.to_owned(),
             from: String::from("file:/in"),
+            to: Vec::new(),
             prompt: prompt.map(ToOwned::to_owned),
             reply: None,
+            tool: None,
         }
     }
 
@@ -704,6 +835,7 @@ mod tests {
             assistant: routing.assistant().clone(),
             routing,
             routes,
+            links: Links::default(),
         }
     }
 

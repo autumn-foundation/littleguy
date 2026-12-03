@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-12-03. It amends ADR 0003.
+Accepted, 2026-12-03. It amends ADR 0003. Amended 2026-12-03:
+[ADR 0055](0055-camel-routes-call-providers-through-san-mateo.md) adds
+steps, and `direct:` routes that the assistant calls with `tool`.
 
 ## Context
 

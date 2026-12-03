@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 32] = [
+pub const ALL: [Feature; 33] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -137,6 +137,10 @@ pub const ALL: [Feature; 32] = [
         on: cfg!(feature = "oauth"),
     },
     Feature {
+        name: "camel-san-mateo",
+        on: cfg!(feature = "camel-san-mateo"),
+    },
+    Feature {
         name: "google",
         on: cfg!(feature = "google"),
     },
@@ -185,6 +189,15 @@ pub fn check(config: &Config) -> Result<()> {
     }
     let needs = [
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
+        (
+            config
+                .camel
+                .iter()
+                .flat_map(|route| &route.to)
+                .any(|step| littleguy_core::san_mateo_integration(step).is_some()),
+            "a `san-mateo:` camel step",
+            "camel-san-mateo",
+        ),
         (config.san_mateo.is_some(), "[san_mateo]", "oauth"),
         (config.google.is_some(), "[google]", "google"),
         (config.api.is_some(), "[api]", "api"),
@@ -336,6 +349,12 @@ mod tests {
                 "owner = \"mark\"\n[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/in\"",
                 "[[camel.route]]",
                 "camel",
+            ),
+            (
+                "owner = \"mark\"\n[[camel.route]]\nid = \"gh\"\nfrom = \"timer:gh?period=60000\"\n\
+                 to = [\"san-mateo:github?path=/notifications\"]",
+                "san-mateo:",
+                "camel-san-mateo",
             ),
             (
                 "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",

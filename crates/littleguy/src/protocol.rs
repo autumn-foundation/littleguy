@@ -359,10 +359,54 @@ pub struct ScriptEntry {
     pub sha256: String,
     /// The code in the file now. `None` when the file does not read.
     pub code: Option<String>,
-    /// Whether the file differs from its hash, so `run_script` refuses it.
+    /// Whether `run_script` refuses it. It is `fault.is_some()`. An older
+    /// reader reads only this field.
     pub drifted: bool,
+    /// Why `run_script` refuses it, or `None` when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<ScriptFault>,
     /// When the owner accepted it, in epoch milliseconds.
     pub accepted_ms: i64,
+}
+
+/// Why the file of an accepted script does not run (ADR 0046).
+///
+/// A missing file is not a changed file. A new `[scripts] dir` leaves each
+/// file in the old folder, so the file is missing (issue 118).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScriptFault {
+    /// The scripts folder `dir` has no file of the script.
+    Missing {
+        /// The scripts folder that the daemon uses now.
+        dir: String,
+    },
+    /// The bytes of the file differ from the hash at acceptance.
+    Changed,
+    /// The file does not read, or it is not UTF-8 text.
+    Unreadable {
+        /// The error of the read.
+        error: String,
+    },
+    /// The daemon has no scripts folder.
+    NoFolder,
+}
+
+impl std::fmt::Display for ScriptFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing { dir } => write!(
+                f,
+                "its file is not in {dir}. If `[scripts] dir` changed, move the file to this \
+                 folder or set `dir` back"
+            ),
+            Self::Changed => f.write_str("its file changed since the owner accepted it"),
+            Self::Unreadable { error } => write!(f, "its file does not read ({error})"),
+            Self::NoFolder => f.write_str(
+                "scripts need a folder: set `dir` under [scripts], or run with a config file",
+            ),
+        }
+    }
 }
 
 /// One run of a script: what ran and with what arguments (ADR 0046).

@@ -333,7 +333,10 @@ async fn a_moved_folder_names_the_missing_file_and_not_a_change() {
         dir: moved.display().to_string(),
     };
     assert_eq!(scripts[0].fault, Some(missing.clone()));
-    assert!(scripts[0].drifted, "an older reader sees that it does not run");
+    assert!(
+        scripts[0].drifted,
+        "an older reader sees that it does not run"
+    );
 
     let error = bench
         .call("run_script", json!({"name": "echo-args"}), "r1")

@@ -45,7 +45,7 @@ use littleguy_stores::scripts::{NewScriptRun, Script, ScriptDraft};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::protocol::{Response, ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
+use crate::protocol::{Response, ScriptDraftEntry, ScriptEntry, ScriptFault, ScriptRunEntry};
 
 /// The folder that holds retired scripts, inside the scripts folder.
 pub const RETIRED: &str = ".retired";
@@ -155,11 +155,9 @@ pub struct Scripts {
 impl Scripts {
     /// The scripts folder, or why there is none.
     fn folder(&self) -> Result<PathBuf, String> {
-        self.dir.get().ok_or_else(|| {
-            String::from(
-                "scripts need a folder: set `dir` under [scripts], or run with a config file",
-            )
-        })
+        self.dir
+            .get()
+            .ok_or_else(|| ScriptFault::NoFolder.to_string())
     }
 
     /// Whether a script may use the network.
@@ -306,7 +304,7 @@ impl Scripts {
     }
 
     /// The owner's listing: the drafts, the accepted scripts with their
-    /// drift, and the newest runs.
+    /// faults, and the newest runs.
     ///
     /// # Errors
     ///
@@ -333,13 +331,22 @@ impl Scripts {
             .into_iter()
             .map(|script| {
                 let path = dir.as_ref().map(|dir| dir.join(&script.file));
-                let code = path
-                    .as_ref()
-                    .and_then(|path| std::fs::read_to_string(path).ok());
+                // The tab shows a changed file too, so read it apart from the pin.
+                let (code, fault) = match (&dir, &path) {
+                    (Some(dir), Some(path)) => {
+                        let read = std::fs::read(path);
+                        let code = read
+                            .as_ref()
+                            .ok()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .map(str::to_owned);
+                        (code, pin(read, dir, &script.sha256).err())
+                    }
+                    _ => (None, Some(ScriptFault::NoFolder)),
+                };
                 ScriptEntry {
-                    drifted: code
-                        .as_ref()
-                        .is_none_or(|code| sha256(code.as_bytes()) != script.sha256),
+                    drifted: fault.is_some(),
+                    fault,
                     path: path.map_or_else(|| script.file.clone(), |p| p.display().to_string()),
                     code,
                     name: script.name,
@@ -419,11 +426,16 @@ impl Scripts {
         };
         let code = match self.pinned_code(&script) {
             Ok(code) => code,
-            Err(why) => {
-                log(&format!("refused: {why}"), 0)?;
-                return Err(refuse(format!(
-                    "`{name}` does not run: {why}. Ask the owner to accept it again"
-                )));
+            Err(fault) => {
+                log(&format!("refused: {fault}"), 0)?;
+                // A move or a config fix repairs a missing file or folder.
+                let next = match fault {
+                    ScriptFault::Missing { .. } | ScriptFault::NoFolder => "Tell the owner",
+                    ScriptFault::Changed | ScriptFault::Unreadable { .. } => {
+                        "Ask the owner to accept it again"
+                    }
+                };
+                return Err(refuse(format!("`{name}` does not run: {fault}. {next}")));
             }
         };
         let mut request = SandboxRequest::new(&script.runtime, code);
@@ -465,15 +477,31 @@ impl Scripts {
     /// The code of `script`, when its file has the recorded hash. The hash
     /// covers the very bytes that go to the sandbox, so no change can land
     /// between the check and the run.
-    fn pinned_code(&self, script: &Script) -> Result<String, String> {
-        let dir = self.folder()?;
-        let bytes = std::fs::read(dir.join(&script.file))
-            .map_err(|error| format!("its file does not read ({error})"))?;
-        if sha256(&bytes) != script.sha256 {
-            return Err(String::from("its file changed since the owner accepted it"));
-        }
-        String::from_utf8(bytes).map_err(|_| String::from("its file is not UTF-8 text"))
+    fn pinned_code(&self, script: &Script) -> Result<String, ScriptFault> {
+        let dir = self.dir.get().ok_or(ScriptFault::NoFolder)?;
+        pin(std::fs::read(dir.join(&script.file)), &dir, &script.sha256)
     }
+}
+
+/// Checks `read`, the bytes of a script file in `dir`, against the hash
+/// `pinned`. Returns the code, or why it does not run. A file that is not
+/// there is `Missing`, not `Changed` (issue 118).
+fn pin(read: std::io::Result<Vec<u8>>, dir: &Path, pinned: &str) -> Result<String, ScriptFault> {
+    let bytes = read.map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => ScriptFault::Missing {
+            dir: dir.display().to_string(),
+        },
+        _ => ScriptFault::Unreadable {
+            error: error.to_string(),
+        },
+    })?;
+    if sha256(&bytes) != pinned {
+        return Err(ScriptFault::Changed);
+    }
+    // Code in the sandbox can write a hash of bytes that are not text.
+    String::from_utf8(bytes).map_err(|_| ScriptFault::Unreadable {
+        error: String::from("not UTF-8 text"),
+    })
 }
 
 /// The message of a failed write to the scripts folder `dir`. It names the
@@ -675,7 +703,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     json!({
                         "runtime": script.runtime,
                         "description": script.description,
-                        "code": scripts.pinned_code(&script).unwrap_or_else(|why| format!("<{why}>")),
+                        "code": scripts.pinned_code(&script).unwrap_or_else(|fault| format!("<{fault}>")),
                     })
                 });
                 let draft = draft.map(|draft| {

@@ -267,10 +267,11 @@ fn render_scripts(
     let mut lines: Vec<String> = scripts
         .iter()
         .map(|script| {
-            let drift = if script.drifted {
-                " (its file changed: it does not run)"
-            } else {
-                ""
+            // An older daemon sends `drifted` without a fault.
+            let drift = match (&script.fault, script.drifted) {
+                (Some(fault), _) => format!(" (it does not run: {fault})"),
+                (None, true) => String::from(" (it does not run)"),
+                (None, false) => String::new(),
             };
             format!(
                 "{} [{}]: {}{drift}",
@@ -662,14 +663,17 @@ mod tests {
             line.contains("(it does not run: its file is not in /new. If `[scripts] dir`"),
             "{line}"
         );
-        assert!(!line.contains("changed"), "{line}");
+        assert!(!line.contains("its file changed"), "{line}");
         // An older daemon sends no fault.
         let older = ScriptEntry {
             fault: None,
             ..script
         };
         let line = render_scripts("/s", &[], &[older], &[]);
-        assert!(line.ends_with("Walk a repository. (it does not run)"), "{line}");
+        assert!(
+            line.ends_with("Walk a repository. (it does not run)"),
+            "{line}"
+        );
         let shown = render_script_draft(&draft);
         assert!(
             shown.starts_with("draft 2: walk-repo [python3]\nreplaces"),

@@ -129,7 +129,7 @@ pub(super) struct Assembled {
 
 impl Kit {
     /// The memory store. It opens at the first call.
-    fn stores(&mut self) -> Result<Arc<SqliteStores>> {
+    pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
             return Ok(Arc::clone(stores));
         }

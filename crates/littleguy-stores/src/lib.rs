@@ -56,6 +56,7 @@ pub mod runlog;
 pub mod runtime_state;
 #[cfg(feature = "scripts")]
 pub mod scripts;
+pub mod seen;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
 #[cfg(feature = "self-debug")]
@@ -68,7 +69,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -237,6 +238,11 @@ CREATE TABLE IF NOT EXISTS wakes (
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS seen_marks (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    turns INTEGER NOT NULL,
+    last  INTEGER NOT NULL
+);
 ";
 
 /// An error that opens no store.
@@ -254,7 +260,7 @@ pub enum StoreError {
 }
 
 /// The tables of the stores, in the order an import copies them.
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 21] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -275,6 +281,7 @@ const TABLES: [&str; 20] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "seen_marks",
 ];
 
 /// Where the stores get a connection.

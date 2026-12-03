@@ -1,10 +1,62 @@
-// The chat of littleguy.
+// The chat of littleguy, and the news count of every page.
 //
 // The page CSP allows no inline script, so this file holds the behaviour of
 // the chat. Enter sends the message. Shift+Enter breaks the line. The message
 // shows at once. The answer then streams in, and the thread follows it.
 (() => {
   "use strict";
+
+  // Every page: the tab title starts with the count of news on the Chat
+  // badge. Each answer that brings a new badge sets the title again.
+  const base = document.title.replace(/^\(\d+\) /, "");
+  const retitle = () => {
+    const badge = document.getElementById("unread");
+    const count = Number(badge?.dataset.count ?? "0");
+    document.title = count > 0 ? `(${count}) ${base}` : base;
+  };
+  document.body.addEventListener("htmx:load", (event) => {
+    if (event.detail.elt.id === "unread") {
+      retitle();
+    }
+  });
+
+  // The chat: the news poll says whether the tab is hidden. A hidden tab
+  // gets the news, but the owner has not seen it yet.
+  document.body.addEventListener("htmx:configRequest", (event) => {
+    if (event.detail.elt.id === "news") {
+      event.detail.parameters.hidden = document.hidden ? "1" : "0";
+    }
+  });
+  // When the tab shows again, the poll runs at once and marks the news
+  // seen.
+  document.addEventListener("visibilitychange", () => {
+    const news = document.getElementById("news");
+    if (!document.hidden && news) {
+      htmx.trigger(news, "lg-visible");
+    }
+  });
+
+  // An optional browser notification for news while the tab is hidden.
+  // The browser asks for the permission only on a click of the button.
+  const notify = document.getElementById("notify");
+  const canNotify = "Notification" in window;
+  if (notify && canNotify && Notification.permission === "default") {
+    notify.hidden = false;
+    notify.addEventListener("click", async () => {
+      const answer = await Notification.requestPermission();
+      notify.hidden = answer !== "default";
+    });
+  }
+  document.body.addEventListener("htmx:load", (event) => {
+    const fresh = Number(event.detail.elt.dataset?.fresh ?? "0");
+    if (event.detail.elt.id !== "news" || fresh === 0) {
+      return;
+    }
+    document.querySelector("#thread > .empty")?.remove();
+    if (document.hidden && canNotify && Notification.permission === "granted") {
+      new Notification("littleguy", { body: `${fresh} new from littleguy` });
+    }
+  });
 
   const form = document.getElementById("composer");
   const scroller = document.getElementById("scroller");

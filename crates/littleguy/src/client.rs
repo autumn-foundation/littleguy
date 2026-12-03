@@ -179,6 +179,8 @@ pub fn render(response: &Response) -> (String, bool) {
             profile,
         } => (render_reload(applied, restart, profile), true),
         Response::History { turns } => (render_history(turns), true),
+        Response::Unread { count } => (format!("{count} new from littleguy"), true),
+        Response::Seen => (String::from("marked as seen"), true),
         Response::Conversations {
             entries,
             keep_days,

@@ -518,7 +518,9 @@ workspace is read-only on a tick: `write_file` and `delete_file` are
 refused there with "this run may only read data", rather than answering
 success for a change that the engine would not keep. It cannot act
 outside or write anything that people see. When it has news, the answer waits in the web chat, labelled
-"littleguy, on its own". The heartbeat and the morning brief share the
+"littleguy, on its own". Each page then shows a badge on **Chat**, and
+the tab title gets a `(1)` prefix
+([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
 engine timer, and a brief slot always comes first.
 [ADR 0021](docs/adr/0021-the-heartbeat.md) explains the design. Each arm of
 the timer has a key that names what it sets, so a second arm at the same
@@ -1007,6 +1009,12 @@ that hold them, `[runs] keep_days`, and the page says so. `lg history`
 lists them too, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The pages answer while
 the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
+News that littleguy sends on its own puts a badge on **Chat** and a
+`(n)` prefix on the tab title. Opening the chat clears both. While the
+chat is open, it polls each minute and adds each new turn to the thread.
+A hidden tab keeps the badge until you look. **Notify me of news** asks
+the browser to notify you while the tab is hidden
+([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
 calls that wait for approval, who can talk to the assistant, the refine
 overlays and the OAuth connections. An Approve or Deny button answers at

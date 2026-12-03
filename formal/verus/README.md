@@ -12,6 +12,7 @@ skip the download.
 | `src/route.rs` `decide` | `crates/littleguy-core/src/route.rs` `decide` | Only an allowed sender on an enabled channel reaches an agent |
 | `src/script_name.rs` `is_script_name_bytes` | `crates/littleguy-core/src/script_name.rs` | A saved script name is one plain file name in the scripts folder: no `/`, no `.`, no `\`, no control byte, and no leading `-` |
 | `src/tenant_name.rs` `is_tenant_name_bytes`, two lemmas | `crates/littleguy-core/src/tenant_name.rs` | A tenant name holds no `/` and no `.`. So the database of one owner is never the runtime of an owner. Two names never share a file |
+| `src/unread.rs` `resume_at`, `count_from` | `crates/littleguy-core/src/unread.rs` | The unread count starts after the last turn that the owner saw. A seen turn never counts as news. A seen turn that is gone makes every turn that stays new. The count never overflows |
 
 The test `verus_mirror` in `littleguy-core` fails when a mirrored body drifts
 from its Rust source.

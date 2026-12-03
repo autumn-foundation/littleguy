@@ -113,6 +113,24 @@ button:disabled {
   color: var(--text);
 }
 
+/* The count of news on Chat. It hides at 0. */
+.badge {
+  display: inline-block;
+  min-width: 1.2rem;
+  margin-left: 0.3rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 0.75rem;
+  line-height: 1.2rem;
+  text-align: center;
+}
+
+.badge[data-count="0"] {
+  display: none;
+}
+
 .bar form {
   margin: 0;
 }

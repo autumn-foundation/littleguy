@@ -27,6 +27,7 @@ use super::decisions::Poll;
 use super::{Owner, Web};
 
 mod scripts;
+mod unread;
 use crate::client::render;
 use crate::daemon::live::Piece;
 use crate::protocol::{
@@ -106,6 +107,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
         propose,
         activate,
         rollback,
+        unread::unread,
+        unread::news,
     ]
 }
 
@@ -198,14 +201,16 @@ fn note(answer: &Answer) -> Markup {
     html! { p class=(class) { (text) } }
 }
 
-/// The bar on top of each page of the owner, with `current` marked.
-fn bar(csrf: &str, current: &str) -> Markup {
+/// The bar on top of each page of the owner, with `current` marked and
+/// `count` news turns on the Chat badge. The chat polls its own news, so
+/// only the other pages poll the badge.
+fn bar(csrf: &str, current: &str, count: u64) -> Markup {
     let mark = |path: &str| (path == current).then_some("page");
     html! {
         header.bar {
             h1 { a href="/" { "littleguy" } }
             nav {
-                a href="/" aria-current=[mark("/")] { "Chat" }
+                a href="/" aria-current=[mark("/")] { "Chat" (unread::badge(count, current != "/", false)) }
                 a href="/workspace" aria-current=[mark("/workspace")] { "Workspace" }
                 a href="/history" aria-current=[mark("/history")] { "History" }
                 a href="/manage" aria-current=[mark("/manage")] { "Manage" }
@@ -256,9 +261,16 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         Err(refused) => return *refused,
     };
     let history = ask(&web, Request::History).await;
+    // The owner sees the thread now, so its news is no longer new.
+    let mark = match &history {
+        Answer::History { turns } => crate::unread::mark_of(turns),
+        _ => crate::unread::mark_of(&[]),
+    };
+    let seen = matches!(history, Answer::History { .. }) && unread::see(&web, mark).await;
+    let count = if seen { 0 } else { unread::count(&web).await };
     let pending = pending(&web).await;
     let body = html! {
-        (bar(csrf.token(), "/"))
+        (bar(csrf.token(), "/", count))
         main.chat {
             div #scroller {
                 div #thread aria-live="polite" {
@@ -273,6 +285,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                     span.dot {} span.dot {} span.dot {}
                     span.label { "littleguy is thinking…" }
                 }
+                (unread::poller(mark, 0))
             }
             div.composer-wrap {
                 // The chat script shows the dots and locks the button until
@@ -288,11 +301,14 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                     // workspace stay.
                     button.quiet type="button" hx-post="/new" hx-target="#thread"
                         hx-swap="innerHTML" { "New conversation" }
+                    // The chat script shows it where the browser can
+                    // notify, and asks for the permission on a click.
+                    button.quiet #notify type="button" hidden { "Notify me of news" }
                 }
             }
         }
     };
-    page("Chat", Some(csrf.token()), &body).into_response()
+    page(&unread::titled("Chat", count), Some(csrf.token()), &body).into_response()
 }
 
 /// The page of approvals, pairing, refine and connections.
@@ -306,8 +322,9 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
     let pairs = pairs_section(&web, None).await;
     let overlays = overlays_section(&web, None).await;
     let connections = connections_section(&web).await;
+    let count = unread::count(&web).await;
     let body = html! {
-        (bar(csrf.token(), "/manage"))
+        (bar(csrf.token(), "/manage", count))
         main.manage {
             (approvals)
             (pairs)
@@ -315,7 +332,7 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
             (connections)
         }
     };
-    page("Manage", Some(csrf.token()), &body).into_response()
+    page(&unread::titled("Manage", count), Some(csrf.token()), &body).into_response()
 }
 
 /// What the workspace page opens: a tab, and a file or an item in it.
@@ -499,14 +516,20 @@ async fn workspace(
         Tab::Patches => patches_view(&counts.patches, open.id, None),
         Tab::Scripts => scripts::view(&counts.scripts, open.id, open.name.as_deref(), None),
     };
+    let count = unread::count(&web).await;
     let body = html! {
-        (bar(csrf.token(), "/workspace"))
+        (bar(csrf.token(), "/workspace", count))
         main.workspace {
             (tabs(tab, &counts, false))
             (view)
         }
     };
-    page("Workspace", Some(csrf.token()), &body).into_response()
+    page(
+        &unread::titled("Workspace", count),
+        Some(csrf.token()),
+        &body,
+    )
+    .into_response()
 }
 
 /// The files tab: the files, and the one at `path`.
@@ -562,8 +585,9 @@ async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToke
         Err(refused) => return *refused,
     };
     let listing = ask(&web, Request::Conversations).await;
+    let count = unread::count(&web).await;
     let body = html! {
-        (bar(csrf.token(), "/history"))
+        (bar(csrf.token(), "/history", count))
         main.history {
             @match &listing {
                 Answer::Conversations { entries, keep_days, partial } => {
@@ -596,7 +620,7 @@ async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToke
             }
         }
     };
-    page("History", Some(csrf.token()), &body).into_response()
+    page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
 }
 
 /// The first text of a conversation as its title: one line, cut for the
@@ -623,8 +647,9 @@ async fn past(
         Err(refused) => return *refused,
     };
     let answer = ask(&web, Request::Conversation { id }).await;
+    let count = unread::count(&web).await;
     let body = html! {
-        (bar(csrf.token(), "/history"))
+        (bar(csrf.token(), "/history", count))
         main.chat.past {
             p.note.past-head {
                 a href="/history" { "← All conversations" }
@@ -641,7 +666,7 @@ async fn past(
             }
         }
     };
-    page("History", Some(csrf.token()), &body).into_response()
+    page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
 }
 
 /// One turn of a past conversation: as the chat shows it, with each tool

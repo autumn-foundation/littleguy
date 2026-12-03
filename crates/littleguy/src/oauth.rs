@@ -1055,8 +1055,14 @@ widgets:
     pub fn assert_sealed(path: &Path, token: &str) {
         // The plain values are there, so the search reads the right bytes.
         assert!(file_holds(path, "client-1"), "the client id is plain");
-        for secret in [token, &format!("refresh-{token}"), CLIENT_SECRET] {
-            assert!(!file_holds(path, secret), "{secret} is in plain text");
+        // The message names the kind, not the value, so no log holds it.
+        let refresh = format!("refresh-{token}");
+        for (kind, value) in [
+            ("the token", token),
+            ("the refresh token", refresh.as_str()),
+            ("the client secret", CLIENT_SECRET),
+        ] {
+            assert!(!file_holds(path, value), "{kind} is in plain text");
         }
     }
 

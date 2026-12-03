@@ -977,7 +977,7 @@ async fn the_oauth_connections_come_back_from_the_replica() {
     import(&local, "google", "at-google", "mark").await;
     local.stop().await;
 
-    let fleet = Fleet::open(&config(&first, &replica, true), &db, &[mark()])
+    let fleet = Fleet::open(&config(&first, &replica, true), &db, &[mark()], None)
         .await
         .unwrap();
     let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();
@@ -993,7 +993,7 @@ async fn the_oauth_connections_come_back_from_the_replica() {
     // The volume is lost. A new one has no fleet and no san-mateo.db.
     let second = dir.path().join("volume-b");
     let db = second.join("lg.db");
-    let fleet = Fleet::open(&config(&second, &replica, true), &db, &[mark()])
+    let fleet = Fleet::open(&config(&second, &replica, true), &db, &[mark()], None)
         .await
         .unwrap();
     let tenant = fleet.tenant(&mark()).unwrap().path().to_path_buf();

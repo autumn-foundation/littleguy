@@ -813,11 +813,12 @@ fn api_link(config: &Config, connections: Option<&oauth::Connections>) -> Option
 
 /// Starts San Mateo for the `[san_mateo]` section of `config`, if any.
 /// Its ring comes from the environment, and each client secret from
-/// `keys`.
+/// `keys`. On a fleet, its store is in the `tenant` database.
 #[cfg(feature = "oauth")]
 async fn connections(
     config: &Config,
     db: &Path,
+    tenant: Option<&Path>,
     keys: &house_keys::HouseKeys,
 ) -> Result<Option<oauth::Connections>> {
     let Some(section) = &config.san_mateo else {
@@ -833,6 +834,7 @@ async fn connections(
         section,
         config.owner.as_str(),
         db,
+        tenant,
         ring,
         |var| keys.get(var),
         oauth::Hooks::default(),
@@ -1143,68 +1145,85 @@ async fn start_owner(
     let uid = rustix::process::getuid().as_raw();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
-    let connections = connections(&config, &db, &keys).await?;
-    let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
-    let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
-    #[cfg(feature = "aletheia")]
-    let aletheia = open_memory(&config, &db, &keys).await?;
-    let extras = daemon::Extras {
-        sandbox,
-        #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(&config)?,
-        mcp,
-        #[cfg(feature = "google")]
-        google: google_api(&config, connections.as_ref()),
-        #[cfg(feature = "api")]
-        api: api_link(&config, connections.as_ref()),
-        #[cfg(feature = "slack")]
-        slack: links.slack.is_some(),
-        #[cfg(not(feature = "slack"))]
-        slack: false,
-        tenant,
-        runtime: runtime.clone(),
-        #[cfg(feature = "auto-approve")]
-        reviewer: build_reviewer(args, &db, secret)?,
-        keys: Arc::clone(&keys),
+    let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
+    // Each step that can fail runs before San Mateo joins the daemon. A
+    // failed step stops San Mateo, so it does not write to the tenant
+    // while the fleet closes.
+    let opened = async {
+        let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
+        let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
         #[cfg(feature = "aletheia")]
-        aletheia,
-    };
-    #[cfg(feature = "discord")]
-    let discord = links.discord.is_some();
-    #[cfg(not(feature = "discord"))]
-    let discord = false;
-    // The hook token is read first, so a missing one fails before the
-    // daemon opens its database.
-    let tokens = if host {
-        hook_tokens(&config, &keys)?
-    } else {
-        HookTokens::default()
-    };
-    let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
-    // The daemon watches its config file, and `lg reload` reads it too. A
-    // tenant keeps its skills and scripts in its home, apart from the host.
-    let folder = (!host)
-        .then(|| db.parent().map(Path::to_path_buf))
-        .flatten();
-    let daemon = with_config_file(daemon, file, folder);
-    #[cfg(feature = "fleet")]
-    let daemon = match (&config.fleet, host) {
-        (Some(fleet), false) => daemon.with_host_fleet(fleet.clone()),
-        _ => daemon,
+        let aletheia = open_memory(&config, &db, &keys).await?;
+        let extras = daemon::Extras {
+            sandbox,
+            #[cfg(feature = "scripts")]
+            scripts: scripts::runtime(&config)?,
+            mcp,
+            #[cfg(feature = "google")]
+            google: google_api(&config, connections.as_ref()),
+            #[cfg(feature = "api")]
+            api: api_link(&config, connections.as_ref()),
+            #[cfg(feature = "slack")]
+            slack: links.slack.is_some(),
+            #[cfg(not(feature = "slack"))]
+            slack: false,
+            tenant,
+            runtime: runtime.clone(),
+            #[cfg(feature = "auto-approve")]
+            reviewer: build_reviewer(args, &db, secret)?,
+            keys: Arc::clone(&keys),
+            #[cfg(feature = "aletheia")]
+            aletheia,
+        };
+        #[cfg(feature = "discord")]
+        let discord = links.discord.is_some();
+        #[cfg(not(feature = "discord"))]
+        let discord = false;
+        // The hook token is read first, so a missing one fails before the
+        // daemon opens its database.
+        let tokens = if host {
+            hook_tokens(&config, &keys)?
+        } else {
+            HookTokens::default()
+        };
+        let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
+        // The daemon watches its config file, and `lg reload` reads it too. A
+        // tenant keeps its skills and scripts in its home, apart from the host.
+        let folder = (!host)
+            .then(|| db.parent().map(Path::to_path_buf))
+            .flatten();
+        let daemon = with_config_file(daemon, file, folder);
+        #[cfg(feature = "fleet")]
+        let daemon = match (&config.fleet, host) {
+            (Some(fleet), false) => daemon.with_host_fleet(fleet.clone()),
+            _ => daemon,
+        };
+        let listener = daemon::bind(&socket).await?;
+        let runtime_db = runtime.unwrap_or_else(|| db.clone());
+        #[cfg(feature = "camel")]
+        let camel = camel(&config, daemon.camel_mapper(&config), &runtime_db).await?;
+        #[cfg(not(feature = "camel"))]
+        let camel: Option<camel::Camel> = {
+            let _ = &runtime_db;
+            None
+        };
+        Ok::<_, anyhow::Error>((daemon, listener, camel, tokens))
+    }
+    .await;
+    let (daemon, listener, camel, tokens) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            #[cfg(feature = "oauth")]
+            if let Some(started) = connections {
+                started.stop().await;
+            }
+            return Err(error);
+        }
     };
     #[cfg(feature = "oauth")]
     let daemon = match connections {
         Some(started) => daemon.with_connections(started),
         None => daemon,
-    };
-    let listener = daemon::bind(&socket).await?;
-    let runtime_db = runtime.unwrap_or_else(|| db.clone());
-    #[cfg(feature = "camel")]
-    let camel = camel(&config, daemon.camel_mapper(&config), &runtime_db).await?;
-    #[cfg(not(feature = "camel"))]
-    let camel: Option<camel::Camel> = {
-        let _ = &runtime_db;
-        None
     };
     let (handle, jobs) = daemon::jobs(uid);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
@@ -1255,9 +1274,11 @@ async fn start_all(
                 pages.push(page);
             }
             Err(error) => {
-                // The daemons that started never ran. Their sockets go.
+                // The daemons that started never ran. Their sockets go, and
+                // their parts stop before the fleet closes.
                 for one in started {
                     let _ = std::fs::remove_file(&one.socket);
+                    one.daemon.stop_unrun().await;
                 }
                 return Err(error);
             }

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-08.
+Accepted, 2026-11-08. Amended 2026-12-03: on a fleet, the data lives in
+the tenant database ([ADR 0052](0052-san-mateo-in-the-tenant-database.md)).
 
 ## Context
 
@@ -15,7 +16,8 @@ its data in one SQLite file with no server.
 
 - `lg serve` embeds San Mateo when `lg.toml` has a `[san_mateo]` section.
   Its data lives in `san-mateo.db`, next to `lg.db`. It has its own file, so
-  its writer never contends with the harvest runtime lock.
+  its writer never contends with the harvest runtime lock. On a fleet, the
+  data lives in the tenant database (ADR 0052).
 - The sealing key comes from `LG_SAN_MATEO_KEY` only. A client secret comes
   from the variable that `client_secret_env` names. The config file holds
   no secret.

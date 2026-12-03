@@ -111,3 +111,11 @@ fn the_tenant_name_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/tenant_name.rs",
     )
 }
+
+#[test]
+fn the_argv_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/argv.rs",
+        "formal/verus/src/argv.rs",
+    )
+}

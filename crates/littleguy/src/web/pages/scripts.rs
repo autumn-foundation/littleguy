@@ -108,6 +108,7 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
 }
 
 /// The run log: what ran, when, with what arguments, and how it ended.
+/// The arguments show as `lg scripts` shows them (issue 117).
 fn run_log(runs: &[ScriptRunEntry]) -> Markup {
     html! {
         section.runs aria-label="Script runs" {
@@ -122,10 +123,7 @@ fn run_log(runs: &[ScriptRunEntry]) -> Markup {
                             tr {
                                 td { (when(run.at_ms)) }
                                 td { a href=(script_url(&run.name)) { (run.name) } }
-                                td {
-                                    @if run.args.is_empty() { span.note { "none" } }
-                                    @for arg in &run.args { code { (arg) } " " }
-                                }
+                                td { code.argv { (littleguy_core::argv::text(&run.args)) } }
                                 td {
                                     @match &run.stdin {
                                         Some(stdin) => details { summary { (stdin.chars().count()) " chars" } pre { (stdin) } },

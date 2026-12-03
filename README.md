@@ -655,6 +655,8 @@ Three things to know:
 - **What a script changes stays changed, even on a tick.** A tick changes
   nothing except through a script that you accepted. The Scripts tab keeps
   a log of each run with its arguments and its stdin, so you can see it.
+  It shows the arguments as a JSON array, as `lg scripts` does. So
+  `["a b"]` and `["a", "b"]` look different, and an empty argument shows.
 - **The arguments are data.** `run_script` passes them as argv and stdin.
   It never builds a shell command from them, so a page that littleguy read
   cannot turn an argument into a command. Write your scripts the same way.

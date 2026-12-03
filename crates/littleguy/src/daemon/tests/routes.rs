@@ -104,8 +104,14 @@ async fn a_read_route_runs_at_once_and_a_send_route_waits_then_goes_out_once() {
         .handle_request(UID, request("r-1", r#"use call_route {"route":"items"}"#))
         .await;
     let text = reply_text(&read);
-    assert!(text.contains(r#""items":["tea"]"#), "{read:?}");
-    assert!(text.contains(r#""status":200"#), "{text}");
+    assert!(
+        text.contains(r#""items":["tea"]"#),
+        "the read reaches the model"
+    );
+    assert!(
+        text.contains(r#""status":200"#),
+        "the status reaches the model"
+    );
     let gets = fake.requests_to(&items);
     assert_eq!(gets.len(), 1);
     assert_eq!(
@@ -116,7 +122,7 @@ async fn a_read_route_runs_at_once_and_a_send_route_waits_then_goes_out_once() {
     let send = r#"use send_route {"route":"add","body":{"name":"tea"}}"#;
     let waiting = daemon.handle_request(UID, request("r-2", send)).await;
     let Response::Waiting { approval: id } = waiting else {
-        panic!("the send does not wait: {waiting:?}");
+        panic!("the send does not wait");
     };
     let posts = || {
         fake.requests_to(&items)
@@ -126,7 +132,10 @@ async fn a_read_route_runs_at_once_and_a_send_route_waits_then_goes_out_once() {
     };
     assert!(posts().is_empty(), "the call went out before approval");
     let answer = daemon.handle_request(UID, Request::Approve { id }).await;
-    assert!(reply_text(&answer).contains(r#""id":"i1""#), "{answer:?}");
+    assert!(
+        reply_text(&answer).contains(r#""id":"i1""#),
+        "the approved send answers"
+    );
     let posted = posts();
     assert_eq!(posted.len(), 1, "one approval sends one call");
     assert_eq!(posted[0].body, br#"{"name":"tea"}"#);
@@ -134,8 +143,7 @@ async fn a_read_route_runs_at_once_and_a_send_route_waits_then_goes_out_once() {
         posted[0]
             .header_value("idempotency-key")
             .is_some_and(|key| key.ends_with(":call-1")),
-        "the send carries the run and the call: {:?}",
-        posted[0].headers
+        "the send carries the run and the call"
     );
     close(daemon, camel).await;
 }
@@ -158,7 +166,7 @@ async fn a_route_call_fails_with_a_reason_for_the_model() {
     let text = reply_text(&failed);
     assert!(
         text.starts_with("error:") && text.contains("404"),
-        "{failed:?}"
+        "the model reads the status of the failure"
     );
     close(daemon, camel).await;
 }
@@ -202,7 +210,7 @@ async fn a_route_without_a_connection_names_the_connect_command() {
         .await;
     assert!(
         reply_text(&failed).contains("lg connect acme"),
-        "{failed:?}"
+        "the model reads how to connect"
     );
     // A connection made after the start works at once.
     let items = format!("{ACME}/v1/items");
@@ -221,7 +229,10 @@ async fn a_route_without_a_connection_names_the_connect_command() {
     let read = daemon
         .handle_request(UID, request("n-2", r#"use call_route {"route":"items"}"#))
         .await;
-    assert!(reply_text(&read).contains(r#""status":200"#), "{read:?}");
+    assert!(
+        reply_text(&read).contains(r#""status":200"#),
+        "a new connection works at once"
+    );
     close(daemon, camel).await;
 }
 

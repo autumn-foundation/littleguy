@@ -10,7 +10,7 @@
 use maud::{Markup, html};
 
 use super::{Answer, Tab, note, when};
-use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
+use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptFault, ScriptRunEntry};
 
 /// One item of the scripts tab.
 enum Item<'a> {
@@ -18,6 +18,16 @@ enum Item<'a> {
     Draft(&'a ScriptDraftEntry),
     /// An accepted script.
     Script(&'a ScriptEntry),
+}
+
+/// The short tag of `fault` in the list of the tab.
+const fn fault_tag(fault: &ScriptFault) -> &'static str {
+    match fault {
+        ScriptFault::Missing { .. } => "missing",
+        ScriptFault::Changed => "changed",
+        ScriptFault::Unreadable { .. } => "unreadable",
+        ScriptFault::NoFolder => "no folder",
+    }
 }
 
 /// The URL of the scripts tab with the script `name` open.
@@ -87,11 +97,13 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                     " · " code { (script.path) }
                     " · " (reach)
                 }
-                @if script.drifted {
-                    p.error {
+                @match &script.fault {
+                    Some(ScriptFault::Changed) => p.error {
                         "Its file no longer matches the hash that you accepted, so it does not "
                         "run. Retire it, or let littleguy propose it again."
-                    }
+                    },
+                    Some(fault) => p.error { "It does not run: " (fault) "." },
+                    None => {},
                 }
                 h3 { "Description" }
                 p { (script.description) }
@@ -202,7 +214,9 @@ pub(super) fn view(
                                     }
                                     Item::Script(script) => {
                                         span.path { (script.name) }
-                                        @if script.drifted { span.size { "changed" } }
+                                        @if let Some(fault) = &script.fault {
+                                            span.size { (fault_tag(fault)) }
+                                        }
                                     }
                                 }
                             }
@@ -219,5 +233,26 @@ pub(super) fn view(
             }
             (run_log(runs))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_fault_has_its_own_tag() {
+        let tags = [
+            ScriptFault::Missing {
+                dir: String::from("/s"),
+            },
+            ScriptFault::Changed,
+            ScriptFault::Unreadable {
+                error: String::from("denied"),
+            },
+            ScriptFault::NoFolder,
+        ]
+        .map(|fault| fault_tag(&fault));
+        assert_eq!(tags, ["missing", "changed", "unreadable", "no folder"]);
     }
 }

@@ -143,6 +143,12 @@ pub fn base_url(bind: SocketAddr) -> String {
 /// is HTTP-only and same-site strict. It is not `Secure`, because the
 /// pages serve plain HTTP on a loopback address only.
 ///
+/// A host with only hooks takes any `Host` header. A Sprite proxy sends
+/// the name of the Sprite, which lg cannot know ahead. Each hook checks a
+/// bearer token or a signature, so the header guards nothing there. With
+/// pages, the default check stays: it keeps a rebound name away from the
+/// session cookie.
+///
 /// No load balancer sits in front, so shutdown skips the pre-stop grace.
 /// The routes are private, so the answer-engine documents, such as
 /// `llms.txt`, are off.
@@ -155,6 +161,9 @@ pub fn settings(plan: &Plan) -> AutumnConfig {
     config.aeo.enabled = false;
     config.security.csrf.enabled = true;
     config.security.csrf.exempt_paths = vec![String::from("/hooks")];
+    if plan.hooks && !plan.pages {
+        config.security.trusted_hosts.hosts = vec![String::from("*")];
+    }
     config.session.cookie_name = String::from(COOKIE);
     config.session.http_only = true;
     config.session.secure = false;

@@ -569,6 +569,25 @@ fn the_settings_keep_the_pages_local_and_guarded() {
     assert_eq!(base_url(ui.bind), "http://[::1]:4000");
 }
 
+#[test]
+fn a_host_of_only_hooks_takes_any_host_name() {
+    let local = settings(&Plan {
+        bind: "127.0.0.1:8080".parse().unwrap(),
+        pages: true,
+        hooks: true,
+    });
+    assert!(
+        local.security.trusted_hosts.hosts.is_empty(),
+        "with pages, only the local names pass"
+    );
+    let sprite = settings(&Plan {
+        bind: "0.0.0.0:8080".parse().unwrap(),
+        pages: false,
+        hooks: true,
+    });
+    assert_eq!(sprite.security.trusted_hosts.hosts, ["*"]);
+}
+
 #[tokio::test]
 async fn a_stopped_daemon_answers_with_an_error() {
     let (handle, jobs) = daemon::jobs(UID);
@@ -801,6 +820,19 @@ async fn a_handoff_marks_the_home_then_stops_the_host() {
     assert_eq!(count(), 1);
     let marked = std::fs::read_to_string(&rig.marker).unwrap();
     assert!(marked.starts_with("handed off at "), "{marked}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_takes_the_host_name_of_a_sprite() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    let ticked = rig
+        .client
+        .post("/hooks/tick")
+        .header("Host", "ag2-bruys.sprites.app")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await;
+    ticked.assert_status(200);
 }
 
 #[tokio::test(flavor = "multi_thread")]

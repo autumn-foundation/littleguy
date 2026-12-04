@@ -11,6 +11,9 @@ cargo install --path crates/littleguy --features full       # every integration
 cargo install --path crates/littleguy --no-default-features --features discord,claude
 ```
 
+The release binary on GitHub, which zerg installs on each Sprite, builds
+`full`, so every section below works there.
+
 A config section that needs a feature that the build leaves out stops
 `lg serve` at start, and the error names the feature:
 

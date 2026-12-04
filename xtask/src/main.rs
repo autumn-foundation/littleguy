@@ -136,12 +136,14 @@ fn dist_name() -> String {
     format!("lg-{DIST_TARGET}")
 }
 
-/// Builds the release `lg` into `dist/`, and writes its SHA-256 beside it
-/// in the format of `sha256sum`. zerg checks the binary against it before
-/// it runs it (zerg ADR 0008).
-fn dist() -> Result<()> {
-    let root = repo_root();
-    cargo(&[
+/// The features of the release binary. zerg installs one binary on every
+/// Sprite, and a config section turns each part on, so the release builds
+/// every integration. A section of a missing feature stops `lg serve`.
+const DIST_FEATURES: &str = "full";
+
+/// The cargo arguments that build the release binary.
+const fn dist_args() -> [&'static str; 11] {
+    [
         "build",
         "--release",
         "--locked",
@@ -149,9 +151,19 @@ fn dist() -> Result<()> {
         "littleguy",
         "--bin",
         "lg",
+        "--features",
+        DIST_FEATURES,
         "--target",
         DIST_TARGET,
-    ])?;
+    ]
+}
+
+/// Builds the release `lg` into `dist/`, and writes its SHA-256 beside it
+/// in the format of `sha256sum`. zerg checks the binary against it before
+/// it runs it (zerg ADR 0009).
+fn dist() -> Result<()> {
+    let root = repo_root();
+    cargo(&dist_args())?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
     let name = dist_name();
@@ -213,6 +225,17 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("85"));
         assert!(args.windows(2).any(|pair| pair == ["--exclude", "xtask"]));
         assert!(args.iter().any(|arg| arg == "--all-features"));
+    }
+
+    #[test]
+    fn the_release_builds_every_integration_for_linux() {
+        let args = dist_args();
+        assert!(args.windows(2).any(|pair| pair == ["--features", "full"]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--target", DIST_TARGET])
+        );
+        assert!(args.contains(&"--locked"));
     }
 
     #[test]

@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+/// The variable that holds the whole config as text (ADR 0056).
+pub const CONFIG_TEXT_VAR: &str = "LG_CONFIG_TOML";
+
+/// The file in the data folder that the text of [`CONFIG_TEXT_VAR`] goes to.
+pub const ENV_CONFIG_FILE: &str = "lg.env.toml";
+
 /// The environment that the defaults read.
 #[derive(Debug, Clone, Default)]
 pub struct Env {
@@ -15,6 +21,8 @@ pub struct Env {
     pub config_home: Option<PathBuf>,
     /// `$XDG_DATA_HOME`.
     pub data_home: Option<PathBuf>,
+    /// `$LG_CONFIG_TOML`: the whole config as text (ADR 0056).
+    pub config_text: Option<String>,
 }
 
 impl Env {
@@ -30,7 +38,42 @@ impl Env {
             home: var("HOME"),
             config_home: var("XDG_CONFIG_HOME"),
             data_home: var("XDG_DATA_HOME"),
+            config_text: std::env::var(CONFIG_TEXT_VAR)
+                .ok()
+                .filter(|text| !text.trim().is_empty()),
         }
+    }
+
+    /// The config file that `explicit` or `$LG_CONFIG_TOML` names.
+    ///
+    /// A control plane such as zerg cannot write a file on the host. It
+    /// can set the environment of the service. So `$LG_CONFIG_TOML` holds
+    /// the whole config. The text must parse, so a bad config fails the
+    /// start. It is written to [`ENV_CONFIG_FILE`] in the data folder, and
+    /// that file then acts as `--config`. A reload reads that file, so a
+    /// new config takes a restart with a new environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when both name a config, the text does not parse,
+    /// or the file cannot be written.
+    pub fn explicit_config(&self, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+        let Some(text) = &self.config_text else {
+            return Ok(explicit.map(Path::to_path_buf));
+        };
+        if explicit.is_some() {
+            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
+        }
+        littleguy_core::Config::parse(text)
+            .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
+        let dir = self.base(self.data_home.as_ref(), ".local/share")?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let file = dir.join(ENV_CONFIG_FILE);
+        // A rename replaces the file whole, so a reader never sees half.
+        let next = dir.join(format!("{ENV_CONFIG_FILE}.next"));
+        std::fs::write(&next, text).with_context(|| format!("writing {}", next.display()))?;
+        std::fs::rename(&next, &file).with_context(|| format!("writing {}", file.display()))?;
+        Ok(Some(file))
     }
 
     fn base(&self, xdg: Option<&PathBuf>, fallback: &str) -> Result<PathBuf> {
@@ -155,6 +198,7 @@ mod tests {
             home: Some(PathBuf::from("/h")),
             config_home: Some(PathBuf::from("/c")),
             data_home: Some(PathBuf::from("/d")),
+            config_text: None,
         };
         assert_eq!(env.config().unwrap(), PathBuf::from("/c/littleguy/lg.toml"));
         assert_eq!(env.db().unwrap(), PathBuf::from("/d/littleguy/lg.db"));
@@ -175,6 +219,60 @@ mod tests {
             env.db().unwrap(),
             PathBuf::from("/h/.local/share/littleguy/lg.db")
         );
+    }
+
+    #[test]
+    fn the_config_text_becomes_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from("owner = \"mark\"\n")),
+            ..Env::default()
+        };
+        let file = env.explicit_config(None).unwrap().unwrap();
+        assert_eq!(file, dir.path().join("littleguy").join(ENV_CONFIG_FILE));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "owner = \"mark\"\n"
+        );
+        assert_eq!(
+            littleguy_core::Config::load(&file).unwrap().owner.as_str(),
+            "mark"
+        );
+        // A second start writes the new text over the old.
+        let next = Env {
+            config_text: Some(String::from("owner = \"ana\"\n")),
+            ..env
+        };
+        next.explicit_config(None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "owner = \"ana\"\n");
+    }
+
+    #[test]
+    fn a_bad_or_doubled_config_text_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from("owner = \"mark\"\n")),
+            ..Env::default()
+        };
+        let both = env.explicit_config(Some(Path::new("/etc/lg.toml")));
+        assert!(both.unwrap_err().to_string().contains("not both"));
+        let bad = Env {
+            config_text: Some(String::from("owner = [")),
+            ..env
+        };
+        let error = bad.explicit_config(None).unwrap_err();
+        assert!(format!("{error:#}").contains(CONFIG_TEXT_VAR), "{error:#}");
+        assert!(!dir.path().join("littleguy").join(ENV_CONFIG_FILE).exists());
+        // Without the text, the explicit path stands.
+        assert_eq!(
+            Env::default()
+                .explicit_config(Some(Path::new("/etc/lg.toml")))
+                .unwrap(),
+            Some(PathBuf::from("/etc/lg.toml"))
+        );
+        assert_eq!(Env::default().explicit_config(None).unwrap(), None);
     }
 
     #[test]

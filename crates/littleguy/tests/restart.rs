@@ -539,3 +539,54 @@ fn two_slack_modes_stop_the_daemon_at_start() -> TestResult {
     assert!(!paths.db.exists(), "the database is not opened");
     Ok(())
 }
+
+#[test]
+fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
+    let paths = paths()?;
+    let text = std::fs::read_to_string(&paths.config)?;
+    let data = paths.db.with_file_name("data");
+    let start = |config: &str| {
+        let mut command = Command::new(LG);
+        command
+            .arg("--socket")
+            .arg(&paths.socket)
+            .arg("serve")
+            .arg("--db")
+            .arg(&paths.db)
+            .env_remove("LG_CONFIG")
+            .env("LG_CONFIG_TOML", config)
+            .env("XDG_DATA_HOME", &data)
+            .env("LG_OFFLINE_CALL_LOG", &paths.calls)
+            .env("LG_LOG", "warn")
+            .stdin(Stdio::null());
+        command
+    };
+
+    // A config that does not parse stops the start, and names the variable.
+    let output = start("owner = [").output()?;
+    assert!(!output.status.success(), "lg serve fails");
+    assert!(String::from_utf8(output.stderr)?.contains("LG_CONFIG_TOML"));
+    assert!(!paths.db.exists(), "the database is not opened");
+
+    let child = Running(
+        start(&text)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(&paths.socket).is_err() {
+        if Instant::now() > deadline {
+            return Err("lg serve did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let written = std::fs::read_to_string(data.join("littleguy").join("lg.env.toml"))?;
+    assert_eq!(written, text, "the config file holds the text");
+    let (head, _) = get(paths.port, "/", None)?;
+    assert!(
+        !head.is_empty(),
+        "the pages serve on the bind of the config text"
+    );
+    kill(child)
+}

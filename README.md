@@ -1337,6 +1337,8 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | `--socket` | `LG_SOCKET` | `<data home>/littleguy/lg.sock` |
 | `--db` | `LG_DB` | `<data home>/littleguy/lg.db` |
 | `--config` | `LG_CONFIG` | `<config home>/littleguy/lg.toml` |
+| `--model` | `LG_MODEL` | `offline`. One of `offline`, `claude`, `openai`, `openrouter` |
+| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg` writes it to `<data home>/littleguy/lg.env.toml` and reads that. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |

@@ -294,6 +294,22 @@ impl Connections {
         self.lister().list().await
     }
 
+    /// The `san-mateo:` steps of the camel routes, on the integrations of
+    /// the config (ADR 0055).
+    #[cfg(feature = "camel-san-mateo")]
+    #[must_use]
+    pub fn camel_steps(&self) -> crate::camel::san_mateo::SanMateoSteps {
+        crate::camel::san_mateo::SanMateoSteps::new(
+            self.san.clone(),
+            ENVIRONMENT,
+            self.owner.clone(),
+            self.integrations
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect(),
+        )
+    }
+
     /// A handle that lists the connections. It shares the service, so a
     /// read needs no loop of the daemon.
     #[must_use]
@@ -417,8 +433,8 @@ fn catalog(file: Option<&Path>, base: Option<Catalog>) -> Result<Option<Catalog>
 
 /// The newest connection of `integration` for `owner` whose refresh still
 /// works. `what` names the account in the message when there is none.
-#[cfg(any(feature = "google", feature = "api"))]
-async fn newest(
+#[cfg(any(feature = "google", feature = "api", feature = "camel-san-mateo"))]
+pub async fn newest(
     san: &SanMateo,
     integration: &str,
     owner: &str,

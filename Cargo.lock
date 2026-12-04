@@ -4114,6 +4114,7 @@ name = "littleguy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "autumn-harvest",
  "autumn-harvest-agent",
  "autumn-harvest-plugin",
@@ -4147,6 +4148,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "san-mateo",
+ "san-mateo-camel",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -4158,6 +4160,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -6023,6 +6026,23 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "san-mateo-camel"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78ce4fda24f4fe3a7661de498c5c07842a4eb1c2d050a7f5146a87ebaeaeed0f"
+dependencies = [
+ "async-trait",
+ "camel-api",
+ "camel-component-api",
+ "camel-core",
+ "san-mateo",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

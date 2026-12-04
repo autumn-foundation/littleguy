@@ -40,12 +40,16 @@ littleguy-stores = { workspace = true }
 littleguy-tools = { workspace = true }
 rustix = { workspace = true }
 san-mateo = { version = "0.1", optional = true }
+san-mateo-camel = { version = "0.1", optional = true }
+async-trait = { version = "0.1", optional = true }
+url = { version = "2", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.11", optional = true }
 similar = { version = "2", optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tower = { version = "0.5", optional = true, default-features = false, features = ["util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio-util = { version = "0.7", optional = true }
@@ -54,7 +58,7 @@ autumn-plugin-markstream = "0.4"
 [features]
 default = ["discord", "slack", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning"]
 # Every integration.
-full = ["default", "camel", "google", "api", "patches", "fleet"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "fleet"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -124,7 +128,8 @@ research = []
 # the owner activates. It adds no crate.
 refine = []
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
-# with `reply` waits for the answer and returns it (ADR 0054).
+# with `reply` waits for the answer and returns it (ADR 0054). A route with
+# `tool` is a route that the assistant calls (ADR 0055).
 camel = [
     "littleguy-stores/camel",
     "dep:autumn-harvest-plugin",
@@ -136,6 +141,7 @@ camel = [
     "dep:camel-component-timer",
     "dep:camel-core",
     "dep:harvest-camel",
+    "dep:tower",
 ]
 # `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in
 # house-keys.json, so the environment holds one secret (ADR 0040).
@@ -143,6 +149,10 @@ sealed-keys = ["dep:san-mateo"]
 # `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
 # a fleet, the connections live in the tenant database (ADR 0052).
 oauth = ["sealed-keys", "dep:san-mateo", "littleguy-stores/oauth", "dep:axum"]
+# `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API
+# through San Mateo, with the stored credential (ADR 0055). Needs `camel`
+# and `oauth`.
+camel-san-mateo = ["camel", "oauth", "dep:san-mateo-camel", "dep:async-trait", "dep:url"]
 # `[google]`: the Gmail and Google Calendar tools. Needs `oauth`.
 google = ["oauth", "littleguy-tools/google"]
 # `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031).

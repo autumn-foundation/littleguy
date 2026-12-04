@@ -55,6 +55,10 @@ pub(super) struct Kit {
     /// The API of the providers.
     #[cfg(feature = "api")]
     pub(super) api: Option<crate::tools::ApiLink>,
+    /// What the camel routes share with the tools (ADR 0055). The camel
+    /// routes fill its calls.
+    #[cfg(feature = "camel")]
+    pub(super) camel: crate::camel::Links,
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
@@ -314,11 +318,11 @@ impl Kit {
         })))
     }
 
-    /// The tools of the integrations that `config` turns on: Google and
-    /// the API tools. The second value says which of them have calls that
-    /// always wait.
+    /// The tools of the integrations that `config` turns on: Google, the
+    /// API tools and the camel route tools. The second value says which of
+    /// them have calls that always wait.
     #[cfg_attr(
-        not(any(feature = "google", feature = "api")),
+        not(any(feature = "google", feature = "api", feature = "camel")),
         expect(clippy::unused_self, reason = "this build has no integration tools")
     )]
     fn integration_tools(
@@ -337,13 +341,27 @@ impl Kit {
         let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref());
         #[cfg(not(feature = "api"))]
         let api: Tools = Vec::new();
-        #[cfg(not(any(feature = "google", feature = "api")))]
+        #[cfg(feature = "camel")]
+        let routes = crate::camel::route_tools(&config.camel, &self.camel.calls);
+        #[cfg(not(feature = "camel"))]
+        let routes: Tools = Vec::new();
+        #[cfg(not(any(feature = "google", feature = "api", feature = "camel")))]
         let _ = config;
         let always = crate::guard::Always {
             google: !google.is_empty(),
             api: !api.is_empty(),
+            routes: routes
+                .iter()
+                .any(|tool| tool.effect() == autumn_harvest_agent::ToolEffect::External),
         };
-        (google.into_iter().chain(api).collect::<Tools>(), always)
+        (
+            google
+                .into_iter()
+                .chain(api)
+                .chain(routes)
+                .collect::<Tools>(),
+            always,
+        )
     }
 
     /// The precheck of the ticks. A heartbeat tick asks first whether a goal

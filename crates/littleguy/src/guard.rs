@@ -140,13 +140,15 @@ pub struct Always {
     pub google: bool,
     /// The API tools: each `api_send` waits (ADR 0031).
     pub api: bool,
+    /// The camel route tools: each `send_route` waits (ADR 0055).
+    pub routes: bool,
 }
 
 impl Always {
     /// Whether any of these tools is on.
     #[must_use]
     pub const fn any(self) -> bool {
-        self.google || self.api
+        self.google || self.api || self.routes
     }
 }
 
@@ -376,6 +378,11 @@ impl ApprovalGate {
         {
             return Some(reason);
         }
+        if self.always.routes
+            && let Some(reason) = route_reason(call)
+        {
+            return Some(reason);
+        }
         if self.always.google {
             return google_reason(call);
         }
@@ -474,6 +481,19 @@ fn api_reason(call: &ToolCall) -> Option<&'static str> {
 /// no call waits for that.
 #[cfg(not(feature = "api"))]
 const fn api_reason(_call: &ToolCall) -> Option<&'static str> {
+    None
+}
+
+/// Why the camel route call `call` always waits, or `None`.
+#[cfg(feature = "camel")]
+fn route_reason(call: &ToolCall) -> Option<&'static str> {
+    crate::camel::tools::approval_reason(&call.name)
+}
+
+/// Why the camel route call `call` always waits. This build has no camel
+/// routes, so no call waits for that.
+#[cfg(not(feature = "camel"))]
+const fn route_reason(_call: &ToolCall) -> Option<&'static str> {
     None
 }
 
@@ -740,6 +760,7 @@ mod tests {
             Always {
                 google: true,
                 api: false,
+                routes: false,
             },
             &FlowRules::new(),
         );
@@ -778,6 +799,7 @@ mod tests {
             Always {
                 google: true,
                 api: true,
+                routes: false,
             },
             &FlowRules::new(),
         );
@@ -791,10 +813,37 @@ mod tests {
         assert!(
             Always {
                 google: false,
-                api: true
+                api: true,
+                routes: false,
             }
             .any()
         );
         assert!(!Always::default().any());
+    }
+
+    #[cfg(feature = "camel")]
+    #[test]
+    fn each_send_route_waits_and_a_call_route_does_not() {
+        use crate::camel::tools::{CALL_TOOL, SEND_REASON, SEND_TOOL};
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
+        let call = |name: &str| ToolCall {
+            id: format!("c-{name}"),
+            name: name.to_owned(),
+            arguments: json!({"route": "issue", "body": {"title": "tea"}}),
+        };
+        let routes = Always {
+            routes: true,
+            ..Always::default()
+        };
+        assert!(routes.any());
+        let on = ApprovalGate::new(stores, Code::Off, routes, &FlowRules::new());
+        assert_eq!(
+            on.decide_call(&call(SEND_TOOL), None),
+            ToolDecision::RequireApproval {
+                reason: String::from(SEND_REASON),
+            }
+        );
+        assert_eq!(on.decide_call(&call(CALL_TOOL), None), ToolDecision::Allow);
     }
 }

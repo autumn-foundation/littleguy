@@ -31,6 +31,18 @@
 //! from = "direct:ask"
 //! reply = { timeout_secs = 120, actions = false }
 //!
+//! [[camel.route]]
+//! id = "notifications"
+//! from = "timer:gh?period=900000"
+//! to = ["san-mateo:github?path=/notifications"]
+//! prompt = "New GitHub notifications. Tell me what needs me."
+//!
+//! [[camel.route]]
+//! id = "repos"
+//! from = "direct:repos"
+//! to = ["san-mateo:github?path=/user/repos"]
+//! tool = { description = "List my GitHub repositories.", timeout_secs = 60 }
+//!
 //! [memory]
 //! consolidate = "0 3 * * *"
 //! timezone = "Europe/London"
@@ -124,6 +136,13 @@
 //! from `direct:`, and its run is read-only unless `actions = true`. A
 //! `direct:` caller waits 30 s by default: set its `timeout_ms` to more
 //! than `timeout_secs`.
+//!
+//! `to` lists the steps of a route, such as `san-mateo:github?path=/user`
+//! (ADR 0055). A step calls a provider through San Mateo, and its reply
+//! becomes the body. A `direct:` route with `tool` is a route that the
+//! assistant calls. It sets `reply` or `tool`, not both. A tool route whose
+//! steps only read is `call_route`. Any other is `send_route`, and each call
+//! waits for the owner.
 //!
 //! The `[memory]` section is optional. The assistant keeps notes across
 //! runs by default. Each night a consolidation pass turns its recent answers
@@ -408,6 +427,14 @@ pub enum ConfigError {
     /// The reply option of a camel route is not valid.
     #[error("camel route `{id}`: {why}")]
     CamelReply {
+        /// The route id.
+        id: String,
+        /// What is wrong.
+        why: String,
+    },
+    /// A step or the tool option of a camel route is not valid.
+    #[error("camel route `{id}`: {why}")]
+    CamelRouteInvalid {
         /// The route id.
         id: String,
         /// What is wrong.
@@ -1783,6 +1810,28 @@ pub const MAX_CAMEL_REPLY_SECS: u64 = 3600;
 /// The longest camel route id, in bytes.
 pub const MAX_CAMEL_ROUTE_ID: usize = 32;
 
+/// The camel components that a step of a route may call (ADR 0055).
+pub const CAMEL_STEP_SCHEMES: [&str; 1] = ["san-mateo"];
+
+/// The most steps of one route.
+pub const MAX_CAMEL_STEPS: usize = 8;
+
+/// The options that a `san-mateo:` step may not set. littleguy sets the
+/// environment, and no header picks the connection, method or path.
+pub const SAN_MATEO_STEP_KEPT: [&str; 2] = ["environment", "allowHeaderOverrides"];
+
+/// The methods of a step that only read.
+pub const CAMEL_READ_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
+
+/// How long a tool route waits for its steps, by default.
+pub const DEFAULT_CAMEL_TOOL_SECS: u64 = 60;
+
+/// The longest wait of a tool route: ten minutes.
+pub const MAX_CAMEL_TOOL_SECS: u64 = 600;
+
+/// The longest description of a tool route, in characters.
+pub const MAX_CAMEL_TOOL_DESCRIPTION: usize = 1_000;
+
 /// Where the `run_code` tool runs code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxBackend {
@@ -2396,8 +2445,18 @@ struct RawCamel {
 struct RawCamelRoute {
     id: String,
     from: String,
+    #[serde(default)]
+    to: Vec<String>,
     prompt: Option<String>,
     reply: Option<RawCamelReply>,
+    tool: Option<RawCamelTool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCamelTool {
+    description: String,
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2419,17 +2478,34 @@ pub struct CamelReply {
     pub actions: bool,
 }
 
-/// One camel route that feeds the assistant.
+/// The tool option of a camel route. The assistant calls the route, and
+/// reads the reply body of its steps (ADR 0055).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CamelTool {
+    /// What the route does, for the model.
+    pub description: String,
+    /// How long a call waits for the steps, in seconds.
+    pub timeout_secs: u64,
+    /// Whether each step only reads. A route that can change something
+    /// waits for the owner at each call.
+    pub read_only: bool,
+}
+
+/// One camel route that feeds the assistant, or that the assistant calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CamelRoute {
     /// The route id. The sender of its messages is `camel:<id>`.
     pub id: String,
     /// The camel URI that the route reads from, such as `file:/inbox`.
     pub from: String,
+    /// The endpoint URIs that the route calls in order, after `from`.
+    pub to: Vec<String>,
     /// Text that goes before each message body.
     pub prompt: Option<String>,
     /// The reply option. `None` is a one-way route.
     pub reply: Option<CamelReply>,
+    /// The tool option. `Some` makes a route that the assistant calls.
+    pub tool: Option<CamelTool>,
 }
 
 impl CamelRoute {
@@ -2469,22 +2545,158 @@ fn camel_routes(raw: Vec<RawCamelRoute>) -> Result<Vec<CamelRoute>, ConfigError>
                     from: route.from,
                 });
             }
-            let reply = camel_reply(&route.id, &route.from, route.reply)?;
+            camel_steps(&route.id, &route.to)?;
+            let tool = camel_tool(&route.id, &route.from, &route.to, route.tool)?;
+            if tool.is_some() && route.reply.is_some() {
+                return Err(ConfigError::CamelRouteInvalid {
+                    id: route.id,
+                    why: String::from("set `reply` or `tool`, not both"),
+                });
+            }
+            if tool.is_some() && route.prompt.is_some() {
+                return Err(ConfigError::CamelRouteInvalid {
+                    id: route.id,
+                    why: String::from(
+                        "a tool route sends no message to the assistant: remove `prompt`",
+                    ),
+                });
+            }
+            let reply = if tool.is_some() {
+                None
+            } else {
+                camel_reply(&route.id, &route.from, route.reply)?
+            };
             let end = route.from.split('?').next().unwrap_or_default();
-            if reply.is_some() && !ends.insert(end.to_owned()) {
+            if (reply.is_some() || tool.is_some()) && !ends.insert(end.to_owned()) {
                 return Err(ConfigError::CamelReply {
                     id: route.id,
-                    why: format!("another reply route reads from `{end}`"),
+                    why: format!("another route reads from `{end}`"),
                 });
             }
             Ok(CamelRoute {
                 id: route.id,
                 from: route.from,
+                to: route.to,
                 prompt: route.prompt.filter(|prompt| !prompt.trim().is_empty()),
                 reply,
+                tool,
             })
         })
         .collect()
+}
+
+/// The options of the endpoint URI `uri`, as name and value pairs.
+fn uri_options(uri: &str) -> Vec<(&str, &str)> {
+    uri.split_once('?')
+        .map(|(_, query)| query)
+        .unwrap_or_default()
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .collect()
+}
+
+/// The method of the step `uri`. A `san-mateo:` step sends `GET` by
+/// default.
+fn step_method(uri: &str) -> String {
+    uri_options(uri)
+        .into_iter()
+        .rev()
+        .find(|(name, _)| *name == "method")
+        .map_or_else(
+            || String::from("GET"),
+            |(_, value)| value.trim().to_ascii_uppercase(),
+        )
+}
+
+/// The integration of the `san-mateo:` step `uri`, or `None` for another
+/// step.
+#[must_use]
+pub fn san_mateo_integration(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("san-mateo:")?;
+    let integration = rest.split('?').next().unwrap_or_default().trim_matches('/');
+    Some(integration)
+}
+
+/// Checks the steps of the camel route `id`.
+fn camel_steps(id: &str, steps: &[String]) -> Result<(), ConfigError> {
+    let bad = |why: String| ConfigError::CamelRouteInvalid {
+        id: id.to_owned(),
+        why,
+    };
+    if steps.len() > MAX_CAMEL_STEPS {
+        return Err(bad(format!("a route has at most {MAX_CAMEL_STEPS} steps")));
+    }
+    for step in steps {
+        let scheme = step.split_once(':').map(|(scheme, _)| scheme);
+        if !scheme.is_some_and(|scheme| CAMEL_STEP_SCHEMES.contains(&scheme)) {
+            return Err(bad(format!(
+                "the step `{step}` calls no component that littleguy runs: use one of {}",
+                CAMEL_STEP_SCHEMES.join(", ")
+            )));
+        }
+        if san_mateo_integration(step).is_some_and(str::is_empty) {
+            return Err(bad(format!(
+                "the step `{step}` names no integration: use san-mateo:<integration>"
+            )));
+        }
+        if let Some((name, _)) = uri_options(step)
+            .into_iter()
+            .find(|(name, _)| SAN_MATEO_STEP_KEPT.contains(name))
+        {
+            return Err(bad(format!(
+                "the step `{step}` sets `{name}`: littleguy sets it, so leave it out"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the tool option of the camel route `id`. A tool route reads from
+/// `direct:` and has a step to call.
+fn camel_tool(
+    id: &str,
+    from: &str,
+    steps: &[String],
+    raw: Option<RawCamelTool>,
+) -> Result<Option<CamelTool>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let bad = |why: String| ConfigError::CamelRouteInvalid {
+        id: id.to_owned(),
+        why,
+    };
+    let scheme = from.split_once(':').map_or(from, |(scheme, _)| scheme);
+    if !CAMEL_REPLY_SCHEMES.contains(&scheme) {
+        return Err(bad(format!(
+            "a `{scheme}:` route has no caller: `tool` needs one of {}",
+            CAMEL_REPLY_SCHEMES.join(", ")
+        )));
+    }
+    if steps.is_empty() {
+        return Err(bad(String::from("a tool route needs a step in `to`")));
+    }
+    let description = raw.description.trim().to_owned();
+    if description.is_empty() || description.chars().count() > MAX_CAMEL_TOOL_DESCRIPTION {
+        return Err(bad(format!(
+            "`tool.description` must be 1 to {MAX_CAMEL_TOOL_DESCRIPTION} characters"
+        )));
+    }
+    let timeout_secs = raw.timeout_secs.unwrap_or(DEFAULT_CAMEL_TOOL_SECS);
+    if !(1..=MAX_CAMEL_TOOL_SECS).contains(&timeout_secs) {
+        return Err(bad(format!(
+            "`tool.timeout_secs` must be 1 to {MAX_CAMEL_TOOL_SECS}"
+        )));
+    }
+    let read_only = steps
+        .iter()
+        .all(|step| CAMEL_READ_METHODS.contains(&step_method(step).as_str()));
+    Ok(Some(CamelTool {
+        description,
+        timeout_secs,
+        read_only,
+    }))
 }
 
 /// Checks the reply option of the camel route `id`, which reads from
@@ -2502,7 +2714,7 @@ fn camel_reply(
     let caller = CAMEL_REPLY_SCHEMES.contains(&scheme);
     let Some(raw) = raw else {
         if caller {
-            return Err(bad(format!("a `{scheme}:` route needs `reply`")));
+            return Err(bad(format!("a `{scheme}:` route needs `reply` or `tool`")));
         }
         return Ok(None);
     };
@@ -4081,12 +4293,16 @@ mod tests {
                     from: String::from("file:/in?delete=true"),
                     prompt: Some(String::from("Read it.")),
                     reply: None,
+                    to: Vec::new(),
+                    tool: None,
                 },
                 CamelRoute {
                     id: String::from("tick-1"),
                     from: String::from("timer:t?period=60000"),
                     prompt: None,
                     reply: None,
+                    to: Vec::new(),
+                    tool: None,
                 },
             ]
         );
@@ -4185,6 +4401,108 @@ mod tests {
         );
         let colonless = reply_route("direct", "{}").unwrap_err();
         assert!(matches!(colonless, ConfigError::CamelScheme { .. }));
+    }
+
+    fn routed(body: &str) -> Result<Config, ConfigError> {
+        Config::parse(&format!("owner = \"m\"\n[[camel.route]]\n{body}\n"))
+    }
+
+    #[test]
+    fn a_route_has_steps_and_a_tool_route_knows_if_it_only_reads() {
+        let poll = routed(
+            "id = \"gh\"\nfrom = \"timer:gh?period=60000\"\n\
+             to = [\"san-mateo:github?path=/notifications\"]\nprompt = \"News.\"",
+        )
+        .unwrap();
+        assert_eq!(
+            poll.camel[0].to,
+            vec![String::from("san-mateo:github?path=/notifications")]
+        );
+        assert_eq!(poll.camel[0].tool, None);
+        let read = routed(
+            "id = \"repos\"\nfrom = \"direct:repos\"\n\
+             to = [\"san-mateo:github?path=/user/repos\", \"san-mateo:github?method=head&path=/user\"]\n\
+             tool = { description = \" List my repos. \" }",
+        )
+        .unwrap();
+        assert_eq!(
+            read.camel[0].tool,
+            Some(CamelTool {
+                description: String::from("List my repos."),
+                timeout_secs: DEFAULT_CAMEL_TOOL_SECS,
+                read_only: true,
+            })
+        );
+        assert_eq!(read.camel[0].reply, None);
+        let send = routed(
+            "id = \"issue\"\nfrom = \"direct:issue\"\n\
+             to = [\"san-mateo:github?path=/repos/m/lg/issues&method=post\"]\n\
+             tool = { description = \"File an issue.\", timeout_secs = 30 }",
+        )
+        .unwrap();
+        let tool = send.camel[0].tool.as_ref().unwrap();
+        assert!(!tool.read_only, "a POST step can change something");
+        assert_eq!(tool.timeout_secs, 30);
+    }
+
+    #[test]
+    fn a_bad_step_or_tool_is_refused() {
+        let bad = |body: &str| {
+            let error = routed(body).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::CamelRouteInvalid { .. }),
+                "{body}: {error}"
+            );
+            error.to_string()
+        };
+        let file = "id = \"a\"\nfrom = \"file:/in\"\n";
+        assert!(bad(&format!("{file}to = [\"http://example.com\"]")).contains("san-mateo"));
+        assert!(bad(&format!("{file}to = [\"san-mateo:?path=/x\"]")).contains("integration"));
+        for kept in ["environment=prod", "allowHeaderOverrides=true"] {
+            let message = bad(&format!("{file}to = [\"san-mateo:gh?path=/x&{kept}\"]"));
+            assert!(message.contains("littleguy sets it"), "{message}");
+        }
+        let many = ["\"san-mateo:gh?path=/x\""; MAX_CAMEL_STEPS + 1].join(", ");
+        assert!(bad(&format!("{file}to = [{many}]")).contains("at most"));
+        let step = "to = [\"san-mateo:gh?path=/x\"]\n";
+        let tool = "tool = { description = \"Do it.\" }";
+        assert!(bad(&format!("{file}{step}{tool}")).contains("no caller"));
+        let direct = "id = \"a\"\nfrom = \"direct:a\"\n";
+        assert!(bad(&format!("{direct}{tool}")).contains("needs a step"));
+        assert!(bad(&format!("{direct}{step}{tool}\nreply = {{}}")).contains("not both"));
+        assert!(bad(&format!("{direct}{step}{tool}\nprompt = \"Hi.\"")).contains("prompt"));
+        assert!(bad(&format!("{direct}{step}tool = {{ description = \" \" }}")).contains("1 to"));
+        assert!(
+            bad(&format!(
+                "{direct}{step}tool = {{ description = \"x\", timeout_secs = 0 }}"
+            ))
+            .contains("timeout_secs")
+        );
+        let unknown = routed(&format!(
+            "{direct}{step}tool = {{ description = \"x\", other = 1 }}"
+        ));
+        assert!(unknown.is_err(), "an unknown tool key is refused");
+        let twice = Config::parse(&format!(
+            "owner = \"m\"\n[[camel.route]]\nid = \"a\"\nfrom = \"direct:x\"\n{step}{tool}\n\
+             [[camel.route]]\nid = \"b\"\nfrom = \"direct:x\"\nreply = {{}}\n"
+        ));
+        assert!(
+            matches!(&twice, Err(ConfigError::CamelReply { id, .. }) if id == "b"),
+            "{twice:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_names_its_integration() {
+        assert_eq!(
+            san_mateo_integration("san-mateo:github?path=/x"),
+            Some("github")
+        );
+        assert_eq!(san_mateo_integration("san-mateo://github"), Some("github"));
+        assert_eq!(san_mateo_integration("san-mateo:"), Some(""));
+        assert_eq!(san_mateo_integration("file:/x"), None);
+        assert_eq!(step_method("san-mateo:a?method=post&path=/x"), "POST");
+        assert_eq!(step_method("san-mateo:a?path=/x"), "GET");
     }
 
     #[test]

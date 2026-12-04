@@ -4,7 +4,9 @@
 
 Accepted, 2026-11-08. Amended 2026-12-03:
 [ADR 0054](0054-camel-request-and-reply.md) adds routes that wait for the
-reply. Such a route does not end in `harvest:littleguy`.
+reply. Such a route does not end in `harvest:littleguy`. Amended
+2026-12-03: [ADR 0055](0055-camel-routes-call-providers-through-san-mateo.md)
+adds `san-mateo:` steps, and routes that the assistant calls.
 
 ## Context
 

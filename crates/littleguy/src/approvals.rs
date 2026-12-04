@@ -174,8 +174,8 @@ fn line(name: &str, value: &serde_json::Value) -> String {
     format!("{name}: {text}")
 }
 
-/// The header and the body of a mail send, an invite or an `api_send`, or
-/// `None` for another tool.
+/// The header and the body of a mail send, an invite, an `api_send` or a
+/// `send_route`, or `None` for another tool.
 fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
     let arguments = &record.arguments;
     let text = |key: &str| arguments[key].as_str().unwrap_or_default().to_owned();
@@ -226,6 +226,19 @@ fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
                 .map(|value| serde_json::to_string_pretty(value).unwrap_or_default())
                 .unwrap_or_default();
             Some((body, header))
+        }
+        "send_route" => {
+            let body = arguments
+                .get("body")
+                .filter(|v| !v.is_null())
+                .map(|value| {
+                    value.as_str().map_or_else(
+                        || serde_json::to_string_pretty(value).unwrap_or_default(),
+                        ToOwned::to_owned,
+                    )
+                })
+                .unwrap_or_default();
+            Some((body, line("Route", &arguments["route"])))
         }
         _ => None,
     }
@@ -318,6 +331,22 @@ mod tests {
             verdict: None,
             closed: false,
         }
+    }
+
+    #[test]
+    fn a_send_route_shows_its_route_and_body_first() {
+        let sent = ApprovalRecord {
+            tool: String::from("send_route"),
+            ..record(json!({"route": "add", "body": {"name": "tea"}}))
+        };
+        let text = describe(&sent);
+        assert!(text.starts_with("Route: add\n```"), "{text}");
+        assert!(text.contains("\"name\": \"tea\""), "{text}");
+        let plain = ApprovalRecord {
+            tool: String::from("send_route"),
+            ..record(json!({"route": "add", "body": "hello"}))
+        };
+        assert!(describe(&plain).contains("hello"));
     }
 
     #[test]

@@ -14,6 +14,8 @@ fn reply_route(prompt: Option<&str>, reply: CamelReply) -> CamelRoute {
         from: format!("direct:{ROUTE}"),
         prompt: prompt.map(ToOwned::to_owned),
         reply: Some(reply),
+        to: Vec::new(),
+        tool: None,
     }
 }
 

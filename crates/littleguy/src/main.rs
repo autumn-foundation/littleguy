@@ -1275,6 +1275,13 @@ async fn start_owner(
             google: google_api(&config, connections.as_ref()),
             #[cfg(feature = "api")]
             api: api_link(&config, connections.as_ref()),
+            #[cfg(feature = "camel-san-mateo")]
+            camel: camel::Links {
+                san_mateo: connections.as_ref().map(oauth::Connections::camel_steps),
+                ..camel::Links::default()
+            },
+            #[cfg(all(feature = "camel", not(feature = "camel-san-mateo")))]
+            camel: camel::Links::default(),
             #[cfg(feature = "slack")]
             slack: links.slack.is_some(),
             #[cfg(not(feature = "slack"))]

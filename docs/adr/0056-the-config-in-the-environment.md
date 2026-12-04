@@ -42,3 +42,14 @@ does: it writes the service again and restarts it.
   writes the text again.
 - The environment of a process has a size limit of about 128 KiB per
   variable on Linux. A config, even with a long system prompt, fits.
+
+## Amendment: a release binary and the model in the environment
+
+The first Sprite that zerg made ran nothing: its image had no `lg`. So a
+release workflow publishes `lg` for `x86_64-unknown-linux-gnu`, with its
+SHA-256, built by `cargo xtask dist` on the oldest supported runner. Each
+push to main replaces the `edge` prerelease. Each `v*` tag makes a fixed
+release. zerg downloads, checks and runs it (zerg ADR 0008).
+
+`--model` also reads `LG_MODEL`, so the service environment alone picks
+the model, as it picks the config.

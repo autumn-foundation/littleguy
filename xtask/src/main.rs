@@ -46,6 +46,9 @@ enum Command {
     /// Run fmt, the feature docs check, clippy and test, in that order.
     /// The pre-push gate.
     Ci,
+    /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
+    /// SHA-256. The release workflow publishes both.
+    Dist,
 }
 
 /// Arguments of `cargo xtask feature-docs`.
@@ -125,6 +128,45 @@ fn coverage(args: &CoverageArgs) -> Result<()> {
         .run()
 }
 
+/// The target of the release binary. zerg installs it on each Sprite.
+const DIST_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// The name of the release binary, and of its SHA-256 file with `.sha256`.
+fn dist_name() -> String {
+    format!("lg-{DIST_TARGET}")
+}
+
+/// Builds the release `lg` into `dist/`, and writes its SHA-256 beside it
+/// in the format of `sha256sum`. zerg checks the binary against it before
+/// it runs it (zerg ADR 0008).
+fn dist() -> Result<()> {
+    let root = repo_root();
+    cargo(&[
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "littleguy",
+        "--bin",
+        "lg",
+        "--target",
+        DIST_TARGET,
+    ])?;
+    let out = root.join("dist");
+    fs::create_dir_all(&out)?;
+    let name = dist_name();
+    let built = root
+        .join("target")
+        .join(DIST_TARGET)
+        .join("release")
+        .join("lg");
+    std::fs::copy(&built, out.join(&name))
+        .with_context(|| format!("copying {}", built.display()))?;
+    let sum = sh::cmd("sha256sum").arg(&name).dir(&out).output()?;
+    fs::write_string(out.join(format!("{name}.sha256")), sum)?;
+    Ok(())
+}
+
 fn run(command: &Command) -> Result<()> {
     match command {
         Command::Fmt => fmt(),
@@ -135,6 +177,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Features => features::check(&repo_root()),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::Container => container::check(&repo_root()),
+        Command::Dist => dist(),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;

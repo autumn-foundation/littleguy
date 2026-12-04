@@ -515,7 +515,7 @@ struct ServeArgs {
     #[arg(long, env = "LG_DB")]
     db: Option<PathBuf>,
     /// The model of the assistant.
-    #[arg(long, value_enum, default_value = "offline")]
+    #[arg(long, env = "LG_MODEL", value_enum, default_value = "offline")]
     model: ModelChoice,
     /// The model to ask. Claude defaults to `claude-opus-5-5`. OpenAI and
     /// OpenRouter have no default. OpenRouter names take a vendor prefix,

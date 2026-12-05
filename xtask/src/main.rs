@@ -40,6 +40,9 @@ enum Command {
     Features,
     /// Check that `docs/features.md` matches the manifests.
     FeatureDocs(FeatureDocsArgs),
+    /// Check that `docs/config/lg-config.schema.json` matches the config
+    /// types. The test suite checks it too.
+    ConfigSchema(FeatureDocsArgs),
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
@@ -51,10 +54,10 @@ enum Command {
     Dist,
 }
 
-/// Arguments of `cargo xtask feature-docs`.
+/// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
 #[derive(Debug, Args)]
 struct FeatureDocsArgs {
-    /// Render the table into the file instead of checking it.
+    /// Render the generated file instead of checking it.
     #[arg(long)]
     write: bool,
 }
@@ -176,7 +179,37 @@ fn dist() -> Result<()> {
         .with_context(|| format!("copying {}", built.display()))?;
     let sum = sh::cmd("sha256sum").arg(&name).dir(&out).output()?;
     fs::write_string(out.join(format!("{name}.sha256")), sum)?;
+    std::fs::copy(root.join(CONFIG_SCHEMA), out.join("lg-config.schema.json"))
+        .with_context(|| format!("copying {CONFIG_SCHEMA}"))?;
     Ok(())
+}
+
+/// The committed JSON Schema of `lg.toml`. zerg renders its config form
+/// from it, so the release ships it beside the binary.
+const CONFIG_SCHEMA: &str = "docs/config/lg-config.schema.json";
+
+/// The test that compares the committed schema with the config types. With
+/// `LG_WRITE_SCHEMA` set, it writes the file instead.
+const CONFIG_SCHEMA_TEST: &str = "config::schema::tests::the_committed_schema_is_current";
+
+/// Checks the committed schema of `lg.toml`, or with `write`, renders it.
+fn config_schema(write: bool) -> Result<()> {
+    let mut command = sh::cargo()
+        .args([
+            "test",
+            "-p",
+            "littleguy-core",
+            "--lib",
+            "--",
+            "--exact",
+            CONFIG_SCHEMA_TEST,
+        ])
+        .dir(repo_root())
+        .echo();
+    if write {
+        command = command.env("LG_WRITE_SCHEMA", "1");
+    }
+    command.run()
 }
 
 fn run(command: &Command) -> Result<()> {
@@ -188,6 +221,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Verus => verus::check(&repo_root()),
         Command::Features => features::check(&repo_root()),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
+        Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
         Command::Ci => {
@@ -249,6 +283,7 @@ mod tests {
             "coverage",
             "features",
             "feature-docs",
+            "config-schema",
             "container",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");

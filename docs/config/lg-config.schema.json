@@ -1,0 +1,1636 @@
+{
+  "$defs": {
+    "CouncilAccepts": {
+      "description": "What a council may decide for the owner (ADR 0027).",
+      "oneOf": [
+        {
+          "const": "goals",
+          "description": "Proposed goals.",
+          "type": "string"
+        },
+        {
+          "const": "skills",
+          "description": "Skill drafts.",
+          "type": "string"
+        },
+        {
+          "const": "scripts",
+          "description": "Script drafts (ADR 0057). An accepted script runs on ticks.",
+          "type": "string"
+        }
+      ]
+    },
+    "CouncilSplit": {
+      "description": "What the council does with a split vote: some accept, and no majority\n(ADR 0057).",
+      "oneOf": [
+        {
+          "const": "decline",
+          "description": "The proposal is declined, as in ADR 0027.",
+          "type": "string"
+        },
+        {
+          "const": "owner",
+          "description": "The proposal keeps waiting for the owner.",
+          "type": "string"
+        }
+      ]
+    },
+    "FlowRecheck": {
+      "description": "When a flow rule asks again after a person approved a call.",
+      "oneOf": [
+        {
+          "const": "each_call",
+          "description": "Each call that trips a rule waits for a person.",
+          "type": "string"
+        },
+        {
+          "const": "until_approved",
+          "description": "One approval releases the rule for the rest of the op.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryBackend": {
+      "description": "The store of the memory blocks and the episode log.",
+      "oneOf": [
+        {
+          "const": "sqlite",
+          "description": "`memory.db`, as before ADR 0047.",
+          "type": "string"
+        },
+        {
+          "const": "aletheia",
+          "description": "The AletheiaDB directory `memory.aletheia` (ADR 0047).",
+          "type": "string"
+        }
+      ]
+    },
+    "RawApi": {
+      "additionalProperties": false,
+      "description": "The `api_get` and `api_send` tools (ADR 0031).",
+      "properties": {
+        "integrations": {
+          "description": "The San Mateo integrations that the tools call.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max_chars": {
+          "description": "The most characters of one answer, or no bound. An owner sets it.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawApprovals": {
+      "additionalProperties": false,
+      "description": "Who decides a call that waits, and how long it waits.",
+      "properties": {
+        "approver": {
+          "description": "The chat user who gets the approve and deny buttons, on Discord or\nSlack.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "default": 3600,
+          "description": "How long a call waits for a decision. A call with no decision is\ndenied.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawBrief": {
+      "additionalProperties": false,
+      "description": "The settings of the morning brief.",
+      "properties": {
+        "prompt": {
+          "default": "It is time for the morning brief. From your notes and the recent conversation, list in a few short lines what needs the owner today: open questions, promises, reminders and anything that changed. Do not invent items. If nothing needs the owner, reply with exactly HEARTBEAT_OK.",
+          "description": "The instruction that starts each brief.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schedule": {
+          "default": "30 7 * * 1-5",
+          "description": "The cron expression of the brief, five fields.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone": {
+          "description": "The IANA time zone of `schedule`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "The chat user that gets the brief, on Discord or Slack. When unset, it\nwrites it to the log only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawCamel": {
+      "additionalProperties": false,
+      "description": "The camel routes of the assistant (ADR 0055).",
+      "properties": {
+        "route": {
+          "description": "The camel routes of the assistant.",
+          "items": {
+            "$ref": "#/$defs/RawCamelRoute"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RawCamelReply": {
+      "additionalProperties": false,
+      "description": "The reply option of a camel route. The route waits for the answer of\nthe assistant, and returns it to the caller as the exchange body.",
+      "properties": {
+        "actions": {
+          "default": false,
+          "description": "Whether the run of the message may write or act outside. The run is\nunattended, so it is read-only by default.",
+          "type": "boolean"
+        },
+        "timeout_secs": {
+          "default": 120,
+          "description": "How long the route waits for the answer, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawCamelRoute": {
+      "additionalProperties": false,
+      "description": "One camel route that feeds the assistant, or that the assistant calls.",
+      "properties": {
+        "from": {
+          "description": "The camel URI that the route reads from, such as `file:/inbox`.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The route id. The sender of its messages is `camel:<id>`.",
+          "type": "string"
+        },
+        "prompt": {
+          "description": "Text that goes before each message body.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawCamelReply"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reply option. When unset, it is a one-way route."
+        },
+        "to": {
+          "default": [],
+          "description": "The endpoint URIs that the route calls in order, after `from`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawCamelTool"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tool option. When set, it makes a route that the assistant calls."
+        }
+      },
+      "required": [
+        "id",
+        "from"
+      ],
+      "type": "object"
+    },
+    "RawCamelTool": {
+      "additionalProperties": false,
+      "description": "The tool option of a camel route. The assistant calls the route, and\nreads the reply body of its steps (ADR 0055).",
+      "properties": {
+        "description": {
+          "description": "What the route does, for the model.",
+          "type": "string"
+        },
+        "timeout_secs": {
+          "default": 60,
+          "description": "How long a call waits for the steps, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "type": "object"
+    },
+    "RawCompaction": {
+      "additionalProperties": false,
+      "description": "The settings of compaction (ADR 0043). autumn-harvest runs it as a\ncontext reset (issue #2453).",
+      "properties": {
+        "at_percent": {
+          "default": 80,
+          "description": "A request that reaches this percent of the request cap makes a reset\ndue. From 1 to 100.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_resets": {
+          "description": "The most resets of one op. When unset, it sets no bound (ADR 0034).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "notes_bytes": {
+          "default": 8192,
+          "description": "The bound on the progress notes, in bytes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawCouncil": {
+      "additionalProperties": false,
+      "description": "A council of model calls that decides the proposals of the assistant\nfor the owner, when no outside text could have written them (ADR 0027).",
+      "properties": {
+        "accept": {
+          "default": [
+            "goals",
+            "skills"
+          ],
+          "description": "What the council decides.",
+          "items": {
+            "$ref": "#/$defs/CouncilAccepts"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "charter": {
+          "description": "What the agent is for. When unset, it is the system prompt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "members": {
+          "default": 3,
+          "description": "The independent model calls for each proposal. More than half must\naccept.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "split": {
+          "$ref": "#/$defs/CouncilSplit",
+          "default": "decline",
+          "description": "What a split vote does."
+        },
+        "tainted": {
+          "default": [],
+          "description": "The kinds that the council also decides after the run read outside\ntext. Only goals are allowed (ADR 0057).",
+          "items": {
+            "$ref": "#/$defs/CouncilAccepts"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawDiscord": {
+      "additionalProperties": false,
+      "description": "The settings of one chat service: Discord or Slack.",
+      "properties": {
+        "allowed": {
+          "default": [],
+          "description": "The users that may talk to the assistant from the start.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pairing": {
+          "default": true,
+          "description": "A stranger who sends a direct message gets a pairing code.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawEmbeddings": {
+      "additionalProperties": false,
+      "description": "An endpoint that speaks the OpenAI `/v1/embeddings` API.",
+      "properties": {
+        "dimensions": {
+          "description": "The length of each vector that the model returns.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key_env": {
+          "description": "The house key that holds the bearer token. When unset, it sends no token,\nfor a local server such as Ollama.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model name, for example `text-embedding-3-small`.",
+          "type": "string"
+        },
+        "url": {
+          "description": "The base URL, for example `https://api.openai.com/v1`. The client\nposts to `<url>/embeddings`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "model",
+        "dimensions"
+      ],
+      "type": "object"
+    },
+    "RawFirecracker": {
+      "additionalProperties": false,
+      "description": "The Firecracker files and the jail of the `firecracker` backend.",
+      "properties": {
+        "firecracker": {
+          "description": "The Firecracker binary.",
+          "type": "string"
+        },
+        "gid": {
+          "description": "The gid of the jailed VMM.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "jailer": {
+          "description": "The jailer binary.",
+          "type": "string"
+        },
+        "kernel": {
+          "description": "The uncompressed guest kernel.",
+          "type": "string"
+        },
+        "netns": {
+          "description": "An empty network namespace for the VMM, under `/run/netns`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rootfs": {
+          "description": "The ext4 root file system of the guest, with the guest agent.",
+          "type": "string"
+        },
+        "uid": {
+          "description": "The uid of the jailed VMM.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "firecracker",
+        "jailer",
+        "kernel",
+        "rootfs",
+        "uid",
+        "gid"
+      ],
+      "type": "object"
+    },
+    "RawFleet": {
+      "additionalProperties": false,
+      "description": "The tenant database of the owner on an autumn-web fleet (ADR 0017).\n\nThe memory, the episode log, the approvals, the refine overlays and the\nOAuth connections live in it, and the fleet ships its WAL to the\nreplica. A new volume restores the file from the replica when\n`restore_missing` is on.",
+      "properties": {
+        "ownership": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawOwnership"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The slot ownership store of the fleet, in zerg (ADR 0053). When unset, it\nfences nothing, as before."
+        },
+        "replica": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawReplica"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the fleet ships the tenant database."
+        },
+        "restore_missing": {
+          "default": false,
+          "description": "Whether a missing tenant file comes back from the replica at start.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "root": {
+          "description": "The directory of the fleet. When unset, it puts it in `fleet` beside the\ndatabase.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rpo_secs": {
+          "default": 30,
+          "description": "How much time of writes a lost volume can lose, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tenants": {
+          "default": [],
+          "description": "The config file of each other owner on this host (ADR 0048). A\nrelative path starts at the folder of this config.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RawFlow": {
+      "additionalProperties": false,
+      "description": "The flow rules of the assistant.",
+      "properties": {
+        "recheck": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FlowRecheck"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "each_call",
+          "description": "When a rule asks again."
+        },
+        "rule_of_two": {
+          "default": true,
+          "description": "Whether the Rule of Two holds.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawGoogle": {
+      "additionalProperties": false,
+      "description": "The Gmail and Google Calendar tools.",
+      "properties": {
+        "calendar": {
+          "default": true,
+          "description": "The Google Calendar tools.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "integration": {
+          "description": "The San Mateo integration that holds the Google connection.",
+          "type": "string"
+        },
+        "mail": {
+          "default": true,
+          "description": "The Gmail tools.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "integration"
+      ],
+      "type": "object"
+    },
+    "RawHeartbeat": {
+      "additionalProperties": false,
+      "description": "The settings of the heartbeat.",
+      "properties": {
+        "deliver": {
+          "default": "web",
+          "description": "Where a tick with news speaks.",
+          "enum": [
+            "web"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "every_minutes": {
+          "default": 60,
+          "description": "The time between two ticks, in minutes.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "prompt": {
+          "default": "This is a heartbeat: no one is here, and you cannot act outside or write anything that people see. Call list_plans. Check on each goal whose `due` is true, and record what you found with goal_progress. If no goal is due, pick one open idea, research it a little, and add what you learned with research_idea. Propose a goal when the research shows that the idea is worth doing. When the research answers the idea and it needs no goal, conclude it with conclude_idea. Tell the owner only what they should know now. If nothing needs them, reply with exactly HEARTBEAT_OK.",
+          "description": "The instruction that starts each tick.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quiet": {
+          "description": "The hours with no tick, in `timezone`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "research": {
+          "default": true,
+          "description": "Research open ideas when no goal is due.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timezone": {
+          "description": "The IANA time zone of `quiet`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawHooks": {
+      "additionalProperties": false,
+      "description": "The inbound hooks of `lg serve`: the routes that wake a sleeping host.\n\nWith this section, the app serves on `bind` instead of the ui address.\nThe bind can be public. The pages then do not serve, because a public\naddress is no place for them.",
+      "properties": {
+        "bind": {
+          "default": "0.0.0.0:8080",
+          "description": "The address of the app. Port 0 picks a free port.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_token_env": {
+          "description": "The environment variable that holds the bearer token of the owner\nrequest hook (M5.6). Without it, that hook does not serve. It is a\ntoken apart from `token_env`, because it acts as the owner, and a\ntick only wakes the host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_env": {
+          "default": "LG_HOOK_TOKEN",
+          "description": "The environment variable that holds the bearer token of the hooks.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawIntegration": {
+      "additionalProperties": false,
+      "description": "One OAuth integration that San Mateo keeps tokens for.",
+      "properties": {
+        "client_id": {
+          "description": "The OAuth client id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_secret_env": {
+          "description": "The variable that holds the OAuth client secret.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The integration key, such as `google`.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "The provider name in the San Mateo catalog.",
+          "type": "string"
+        },
+        "scopes": {
+          "default": [],
+          "description": "The scopes to ask for.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "key",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "RawMcp": {
+      "additionalProperties": false,
+      "description": "The MCP servers of the assistant.",
+      "properties": {
+        "server": {
+          "description": "The MCP servers whose tools the assistant may call.",
+          "items": {
+            "$ref": "#/$defs/RawMcpServer"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RawMcpServer": {
+      "additionalProperties": false,
+      "description": "One MCP server whose tools the assistant may call.",
+      "properties": {
+        "args": {
+          "default": [],
+          "description": "The arguments of `command`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "bearer_env": {
+          "description": "The variable that holds the bearer token of `url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "description": "The program of a server that speaks MCP on its stdin and stdout.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effect": {
+          "default": "external",
+          "description": "What each tool of the server can change.",
+          "enum": [
+            "read_only",
+            "internal",
+            "write",
+            "external"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "default": [],
+          "description": "The variables of the daemon that the child also gets.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "description": "The server id. Each tool name starts with `<id>__`.",
+          "type": "string"
+        },
+        "labels": {
+          "default": [],
+          "description": "The flow labels of each tool of the server.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_secs": {
+          "default": 60,
+          "description": "How long one call may take, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "The tools to keep, by their MCP names. When unset, it keeps every tool.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The URL of a server that answers streamable HTTP.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "effect"
+      ],
+      "type": "object"
+    },
+    "RawMemory": {
+      "additionalProperties": false,
+      "description": "The memory settings of the assistant.",
+      "properties": {
+        "backend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MemoryBackend"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The store of the blocks and the episode log (ADR 0047). When unset, it takes\nthe default of the build: AletheiaDB with the `aletheia` feature,\nSQLite without it."
+        },
+        "consolidate": {
+          "default": "0 3 * * *",
+          "description": "The cron expression of the consolidation pass, five fields.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embeddings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawEmbeddings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The endpoint that embeds facts, episodes and queries. When unset, it runs\nthe local hashing embedder."
+        },
+        "enabled": {
+          "default": true,
+          "description": "Whether the assistant keeps notes and an episode log.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "history": {
+          "default": 0,
+          "description": "The snapshots of the temporal vector index of the AletheiaDB store\n(ADR 0047). A recall as of a past time reads them. Each write that\nchanges a vector takes one, and the oldest goes past this count.\nZero turns the index off. The store reads it at a start.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_chars": {
+          "default": 16000,
+          "description": "The size of the `memory` block, in characters. It goes into every\nmodel call, so it costs about a token for each four characters.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pass_episodes": {
+          "default": 8,
+          "description": "The most episodes that one consolidation pass reads. Its reply has a\nfixed output cap in the engine, so a smaller batch fits a reply that\na large one would cut off (ADR 0030).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pass_tokens": {
+          "description": "The output cap of the model call of a consolidation pass. When unset, it\nsends no cap, so the limit of the provider applies. It replaces the\nfixed cap of the engine, which a model that reasons fills before it\nwrites the reply (ADR 0034).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reflect": {
+          "default": true,
+          "description": "After a consolidation pass, wake the assistant once to file ideas\nfrom what it learned. It needs the goals and ideas of `[tools]`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timezone": {
+          "default": "UTC",
+          "description": "The IANA time zone of `consolidate`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_chars": {
+          "default": 4000,
+          "description": "The size of the `user` block, in characters.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawOwnership": {
+      "additionalProperties": false,
+      "description": "The slot ownership store of a fleet on zerg (ADR 0053).",
+      "properties": {
+        "host": {
+          "description": "The id of this host: its Sprite name.",
+          "type": "string"
+        },
+        "lease_secs": {
+          "default": 3600,
+          "description": "The slot lease, in seconds: 3 to 3600.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "token_env": {
+          "default": "ZERG_FLEET_TOKEN",
+          "description": "The variable that holds the fleet token of this host.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The URL of the store, such as `https://zerg.fly.dev/fleet/ownership`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "host"
+      ],
+      "type": "object"
+    },
+    "RawPatches": {
+      "additionalProperties": false,
+      "description": "The patches that the assistant proposes and the owner opens as draft\nPRs (ADR 0042).",
+      "properties": {
+        "base": {
+          "default": "main",
+          "description": "The branch that each PR targets.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration": {
+          "description": "The San Mateo integration that holds the GitHub token. Only the\ndaemon calls it.",
+          "type": "string"
+        },
+        "repo": {
+          "description": "The repository, `owner/name`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "integration",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "RawRefine": {
+      "additionalProperties": false,
+      "description": "The refine loop: proposals for the assistant profile, from its own\ntranscript. A proposal waits until the owner activates it.",
+      "properties": {
+        "dimension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RefineDimension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "inv",
+          "description": "The part of the setup that a proposal edits."
+        },
+        "messages": {
+          "default": 40,
+          "description": "The last transcript messages that a proposal reads.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawReplica": {
+      "additionalProperties": false,
+      "description": "Where the fleet ships the tenant database. Set one of the keys.",
+      "properties": {
+        "path": {
+          "description": "A directory, such as a mounted volume. Good for a test.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "s3": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawS3"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A bucket of an S3-compatible store, such as R2, S3 or Tigris."
+        }
+      },
+      "type": "object"
+    },
+    "RawResearch": {
+      "additionalProperties": false,
+      "description": "The settings of the research tool (ADR 0044). Every bound is the\nowner's, and no bound has a default of its own (ADR 0034).",
+      "properties": {
+        "concurrency": {
+          "default": 1,
+          "description": "The source runs at the same time. 1 by default, as in the engine.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_items": {
+          "description": "The most sources of one call. When unset, it keeps the engine bound.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_steps_per_item": {
+          "description": "The most tool rounds of one source run. When unset, it sets no bound.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tokens_per_call": {
+          "description": "The token ceiling of one `sweep` call, over every source it reads.\nWhen unset, it sets no ceiling.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_tokens_per_item": {
+          "description": "The token cap of one source run. When unset, it sets no cap of its own.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawRuns": {
+      "additionalProperties": false,
+      "description": "How long the database keeps the runs that ended (ADR 0035).\n\nEach message of the assistant ends its run, and the next message starts\na new run. A run that ended stays for `keep_days`, so the run log tools\ncan still read it. Then a daily purge deletes it with its history and\nits ledger rows. A run that has not ended never goes.",
+      "properties": {
+        "keep_days": {
+          "default": 30,
+          "description": "The days that an ended run stays. Zero deletes each ended run at the\nnext purge.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawS3": {
+      "additionalProperties": false,
+      "description": "A bucket of an S3-compatible store. The keys come from the environment.",
+      "properties": {
+        "access_key_id_env": {
+          "default": "LG_REPLICA_ACCESS_KEY_ID",
+          "description": "The variable that holds the access key id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bucket": {
+          "description": "The bucket name.",
+          "type": "string"
+        },
+        "endpoint": {
+          "description": "The endpoint of a store that is not AWS.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "force_path_style": {
+          "default": false,
+          "description": "Whether the bucket goes in the path of the URL, not the host.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "The region. R2 takes `auto`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_access_key_env": {
+          "default": "LG_REPLICA_SECRET_ACCESS_KEY",
+          "description": "The variable that holds the secret access key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "bucket"
+      ],
+      "type": "object"
+    },
+    "RawSanMateo": {
+      "additionalProperties": false,
+      "description": "The San Mateo settings.",
+      "properties": {
+        "bind": {
+          "default": "127.0.0.1:3003",
+          "description": "The loopback address of the connect pages and the OAuth callback.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "catalog": {
+          "description": "A `providers.yaml` whose providers join the built-in catalog.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration": {
+          "description": "The OAuth integrations that San Mateo keeps tokens for.",
+          "items": {
+            "$ref": "#/$defs/RawIntegration"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RawSandbox": {
+      "additionalProperties": false,
+      "description": "The `run_code` tool. Each call waits for a person.",
+      "properties": {
+        "approve": {
+          "$ref": "#/$defs/SandboxApprove",
+          "default": "always",
+          "description": "When a call waits for a person."
+        },
+        "backend": {
+          "description": "Where the code runs.",
+          "enum": [
+            "process",
+            "firecracker"
+          ],
+          "type": "string"
+        },
+        "firecracker": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawFirecracker"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The paths and ids of the Firecracker backend."
+        },
+        "network": {
+          "default": false,
+          "description": "Whether the code may use the network of the backend.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "backend"
+      ],
+      "type": "object"
+    },
+    "RawScripts": {
+      "additionalProperties": false,
+      "description": "The saved scripts of the assistant (ADR 0046). The scripts run on the\nbackend of `[sandbox]`.",
+      "properties": {
+        "dir": {
+          "description": "The folder of the accepted scripts. When unset, it is `scripts/` next to the\nconfig file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "Whether a script may use the network of the backend.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawSkills": {
+      "additionalProperties": false,
+      "description": "Where the skills of the assistant live (ADR 0024).",
+      "properties": {
+        "dir": {
+          "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawTools": {
+      "additionalProperties": false,
+      "description": "The built-in tools of the assistant.",
+      "properties": {
+        "fetch_max_chars": {
+          "default": 20000,
+          "description": "The most characters of one fetched page.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "files": {
+          "default": true,
+          "description": "Keep files in a persistent workspace.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "plans": {
+          "default": true,
+          "description": "Keep ideas and propose goals, which the owner accepts.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "runs": {
+          "default": true,
+          "description": "Read its own runs, failed attempts and model usage, to debug itself.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "web_fetch": {
+          "default": true,
+          "description": "Read public web pages.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "web_search": {
+          "default": true,
+          "description": "Search the web. It also needs the key in `LG_BRAVE_API_KEY`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawUi": {
+      "additionalProperties": false,
+      "description": "The web pages of `lg serve`.",
+      "properties": {
+        "bind": {
+          "default": "127.0.0.1:3004",
+          "description": "The loopback address of the pages. Port 0 picks a free port.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RefineDimension": {
+      "description": "The part of the assistant setup that a refine proposal edits.",
+      "oneOf": [
+        {
+          "const": "inv",
+          "description": "How the assistant works, independent of the subject.",
+          "type": "string"
+        },
+        {
+          "const": "dom",
+          "description": "What a practitioner in the domain of the owner knows.",
+          "type": "string"
+        }
+      ]
+    },
+    "SandboxApprove": {
+      "description": "When a `run_code` call waits for a person (ADR 0033).",
+      "oneOf": [
+        {
+          "const": "always",
+          "description": "Each call waits.",
+          "type": "string"
+        },
+        {
+          "const": "untrusted",
+          "description": "A call waits once the conversation holds untrusted input, such as a\nweb page. Before that, it runs at once.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "As `Untrusted`, and a reviewer model decides each call that waits\nfirst. It asks the owner only when it is unsure (ADR 0037).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The `lg.toml` of `lg serve`.",
+  "properties": {
+    "api": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawApi"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The API tools, when the config has the section."
+    },
+    "approvals": {
+      "$ref": "#/$defs/RawApprovals",
+      "description": "Who decides a call that waits."
+    },
+    "brief": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawBrief"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The morning brief, when the config has the section."
+    },
+    "camel": {
+      "$ref": "#/$defs/RawCamel",
+      "description": "The camel routes that feed the assistant."
+    },
+    "compaction": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawCompaction"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Compaction, when the config has the section (ADR 0043)."
+    },
+    "council": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawCouncil"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The council that decides for the owner, when the config has the\nsection."
+    },
+    "discord": {
+      "$ref": "#/$defs/RawDiscord",
+      "description": "The Discord settings."
+    },
+    "fleet": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawFleet"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The tenant database on a fleet, when the config has the section."
+    },
+    "flow": {
+      "$ref": "#/$defs/RawFlow",
+      "description": "The flow rules."
+    },
+    "google": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawGoogle"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The Gmail and Google Calendar tools, when the config has the section."
+    },
+    "heartbeat": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawHeartbeat"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The heartbeat, when the config has the section."
+    },
+    "hooks": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawHooks"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The inbound hooks, when the config has the section."
+    },
+    "max_request_bytes": {
+      "description": "The cap of one model request, in bytes. When unset, it keeps the engine cap\nof 2 MiB. A request\nover the cap is not sent, and the op stops.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "max_steps": {
+      "description": "The most tool rounds of one op, a message or a tick. An op that\nneeds more stops and says so. When unset, it sets no bound: the op runs\nuntil the model answers (ADR 0034).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "mcp": {
+      "$ref": "#/$defs/RawMcp",
+      "description": "The MCP servers."
+    },
+    "memory": {
+      "$ref": "#/$defs/RawMemory",
+      "description": "The memory settings."
+    },
+    "owner": {
+      "description": "The owner. The assistant is `assistant/<owner>`.",
+      "type": "string"
+    },
+    "patches": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawPatches"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The patches of the assistant, when the config has the section."
+    },
+    "refine": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawRefine"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The refine loop, when the config has the section."
+    },
+    "research": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawResearch"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The research tool, when the config has the section (ADR 0044)."
+    },
+    "runs": {
+      "$ref": "#/$defs/RawRuns",
+      "description": "How long the runs that ended stay."
+    },
+    "san_mateo": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSanMateo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The San Mateo settings, when the config has the section."
+    },
+    "sandbox": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawSandbox"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The `run_code` tool, when the config has the section."
+    },
+    "scripts": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawScripts"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The saved scripts, when the config has the section."
+    },
+    "skills": {
+      "$ref": "#/$defs/RawSkills",
+      "description": "Where the `SKILL.md` files live."
+    },
+    "slack": {
+      "$ref": "#/$defs/RawDiscord",
+      "description": "The Slack settings."
+    },
+    "system": {
+      "default": "You are littleguy, a small and helpful personal assistant.",
+      "description": "The system prompt of the assistant.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tools": {
+      "$ref": "#/$defs/RawTools",
+      "description": "The tools of the assistant."
+    },
+    "ui": {
+      "$ref": "#/$defs/RawUi",
+      "description": "The web pages."
+    },
+    "window": {
+      "default": 40,
+      "description": "The transcript bound of the assistant, in messages.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "owner"
+  ],
+  "title": "Raw",
+  "type": "object"
+}

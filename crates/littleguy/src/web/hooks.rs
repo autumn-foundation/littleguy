@@ -31,11 +31,16 @@ use autumn_web::AppState;
 use autumn_web::prelude::*;
 use autumn_web::reexports::axum::http::{HeaderMap, StatusCode, header};
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use std::convert::Infallible;
+
+use autumn_plugin_markstream::sse::stream;
+use autumn_web::reexports::axum::body::Body;
+use serde::{Deserialize, Serialize};
 
 use super::Web;
 use super::logins::same;
-use crate::daemon::HookStatus;
+use crate::daemon::live::Piece;
+use crate::daemon::{Handle, HookStatus, wire_piece};
 use crate::protocol::{Request, Response as Answer};
 use littleguy_stores::waiting::Waiting;
 
@@ -129,15 +134,6 @@ pub struct OwnerCall {
     pub request: Request,
 }
 
-/// Why an owner call does not reach a daemon, before the token check.
-const fn refusal(request: &Request) -> Option<&'static str> {
-    match request {
-        // A hook gives one answer, so it cannot stream the pieces.
-        Request::ChatStream { .. } => Some("a hook cannot stream: send `chat`\n"),
-        _ => None,
-    }
-}
-
 /// Sends one owner request to the daemon of its owner, and answers with
 /// the response as JSON. The request holds the hook open until the daemon
 /// answers, so the host stays awake while it works.
@@ -162,12 +158,12 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
                 .into_response();
         }
     };
-    if let Some(why) = refusal(&call.request) {
-        return (StatusCode::BAD_REQUEST, why).into_response();
-    }
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
+    if let Request::ChatStream { message_id, text } = call.request {
+        return streamed(&owner.handle, message_id, text);
+    }
     let Ok(answer) = owner.handle.ask(call.request).await else {
         return stopping();
     };
@@ -175,6 +171,75 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     // answer says the next wake and the waiting counts.
     let status = owner.handle.status().await.unwrap_or_default();
     with_status(json(&answer), status)
+}
+
+/// The content type of a streamed owner call: one JSON value a line.
+pub const NDJSON: &str = "application/x-ndjson";
+
+/// The last line of a streamed owner call. It says what the headers of a
+/// JSON answer say, because the headers of a stream go out before the
+/// chat books a timer or leaves a call that waits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename = "status")]
+pub struct StatusLine {
+    /// As [`NEXT_WAKE_HEADER`].
+    pub next_wake_ms: Option<i64>,
+    /// As [`WAITING_HEADER`].
+    pub waiting: Option<String>,
+}
+
+impl From<HookStatus> for StatusLine {
+    fn from(status: HookStatus) -> Self {
+        Self {
+            next_wake_ms: status.next_wake_ms,
+            waiting: status.waiting.map(|waiting| waiting.header()),
+        }
+    }
+}
+
+/// One value as a line of a stream.
+fn line(value: &impl Serialize) -> String {
+    let mut text = serde_json::to_string(value).unwrap_or_else(|_| String::from("null"));
+    text.push('\n');
+    text
+}
+
+/// Streams the answer of a `chat_stream` owner call (ADR 0058).
+///
+/// The body has the lines of the socket protocol: a [`Piece`] line for
+/// each piece of text, then the response line. A [`StatusLine`] ends it.
+/// The call stays open until the answer, so the host stays awake. The
+/// message id of the caller keeps the op idempotent, as with `chat`.
+///
+/// [`Piece`]: crate::protocol::Piece
+fn streamed(handle: &Handle, message_id: String, text: String) -> Response {
+    let pieces = handle.chat_live_as(message_id, text);
+    let lines = stream::unfold(Some((pieces, handle.clone())), |state| async move {
+        let (mut pieces, handle) = state?;
+        let text = match pieces.recv().await {
+            Some(Piece::Answer(answer)) => {
+                let status = handle.status().await.unwrap_or_default();
+                let last = format!("{}{}", line(&answer), line(&StatusLine::from(status)));
+                return Some((Ok::<_, Infallible>(last), None));
+            }
+            Some(piece) => wire_piece(piece).map_or_else(String::new, |piece| line(&piece)),
+            // The chat task always sends the answer. With none, the daemon
+            // stopped.
+            None => {
+                let stopped = Answer::Error {
+                    message: String::from("the daemon is stopping"),
+                };
+                return Some((Ok(line(&stopped)), None));
+            }
+        };
+        Some((Ok(text), Some((pieces, handle))))
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, NDJSON)],
+        Body::from_stream(lines),
+    )
+        .into_response()
 }
 
 /// How this host hands off its owners for a move (M5.9).
@@ -479,13 +544,17 @@ mod tests {
     }
 
     #[test]
-    fn a_hook_refuses_a_stream_and_takes_the_rest() {
-        let stream = Request::ChatStream {
-            message_id: String::from("m"),
-            text: String::from("hi"),
+    fn the_status_line_says_what_the_headers_say() {
+        let status = HookStatus {
+            next_wake_ms: Some(42),
+            waiting: None,
         };
-        assert!(refusal(&stream).is_some());
-        assert!(refusal(&Request::Approvals).is_none());
+        let line: serde_json::Value =
+            serde_json::from_str(&line(&StatusLine::from(status))).unwrap();
+        assert_eq!(
+            line,
+            serde_json::json!({"kind": "status", "next_wake_ms": 42, "waiting": null})
+        );
     }
 
     #[test]

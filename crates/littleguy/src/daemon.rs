@@ -2303,7 +2303,14 @@ impl Handle {
     /// when the receiver goes.
     #[must_use]
     pub fn chat_live(&self, text: String) -> mpsc::Receiver<live::Piece> {
-        let message_id = crate::client::fresh_message_id();
+        self.chat_live_as(crate::client::fresh_message_id(), text)
+    }
+
+    /// Sends `text` as [`Self::chat_live`] does, under the message id of
+    /// the caller. A retry with the same id delivers once (the owner hook
+    /// of a control plane, ADR 0058).
+    #[must_use]
+    pub fn chat_live_as(&self, message_id: String, text: String) -> mpsc::Receiver<live::Piece> {
         let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
         if let Some(live) = &self.live {
             live.watch(&message_id, pieces.clone());
@@ -2781,7 +2788,7 @@ async fn relay(
 
 /// A live piece as a line of the wire. The answer is the response line,
 /// not a piece, and the sink never sends it.
-fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
+pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
     match piece {
         live::Piece::Restart => Some(crate::protocol::Piece::Restart),
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),

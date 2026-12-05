@@ -187,6 +187,23 @@ pub enum Request {
     Plans,
     /// The notes of the assistant. Only the owner may.
     Notes,
+    /// Search the memory of the assistant by meaning, as its `recall`
+    /// tool does, and change nothing (ADR 0061). Only the owner may.
+    Recall {
+        /// What to look for.
+        query: String,
+        /// What to search: `facts`, `episodes`, `notes`, `ideas`,
+        /// `goals`, `skills`, `scripts`, `findings`, `pages` or `all`.
+        /// `None` searches all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        what: Option<String>,
+        /// The most hits. `None` takes the tool's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+        /// Search the memory as it was then: an RFC 3339 time or a date.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_of: Option<String>,
+    },
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
@@ -491,6 +508,31 @@ pub struct NoteEntry {
     pub text: String,
     /// When it last changed, in epoch milliseconds.
     pub updated_ms: i64,
+}
+
+/// One hit of a `recall` (ADR 0061). It is the row of the `recall` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallHit {
+    /// `fact`, `episode`, `note`, `idea`, `goal`, `skill`, `script`,
+    /// `finding` or `page`.
+    pub kind: String,
+    /// The text that matched. A note, idea, goal, skill or script shows
+    /// only its start.
+    pub text: String,
+    /// The match, from 0 to 1000.
+    pub score_permille: u32,
+    /// Whether it is still current: a fact not replaced, an open idea.
+    pub current: bool,
+    /// The memory block of a fact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    /// The name of a note, skill or script, the number of an idea or a
+    /// goal, the label of a finding or the URL of a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it was written, as RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 /// One open or answered idea.
@@ -878,6 +920,11 @@ pub enum Response {
     Notes {
         /// Each note.
         notes: Vec<NoteEntry>,
+    },
+    /// What a `recall` found, best first.
+    Recalled {
+        /// Each hit.
+        hits: Vec<RecallHit>,
     },
     /// The goals and the ideas of the assistant.
     Plans {

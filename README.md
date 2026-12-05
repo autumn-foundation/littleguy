@@ -322,6 +322,17 @@ and says whether each hit is still current:
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}
 ```
 
+The owner reads the same search with `lg recall`. It calls no model and
+writes nothing, and it answers beside the loop, so a run in progress does
+not hold it. A page of another program, such as a game that shows what a
+character remembers of a player, sends the `recall` request over the
+socket or the owner hook ([ADR 0061](docs/adr/0061-the-owner-reads-a-recall.md)):
+
+```text
+lg recall "Kestrel" --what facts --limit 5
+{"kind": "recall", "query": "Kestrel", "what": "facts", "limit": 5}
+```
+
 The research of each op stays too. After each op the daemon reads the
 transcript: each answered row of a `sweep` becomes a finding, and the first
 window of each `web_fetch` becomes a page, cut to 8 000 characters. A

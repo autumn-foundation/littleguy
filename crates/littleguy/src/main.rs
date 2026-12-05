@@ -181,6 +181,22 @@ enum Command {
     Reload,
     /// Start a new conversation. Memory, notes and the workspace stay.
     New,
+    /// Search the memory of the assistant by meaning, as its `recall`
+    /// tool does. It reads only, and calls no model (ADR 0061).
+    Recall {
+        /// What to look for.
+        query: String,
+        /// What to search: facts, episodes, notes, ideas, goals, skills,
+        /// scripts, findings, pages or all.
+        #[arg(long)]
+        what: Option<String>,
+        /// The most hits.
+        #[arg(long)]
+        limit: Option<u64>,
+        /// Search the memory as it was then: an RFC 3339 time or a date.
+        #[arg(long)]
+        as_of: Option<String>,
+    },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
     /// Show, open or decline one patch of the assistant.
@@ -1661,6 +1677,20 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
         Command::Refine(command) => ask(&socket, &command.request()?).await,
+        Command::Recall {
+            query,
+            what,
+            limit,
+            as_of,
+        } => {
+            let request = Request::Recall {
+                query,
+                what,
+                limit,
+                as_of,
+            };
+            ask(&socket, &request).await
+        }
         Command::Patches => ask(&socket, &Request::Patches).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,

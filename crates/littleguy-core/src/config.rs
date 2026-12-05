@@ -917,6 +917,20 @@ pub enum CouncilAccepts {
     Goals,
     /// Skill drafts.
     Skills,
+    /// Script drafts (ADR 0057). An accepted script runs on ticks.
+    Scripts,
+}
+
+/// What the council does with a split vote: some accept, and no majority
+/// (ADR 0057).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilSplit {
+    /// The proposal is declined, as in ADR 0027.
+    #[default]
+    Decline,
+    /// The proposal keeps waiting for the owner.
+    Owner,
 }
 
 /// A council of model calls that decides the proposals of the assistant
@@ -930,6 +944,11 @@ pub struct CouncilConfig {
     pub members: u32,
     /// What the agent is for. `None` is the system prompt.
     pub charter: Option<String>,
+    /// The kinds that the council also decides after the run read outside
+    /// text. Only goals are allowed (ADR 0057).
+    pub tainted: Vec<CouncilAccepts>,
+    /// What a split vote does.
+    pub split: CouncilSplit,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -938,9 +957,13 @@ struct RawCouncil {
     accept: Option<Vec<CouncilAccepts>>,
     members: Option<u32>,
     charter: Option<String>,
+    tainted: Option<Vec<CouncilAccepts>>,
+    #[serde(default)]
+    split: CouncilSplit,
 }
 
-/// Checks the council section. Only zero members cannot work.
+/// Checks the council section. Zero members cannot work. A tainted kind
+/// other than goals, or one that the council does not accept, is refused.
 fn council(raw: RawCouncil) -> Result<CouncilConfig, ConfigError> {
     let members = raw.members.unwrap_or(DEFAULT_COUNCIL_MEMBERS);
     if members == 0 {
@@ -952,10 +975,24 @@ fn council(raw: RawCouncil) -> Result<CouncilConfig, ConfigError> {
         .accept
         .unwrap_or_else(|| vec![CouncilAccepts::Goals, CouncilAccepts::Skills]);
     accept.dedup();
+    let mut tainted = raw.tainted.unwrap_or_default();
+    tainted.dedup();
+    if let Some(kind) = tainted.iter().find(|kind| **kind != CouncilAccepts::Goals) {
+        return Err(ConfigError::Council(format!(
+            "tainted takes goals only, not {kind:?}: a tainted skill or script waits for the owner"
+        )));
+    }
+    if tainted.iter().any(|kind| !accept.contains(kind)) {
+        return Err(ConfigError::Council(String::from(
+            "each tainted kind must be in accept",
+        )));
+    }
     Ok(CouncilConfig {
         accept,
         members,
         charter: raw.charter.filter(|charter| !charter.trim().is_empty()),
+        tainted,
+        split: raw.split,
     })
 }
 
@@ -3288,6 +3325,8 @@ mod tests {
         );
         assert_eq!(council.members, DEFAULT_COUNCIL_MEMBERS);
         assert_eq!(council.charter, None);
+        assert_eq!(council.tainted, []);
+        assert_eq!(council.split, CouncilSplit::Decline);
         let set = Config::parse(
             "owner = \"mark\"\n[council]\naccept = [\"goals\"]\nmembers = 9\ncharter = \"Zara, a rogue.\"",
         )
@@ -3300,9 +3339,22 @@ mod tests {
         for text in [
             "owner = \"m\"\n[council]\nmembers = 0",
             "owner = \"m\"\n[council]\naccept = [\"overlays\"]",
+            "owner = \"m\"\n[council]\naccept = [\"skills\"]\ntainted = [\"skills\"]",
+            "owner = \"m\"\n[council]\naccept = [\"scripts\"]\ntainted = [\"scripts\"]",
+            "owner = \"m\"\n[council]\naccept = [\"skills\"]\ntainted = [\"goals\"]",
+            "owner = \"m\"\n[council]\nsplit = \"maybe\"",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
+        let fleet = Config::parse(
+            "owner = \"m\"\n[council]\naccept = [\"goals\", \"skills\", \"scripts\"]\ntainted = [\"goals\"]\nsplit = \"owner\"",
+        )
+        .unwrap()
+        .council
+        .unwrap();
+        assert_eq!(fleet.accept.len(), 3);
+        assert_eq!(fleet.tainted, [CouncilAccepts::Goals]);
+        assert_eq!(fleet.split, CouncilSplit::Owner);
         assert!(Config::parse("owner = \"mark\"\n[refine]\nmessages = 500").is_ok());
         assert!(Config::parse("owner = \"mark\"\n[refine]\ndimension = \"all\"").is_err());
         assert!(Config::parse("owner = \"mark\"\n[refine]\nauto = true").is_err());

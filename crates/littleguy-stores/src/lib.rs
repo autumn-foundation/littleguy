@@ -69,6 +69,7 @@ pub mod seen;
 pub mod skill_drafts;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
+pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
 
@@ -77,7 +78,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -181,7 +182,8 @@ CREATE TABLE IF NOT EXISTS council_log (
     item     INTEGER NOT NULL,
     accepted INTEGER NOT NULL,
     votes    TEXT NOT NULL,
-    at_ms    INTEGER NOT NULL
+    at_ms    INTEGER NOT NULL,
+    outcome  TEXT
 );
 CREATE TABLE IF NOT EXISTS notes (
     name       TEXT PRIMARY KEY,
@@ -866,8 +868,31 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     if found > SCHEMA_VERSION {
         return Err(StoreError::Schema { found });
     }
+    add_missing_columns(conn)?;
     conn.execute_batch(SCHEMA)?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+/// The columns that a version added to a table that an older file has.
+/// `CREATE TABLE IF NOT EXISTS` leaves an old table as it is, so each one
+/// is added here. A file without the table gets it whole from the schema.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    // Version 14 (ADR 0057): what came of a council vote.
+    ("council_log", "outcome", "TEXT"),
+];
+
+/// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.
+fn add_missing_columns(conn: &Connection) -> Result<(), StoreError> {
+    for (table, column, kind) in ADDED_COLUMNS {
+        let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names: Vec<String> = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        if !names.is_empty() && !names.iter().any(|name| name == column) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+        }
+    }
     Ok(())
 }
 

@@ -186,6 +186,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "accept": council.accept.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),
             "members": council.members,
             "has_charter": council.charter.is_some(),
+            "tainted": council.tainted.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),
+            "split": format!("{:?}", council.split).to_lowercase(),
         })),
         "flow": {
             "rule_of_two": config.flow.rule_of_two,

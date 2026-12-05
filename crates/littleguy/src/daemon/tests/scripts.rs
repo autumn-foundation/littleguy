@@ -236,3 +236,78 @@ async fn a_stale_digest_or_a_declined_draft_accepts_nothing() {
     assert_eq!(drafts, []);
     assert!(!dir.path().join("scripts").join("walk-repo.sh").exists());
 }
+
+#[cfg(feature = "council")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_council_accepts_a_clean_script_and_declines_the_next() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = scripts_config(dir.path());
+    config.council = Some(littleguy_core::CouncilConfig {
+        accept: vec![littleguy_core::CouncilAccepts::Scripts],
+        members: 1,
+        charter: None,
+        tainted: Vec::new(),
+        split: littleguy_core::CouncilSplit::Decline,
+    });
+    let model = Arc::new(CouncilModel::default());
+    model.accept.store(true, Ordering::SeqCst);
+    let mut daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    );
+    daemon.handle_request(UID, request("p-1", PROPOSE)).await;
+    assert_eq!(daemon.waiting().unwrap().scripts, 0, "the council has it");
+    daemon.tick().await.unwrap();
+    assert!(
+        model.briefs.lock().unwrap()[0].contains("printf"),
+        "a member reads the code"
+    );
+    let Response::Scripts {
+        scripts, drafts, ..
+    } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(drafts, []);
+    assert_eq!(scripts[0].name, "walk-repo");
+    model.accept.store(false, Ordering::SeqCst);
+    let second = r#"use propose_script {"name": "wipe", "runtime": "sh", "description": "Remove a folder.", "code": "rm -rf \"$1\"\n"}"#;
+    daemon.handle_request(UID, request("p-2", second)).await;
+    daemon.tick().await.unwrap();
+    let Response::Scripts {
+        scripts, drafts, ..
+    } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(drafts, [], "a decline closes the draft");
+    assert_eq!(scripts.len(), 1);
+
+    // The accepted script runs as one that the owner accepted. Its output
+    // is outside text, so the next draft of this run waits for the owner.
+    daemon
+        .handle_request(
+            UID,
+            request("r-1", r#"use run_script {"name": "walk-repo"}"#),
+        )
+        .await;
+    assert_eq!(backend.runs(), 1);
+    daemon.handle_request(UID, request("p-3", second)).await;
+    daemon.tick().await.unwrap();
+    assert_eq!(
+        daemon.waiting().unwrap().scripts,
+        1,
+        "a tainted script waits"
+    );
+    let log = daemon.kit.stores.as_ref().unwrap().council_log(2).unwrap();
+    assert_eq!(
+        log.iter()
+            .map(|row| row.outcome.as_str())
+            .collect::<Vec<_>>(),
+        ["declined", "accepted"]
+    );
+}

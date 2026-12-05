@@ -609,6 +609,10 @@ pub struct Extras {
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub reviewer: Option<Arc<dyn AgentModel>>,
+    /// The model of the council. `None` takes the model of the assistant
+    /// (ADR 0057).
+    #[cfg(feature = "council")]
+    pub council: Option<Arc<dyn AgentModel>>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -773,14 +777,15 @@ impl Daemon {
         let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
-        #[cfg(feature = "auto-approve")]
-        let reviewer = extras.reviewer.unwrap_or_else(|| Arc::clone(&model));
         let mut kit = reload::Kit {
             db: db.to_path_buf(),
             runtime,
-            model,
+            // A side model defaults to the model of the assistant.
             #[cfg(feature = "auto-approve")]
-            reviewer,
+            reviewer: extras.reviewer.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "council")]
+            council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
+            model,
             sandbox: extras.sandbox,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
@@ -1909,6 +1914,34 @@ impl Daemon {
         })
     }
 
+    /// What waits for the owner, as counts for a hook answer (ADR 0057). A
+    /// daemon with no stores has none. A failed read logs and gives none,
+    /// so a hook still answers.
+    #[must_use]
+    pub fn waiting(&self) -> Option<littleguy_stores::waiting::Waiting> {
+        let stores = self.kit.stores.as_ref()?;
+        #[cfg(feature = "council")]
+        let kinds = self.kit.config.council.as_ref().map_or_else(
+            littleguy_stores::waiting::CouncilKinds::default,
+            |council| council::kinds(council, self.skills_dir().is_some(), self.has_scripts()),
+        );
+        #[cfg(not(feature = "council"))]
+        let kinds = littleguy_stores::waiting::CouncilKinds::default();
+        stores
+            .waiting(kinds)
+            .inspect_err(|error| tracing::warn!(%error, "the waiting counts could not be read"))
+            .ok()
+    }
+
+    /// What a hook answer says about this daemon.
+    #[must_use]
+    pub fn hook_status(&self) -> HookStatus {
+        HookStatus {
+            next_wake_ms: self.next_wake_ms(),
+            waiting: self.waiting(),
+        }
+    }
+
     /// Books a fleet wake that is due now (M5.7). The next tick arms it.
     ///
     /// # Errors
@@ -2112,8 +2145,8 @@ enum Job {
     /// answer comes once the runs block, so the caller holds the host
     /// awake while they work.
     Tick { reply: oneshot::Sender<Ticked> },
-    /// The time of the next wake of the runtime, for a hook answer.
-    NextWake { reply: oneshot::Sender<Option<i64>> },
+    /// The next wake and the waiting counts, for a hook answer.
+    Status { reply: oneshot::Sender<HookStatus> },
     /// A wake that the fleet control plane booked is due (M5.7). The daemon
     /// books it as a wake due now, then ticks.
     FleetWake {
@@ -2128,10 +2161,19 @@ enum Job {
 pub struct Ticked {
     /// Whether the tick worked.
     pub worked: bool,
+    /// The next wake and the waiting counts after the tick.
+    pub status: HookStatus,
+}
+
+/// What each hook answer says about a daemon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookStatus {
     /// When the runtime wakes next, in epoch milliseconds: the first
     /// unfired timer or schedule slot (autumn-harvest #2650). A host that
     /// sleeps needs a tick from outside then.
     pub next_wake_ms: Option<i64>,
+    /// What waits for the owner (ADR 0057), when the daemon has stores.
+    pub waiting: Option<littleguy_stores::waiting::Waiting>,
 }
 
 /// One button press, as each chat service gives it.
@@ -2286,15 +2328,15 @@ impl Handle {
         receiver
     }
 
-    /// The time of the next wake of the runtime, in epoch milliseconds.
+    /// The next wake of the runtime and what waits for the owner.
     ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn next_wake(&self) -> Result<Option<i64>> {
+    pub async fn status(&self) -> Result<HookStatus> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::NextWake { reply })
+            .send(Job::Status { reply })
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the request")
@@ -2419,8 +2461,8 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
         Job::Tick { reply } => {
             let _ = reply.send(hook_tick(daemon).await);
         }
-        Job::NextWake { reply } => {
-            let _ = reply.send(daemon.next_wake_ms());
+        Job::Status { reply } => {
+            let _ = reply.send(daemon.hook_status());
         }
         Job::FleetWake { key, note, reply } => {
             let booked = daemon
@@ -2446,7 +2488,7 @@ async fn hook_tick(daemon: &mut Daemon) -> Ticked {
     };
     Ticked {
         worked,
-        next_wake_ms: daemon.next_wake_ms(),
+        status: daemon.hook_status(),
     }
 }
 
@@ -6744,7 +6786,10 @@ mod tests {
     struct CouncilModel {
         inner: MemoryModel,
         accept: std::sync::atomic::AtomicBool,
+        /// Only the first member accepts: a split vote.
+        split: std::sync::atomic::AtomicBool,
         votes: std::sync::atomic::AtomicU64,
+        briefs: std::sync::Mutex<Vec<String>>,
     }
 
     #[cfg(feature = "council")]
@@ -6766,7 +6811,12 @@ mod tests {
             }
             assert!(request.tools.is_empty(), "a member has no tools");
             self.votes.fetch_add(1, Ordering::SeqCst);
-            let accept = self.accept.load(Ordering::SeqCst);
+            if let Some(brief) = request.messages.get(1) {
+                self.briefs.lock().unwrap().push(MemoryModel::text(brief));
+            }
+            let first = request.draw.is_none_or(|draw| draw.get() == 0);
+            let accept =
+                self.accept.load(Ordering::SeqCst) && (first || !self.split.load(Ordering::SeqCst));
             Box::pin(async move {
                 Ok(autumn_harvest_agent::ChatResponse {
                     content: vec![autumn_harvest_agent::ContentPart::Text(format!(
@@ -6819,6 +6869,8 @@ mod tests {
             ],
             members: 3,
             charter: Some(String::from("Zara, a rogue who wants the crown.")),
+            tainted: Vec::new(),
+            split: littleguy_core::CouncilSplit::Decline,
         };
         let (mut daemon, model) = council_daemon(dir.path(), with_refine, council);
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
@@ -6911,6 +6963,93 @@ mod tests {
 
     #[cfg(feature = "council")]
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_council_model_decides_tainted_goals_and_leaves_a_split_to_the_owner() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.council = Some(littleguy_core::CouncilConfig {
+            accept: vec![littleguy_core::CouncilAccepts::Goals],
+            members: 3,
+            charter: None,
+            tainted: vec![littleguy_core::CouncilAccepts::Goals],
+            split: littleguy_core::CouncilSplit::Owner,
+        });
+        // The assistant has a plain model. Only the council model votes.
+        let council = Arc::new(CouncilModel::default());
+        council.accept.store(true, Ordering::SeqCst);
+        let extras = Extras {
+            council: Some(Arc::clone(&council) as Arc<dyn AgentModel>),
+            ..Extras::default()
+        };
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+            extras,
+        )
+        .unwrap();
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+
+        // A goal from a run that read outside text goes to the council.
+        daemon
+            .handle_request(UID, request("t-1", "use list_plans {}"))
+            .await;
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "t-2",
+                    r#"use propose_goal {"title": "Read the letter", "why": "A page said so."}"#,
+                ),
+            )
+            .await;
+        assert_eq!(daemon.waiting().unwrap().goals, 0, "the council has it");
+        daemon.tick().await.unwrap();
+        assert_eq!(council.votes.load(Ordering::SeqCst), 3);
+        assert!(
+            council.briefs.lock().unwrap()[0].contains("read outside text"),
+            "each member hears where it came from"
+        );
+        let goal = |title: &str| {
+            stores
+                .plans()
+                .unwrap()
+                .goals
+                .into_iter()
+                .find(|goal| goal.title == title)
+                .unwrap()
+        };
+        assert_eq!(goal("Read the letter").status.as_str(), "active");
+
+        // One accept of three is a split: the owner decides it.
+        council.split.store(true, Ordering::SeqCst);
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "t-3",
+                    r#"use propose_goal {"title": "Steal the seal", "why": "The crown."}"#,
+                ),
+            )
+            .await;
+        daemon.tick().await.unwrap();
+        assert_eq!(goal("Steal the seal").status.as_str(), "proposed");
+        assert_eq!(stores.council_log(1).unwrap()[0].outcome, "escalated");
+        let waiting = daemon.hook_status().waiting.unwrap();
+        assert_eq!(waiting.goals, 1, "it waits for the owner now");
+        daemon.tick().await.unwrap();
+        assert_eq!(
+            council.votes.load(Ordering::SeqCst),
+            6,
+            "it is decided once"
+        );
+    }
+
+    #[cfg(feature = "council")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn without_the_rule_of_two_the_council_decides_nothing() {
         use std::sync::atomic::Ordering;
         let dir = tempfile::tempdir().unwrap();
@@ -6920,6 +7059,8 @@ mod tests {
             accept: vec![littleguy_core::CouncilAccepts::Goals],
             members: 1,
             charter: None,
+            tainted: Vec::new(),
+            split: littleguy_core::CouncilSplit::Decline,
         };
         let (mut daemon, model) = council_daemon(dir.path(), blind, council);
         daemon

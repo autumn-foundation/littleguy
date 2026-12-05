@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-15.
+Accepted, 2026-11-15. ADR 0057 widens it for a fleet: scripts, tainted
+goals, split votes and a council model.
 
 ## Context
 

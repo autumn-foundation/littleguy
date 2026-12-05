@@ -43,7 +43,7 @@ impl Merge {
 /// value, and its name goes into [`Merge::profile`] when it changed.
 ///
 /// The restart sections start something at start. The owner names the
-/// agent and its rows. `san_mateo`, `ui` and `hooks` bind a server.
+/// agent and its rows. `model` builds the model clients. `san_mateo`, `ui` and `hooks` bind a server.
 /// `google` needs the San Mateo connections. `sandbox` and `scripts` start a backend,
 /// `mcp` starts the servers, and `fleet` opens the tenant database.
 #[must_use]
@@ -73,7 +73,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
             })*
         };
     }
-    keep!(owner);
+    keep!(owner, model);
     profile!(system, window, max_steps, max_request_bytes, compaction);
     live!(discord, slack, camel);
     keep!(san_mateo, google);

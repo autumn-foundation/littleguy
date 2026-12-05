@@ -263,6 +263,9 @@ pub enum ConfigError {
         /// The read error.
         source: std::io::Error,
     },
+    /// A model name is empty.
+    #[error("model.{0} must not be empty. Remove the key to use the default")]
+    ModelName(&'static str),
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
     Parse(#[from] toml::de::Error),
@@ -931,6 +934,77 @@ pub enum CouncilSplit {
     Decline,
     /// The proposal keeps waiting for the owner.
     Owner,
+}
+
+/// The provider of the model of `[model]` (ADR 0058).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelProvider {
+    /// The offline echo model.
+    Offline,
+    /// Claude over the Messages API.
+    Claude,
+    /// OpenAI, or a server that speaks its API.
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// OpenRouter.
+    #[serde(rename = "openrouter")]
+    OpenRouter,
+}
+
+/// How hard a reasoning model thinks, in `[model]` (ADR 0058).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelReasoning {
+    /// No reasoning.
+    None,
+    /// The least that the model offers.
+    Minimal,
+    /// Little reasoning.
+    Low,
+    /// The middle.
+    Medium,
+    /// The most.
+    High,
+}
+
+/// The models of the agent, from `[model]` (ADR 0058).
+///
+/// Each key that is set wins over its flag and its variable. So a control
+/// plane that writes the config picks the model of each agent. The API
+/// keys stay in the environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    /// The provider, as `--model`.
+    pub provider: Option<ModelProvider>,
+    /// The model name, as `--model-name`.
+    pub name: Option<String>,
+    /// The reasoning effort, as `--reasoning`.
+    pub reasoning: Option<ModelReasoning>,
+    /// The model of the council, as `--council-model-name`.
+    pub council_name: Option<String>,
+    /// The model of the reviewer, as `--reviewer-model-name`.
+    pub reviewer_name: Option<String>,
+}
+
+/// Checks `[model]`: a name that is set is not empty.
+fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
+    for (key, value) in [
+        ("name", &raw.name),
+        ("council_name", &raw.council_name),
+        ("reviewer_name", &raw.reviewer_name),
+    ] {
+        if value.as_deref().is_some_and(|name| name.trim().is_empty()) {
+            return Err(ConfigError::ModelName(key));
+        }
+    }
+    Ok(ModelConfig {
+        name: raw.name.map(|name| name.trim().to_owned()),
+        council_name: raw.council_name.map(|name| name.trim().to_owned()),
+        reviewer_name: raw.reviewer_name.map(|name| name.trim().to_owned()),
+        ..raw
+    })
 }
 
 /// A council of model calls that decides the proposals of the assistant
@@ -2328,6 +2402,8 @@ fn mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, ConfigError> {
 struct Raw {
     owner: String,
     system: Option<String>,
+    #[serde(default)]
+    model: ModelConfig,
     window: Option<u32>,
     max_steps: Option<u32>,
     max_request_bytes: Option<u64>,
@@ -2906,6 +2982,8 @@ pub struct Config {
     pub flow: FlowConfig,
     /// The MCP servers.
     pub mcp: Vec<McpServer>,
+    /// The models of the agent. Each key that is unset leaves its flag.
+    pub model: ModelConfig,
     /// The refine loop, when the config has the section.
     pub refine: Option<RefineConfig>,
     /// The council that decides for the owner, when the config has the
@@ -2950,6 +3028,7 @@ impl Config {
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
+            model: ModelConfig::default(),
             refine: None,
             council: None,
             runs: RunsConfig::default(),
@@ -3060,6 +3139,7 @@ impl Config {
                 recheck: raw.flow.recheck.unwrap_or_default(),
             },
             mcp: mcp_servers(raw.mcp.server)?,
+            model: model(raw.model)?,
             refine: raw.refine.map(refine).transpose()?,
             council: raw.council.map(council).transpose()?,
             runs: RunsConfig {
@@ -4621,6 +4701,26 @@ mod tests {
                 "{var}"
             );
         }
+    }
+
+    #[test]
+    fn the_model_section_names_each_model_and_refuses_an_empty_name() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
+        assert_eq!(parse("").unwrap().model, ModelConfig::default());
+        let set = parse(
+            "[model]\nprovider = \"openrouter\"\nname = \" vendor/big \"\n\
+             reasoning = \"low\"\ncouncil_name = \"vendor/small\"",
+        )
+        .unwrap();
+        assert_eq!(set.model.provider, Some(ModelProvider::OpenRouter));
+        assert_eq!(set.model.name.as_deref(), Some("vendor/big"));
+        assert_eq!(set.model.reasoning, Some(ModelReasoning::Low));
+        assert_eq!(set.model.council_name.as_deref(), Some("vendor/small"));
+        assert_eq!(set.model.reviewer_name, None);
+        let empty = parse("[model]\nname = \"  \"").unwrap_err();
+        assert!(empty.to_string().contains("model.name"), "{empty}");
+        assert!(parse("[model]\nprovider = \"gemini\"").is_err());
+        assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# ADR 0058: the config schema
+# ADR 0059: the config schema
 
 ## Status
 

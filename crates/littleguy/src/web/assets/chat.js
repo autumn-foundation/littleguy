@@ -174,8 +174,87 @@
     keepUp();
     box.focus();
   };
-  thread.addEventListener("markstream:done", settle);
-  thread.addEventListener("markstream:error", settle);
+
+  // An answer streams with a bubble for each model call (ADR 0058). The
+  // markstream events change the open bubble. A "step" event makes the
+  // open bubble final and opens the next one. This script owns the stream,
+  // so a reconnect never starts the answer again.
+  const decode = (data) => {
+    try {
+      const value = JSON.parse(data);
+      return typeof value === "string" ? value : null;
+    } catch {
+      return null;
+    }
+  };
+  const read = (answer) => {
+    const src = answer.dataset.lgStream;
+    const template = answer.querySelector(":scope > template");
+    const api = window.AutumnMarkstream;
+    delete answer.dataset.lgStream;
+    if (!src || !template || !api) {
+      settle();
+      return;
+    }
+    let bubble = null;
+    let handle = null;
+    const open = () => {
+      bubble = template.content.firstElementChild.cloneNode(true);
+      answer.append(bubble);
+      handle = api.mount(bubble.querySelector("[data-markstream]"));
+      // A container with no stream is final. A reset opens it.
+      handle.reset("");
+    };
+    // A bubble that ends with no text goes, so no empty box stays.
+    const close = (failed) => {
+      if (failed) {
+        handle.fail();
+      } else {
+        handle.finish();
+      }
+      if (handle.content().trim() === "" && !failed) {
+        handle.unmount();
+        bubble.remove();
+      }
+    };
+    open();
+    const events = new EventSource(src);
+    const end = (failed) => {
+      events.close();
+      close(failed);
+      settle();
+    };
+    events.addEventListener("chunk", (e) => {
+      const text = decode(e.data);
+      if (text === null) {
+        end(true);
+      } else {
+        handle.append(text);
+      }
+    });
+    events.addEventListener("replace", (e) => {
+      const text = decode(e.data);
+      if (text === null) {
+        end(true);
+      } else {
+        handle.replace(text);
+      }
+    });
+    events.addEventListener("step", () => {
+      close(false);
+      open();
+    });
+    events.addEventListener("done", () => end(false));
+    // It also fires when the connection fails or closes early.
+    events.addEventListener("error", () => end(true));
+  };
+  document.body.addEventListener("htmx:load", (event) => {
+    const elt = event.detail.elt;
+    const found = elt.matches?.("[data-lg-stream]")
+      ? [elt]
+      : Array.from(elt.querySelectorAll?.("[data-lg-stream]") ?? []);
+    found.forEach(read);
+  });
 
   // Each piece of text changes the thread. Text hides the dots. A model
   // call that starts again, after a tool, clears the text, so the dots

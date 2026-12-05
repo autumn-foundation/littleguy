@@ -109,8 +109,8 @@ littleguy keeps the parts that run inside `lg serve`:
   `{"owner": "<name>", "request": <Request>}` and answers the `Response`
   as JSON. Its token comes from `hooks.owner_token_env`, apart from the
   tick token, because the hook acts as the owner and a tick only wakes the
-  host. Without that variable the route answers 404. A `chat_stream` is
-  refused, because a hook gives one answer. The message id still makes a
+  host. Without that variable the route answers 404. A `chat_stream`
+  was refused here. ADR 0058 streams it as lines. The message id still makes a
   retry deliver once. A private Sprite URL takes the org token in
   `Authorization`, so each hook also takes its token in the
   `X-Lg-Hook-Token` header.

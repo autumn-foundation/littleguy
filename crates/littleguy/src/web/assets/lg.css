@@ -271,7 +271,7 @@ button:disabled {
 }
 
 /* An answer with no text yet takes no room. The dots stand for it. */
-.msg.lg:has(> [data-markstream-src] > .markstream-source:empty) {
+.msg.lg:has(> [data-markstream-state="streaming"] > .markstream-source:empty) {
   display: none;
 }
 
@@ -795,4 +795,10 @@ details.call pre {
 .workspace .runs pre {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* An answer holds a bubble for each model call (ADR 0058). The bubbles
+   sit in the thread as if the answer were not there. */
+.answer {
+  display: contents;
 }

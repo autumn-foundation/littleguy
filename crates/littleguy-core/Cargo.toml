@@ -11,6 +11,7 @@ repository.workspace = true
 autumn-harvest = { version = "0.11.0", default-features = false }
 autumn-harvest-agent = { version = "0.11.0", default-features = false }
 serde = { workspace = true }
+schemars = "1.2"
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }

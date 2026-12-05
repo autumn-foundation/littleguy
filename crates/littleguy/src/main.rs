@@ -1254,7 +1254,7 @@ const fn tenant_files(
     (None, None)
 }
 
-/// `args` with each key of `[model]` that is set over its flag (ADR 0058).
+/// `args` with each key of `[model]` that is set over its flag (ADR 0060).
 /// A control plane that writes the config so picks the model of each agent.
 fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
     use littleguy_core::{ModelProvider, ModelReasoning};

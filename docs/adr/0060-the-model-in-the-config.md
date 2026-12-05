@@ -1,8 +1,8 @@
-# ADR 0058: The model in the config
+# ADR 0060: The model in the config
 
 ## Status
 
-Accepted, 2026-12-05. Milestone M5.14. Mark asked for a model for each
+Accepted, 2026-12-05. Milestone M5.15. Mark asked for a model for each
 agent on 2026-12-05.
 
 ## Context

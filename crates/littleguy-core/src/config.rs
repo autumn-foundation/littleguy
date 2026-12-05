@@ -936,7 +936,7 @@ pub enum CouncilSplit {
     Owner,
 }
 
-/// The provider of the model of `[model]` (ADR 0058).
+/// The provider of the model of `[model]` (ADR 0060).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
@@ -952,7 +952,7 @@ pub enum ModelProvider {
     OpenRouter,
 }
 
-/// How hard a reasoning model thinks, in `[model]` (ADR 0058).
+/// How hard a reasoning model thinks, in `[model]` (ADR 0060).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelReasoning {
@@ -968,7 +968,7 @@ pub enum ModelReasoning {
     High,
 }
 
-/// The models of the agent, from `[model]` (ADR 0058).
+/// The models of the agent, from `[model]` (ADR 0060).
 ///
 /// Each key that is set wins over its flag and its variable. So a control
 /// plane that writes the config picks the model of each agent. The API

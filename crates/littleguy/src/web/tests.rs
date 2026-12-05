@@ -213,7 +213,7 @@ fn events(body: &str) -> Vec<(String, String)> {
 
 /// The stream URL in the reply of a chat.
 fn stream_src(reply: &autumn_web::test::TestResponse) -> String {
-    let sources = reply.selector_attr("[data-markstream-src]", "data-markstream-src");
+    let sources = reply.selector_attr("[data-lg-stream]", "data-lg-stream");
     sources.into_iter().flatten().next().unwrap()
 }
 
@@ -752,15 +752,52 @@ async fn the_owner_hook_asks_as_the_owner_with_its_own_token() {
         (r#"{"owner":"ana","request":{"kind":"approvals"}}"#, 404),
         (r#"{"owner":"mark","request":{"kind":"nope"}}"#, 400),
         ("not json", 400),
-        (
-            r#"{"owner":"mark","request":{"kind":"chat_stream","message_id":"m","text":"hi"}}"#,
-            400,
-        ),
     ] {
         owner_call(&rig.client, Some(OWNER_TOKEN), bad)
             .await
             .assert_status(status);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_streams_a_chat_as_lines() {
+    let rig = rig(&owner_hooked()).await;
+    let call =
+        r#"{"owner":"mark","request":{"kind":"chat_stream","message_id":"zerg-s","text":"hi"}}"#;
+    owner_call(&rig.client, Some(TOKEN), call)
+        .await
+        .assert_status(401);
+    let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
+    streamed.assert_status(200);
+    streamed.assert_header_contains("content-type", super::hooks::NDJSON);
+    let body = streamed.text();
+    let lines: Vec<serde_json::Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<&str> = lines
+        .iter()
+        .map(|line| line["kind"].as_str().unwrap())
+        .collect();
+    // The pieces of the socket protocol, then the answer, then the status.
+    assert_eq!(kinds.first(), Some(&"restart"), "{kinds:?}");
+    assert!(kinds.contains(&"delta"), "{kinds:?}");
+    assert_eq!(kinds[kinds.len() - 2..], ["reply", "status"]);
+    let live: String = lines
+        .iter()
+        .filter(|line| line["kind"] == "delta")
+        .map(|line| line["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(live, "littleguy (offline): you said 'hi'");
+    let status: Result<super::hooks::StatusLine, _> =
+        serde_json::from_value(lines[lines.len() - 1].clone());
+    assert!(status.is_ok(), "{status:?}");
+    // The message id keeps a streamed op idempotent, as with `chat`.
+    let again = owner_call(&rig.client, Some(OWNER_TOKEN), call)
+        .await
+        .text();
+    let answer: Response = serde_json::from_str(again.lines().next().unwrap()).unwrap();
+    assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
 /// A config with public hooks and an owner hook token.
@@ -1003,7 +1040,11 @@ async fn the_home_page_shows_the_conversation() {
         .send()
         .await;
     answer.assert_status(200);
-    answer.assert_selector_count(".msg.lg [data-markstream][data-markstream-src]", 1);
+    // The answer holds a template of a bubble. The chat script opens one
+    // for each model call, so no bubble streams on its own (ADR 0058).
+    answer.assert_selector_count(".answer[data-lg-stream] > template", 1);
+    answer.assert_selector_count("[data-markstream-src]", 0);
+    answer.assert_body_contains(r#"data-markstream-mode="chat""#);
     let stream = rig.client.get(&stream_src(&answer)).send().await;
     assert_eq!(
         shown(&events(&stream.text())),

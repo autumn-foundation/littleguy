@@ -241,10 +241,15 @@ use std::path::{Path, PathBuf};
 
 use autumn_harvest_agent::ToolEffect;
 use autumn_harvest_agent::flow::{FlowRules, Recheck};
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ids::{IdError, OwnerName, SenderId};
+
+mod schema;
+
+pub use schema::{SCHEMA_FILE, config_schema};
 
 /// The system prompt when the config names none.
 pub const DEFAULT_SYSTEM: &str = "You are littleguy, a small and helpful personal assistant.";
@@ -508,15 +513,25 @@ impl Default for RunsConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// How long the database keeps the runs that ended (ADR 0035).
+///
+/// Each message of the assistant ends its run, and the next message starts
+/// a new run. A run that ended stays for `keep_days`, so the run log tools
+/// can still read it. Then a daily purge deletes it with its history and
+/// its ledger rows. A run that has not ended never goes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawRuns {
+    /// The days that an ended run stays. Zero deletes each ended run at the
+    /// next purge.
     keep_days: Option<u32>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The web pages of `lg serve`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawUi {
+    /// The loopback address of the pages. Port 0 picks a free port.
     bind: Option<String>,
 }
 
@@ -572,11 +587,22 @@ impl Default for HooksConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The inbound hooks of `lg serve`: the routes that wake a sleeping host.
+///
+/// With this section, the app serves on `bind` instead of the ui address.
+/// The bind can be public. The pages then do not serve, because a public
+/// address is no place for them.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawHooks {
+    /// The address of the app. Port 0 picks a free port.
     bind: Option<String>,
+    /// The environment variable that holds the bearer token of the hooks.
     token_env: Option<String>,
+    /// The environment variable that holds the bearer token of the owner
+    /// request hook (M5.6). Without it, that hook does not serve. It is a
+    /// token apart from `token_env`, because it acts as the owner, and a
+    /// tick only wakes the host.
     owner_token_env: Option<String>,
 }
 
@@ -695,42 +721,72 @@ pub struct S3Replica {
     pub force_path_style: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// The tenant database of the owner on an autumn-web fleet (ADR 0017).
+///
+/// The memory, the episode log, the approvals, the refine overlays and the
+/// OAuth connections live in it, and the fleet ships its WAL to the
+/// replica. A new volume restores the file from the replica when
+/// `restore_missing` is on.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawFleet {
+    /// The directory of the fleet. When unset, it puts it in `fleet` beside the
+    /// database.
     root: Option<String>,
+    /// Whether a missing tenant file comes back from the replica at start.
     restore_missing: Option<bool>,
+    /// How much time of writes a lost volume can lose, in seconds.
     rpo_secs: Option<u64>,
+    /// Where the fleet ships the tenant database.
     replica: Option<RawReplica>,
+    /// The config file of each other owner on this host (ADR 0048). A
+    /// relative path starts at the folder of this config.
     #[serde(default)]
     tenants: Vec<String>,
+    /// The slot ownership store of the fleet, in zerg (ADR 0053). When unset, it
+    /// fences nothing, as before.
     ownership: Option<RawOwnership>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The slot ownership store of a fleet on zerg (ADR 0053).
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawOwnership {
+    /// The URL of the store, such as `https://zerg.fly.dev/fleet/ownership`.
     url: String,
+    /// The variable that holds the fleet token of this host.
     token_env: Option<String>,
+    /// The id of this host: its Sprite name.
     host: String,
+    /// The slot lease, in seconds: 3 to 3600.
     lease_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Where the fleet ships the tenant database. Set one of the keys.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawReplica {
+    /// A directory, such as a mounted volume. Good for a test.
     path: Option<String>,
+    /// A bucket of an S3-compatible store, such as R2, S3 or Tigris.
     s3: Option<RawS3>,
 }
 
-#[derive(Debug, Deserialize)]
+/// A bucket of an S3-compatible store. The keys come from the environment.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawS3 {
+    /// The bucket name.
     bucket: String,
+    /// The region. R2 takes `auto`.
     region: Option<String>,
+    /// The endpoint of a store that is not AWS.
     endpoint: Option<String>,
+    /// The variable that holds the access key id.
     access_key_id_env: Option<String>,
+    /// The variable that holds the secret access key.
     secret_access_key_env: Option<String>,
+    /// Whether the bucket goes in the path of the URL, not the host.
     force_path_style: Option<bool>,
 }
 
@@ -859,7 +915,7 @@ fn s3_replica(raw: RawS3) -> Result<S3Replica, ConfigError> {
 pub const DEFAULT_REFINE_MESSAGES: u32 = 40;
 
 /// The part of the assistant setup that a refine proposal edits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RefineDimension {
     /// How the assistant works, independent of the subject.
@@ -888,10 +944,14 @@ impl Default for RefineConfig {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+/// The refine loop: proposals for the assistant profile, from its own
+/// transcript. A proposal waits until the owner activates it.
+#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawRefine {
+    /// The last transcript messages that a proposal reads.
     messages: Option<u32>,
+    /// The part of the setup that a proposal edits.
     dimension: Option<RefineDimension>,
 }
 
@@ -913,7 +973,7 @@ fn refine(raw: RawRefine) -> Result<RefineConfig, ConfigError> {
 pub const DEFAULT_COUNCIL_MEMBERS: u32 = 3;
 
 /// What a council may decide for the owner (ADR 0027).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CouncilAccepts {
     /// Proposed goals.
@@ -926,7 +986,7 @@ pub enum CouncilAccepts {
 
 /// What the council does with a split vote: some accept, and no majority
 /// (ADR 0057).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CouncilSplit {
     /// The proposal is declined, as in ADR 0027.
@@ -937,7 +997,7 @@ pub enum CouncilSplit {
 }
 
 /// The provider of the model of `[model]` (ADR 0060).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
     /// The offline echo model.
@@ -953,7 +1013,7 @@ pub enum ModelProvider {
 }
 
 /// How hard a reasoning model thinks, in `[model]` (ADR 0060).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelReasoning {
     /// No reasoning.
@@ -973,7 +1033,7 @@ pub enum ModelReasoning {
 /// Each key that is set wins over its flag and its variable. So a control
 /// plane that writes the config picks the model of each agent. The API
 /// keys stay in the environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
     /// The provider, as `--model`.
@@ -1025,13 +1085,22 @@ pub struct CouncilConfig {
     pub split: CouncilSplit,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+/// A council of model calls that decides the proposals of the assistant
+/// for the owner, when no outside text could have written them (ADR 0027).
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCouncil {
+    /// What the council decides.
     accept: Option<Vec<CouncilAccepts>>,
+    /// The independent model calls for each proposal. More than half must
+    /// accept.
     members: Option<u32>,
+    /// What the agent is for. When unset, it is the system prompt.
     charter: Option<String>,
+    /// The kinds that the council also decides after the run read outside
+    /// text. Only goals are allowed (ADR 0057).
     tainted: Option<Vec<CouncilAccepts>>,
+    /// What a split vote does.
     #[serde(default)]
     split: CouncilSplit,
 }
@@ -1117,7 +1186,7 @@ pub struct MemoryConfig {
 }
 
 /// The store of the memory blocks and the episode log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryBackend {
     /// `memory.db`, as before ADR 0047.
@@ -1181,28 +1250,60 @@ impl Default for MemoryConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The memory settings of the assistant.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawMemory {
+    /// Whether the assistant keeps notes and an episode log.
     enabled: Option<bool>,
+    /// The cron expression of the consolidation pass, five fields.
     consolidate: Option<String>,
+    /// The IANA time zone of `consolidate`.
     timezone: Option<String>,
+    /// After a consolidation pass, wake the assistant once to file ideas
+    /// from what it learned. It needs the goals and ideas of `[tools]`.
     reflect: Option<bool>,
+    /// The size of the `memory` block, in characters. It goes into every
+    /// model call, so it costs about a token for each four characters.
     memory_chars: Option<usize>,
+    /// The size of the `user` block, in characters.
     user_chars: Option<usize>,
+    /// The most episodes that one consolidation pass reads. Its reply has a
+    /// fixed output cap in the engine, so a smaller batch fits a reply that
+    /// a large one would cut off (ADR 0030).
     pass_episodes: Option<u32>,
+    /// The output cap of the model call of a consolidation pass. When unset, it
+    /// sends no cap, so the limit of the provider applies. It replaces the
+    /// fixed cap of the engine, which a model that reasons fills before it
+    /// writes the reply (ADR 0034).
     pass_tokens: Option<u32>,
+    /// The store of the blocks and the episode log (ADR 0047). When unset, it takes
+    /// the default of the build: AletheiaDB with the `aletheia` feature,
+    /// SQLite without it.
     backend: Option<MemoryBackend>,
+    /// The endpoint that embeds facts, episodes and queries. When unset, it runs
+    /// the local hashing embedder.
     embeddings: Option<RawEmbeddings>,
+    /// The snapshots of the temporal vector index of the AletheiaDB store
+    /// (ADR 0047). A recall as of a past time reads them. Each write that
+    /// changes a vector takes one, and the oldest goes past this count.
+    /// Zero turns the index off. The store reads it at a start.
     history: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
+/// An endpoint that speaks the OpenAI `/v1/embeddings` API.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawEmbeddings {
+    /// The base URL, for example `https://api.openai.com/v1`. The client
+    /// posts to `<url>/embeddings`.
     url: String,
+    /// The model name, for example `text-embedding-3-small`.
     model: String,
+    /// The length of each vector that the model returns.
     dimensions: u32,
+    /// The house key that holds the bearer token. When unset, it sends no token,
+    /// for a local server such as Ollama.
     key_env: Option<String>,
 }
 
@@ -1324,14 +1425,21 @@ impl Default for ToolsConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The built-in tools of the assistant.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawTools {
+    /// Read public web pages.
     web_fetch: Option<bool>,
+    /// Search the web. It also needs the key in `LG_BRAVE_API_KEY`.
     web_search: Option<bool>,
+    /// Keep files in a persistent workspace.
     files: Option<bool>,
+    /// Read its own runs, failed attempts and model usage, to debug itself.
     runs: Option<bool>,
+    /// Keep ideas and propose goals, which the owner accepts.
     plans: Option<bool>,
+    /// The most characters of one fetched page.
     fetch_max_chars: Option<usize>,
 }
 
@@ -1375,12 +1483,18 @@ pub struct BriefConfig {
     pub to: Option<SenderId>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The settings of the morning brief.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawBrief {
+    /// The cron expression of the brief, five fields.
     schedule: Option<String>,
+    /// The IANA time zone of `schedule`.
     timezone: Option<String>,
+    /// The instruction that starts each brief.
     prompt: Option<String>,
+    /// The chat user that gets the brief, on Discord or Slack. When unset, it
+    /// writes it to the log only.
     to: Option<String>,
 }
 
@@ -1458,14 +1572,21 @@ pub struct HeartbeatConfig {
     pub prompt: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The settings of the heartbeat.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawHeartbeat {
+    /// The time between two ticks, in minutes.
     every_minutes: Option<u32>,
+    /// The hours with no tick, in `timezone`.
     quiet: Option<String>,
+    /// The IANA time zone of `quiet`.
     timezone: Option<String>,
+    /// Research open ideas when no goal is due.
     research: Option<bool>,
+    /// Where a tick with news speaks.
     deliver: Option<String>,
+    /// The instruction that starts each tick.
     prompt: Option<String>,
 }
 
@@ -1561,11 +1682,17 @@ impl Default for CompactionConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The settings of compaction (ADR 0043). autumn-harvest runs it as a
+/// context reset (issue #2453).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCompaction {
+    /// A request that reaches this percent of the request cap makes a reset
+    /// due. From 1 to 100.
     at_percent: Option<u8>,
+    /// The most resets of one op. When unset, it sets no bound (ADR 0034).
     max_resets: Option<u32>,
+    /// The bound on the progress notes, in bytes.
     notes_bytes: Option<u32>,
 }
 
@@ -1628,13 +1755,21 @@ pub struct ResearchConfig {
     pub max_items: Option<std::num::NonZeroU32>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The settings of the research tool (ADR 0044). Every bound is the
+/// owner's, and no bound has a default of its own (ADR 0034).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawResearch {
+    /// The token ceiling of one `sweep` call, over every source it reads.
+    /// When unset, it sets no ceiling.
     max_tokens_per_call: Option<u32>,
+    /// The token cap of one source run. When unset, it sets no cap of its own.
     max_tokens_per_item: Option<u32>,
+    /// The most tool rounds of one source run. When unset, it sets no bound.
     max_steps_per_item: Option<u32>,
+    /// The source runs at the same time. 1 by default, as in the engine.
     concurrency: Option<u32>,
+    /// The most sources of one call. When unset, it keeps the engine bound.
     max_items: Option<u32>,
 }
 
@@ -1685,9 +1820,12 @@ pub struct SkillsConfig {
     pub dir: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Where the skills of the assistant live (ADR 0024).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSkills {
+    /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
+    /// the config file.
     dir: Option<String>,
 }
 
@@ -1705,11 +1843,15 @@ pub struct GoogleConfig {
     pub calendar: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// The Gmail and Google Calendar tools.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawGoogle {
+    /// The San Mateo integration that holds the Google connection.
     integration: String,
+    /// The Gmail tools.
     mail: Option<bool>,
+    /// The Google Calendar tools.
     calendar: Option<bool>,
 }
 
@@ -1756,10 +1898,13 @@ pub struct ApiConfig {
     pub max_chars: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The `api_get` and `api_send` tools (ADR 0031).
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawApi {
+    /// The San Mateo integrations that the tools call.
     integrations: Option<Vec<String>>,
+    /// The most characters of one answer, or no bound. An owner sets it.
     max_chars: Option<usize>,
 }
 
@@ -1837,11 +1982,17 @@ pub struct PatchesConfig {
 /// The branch that a PR targets when `[patches]` names none.
 pub const DEFAULT_PATCH_BASE: &str = "main";
 
-#[derive(Debug, Deserialize)]
+/// The patches that the assistant proposes and the owner opens as draft
+/// PRs (ADR 0042).
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawPatches {
+    /// The San Mateo integration that holds the GitHub token. Only the
+    /// daemon calls it.
     integration: String,
+    /// The repository, `owner/name`.
     repo: String,
+    /// The branch that each PR targets.
     base: Option<String>,
 }
 
@@ -1984,7 +2135,7 @@ pub struct SandboxConfig {
 }
 
 /// When a `run_code` call waits for a person (ADR 0033).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxApprove {
     /// Each call waits.
@@ -1998,25 +2149,38 @@ pub enum SandboxApprove {
     Auto,
 }
 
-#[derive(Debug, Deserialize)]
+/// The `run_code` tool. Each call waits for a person.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
+    /// Where the code runs.
     backend: String,
+    /// Whether the code may use the network of the backend.
     network: Option<bool>,
+    /// When a call waits for a person.
     #[serde(default)]
     approve: SandboxApprove,
+    /// The paths and ids of the Firecracker backend.
     firecracker: Option<RawFirecracker>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The Firecracker files and the jail of the `firecracker` backend.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawFirecracker {
+    /// The Firecracker binary.
     firecracker: PathBuf,
+    /// The jailer binary.
     jailer: PathBuf,
+    /// The uncompressed guest kernel.
     kernel: PathBuf,
+    /// The ext4 root file system of the guest, with the guest agent.
     rootfs: PathBuf,
+    /// The uid of the jailed VMM.
     uid: u32,
+    /// The gid of the jailed VMM.
     gid: u32,
+    /// An empty network namespace for the VMM, under `/run/netns`.
     netns: Option<PathBuf>,
 }
 
@@ -2079,10 +2243,15 @@ impl ScriptsConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// The saved scripts of the assistant (ADR 0046). The scripts run on the
+/// backend of `[sandbox]`.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawScripts {
+    /// The folder of the accepted scripts. When unset, it is `scripts/` next to the
+    /// config file.
     dir: Option<String>,
+    /// Whether a script may use the network of the backend.
     network: Option<bool>,
 }
 
@@ -2134,10 +2303,15 @@ impl Default for ApprovalsConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Who decides a call that waits, and how long it waits.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawApprovals {
+    /// The chat user who gets the approve and deny buttons, on Discord or
+    /// Slack.
     approver: Option<String>,
+    /// How long a call waits for a decision. A call with no decision is
+    /// denied.
     timeout_secs: Option<u64>,
 }
 
@@ -2156,7 +2330,7 @@ fn approvals(raw: &RawApprovals) -> Result<ApprovalsConfig, ConfigError> {
 }
 
 /// When a flow rule asks again after a person approved a call.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowRecheck {
     /// Each call that trips a rule waits for a person.
@@ -2200,10 +2374,13 @@ impl FlowConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The flow rules of the assistant.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawFlow {
+    /// Whether the Rule of Two holds.
     rule_of_two: Option<bool>,
+    /// When a rule asks again.
     recheck: Option<FlowRecheck>,
 }
 
@@ -2254,28 +2431,42 @@ pub struct McpServer {
     pub timeout_secs: u64,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The MCP servers of the assistant.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawMcp {
+    /// The MCP servers whose tools the assistant may call.
     #[serde(default)]
     server: Vec<RawMcpServer>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One MCP server whose tools the assistant may call.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawMcpServer {
+    /// The server id. Each tool name starts with `<id>__`.
     id: String,
+    /// The program of a server that speaks MCP on its stdin and stdout.
     command: Option<String>,
+    /// The arguments of `command`.
     #[serde(default)]
     args: Vec<String>,
+    /// The variables of the daemon that the child also gets.
     #[serde(default)]
     env: Vec<String>,
+    /// The URL of a server that answers streamable HTTP.
     url: Option<String>,
+    /// The variable that holds the bearer token of `url`.
     bearer_env: Option<String>,
+    /// The flow labels of each tool of the server.
     #[serde(default)]
     labels: Vec<String>,
+    /// What each tool of the server can change.
+    #[schemars(schema_with = "schema::tool_effect")]
     effect: Option<ToolEffect>,
+    /// The tools to keep, by their MCP names. When unset, it keeps every tool.
     tools: Option<Vec<String>>,
+    /// How long one call may take, in seconds.
     timeout_secs: Option<u64>,
 }
 
@@ -2397,70 +2588,117 @@ fn mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, ConfigError> {
         .collect()
 }
 
-#[derive(Debug, Deserialize)]
+/// The `lg.toml` of `lg serve`.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Raw {
+    /// The owner. The assistant is `assistant/<owner>`.
     owner: String,
+    /// The system prompt of the assistant.
     system: Option<String>,
+    /// The models of the assistant (ADR 0060).
     #[serde(default)]
     model: ModelConfig,
+    /// The transcript bound of the assistant, in messages.
     window: Option<u32>,
+    /// The most tool rounds of one op, a message or a tick. An op that
+    /// needs more stops and says so. When unset, it sets no bound: the op runs
+    /// until the model answers (ADR 0034).
     max_steps: Option<u32>,
+    /// The cap of one model request, in bytes. When unset, it keeps the engine cap
+    /// of 2 MiB. A request
+    /// over the cap is not sent, and the op stops.
     max_request_bytes: Option<u64>,
+    /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
+    /// The research tool, when the config has the section (ADR 0044).
     research: Option<RawResearch>,
+    /// The Discord settings.
     #[serde(default)]
     discord: RawDiscord,
+    /// The Slack settings.
     #[serde(default)]
     slack: RawDiscord,
+    /// The camel routes that feed the assistant.
     #[serde(default)]
     camel: RawCamel,
+    /// The San Mateo settings, when the config has the section.
     san_mateo: Option<RawSanMateo>,
+    /// The Gmail and Google Calendar tools, when the config has the section.
     google: Option<RawGoogle>,
+    /// The API tools, when the config has the section.
     api: Option<RawApi>,
+    /// The patches of the assistant, when the config has the section.
     patches: Option<RawPatches>,
+    /// The memory settings.
     #[serde(default)]
     memory: RawMemory,
+    /// The morning brief, when the config has the section.
     brief: Option<RawBrief>,
+    /// The heartbeat, when the config has the section.
     heartbeat: Option<RawHeartbeat>,
+    /// Where the `SKILL.md` files live.
     #[serde(default)]
     skills: RawSkills,
+    /// The tools of the assistant.
     #[serde(default)]
     tools: RawTools,
+    /// The `run_code` tool, when the config has the section.
     sandbox: Option<RawSandbox>,
+    /// The saved scripts, when the config has the section.
     scripts: Option<RawScripts>,
+    /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
+    /// The flow rules.
     #[serde(default)]
     flow: RawFlow,
+    /// The MCP servers.
     #[serde(default)]
     mcp: RawMcp,
+    /// The refine loop, when the config has the section.
     refine: Option<RawRefine>,
+    /// The council that decides for the owner, when the config has the
+    /// section.
     council: Option<RawCouncil>,
+    /// How long the runs that ended stay.
     #[serde(default)]
     runs: RawRuns,
+    /// The web pages.
     #[serde(default)]
     ui: RawUi,
+    /// The inbound hooks, when the config has the section.
     hooks: Option<RawHooks>,
+    /// The tenant database on a fleet, when the config has the section.
     fleet: Option<RawFleet>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The San Mateo settings.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSanMateo {
+    /// The loopback address of the connect pages and the OAuth callback.
     bind: Option<String>,
+    /// A `providers.yaml` whose providers join the built-in catalog.
     catalog: Option<String>,
+    /// The OAuth integrations that San Mateo keeps tokens for.
     #[serde(default)]
     integration: Vec<RawIntegration>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One OAuth integration that San Mateo keeps tokens for.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawIntegration {
+    /// The integration key, such as `google`.
     key: String,
+    /// The provider name in the San Mateo catalog.
     provider: String,
+    /// The OAuth client id.
     client_id: Option<String>,
+    /// The variable that holds the OAuth client secret.
     client_secret_env: Option<String>,
+    /// The scopes to ask for.
     #[serde(default)]
     scopes: Vec<String>,
 }
@@ -2546,36 +2784,54 @@ fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
     })
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The camel routes of the assistant (ADR 0055).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCamel {
+    /// The camel routes of the assistant.
     #[serde(default)]
     route: Vec<RawCamelRoute>,
 }
 
-#[derive(Debug, Deserialize)]
+/// One camel route that feeds the assistant, or that the assistant calls.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCamelRoute {
+    /// The route id. The sender of its messages is `camel:<id>`.
     id: String,
+    /// The camel URI that the route reads from, such as `file:/inbox`.
     from: String,
+    /// The endpoint URIs that the route calls in order, after `from`.
     #[serde(default)]
     to: Vec<String>,
+    /// Text that goes before each message body.
     prompt: Option<String>,
+    /// The reply option. When unset, it is a one-way route.
     reply: Option<RawCamelReply>,
+    /// The tool option. When set, it makes a route that the assistant calls.
     tool: Option<RawCamelTool>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The tool option of a camel route. The assistant calls the route, and
+/// reads the reply body of its steps (ADR 0055).
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCamelTool {
+    /// What the route does, for the model.
     description: String,
+    /// How long a call waits for the steps, in seconds.
     timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The reply option of a camel route. The route waits for the answer of
+/// the assistant, and returns it to the caller as the exchange body.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCamelReply {
+    /// How long the route waits for the answer, in seconds.
     timeout_secs: Option<u64>,
+    /// Whether the run of the message may write or act outside. The run is
+    /// unattended, so it is read-only by default.
     #[serde(default)]
     actions: bool,
 }
@@ -2849,10 +3105,13 @@ fn camel_reply(
     }))
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// The settings of one chat service: Discord or Slack.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawDiscord {
+    /// A stranger who sends a direct message gets a pairing code.
     pairing: Option<bool>,
+    /// The users that may talk to the assistant from the start.
     #[serde(default)]
     allowed: Vec<String>,
 }

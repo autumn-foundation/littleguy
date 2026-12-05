@@ -1431,7 +1431,10 @@ A `chat_stream` request is a `chat` that also gets the answer while the model
 writes it: a `{"kind": "delta", "text": ...}` line for each piece, and a
 `{"kind": "restart"}` line when a new model call starts, then the response
 line. The pieces are a preview, as on the web page. The response line is the
-answer that counts. A plain `chat` still gets one line.
+answer that counts. A plain `chat` still gets one line. The owner hook
+(`POST /hooks/owner`) streams a `chat_stream` with the same lines as
+`application/x-ndjson`, and a `{"kind": "status"}` line with the next wake
+ends it (ADR 0058).
 
 On Discord and Slack, a sender reaches the assistant when the config file allows them
 or a pairing code added them. Anyone else gets a code, or nothing when

@@ -6,9 +6,6 @@
 //! of their own, and they can do nothing that `lg` cannot. The one exception
 //! is a chat answer that waits for its stream (see [`super::streams`]).
 
-use std::convert::Infallible;
-
-use autumn_plugin_markstream::sse::{Stream, StreamEvent, stream};
 use autumn_plugin_markstream::{Markstream, Mode, markstream_head};
 use autumn_web::AppState;
 use autumn_web::app::AppBuilder;
@@ -19,17 +16,16 @@ use autumn_web::reexports::axum::http::StatusCode;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
-use autumn_web::sse::{Event, Sse};
+use autumn_web::sse::Sse;
 use serde::Deserialize;
-use tokio::sync::mpsc;
 
 use super::decisions::Poll;
 use super::{Owner, Web};
 
+mod answer;
 mod scripts;
 mod unread;
 use crate::client::render;
-use crate::daemon::live::Piece;
 use crate::protocol::{
     ApprovalEntry, ConnectionEntry, OverlayEntry, PairEntry, PastTurn, PatchEntry, Request,
     Response as Answer, Speaker, Turn,
@@ -242,6 +238,18 @@ fn turn(turn: &Turn) -> Markup {
 fn answer_markdown(markdown: Markstream) -> Markup {
     let markdown = markdown.mode(Mode::Chat).class("markstream body");
     html! { div.msg.lg { (markdown) } }
+}
+
+/// The place of an answer that streams from `src`. The chat script reads
+/// the stream and adds a bubble from the template for each model call
+/// (ADR 0058). A template holds no live markup, so markstream mounts
+/// nothing in it.
+fn answer_stream(src: &str) -> Markup {
+    html! {
+        div.answer data-lg-stream=(src) {
+            template { (answer_markdown(Markstream::new(""))) }
+        }
+    }
 }
 
 /// One answer of the assistant, or an error in its place.
@@ -1446,7 +1454,7 @@ async fn chat(
         Err(refused) => return *refused,
     };
     let id = web.streams.put(web.handle.chat_live(form.text));
-    answer_markdown(Markstream::stream(format!("/chat/stream/{id}"))).into_response()
+    answer_stream(&format!("/chat/stream/{id}")).into_response()
 }
 
 /// Streams one answer that [`chat`] started, once.
@@ -1460,66 +1468,9 @@ async fn chat_stream(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    Sse::new(answer_events(web.streams.take(&id)))
+    Sse::new(answer::answer_events(web.streams.take(&id)))
         .keep_alive(autumn_web::sse::keep_alive())
         .into_response()
-}
-
-/// Where the events of an answer are.
-enum Feed {
-    /// The pieces come from the daemon.
-    Open(mpsc::Receiver<Piece>),
-    /// One event is left.
-    Last(StreamEvent),
-    /// The stream is over.
-    Closed,
-}
-
-/// The markstream events of one answer: the text while the model writes
-/// it, then the whole answer in its place. The answer is the text that
-/// counts, so a piece that a slow reader lost does no harm. With no pieces,
-/// the stream fails at once.
-fn answer_events(
-    pieces: Option<mpsc::Receiver<Piece>>,
-) -> impl Stream<Item = Result<Event, Infallible>> {
-    let start = pieces.map_or(Feed::Last(StreamEvent::Error), Feed::Open);
-    stream::unfold(start, |feed| async move {
-        let (event, next) = match feed {
-            Feed::Closed => return None,
-            Feed::Last(event) => (event, Feed::Closed),
-            Feed::Open(mut pieces) => match pieces.recv().await {
-                Some(Piece::Restart) => (StreamEvent::replace(""), Feed::Open(pieces)),
-                Some(Piece::Text(text)) => (StreamEvent::chunk(text), Feed::Open(pieces)),
-                Some(Piece::Answer(answer)) => {
-                    let (text, ok) = chat_text(&answer);
-                    let last = if ok {
-                        StreamEvent::Done
-                    } else {
-                        StreamEvent::Error
-                    };
-                    (StreamEvent::replace(text), Feed::Last(last))
-                }
-                None => (StreamEvent::Error, Feed::Closed),
-            },
-        };
-        Some((Ok(Event::from(event)), next))
-    })
-}
-
-/// The text of an answer in the chat. A call that waits shows its card
-/// under the thread, so the text points there and not to `lg approve`.
-fn chat_text(answer: &Answer) -> (String, bool) {
-    match answer {
-        Answer::Waiting { approval } => (
-            format!("I need your approval before I go on (request #{approval}). Decide it below."),
-            true,
-        ),
-        Answer::Busy { approval } => (
-            format!("I wait for your decision on request #{approval} first. Decide it below."),
-            false,
-        ),
-        other => render(other),
-    }
 }
 
 /// The calls that wait, as cards under the thread of the chat. The chat
@@ -1622,7 +1573,7 @@ async fn chat_decided(
         // A call that waits again shows as its card, not as text.
         Answer::Waiting { .. } => None,
         other => {
-            let (text, ok) = chat_text(other);
+            let (text, ok) = answer::chat_text(other);
             Some(answer_turn(&text, ok))
         }
     });

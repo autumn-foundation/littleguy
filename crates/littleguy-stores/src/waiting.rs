@@ -1,0 +1,189 @@
+//! What waits for the owner, as counts (ADR 0057).
+//!
+//! Each hook answer carries these counts, so zerg shows what waits on each
+//! agent without a call to its Sprite. A count holds only what the owner
+//! must decide. A proposal that the council will still decide does not
+//! count. Every table is in every build, so the counts need no feature.
+
+use autumn_harvest_agent::AgentError;
+use rusqlite::params;
+
+use super::SqliteStores;
+
+/// The kinds that the council decides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent switch of the council config"
+)]
+pub struct CouncilKinds {
+    /// Proposed goals.
+    pub goals: bool,
+    /// Skill drafts.
+    pub skills: bool,
+    /// Script drafts.
+    pub scripts: bool,
+    /// Goals from a run that read outside text, too.
+    pub tainted_goals: bool,
+}
+
+/// What waits for the owner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Waiting {
+    /// Calls held for an approval.
+    pub approvals: u32,
+    /// Proposed goals.
+    pub goals: u32,
+    /// Skill drafts.
+    pub skills: u32,
+    /// Script drafts.
+    pub scripts: u32,
+    /// Patches that wait to become a draft PR.
+    pub patches: u32,
+}
+
+impl Waiting {
+    /// The counts as a header value:
+    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0`.
+    #[must_use]
+    pub fn header(&self) -> String {
+        format!(
+            "approvals={};goals={};skills={};scripts={};patches={}",
+            self.approvals, self.goals, self.skills, self.scripts, self.patches
+        )
+    }
+
+    /// The sum of every count.
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.approvals + self.goals + self.skills + self.scripts + self.patches
+    }
+}
+
+/// The drafts of `table` and `kind` that wait for the owner. With `council`,
+/// a draft with no mark or a clean undecided one is the council's.
+fn drafts(
+    conn: &rusqlite::Connection,
+    table: &str,
+    kind: &str,
+    council: bool,
+) -> rusqlite::Result<u32> {
+    conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM {table} d \
+             LEFT JOIN council_marks m ON m.kind = ?1 AND m.item = d.id \
+             WHERE d.status = 'draft' \
+             AND NOT (?2 AND (m.item IS NULL OR (m.tainted = 0 AND m.decided = 0)))"
+        ),
+        params![kind, council],
+        |row| row.get(0),
+    )
+}
+
+impl SqliteStores {
+    /// What waits for the owner, when the council decides `council`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn waiting(&self, council: CouncilKinds) -> Result<Waiting, AgentError> {
+        self.read(|conn| {
+            let approvals = conn.query_row(
+                "SELECT COUNT(*) FROM approvals \
+                 WHERE signal IS NOT NULL AND closed = 0 AND verdict IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            let goals = conn.query_row(
+                "SELECT COUNT(*) FROM goals g \
+                 LEFT JOIN council_marks m ON m.kind = 'goal' AND m.item = g.id \
+                 WHERE g.status = 'proposed' \
+                 AND NOT (?1 AND (m.item IS NULL \
+                   OR (m.decided = 0 AND (m.tainted = 0 OR ?2))))",
+                params![council.goals, council.tainted_goals],
+                |row| row.get(0),
+            )?;
+            let patches = conn.query_row(
+                "SELECT COUNT(*) FROM patches WHERE status = 'waiting'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(Waiting {
+                approvals,
+                goals,
+                skills: drafts(conn, "skill_drafts", "skill", council.skills)?,
+                scripts: drafts(conn, "script_drafts", "script", council.scripts)?,
+                patches,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_names_each_count() {
+        let waiting = Waiting {
+            approvals: 1,
+            goals: 0,
+            skills: 2,
+            scripts: 0,
+            patches: 3,
+        };
+        assert_eq!(
+            waiting.header(),
+            "approvals=1;goals=0;skills=2;scripts=0;patches=3"
+        );
+        assert_eq!(waiting.total(), 6);
+    }
+
+    #[cfg(feature = "council")]
+    #[test]
+    fn a_proposal_counts_only_once_the_council_leaves_it_to_the_owner() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let clean = stores
+            .propose_goal("g1", "Clean", "From a talk.", None, None, 20)
+            .unwrap();
+        stores
+            .add_skill_draft("s1", "deploy", "Ship the site.", "1. Build.", 20)
+            .unwrap();
+        let none = CouncilKinds::default();
+        let council = CouncilKinds {
+            goals: true,
+            skills: true,
+            scripts: true,
+            tainted_goals: false,
+        };
+        // A council: an unmarked proposal is still its own.
+        assert_eq!(stores.waiting(council).unwrap().total(), 0);
+        stores.mark_proposals(10, false).unwrap();
+        // A later op reads a page and files a goal.
+        stores
+            .propose_goal("g2", "Web", "From a page.", None, None, 40)
+            .unwrap();
+        stores.mark_proposals(30, true).unwrap();
+        // No council: each proposal waits for the owner.
+        let all = stores.waiting(none).unwrap();
+        assert_eq!((all.goals, all.skills), (2, 1));
+        assert_eq!(stores.waiting(council).unwrap().goals, 1);
+        let tainted_too = CouncilKinds {
+            tainted_goals: true,
+            ..council
+        };
+        assert_eq!(stores.waiting(tainted_too).unwrap().goals, 0);
+        // A split vote leaves the goal with the owner.
+        stores
+            .record_council(
+                crate::council::ProposalKind::Goal,
+                clean,
+                crate::council::Outcome::Escalated,
+                "[]",
+                30,
+            )
+            .unwrap();
+        assert_eq!(stores.waiting(council).unwrap().goals, 2);
+        assert_eq!(stores.council_log(1).unwrap()[0].outcome, "escalated");
+    }
+}

@@ -45,6 +45,9 @@ pub(super) struct Kit {
     /// The model of the reviewer of `approve = "auto"` (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub(super) reviewer: Arc<dyn AgentModel>,
+    /// The model of the council (ADR 0057).
+    #[cfg(feature = "council")]
+    pub(super) council_model: Arc<dyn AgentModel>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.

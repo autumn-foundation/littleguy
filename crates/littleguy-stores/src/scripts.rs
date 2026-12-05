@@ -175,6 +175,12 @@ impl SqliteStores {
                      created_ms = ?4, key = ?5 WHERE id = ?6",
                     params![runtime, description, code, now_ms, key, id],
                 )?;
+                // New code needs a new mark, as for a skill draft: the op
+                // that wrote it may have read a page (ADR 0057).
+                tx.execute(
+                    "DELETE FROM council_marks WHERE kind = 'script' AND item = ?1",
+                    params![id],
+                )?;
                 return Ok(Ok(id));
             }
             let waiting: i64 = tx.query_row(

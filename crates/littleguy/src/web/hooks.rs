@@ -15,7 +15,9 @@
 //!
 //! Each hook answer carries [`NEXT_WAKE_HEADER`] when the runtime has a
 //! timer or a schedule slot ahead (M5.7). So the control plane knows when
-//! to tick a paused host next. The fleet wake hook takes a wake that the
+//! to tick a paused host next. Each answer also carries [`WAITING_HEADER`]:
+//! the counts of what waits for the owner (ADR 0057), so the control plane
+//! shows them with no call. The fleet wake hook takes a wake that the
 //! assistant booked on the control plane, with its note as untrusted text,
 //! and books it here as due now. It takes the owner hook token, because
 //! only the control plane calls it.
@@ -33,7 +35,9 @@ use serde::Deserialize;
 
 use super::Web;
 use super::logins::same;
+use crate::daemon::HookStatus;
 use crate::protocol::{Request, Response as Answer};
+use littleguy_stores::waiting::Waiting;
 
 /// The header that carries a hook token beside an `Authorization` header
 /// that the host proxy takes for itself.
@@ -42,6 +46,11 @@ pub const TOKEN_HEADER: &str = "x-lg-hook-token";
 /// The header of a hook answer that holds the next wake of the runtime, in
 /// epoch milliseconds. It is absent when nothing waits.
 pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
+
+/// The header of a hook answer that holds what waits for the owner, as
+/// `approvals=1;goals=0;skills=2;scripts=0;patches=0` (ADR 0057). It is
+/// absent when the daemon has no stores.
+pub const WAITING_HEADER: &str = "x-lg-waiting";
 
 /// The shortest token that a hook accepts.
 pub const MIN_TOKEN_LEN: usize = 32;
@@ -162,9 +171,10 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     let Ok(answer) = owner.handle.ask(call.request).await else {
         return stopping();
     };
-    // A request can book or end a timer, so the answer says the next wake.
-    let next = owner.handle.next_wake().await.ok().flatten();
-    with_next_wake(json(&answer), next)
+    // A request can book or end a timer, or decide a proposal, so the
+    // answer says the next wake and the waiting counts.
+    let status = owner.handle.status().await.unwrap_or_default();
+    with_status(json(&answer), status)
 }
 
 /// How this host hands off its owners for a move (M5.9).
@@ -252,13 +262,12 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
     {
         Err(_) => stopping(),
         Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n")).into_response(),
-        Ok(Ok(ticked)) if ticked.worked => with_next_wake(
-            (StatusCode::OK, "woken\n").into_response(),
-            ticked.next_wake_ms,
-        ),
-        Ok(Ok(ticked)) => with_next_wake(
+        Ok(Ok(ticked)) if ticked.worked => {
+            with_status((StatusCode::OK, "woken\n").into_response(), ticked.status)
+        }
+        Ok(Ok(ticked)) => with_status(
             (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
-            ticked.next_wake_ms,
+            ticked.status,
         ),
     }
 }
@@ -304,14 +313,44 @@ fn stopping() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, "the daemon is stopping\n").into_response()
 }
 
-/// `response` with the next wake `next` in [`NEXT_WAKE_HEADER`].
-fn with_next_wake(mut response: Response, next: Option<i64>) -> Response {
-    if let Some(next) = next {
+/// `response` with the next wake in [`NEXT_WAKE_HEADER`] and the waiting
+/// counts in [`WAITING_HEADER`].
+fn with_status(mut response: Response, status: HookStatus) -> Response {
+    if let Some(next) = status.next_wake_ms {
         response
             .headers_mut()
             .insert(NEXT_WAKE_HEADER, header::HeaderValue::from(next));
     }
+    if let Some(waiting) = status
+        .waiting
+        .and_then(|waiting| header::HeaderValue::from_str(&waiting.header()).ok())
+    {
+        response.headers_mut().insert(WAITING_HEADER, waiting);
+    }
     response
+}
+
+/// The status of a host of many owners: the first next wake, and the sum
+/// of the waiting counts.
+fn merged(a: HookStatus, b: HookStatus) -> HookStatus {
+    let next_wake_ms = match (a.next_wake_ms, b.next_wake_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let waiting = match (a.waiting, b.waiting) {
+        (Some(a), Some(b)) => Some(Waiting {
+            approvals: a.approvals.saturating_add(b.approvals),
+            goals: a.goals.saturating_add(b.goals),
+            skills: a.skills.saturating_add(b.skills),
+            scripts: a.scripts.saturating_add(b.scripts),
+            patches: a.patches.saturating_add(b.patches),
+        }),
+        (a, b) => a.or(b),
+    };
+    HookStatus {
+        next_wake_ms,
+        waiting,
+    }
 }
 
 /// The answer as a JSON body.
@@ -343,15 +382,12 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
     let (mut failed, mut halted) = (false, false);
-    let mut next: Option<i64> = None;
+    let mut status = HookStatus::default();
     for owner in &web.owners {
         match owner.handle.tick().await {
             Ok(ticked) => {
                 failed |= !ticked.worked;
-                next = match (next, ticked.next_wake_ms) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                status = merged(status, ticked.status);
             }
             Err(_) => halted = true,
         }
@@ -359,12 +395,12 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if halted {
         stopping()
     } else if failed {
-        with_next_wake(
+        with_status(
             (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
-            next,
+            status,
         )
     } else {
-        with_next_wake((StatusCode::OK, "ticked\n").into_response(), next)
+        with_status((StatusCode::OK, "ticked\n").into_response(), status)
     }
 }
 
@@ -404,10 +440,42 @@ mod tests {
 
     #[test]
     fn the_next_wake_rides_in_its_header() {
-        let plain = with_next_wake(StatusCode::OK.into_response(), None);
+        let plain = with_status(StatusCode::OK.into_response(), HookStatus::default());
         assert!(plain.headers().get(NEXT_WAKE_HEADER).is_none());
-        let next = with_next_wake(StatusCode::OK.into_response(), Some(1_700_000_000_000));
+        assert!(plain.headers().get(WAITING_HEADER).is_none());
+        let status = HookStatus {
+            next_wake_ms: Some(1_700_000_000_000),
+            waiting: None,
+        };
+        let next = with_status(StatusCode::OK.into_response(), status);
         assert_eq!(next.headers()[NEXT_WAKE_HEADER], "1700000000000");
+    }
+
+    #[test]
+    fn the_waiting_counts_ride_in_their_header_and_add_up_over_owners() {
+        let one = HookStatus {
+            next_wake_ms: Some(30),
+            waiting: Some(Waiting {
+                approvals: 1,
+                skills: 2,
+                ..Waiting::default()
+            }),
+        };
+        let two = HookStatus {
+            next_wake_ms: Some(20),
+            waiting: Some(Waiting {
+                goals: 3,
+                skills: 1,
+                ..Waiting::default()
+            }),
+        };
+        let both = merged(merged(HookStatus::default(), one), two);
+        assert_eq!(both.next_wake_ms, Some(20));
+        let answer = with_status(StatusCode::OK.into_response(), both);
+        assert_eq!(
+            answer.headers()[WAITING_HEADER],
+            "approvals=1;goals=3;skills=3;scripts=0;patches=0"
+        );
     }
 
     #[test]

@@ -528,6 +528,12 @@ struct ServeArgs {
     #[cfg(feature = "auto-approve")]
     #[arg(long, env = "LG_REVIEWER_MODEL_NAME")]
     reviewer_model_name: Option<String>,
+    /// The model of the members of `[council]`, on the provider of
+    /// `--model`. Defaults to the model of the assistant. A small model
+    /// fits: each member answers one short JSON vote (ADR 0057).
+    #[cfg(feature = "council")]
+    #[arg(long, env = "LG_COUNCIL_MODEL_NAME")]
+    council_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
     #[arg(long, env = "LG_BASE_URL")]
@@ -659,27 +665,59 @@ fn build_model(
     })
 }
 
-/// The model of the reviewer, when `args` names one: the provider of the
-/// assistant with another model name (ADR 0037).
+/// The model `name`, when set: the provider of the assistant with another
+/// model name. `flag` names the setting in an error.
+#[cfg(any(feature = "auto-approve", feature = "council"))]
+fn build_side_model(
+    args: &ServeArgs,
+    name: Option<&String>,
+    flag: &'static str,
+    db: &Path,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn AgentModel>>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let side = ServeArgs {
+        model_name: Some(name.clone()),
+        // A side model answers one short judgment, so it thinks as its
+        // model does by default.
+        reasoning: None,
+        ..args.clone()
+    };
+    build_model(&side, db, key).map(Some).context(flag)
+}
+
+/// The model of the reviewer, when `args` names one (ADR 0037).
 #[cfg(feature = "auto-approve")]
 fn build_reviewer(
     args: &ServeArgs,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
-    let Some(name) = &args.reviewer_model_name else {
-        return Ok(None);
-    };
-    let reviewer = ServeArgs {
-        model_name: Some(name.clone()),
-        // The reviewer answers one short judgment, so it thinks as its
-        // model does by default.
-        reasoning: None,
-        ..args.clone()
-    };
-    build_model(&reviewer, db, key)
-        .map(Some)
-        .context("--reviewer-model-name")
+    build_side_model(
+        args,
+        args.reviewer_model_name.as_ref(),
+        "--reviewer-model-name",
+        db,
+        key,
+    )
+}
+
+/// The model of the council members, when `args` names one (ADR 0057).
+#[cfg(feature = "council")]
+fn build_council(
+    args: &ServeArgs,
+    db: &Path,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn AgentModel>>> {
+    build_side_model(
+        args,
+        args.council_model_name.as_ref(),
+        "--council-model-name",
+        db,
+        key,
+    )
 }
 
 /// The Discord link, when `key` holds a bot token.
@@ -1291,6 +1329,8 @@ async fn start_owner(
             runtime: runtime.clone(),
             #[cfg(feature = "auto-approve")]
             reviewer: build_reviewer(args, &db, secret)?,
+            #[cfg(feature = "council")]
+            council: build_council(args, &db, secret)?,
             keys: Arc::clone(&keys),
             #[cfg(feature = "aletheia")]
             aletheia,
@@ -1760,6 +1800,39 @@ mod tests {
         assert_eq!(reviewer.model_id(), Some("openrouter:typesafe/jev-router"));
         let error = build_reviewer(&args, db, |_| None).err().unwrap();
         assert!(format!("{error:#}").contains("--reviewer-model-name"));
+    }
+
+    #[cfg(all(feature = "council", feature = "openai"))]
+    #[test]
+    fn the_council_runs_on_the_provider_of_the_assistant() {
+        let db = Path::new("/d/lg.db");
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let plain = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "a/b",
+        ]);
+        assert!(
+            build_council(&plain, db, key).unwrap().is_none(),
+            "no flag, the model of the assistant"
+        );
+        let args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "a/b",
+            "--council-model-name",
+            "small/voter",
+        ]);
+        let council = build_council(&args, db, key).unwrap().unwrap();
+        assert_eq!(council.model_id(), Some("openrouter:small/voter"));
+        let error = build_council(&args, db, |_| None).err().unwrap();
+        assert!(format!("{error:#}").contains("--council-model-name"));
     }
 
     fn serve_args(words: &[&str]) -> ServeArgs {

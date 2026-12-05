@@ -823,6 +823,30 @@ async fn a_handoff_marks_the_home_then_stops_the_host() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_hook_answer_says_what_waits_for_the_owner() {
+    let rig = rig(&owner_hooked()).await;
+    let asked = owner_call(
+        &rig.client,
+        Some(OWNER_TOKEN),
+        r#"{"owner":"mark","request":{"kind":"history"}}"#,
+    )
+    .await;
+    asked.assert_status(200);
+    assert_eq!(
+        asked.header(hooks::WAITING_HEADER),
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+    );
+    let ticked = rig
+        .client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await;
+    ticked.assert_status(200);
+    assert!(ticked.header(hooks::WAITING_HEADER).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_hook_takes_the_host_name_of_a_sprite() {
     let rig = rig(&hooked("0.0.0.0:0")).await;
     let ticked = rig

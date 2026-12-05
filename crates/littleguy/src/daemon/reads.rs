@@ -51,6 +51,8 @@ pub struct View {
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
     #[cfg(feature = "scripts")]
     pub(super) scripts: Option<Arc<crate::scripts::Scripts>>,
+    #[cfg(feature = "aletheia")]
+    pub(super) recaller: Option<crate::recall::Recaller>,
 }
 
 impl std::fmt::Debug for View {
@@ -147,6 +149,7 @@ impl View {
             }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
+            Request::Recall { .. } => Ok(self.recall(request).await),
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
             #[cfg(feature = "skills")]
@@ -191,6 +194,41 @@ impl View {
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
             _ => return None,
+        })
+    }
+
+    /// The answer to the owner's `recall` (ADR 0061).
+    #[cfg(feature = "aletheia")]
+    async fn recall(&self, request: &Request) -> Response {
+        let Request::Recall {
+            query,
+            what,
+            limit,
+            as_of,
+        } = request
+        else {
+            return Response::Error {
+                message: String::from("not a recall"),
+            };
+        };
+        let ask = crate::recall::Ask {
+            query,
+            what: what.as_deref(),
+            limit: *limit,
+            as_of: as_of.as_deref(),
+        };
+        crate::recall::answer(self.recaller.as_ref(), &ask).await
+    }
+
+    /// The answer to a `recall` in a build without the memory store.
+    #[cfg(not(feature = "aletheia"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the same call as the build with aletheia"
+    )]
+    fn recall(&self, _: &Request) -> std::future::Ready<Response> {
+        std::future::ready(Response::Off {
+            message: crate::features::missing("a recall of the memory", "aletheia"),
         })
     }
 

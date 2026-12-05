@@ -35,6 +35,7 @@ use.
 | M5.13 | The council on a fleet: it decides script drafts and, with `tainted = ["goals"]`, goals from runs that read outside text. `split = "owner"` leaves a close vote to the owner, `--council-model-name` picks its model, and each hook answer carries `X-Lg-Waiting` ([ADR 0057](adr/0057-the-council-on-a-fleet.md)) | Done |
 | M5.14 | A bubble for each model call of a web chat answer, so a new call no longer writes over the last one, and `chat_stream` through the owner hook as lines, so zerg streams too ([ADR 0058](adr/0058-a-bubble-for-each-model-call.md)) | Done |
 | M5.15 | `[model]` in `lg.toml`: the provider, the model name, the reasoning and the council and reviewer models of each agent, over the flags ([ADR 0060](adr/0060-the-model-in-the-config.md)) | Done |
+| M5.16 | The owner reads a `recall`: the `recall` request and `lg recall` search the memory as the tool does, with no model call and no write, beside the loop ([ADR 0061](adr/0061-the-owner-reads-a-recall.md)) | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |

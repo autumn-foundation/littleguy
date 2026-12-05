@@ -66,6 +66,24 @@ pub fn show_version(version: Option<u64>) -> String {
     version.map_or_else(|| String::from("none"), |version| format!("v{version}"))
 }
 
+/// What `lg recall` prints: one line per hit, best first.
+fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
+    if hits.is_empty() {
+        return String::from("nothing found");
+    }
+    hits.iter()
+        .map(|hit| {
+            let old = if hit.current { "" } else { " (replaced)" };
+            let at = hit
+                .at
+                .as_deref()
+                .map_or_else(String::new, |at| format!(" {at}"));
+            format!("[{}{at}{old}] {}", hit.kind, hit.text)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The text that `lg chat` prints, and whether the command succeeded.
 #[must_use]
 #[expect(
@@ -205,6 +223,7 @@ pub fn render(response: &Response) -> (String, bool) {
             },
             true,
         ),
+        Response::Recalled { hits } => (render_recalled(hits), true),
         Response::Skills {
             skills,
             invalid,

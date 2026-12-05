@@ -951,6 +951,8 @@ impl Daemon {
             patches: self.kit.patches.clone(),
             #[cfg(feature = "scripts")]
             scripts: self.kit.scripts.clone(),
+            #[cfg(feature = "aletheia")]
+            recaller: self.kit.recaller(),
         }
     }
 
@@ -1081,6 +1083,7 @@ impl Daemon {
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
+            | Request::Recall { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -3196,6 +3199,85 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_recalls_the_memory_without_a_model_call() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(
+            littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+                Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+                littleguy_core::config::DEFAULT_HISTORY,
+            )
+            .await
+            .unwrap(),
+        );
+        stores
+            .apply(
+                &crate::recall::scope_of("mark"),
+                MemoryOp::Add {
+                    block: "memory".into(),
+                    text: "Kestrel owes Marta five coins".into(),
+                },
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let model = Arc::new(OfflineModel::new());
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                aletheia: Some(stores),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let ask = Request::Recall {
+            query: "Kestrel coins".into(),
+            what: Some("facts".into()),
+            limit: None,
+            as_of: None,
+        };
+        let Response::Recalled { hits } = daemon.handle_request(UID, ask.clone()).await else {
+            panic!("a recall");
+        };
+        assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
+        assert_eq!(model.calls(), 0, "a recall calls no model");
+        // The reads answer the same beside the loop.
+        daemon.publish();
+        assert_eq!(
+            daemon.reads().answer(UID, &ask).await,
+            Some(Response::Recalled { hits })
+        );
+        let stranger = daemon.handle_request(UID + 1, ask).await;
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger cannot read the memory"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recall_with_memory_off_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        let ask = Request::Recall {
+            query: "tea".into(),
+            what: None,
+            limit: None,
+            as_of: None,
+        };
+        assert!(matches!(
+            daemon.handle_request(UID, ask).await,
+            Response::Off { .. }
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]

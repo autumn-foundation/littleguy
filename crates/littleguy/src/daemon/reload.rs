@@ -138,6 +138,32 @@ pub(super) struct Assembled {
 }
 
 impl Kit {
+    /// The search of the owner's `recall` request (ADR 0061): the store
+    /// and the refresh of the tool. `None` while memory is off, or before
+    /// the memory store opens.
+    #[cfg(feature = "aletheia")]
+    pub(super) fn recaller(&self) -> Option<crate::recall::Recaller> {
+        let aletheia = self
+            .aletheia
+            .as_ref()
+            .filter(|_| self.config.memory.enabled)?;
+        #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
+        let refresh = self.stores.as_ref().map(|stores| {
+            let mirror =
+                crate::mirror::KnowledgeMirror::new(aletheia, stores, self.config.owner.as_str());
+            #[cfg(feature = "skills")]
+            let mirror = mirror.with_skills(&self.skills_dir);
+            Arc::new(mirror) as Arc<dyn crate::mirror::Refresh>
+        });
+        #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
+        let refresh = None;
+        Some(crate::recall::Recaller::new(
+            aletheia,
+            self.config.owner.as_str(),
+            refresh,
+        ))
+    }
+
     /// The memory store. It opens at the first call.
     pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
@@ -244,6 +270,7 @@ impl Kit {
                 config.owner.as_str(),
                 refresh.clone(),
             )]);
+
             // `connect` reads the same store through Muse (ADR 0049).
             #[cfg(feature = "semantic-reasoning")]
             {

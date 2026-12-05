@@ -18,6 +18,8 @@ use littleguy_core::ASSISTANT_KIND;
 use littleguy_stores::aletheia::{AletheiaStores, Recall, RecallKind, Recalled};
 use serde_json::{Value, json};
 
+use crate::protocol::{RecallHit, Response};
+
 /// The hits of one recall when the call names no limit.
 pub const DEFAULT_LIMIT: usize = 8;
 
@@ -155,6 +157,123 @@ pub fn row(hit: &Recalled) -> Value {
         json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
     });
     row
+}
+
+/// The search behind the owner's `recall` request (ADR 0061). It is the
+/// tool's search: the same store, scope and refresh.
+#[derive(Clone)]
+pub struct Recaller {
+    stores: Arc<AletheiaStores>,
+    scope: MemoryScope,
+    refresh: Option<Arc<dyn crate::mirror::Refresh>>,
+}
+
+impl std::fmt::Debug for Recaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recaller")
+            .field("scope", &self.scope.as_str())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Recaller {
+    /// The search of the assistant of `owner` over `stores`.
+    #[must_use]
+    pub fn new(
+        stores: &Arc<AletheiaStores>,
+        owner: &str,
+        refresh: Option<Arc<dyn crate::mirror::Refresh>>,
+    ) -> Self {
+        Self {
+            stores: Arc::clone(stores),
+            scope: scope_of(owner),
+            refresh,
+        }
+    }
+}
+
+/// The hit of the owner's `recall`, from one row of the tool.
+#[must_use]
+pub fn hit(found: &Recalled) -> RecallHit {
+    let row = row(found);
+    let text = |key: &str| match &row[key] {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let name = ["note", "idea", "goal", "skill", "script", "finding", "page"]
+        .iter()
+        .find_map(|key| text(key));
+    // The clamp keeps the score in 0..=1000, so the cast keeps every value.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the clamp keeps the value in 0..=1000"
+    )]
+    let score_permille = (f64::from(found.score).clamp(0.0, 1.0) * 1000.0).round() as u32;
+    RecallHit {
+        kind: text("kind").unwrap_or_default(),
+        text: found.text.clone(),
+        score_permille,
+        current: found.current,
+        block: found.block.clone(),
+        name,
+        at: text("at"),
+    }
+}
+
+/// What the owner's `recall` asks: the fields of the request.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ask<'a> {
+    /// What to look for.
+    pub query: &'a str,
+    /// What to search, or every kind.
+    pub what: Option<&'a str>,
+    /// The most hits, or the default.
+    pub limit: Option<u64>,
+    /// The time to search as of, or now.
+    pub as_of: Option<&'a str>,
+}
+
+/// The answer to the owner's `recall` (ADR 0061). It reads only: no
+/// model call and no write, beyond the refresh that the tool also runs.
+pub async fn answer(recaller: Option<&Recaller>, ask: &Ask<'_>) -> Response {
+    let Some(recaller) = recaller else {
+        return Response::Off {
+            message: String::from(
+                "recall needs the memory on: set [memory] enabled = true in lg.toml",
+            ),
+        };
+    };
+    let mut input = json!({ "query": ask.query });
+    if let Some(what) = ask.what {
+        input["kind"] = json!(what);
+    }
+    if let Some(limit) = ask.limit {
+        input["limit"] = json!(limit);
+    }
+    if let Some(as_of) = ask.as_of {
+        input["as_of"] = json!(as_of);
+    }
+    let recall = match parse(&input, &recaller.scope) {
+        Ok(recall) => recall,
+        Err(error) => {
+            return Response::Error {
+                message: error.to_string(),
+            };
+        }
+    };
+    if let Some(refresh) = &recaller.refresh {
+        refresh.refresh().await;
+    }
+    match recaller.stores.recall(&recall).await {
+        Ok(found) => Response::Recalled {
+            hits: found.iter().map(hit).collect(),
+        },
+        Err(error) => Response::Error {
+            message: error.to_string(),
+        },
+    }
 }
 
 /// The `recall` tool over `stores`, for the assistant of `owner`. Each
@@ -388,5 +507,92 @@ mod tests {
         assert_eq!(rows[0]["current"], json!(true));
         assert_eq!(rows[0]["block"], json!("memory"));
         assert!(rows[0]["at"].is_string());
+    }
+
+    async fn recaller_with(text: &str) -> Recaller {
+        let stores = Arc::new(
+            AletheiaStores::open_in_memory(
+                Arc::new(HashingEmbedder::default()),
+                littleguy_core::config::DEFAULT_HISTORY,
+            )
+            .await
+            .unwrap(),
+        );
+        stores
+            .apply(
+                &scope(),
+                MemoryOp::Add {
+                    block: "memory".into(),
+                    text: text.into(),
+                },
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        Recaller::new(&stores, "mark", None)
+    }
+
+    #[tokio::test]
+    async fn the_owner_recall_answers_hits_as_the_tool_finds_them() {
+        let recaller = recaller_with("Kestrel owes Marta five coins").await;
+        let Response::Recalled { hits } = answer(
+            Some(&recaller),
+            &Ask {
+                query: "Kestrel coins",
+                what: Some("facts"),
+                limit: Some(3),
+                as_of: None,
+            },
+        )
+        .await
+        else {
+            panic!("a recall");
+        };
+        assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
+        assert_eq!(hits[0].kind, "fact");
+        assert_eq!(hits[0].block.as_deref(), Some("memory"));
+        assert!(hits[0].current);
+        assert!(hits[0].at.is_some());
+        assert!(hits[0].score_permille <= 1000);
+        assert!(hits.len() <= 3);
+        assert!(format!("{recaller:?}").contains("agent:assistant/mark"));
+    }
+
+    #[tokio::test]
+    async fn the_owner_recall_refuses_a_bad_search_and_is_off_without_memory() {
+        let recaller = recaller_with("Mark drinks tea").await;
+        let tea = Ask {
+            query: "tea",
+            ..Ask::default()
+        };
+        for ask in [
+            Ask { query: "  ", ..tea },
+            Ask {
+                what: Some("letters"),
+                ..tea
+            },
+            Ask {
+                limit: Some(0),
+                ..tea
+            },
+            Ask {
+                as_of: Some("last spring"),
+                ..tea
+            },
+        ] {
+            assert!(
+                matches!(answer(Some(&recaller), &ask).await, Response::Error { .. }),
+                "{ask:?}"
+            );
+        }
+        let then = Ask {
+            as_of: Some("2026-03-01"),
+            ..tea
+        };
+        assert!(matches!(
+            answer(Some(&recaller), &then).await,
+            Response::Recalled { .. }
+        ));
+        assert!(matches!(answer(None, &tea).await, Response::Off { .. }));
     }
 }

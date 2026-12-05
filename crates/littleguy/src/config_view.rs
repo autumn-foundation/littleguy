@@ -182,6 +182,13 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "folder_set_in_config": config.skills.dir.is_some(),
             "off_without_refine": config.refine.is_none(),
         },
+        "model": {
+            "provider": config.model.provider.map(|provider| format!("{provider:?}").to_lowercase()),
+            "name": config.model.name,
+            "reasoning": config.model.reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
+            "council_name": config.model.council_name,
+            "reviewer_name": config.model.reviewer_name,
+        },
         "council": config.council.as_ref().map(|council| json!({
             "accept": council.accept.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),
             "members": council.members,

@@ -65,6 +65,111 @@
         }
       ]
     },
+    "ModelConfig": {
+      "additionalProperties": false,
+      "description": "The models of the agent, from `[model]` (ADR 0060).\n\nEach key that is set wins over its flag and its variable. So a control\nplane that writes the config picks the model of each agent. The API\nkeys stay in the environment.",
+      "properties": {
+        "council_name": {
+          "description": "The model of the council, as `--council-model-name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "The model name, as `--model-name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelProvider"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The provider, as `--model`."
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelReasoning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reasoning effort, as `--reasoning`."
+        },
+        "reviewer_name": {
+          "description": "The model of the reviewer, as `--reviewer-model-name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ModelProvider": {
+      "description": "The provider of the model of `[model]` (ADR 0060).",
+      "oneOf": [
+        {
+          "const": "offline",
+          "description": "The offline echo model.",
+          "type": "string"
+        },
+        {
+          "const": "claude",
+          "description": "Claude over the Messages API.",
+          "type": "string"
+        },
+        {
+          "const": "openai",
+          "description": "OpenAI, or a server that speaks its API.",
+          "type": "string"
+        },
+        {
+          "const": "openrouter",
+          "description": "OpenRouter.",
+          "type": "string"
+        }
+      ]
+    },
+    "ModelReasoning": {
+      "description": "How hard a reasoning model thinks, in `[model]` (ADR 0060).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No reasoning.",
+          "type": "string"
+        },
+        {
+          "const": "minimal",
+          "description": "The least that the model offers.",
+          "type": "string"
+        },
+        {
+          "const": "low",
+          "description": "Little reasoning.",
+          "type": "string"
+        },
+        {
+          "const": "medium",
+          "description": "The middle.",
+          "type": "string"
+        },
+        {
+          "const": "high",
+          "description": "The most.",
+          "type": "string"
+        }
+      ]
+    },
     "RawApi": {
       "additionalProperties": false,
       "description": "The `api_get` and `api_send` tools (ADR 0031).",
@@ -1518,6 +1623,10 @@
     "memory": {
       "$ref": "#/$defs/RawMemory",
       "description": "The memory settings."
+    },
+    "model": {
+      "$ref": "#/$defs/ModelConfig",
+      "description": "The models of the assistant (ADR 0060)."
     },
     "owner": {
       "description": "The owner. The assistant is `assistant/<owner>`.",

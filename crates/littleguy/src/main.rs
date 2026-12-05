@@ -1254,6 +1254,42 @@ const fn tenant_files(
     (None, None)
 }
 
+/// `args` with each key of `[model]` that is set over its flag (ADR 0060).
+/// A control plane that writes the config so picks the model of each agent.
+fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
+    use littleguy_core::{ModelProvider, ModelReasoning};
+    let mut args = args.clone();
+    if let Some(provider) = model.provider {
+        args.model = match provider {
+            ModelProvider::Offline => ModelChoice::Offline,
+            ModelProvider::Claude => ModelChoice::Claude,
+            ModelProvider::OpenAi => ModelChoice::OpenAi,
+            ModelProvider::OpenRouter => ModelChoice::OpenRouter,
+        };
+    }
+    if let Some(name) = &model.name {
+        args.model_name = Some(name.clone());
+    }
+    if let Some(reasoning) = model.reasoning {
+        args.reasoning = Some(match reasoning {
+            ModelReasoning::None => ReasoningChoice::None,
+            ModelReasoning::Minimal => ReasoningChoice::Minimal,
+            ModelReasoning::Low => ReasoningChoice::Low,
+            ModelReasoning::Medium => ReasoningChoice::Medium,
+            ModelReasoning::High => ReasoningChoice::High,
+        });
+    }
+    #[cfg(feature = "council")]
+    if let Some(name) = &model.council_name {
+        args.council_model_name = Some(name.clone());
+    }
+    #[cfg(feature = "auto-approve")]
+    if let Some(name) = &model.reviewer_name {
+        args.reviewer_model_name = Some(name.clone());
+    }
+    args
+}
+
 /// Opens the daemon of `owner`, its socket and its camel routes. Only the
 /// host owner takes the chat channels of the environment and the hooks.
 #[expect(
@@ -1267,6 +1303,8 @@ async fn start_owner(
     fleet: Option<&HostFleet>,
 ) -> Result<(Started, web::Owner, HostParts)> {
     let (tenant, runtime) = tenant_files(fleet, &owner);
+    // The model of each owner comes from its own config, then the flags.
+    let args = &with_model(args, &owner.config.model);
     let tenants::Owner {
         config,
         file,
@@ -1833,6 +1871,45 @@ mod tests {
         assert_eq!(council.model_id(), Some("openrouter:small/voter"));
         let error = build_council(&args, db, |_| None).err().unwrap();
         assert!(format!("{error:#}").contains("--council-model-name"));
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn the_model_section_wins_over_the_flags() {
+        let args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "a/b",
+        ]);
+        let plain = with_model(&args, &littleguy_core::ModelConfig::default());
+        assert_eq!(plain.model, ModelChoice::OpenRouter);
+        assert_eq!(plain.model_name.as_deref(), Some("a/b"));
+        let config = littleguy_core::Config::parse(
+            "owner = \"mark\"\n[model]\nname = \"vendor/small\"\nreasoning = \"low\"\n\
+             council_name = \"vendor/tiny\"\nreviewer_name = \"vendor/judge\"",
+        )
+        .unwrap();
+        let set = with_model(&args, &config.model);
+        assert_eq!(set.model, ModelChoice::OpenRouter, "the provider stays");
+        assert_eq!(set.model_name.as_deref(), Some("vendor/small"));
+        assert_eq!(set.reasoning, Some(ReasoningChoice::Low));
+        #[cfg(feature = "council")]
+        assert_eq!(set.council_model_name.as_deref(), Some("vendor/tiny"));
+        #[cfg(feature = "auto-approve")]
+        assert_eq!(set.reviewer_model_name.as_deref(), Some("vendor/judge"));
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let model = build_model(&set, Path::new("/d/lg.db"), key).unwrap();
+        assert_eq!(model.model_id(), Some("openrouter:vendor/small"));
+        let offline =
+            littleguy_core::Config::parse("owner = \"mark\"\n[model]\nprovider = \"offline\"")
+                .unwrap();
+        assert_eq!(
+            with_model(&args, &offline.model).model,
+            ModelChoice::Offline
+        );
     }
 
     fn serve_args(words: &[&str]) -> ServeArgs {

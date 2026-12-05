@@ -23,10 +23,11 @@ pub use config::{
     CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig, CouncilSplit,
     DiscordConfig, EmbeddingsConfig, FirecrackerConfig, FleetConfig, FleetOwnership, FlowConfig,
     FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig, Integration,
-    McpServer, McpTransport, MemoryBackend, MemoryConfig, PatchesConfig, QuietHours, RefineConfig,
-    RefineDimension, Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
-    SandboxApprove, SandboxBackend, SandboxConfig, ScriptsConfig, SkillsConfig, SlackConfig,
-    ToolsConfig, UiConfig, chat_user, discord_sender, san_mateo_integration, slack_sender,
+    McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelConfig, ModelProvider,
+    ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, Replica,
+    ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    SandboxBackend, SandboxConfig, ScriptsConfig, SkillsConfig, SlackConfig, ToolsConfig, UiConfig,
+    chat_user, discord_sender, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
 pub use pairing::{PairingCode, Pending, PendingPairings};

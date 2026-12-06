@@ -74,6 +74,7 @@ impl autumn_web::plugin::Plugin for Assets {
 pub fn routes() -> Vec<autumn_web::Route> {
     routes![
         index,
+        thread,
         manage,
         workspace,
         history,
@@ -284,7 +285,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                 div #thread aria-live="polite" {
                     @match &history {
                         Answer::History { turns } if turns.is_empty() => p.empty { "Say hi to littleguy." },
-                        Answer::History { turns } => @for each in turns { (turn(each)) },
+                        Answer::History { turns } => (thread_turns(turns, None)),
                         other => (note(other)),
                     }
                 }
@@ -317,6 +318,59 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         }
     };
     page(&unread::titled("Chat", count), Some(csrf.token()), &body).into_response()
+}
+
+/// The turns that one read of the thread shows. A long conversation opens
+/// at its end, and the older turns load as the owner scrolls up.
+const THREAD_WINDOW: usize = 40;
+
+/// The turns `start..end` of `count` to show for a read before `before`:
+/// at most [`THREAD_WINDOW`] of them, the last ones before it.
+pub(super) fn thread_window(count: usize, before: Option<usize>) -> std::ops::Range<usize> {
+    let end = before.map_or(count, |before| before.min(count));
+    end.saturating_sub(THREAD_WINDOW)..end
+}
+
+/// The turns of `turns` before `before`, with a button for the older ones
+/// above them. The chat script presses it when the owner scrolls near the
+/// top, and the answer takes its place.
+fn thread_turns(turns: &[Turn], before: Option<usize>) -> Markup {
+    let shown = thread_window(turns.len(), before);
+    html! {
+        @if shown.start > 0 {
+            button.quiet.older type="button"
+                hx-get=(format!("/thread?before={}", shown.start))
+                hx-trigger="click, lg-older" hx-target="this" hx-swap="outerHTML"
+                hx-disabled-elt="this" {
+                "Earlier messages"
+            }
+        }
+        @for each in &turns[shown] { (turn(each)) }
+    }
+}
+
+/// The query of a thread read.
+#[derive(Debug, Deserialize)]
+struct ThreadQuery {
+    before: Option<usize>,
+}
+
+/// The turns of the conversation before `before`, for the chat to put
+/// above the turns that it shows.
+#[get("/thread")]
+async fn thread(
+    State(state): State<AppState>,
+    session: Session,
+    Query(query): Query<ThreadQuery>,
+) -> Response {
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    match ask(&web, Request::History).await {
+        Answer::History { turns } => thread_turns(&turns, query.before).into_response(),
+        other => note(&other).into_response(),
+    }
 }
 
 /// The page of approvals, pairing, refine and connections.

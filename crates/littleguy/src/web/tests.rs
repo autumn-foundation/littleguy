@@ -2267,3 +2267,47 @@ async fn the_tick_hook_ticks_each_owner() {
         .await
         .assert_status(503);
 }
+
+#[test]
+fn a_thread_read_shows_the_last_turns_before_its_mark() {
+    use crate::web::pages::thread_window;
+    assert_eq!(thread_window(0, None), 0..0);
+    assert_eq!(thread_window(12, None), 0..12);
+    assert_eq!(thread_window(95, None), 55..95);
+    assert_eq!(thread_window(95, Some(55)), 15..55);
+    assert_eq!(thread_window(95, Some(15)), 0..15);
+    // A mark past the end, after a new conversation, reads the end.
+    assert_eq!(thread_window(10, Some(55)), 0..10);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chat_opens_at_its_end_and_loads_older_turns() {
+    // The thread is the transcript, so its bound is the window.
+    let mut long = config(false);
+    long.window = 100;
+    let rig = rig(&long).await;
+    let token = sign_in(&rig).await;
+    // 21 messages and their answers: 42 turns, two over the window.
+    for n in 0..21 {
+        let answer = rig
+            .client
+            .post("/chat")
+            .header("X-CSRF-Token", &token)
+            .form(&format!("text=message+{n}"))
+            .send()
+            .await;
+        answer.assert_status(200);
+        rig.client.get(&stream_src(&answer)).send().await;
+    }
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count("#thread .msg", 40);
+    assert_eq!(
+        home.selector_attr("#thread > button.older", "hx-get"),
+        [Some("/thread?before=2".to_owned())]
+    );
+    let older = rig.client.get("/thread?before=2").send().await;
+    older.assert_status(200);
+    assert_eq!(older.selector_text(".msg.you .body"), ["message 0"]);
+    assert_eq!(older.selector_count(".msg"), 2);
+    assert_eq!(older.selector_count("button.older"), 0);
+}

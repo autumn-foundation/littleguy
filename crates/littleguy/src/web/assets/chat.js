@@ -93,17 +93,45 @@
   const send = form.querySelector("button");
 
   // The thread follows new text while the reader is at its end. A reader
-  // who scrolls up to read keeps the place.
+  // who scrolls up to read keeps the place. Only a scroll of the reader
+  // decides it: the page itself scrolls as the text and the fonts load,
+  // and that scroll must not stop the thread from following.
   let follow = true;
-  scroller.addEventListener("scroll", () => {
-    const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    follow = gap < 48;
-  });
+  let touched = 0;
+  // While the older turns settle, the thread keeps the reader's distance
+  // from its end, so the text in view stays in view.
+  let anchor = null;
+  const touch = () => {
+    touched = Date.now();
+    anchor = null;
+  };
+  for (const kind of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+    scroller.addEventListener(kind, touch, { passive: true });
+  }
+  const older = () => thread.querySelector(":scope > .older:not([disabled])");
   const toBottom = () => {
     scroller.scrollTop = scroller.scrollHeight;
   };
+  // A thread too short to scroll loads its older turns at once. A reader
+  // near the top loads them too.
+  const more = () => {
+    const button = older();
+    const room = scroller.scrollHeight <= scroller.clientHeight;
+    if (button && (room || (scroller.scrollTop < 240 && !follow))) {
+      htmx.trigger(button, "lg-older");
+    }
+  };
+  scroller.addEventListener("scroll", () => {
+    if (Date.now() - touched < 1500) {
+      const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      follow = gap < 48;
+      more();
+    }
+  });
   const keepUp = () => {
-    if (follow) {
+    if (anchor !== null) {
+      scroller.scrollTop = scroller.scrollHeight - anchor;
+    } else if (follow) {
       toBottom();
     }
   };
@@ -152,6 +180,7 @@
     fit();
     setBusy(true);
     follow = true;
+    anchor = null;
     toBottom();
   });
 
@@ -256,6 +285,21 @@
     found.forEach(read);
   });
 
+  // The older turns take the place of their button, above the reader.
+  document.body.addEventListener("htmx:beforeSwap", (event) => {
+    if (event.detail.target?.classList?.contains("older")) {
+      anchor = scroller.scrollHeight - scroller.scrollTop;
+    }
+  });
+  document.body.addEventListener("htmx:afterSettle", () => {
+    keepUp();
+    more();
+  });
+
+  // Markdown, fonts and pictures change the height of the thread with no
+  // change to its nodes, so a change of size keeps the place too.
+  new ResizeObserver(keepUp).observe(thread);
+
   // Each piece of text changes the thread. Text hides the dots. A model
   // call that starts again, after a tool, clears the text, so the dots
   // show again.
@@ -268,5 +312,6 @@
   }).observe(scroller, { childList: true, subtree: true, characterData: true });
 
   toBottom();
+  more();
   box.focus();
 })();

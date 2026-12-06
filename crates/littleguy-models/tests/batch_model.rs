@@ -26,6 +26,9 @@ struct Seen {
     body: Value,
 }
 
+/// A status that holds the connection open and never answers.
+const STALL: u16 = 0;
+
 /// Serves `answers` in order, one per connection. Returns the base URL and
 /// the requests that it saw.
 async fn serve(answers: Vec<(u16, Value)>) -> TestResult<(String, Arc<Mutex<Vec<Seen>>>)> {
@@ -43,6 +46,14 @@ async fn serve(answers: Vec<(u16, Value)>) -> TestResult<(String, Arc<Mutex<Vec<
             };
             if let Ok(mut log) = log.lock() {
                 log.push(request);
+            }
+            if status == STALL {
+                // The answer never comes, and the socket stays open.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(120)).await;
+                    drop(socket);
+                });
+                continue;
             }
             let body = body.to_string();
             let reply = format!(
@@ -291,7 +302,6 @@ async fn a_person_who_writes_sends_a_waiting_call_live() -> TestResult {
     let (base, seen) = serve(vec![
         (202, created()),
         (200, pending()),
-        (200, pending()),
         (200, completion("live")),
     ])
     .await?;
@@ -309,9 +319,6 @@ async fn a_person_who_writes_sends_a_waiting_call_live() -> TestResult {
         lines(&seen)?,
         [
             "POST batches",
-            "GET batches/batch_1",
-            // The batch may have ended in the wait, so the call asks once
-            // more before it goes live.
             "GET batches/batch_1",
             "POST chat/completions"
         ]
@@ -377,7 +384,6 @@ async fn a_spent_tick_budget_goes_live_until_the_next_tick() -> TestResult {
     let (base, seen) = serve(vec![
         (202, created()),
         (200, pending()),
-        (200, pending()),
         (200, completion("live")),
         (200, completion("live again")),
     ])
@@ -399,7 +405,7 @@ async fn a_spent_tick_budget_goes_live_until_the_next_tick() -> TestResult {
         [
             "POST batches",
             "GET batches/batch_1",
-            "GET batches/batch_1",
+            // The wait spends the rest, so the call asks no more.
             "POST chat/completions",
             "POST chat/completions"
         ]
@@ -416,4 +422,46 @@ async fn a_spent_tick_budget_goes_live_until_the_next_tick() -> TestResult {
 fn only_openrouter_goes_by_batch() {
     let live = OpenAiModel::new(Provider::OpenAi, "sk-test", "gpt");
     assert!(BatchModel::new(live, Arc::new(Book::default()), Pace::shared(), 5).is_err());
+}
+
+#[tokio::test]
+async fn a_person_who_writes_ends_a_stalled_poll() -> TestResult {
+    let (base, seen) = serve(vec![
+        (202, created()),
+        (STALL, Value::Null),
+        (200, completion("live")),
+    ])
+    .await?;
+    let pace = Pace::shared();
+    let live = OpenAiModel::new(Provider::OpenRouter, "sk-test", "vendor/small").base_url(&base);
+    let model = BatchModel::new(live, Arc::new(Book::default()), Arc::clone(&pace), 1)?.unsliced();
+    let call = tokio::spawn(async move { model.chat(&ask("hi")).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _held = pace.hold();
+    let answer = tokio::time::timeout(Duration::from_secs(5), call).await???;
+    assert_eq!(answer.content.len(), 1);
+    assert_eq!(
+        lines(&seen)?,
+        [
+            "POST batches",
+            "GET batches/batch_1",
+            "POST chat/completions"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_poll_ends_with_its_slice() -> TestResult {
+    let (base, _seen) = serve(vec![(202, created()), (STALL, Value::Null)]).await?;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(5),
+        model(&base, Arc::new(Book::default()), Pace::shared())?
+            .timing(200, 10, 10)
+            .chat(&ask("hi")),
+    )
+    .await?;
+    let error = answer.err().ok_or("a stalled poll should yield")?;
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    Ok(())
 }

@@ -466,6 +466,10 @@ impl Kit {
     }
 
     /// Sets the configured block sizes, for new scopes and the stored ones.
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
+    )]
     fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
         let limits = [
             ("memory", config.memory.memory_chars),

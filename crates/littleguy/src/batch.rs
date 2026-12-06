@@ -92,7 +92,7 @@ impl Plan {
 
 /// No plan: this build has no `batch` feature, so no value exists.
 #[cfg(not(feature = "batch"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum Plan {}
 
 /// The batch parts of a daemon: the plan from the start, the pace that the
@@ -122,22 +122,27 @@ impl Batching {
         }
     }
 
-    /// No batch parts: this build has no `batch` feature.
+    /// No batch parts: this build has no `batch` feature, so `plan` is
+    /// always `None`.
     #[cfg(not(feature = "batch"))]
     #[must_use]
-    pub fn new(plan: Option<Plan>) -> Self {
-        match plan {
-            None => Self::default(),
-        }
+    pub const fn new(_plan: Option<Plan>) -> Self {
+        Self {}
     }
 
     /// The harness model name of the unattended calls, or `None` for the
     /// live model.
+    #[cfg(feature = "batch")]
     #[must_use]
     pub fn unattended(&self) -> Option<&'static str> {
-        #[cfg(feature = "batch")]
-        return self.plan.as_ref().map(|_| BATCH_MODEL);
-        #[cfg(not(feature = "batch"))]
+        self.plan.as_ref().map(|_| BATCH_MODEL)
+    }
+
+    /// No batch model: this build has no `batch` feature.
+    #[cfg(not(feature = "batch"))]
+    #[expect(clippy::unused_self, reason = "the batch build reads its plan")]
+    #[must_use]
+    pub const fn unattended(&self) -> Option<&'static str> {
         None
     }
 
@@ -148,20 +153,12 @@ impl Batching {
     /// # Errors
     ///
     /// Returns an error when the live model is not an OpenRouter model.
-    #[cfg_attr(
-        not(feature = "batch"),
-        expect(
-            clippy::unnecessary_wraps,
-            clippy::needless_pass_by_ref_mut,
-            reason = "only the batch build builds a model that can fail"
-        )
-    )]
+    #[cfg(feature = "batch")]
     pub fn models(
         &mut self,
         main: Arc<dyn AgentModel>,
         stores: Option<&Arc<littleguy_stores::SqliteStores>>,
     ) -> anyhow::Result<Models> {
-        #[cfg(feature = "batch")]
         if let (Some(plan), Some(stores)) = (&self.plan, stores) {
             let book: Arc<dyn littleguy_core::batch_wait::BatchBook> = Arc::clone(stores) as _;
             self.council = Some(plan.council_model(Arc::clone(&book), Arc::clone(&self.pace))?);
@@ -170,8 +167,27 @@ impl Batching {
                 batch: Some(plan.model(book, Arc::clone(&self.pace))?),
             });
         }
-        #[cfg(not(feature = "batch"))]
-        let _ = stores;
+        Ok(Models { main, batch: None })
+    }
+
+    /// The models of one assembly: `main` alone, since this build has no
+    /// `batch` feature.
+    ///
+    /// # Errors
+    ///
+    /// Never returns an error. The batch build has the same signature.
+    #[cfg(not(feature = "batch"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        clippy::needless_pass_by_ref_mut,
+        reason = "the batch build builds a model that can fail into self"
+    )]
+    pub fn models(
+        &mut self,
+        main: Arc<dyn AgentModel>,
+        _stores: Option<&Arc<littleguy_stores::SqliteStores>>,
+    ) -> anyhow::Result<Models> {
         Ok(Models { main, batch: None })
     }
 }

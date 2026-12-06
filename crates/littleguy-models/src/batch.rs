@@ -25,6 +25,7 @@
 //! about one and a half times the live price. Most batches end in minutes.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -52,6 +53,10 @@ const LATER_POLL_MS: u64 = 60_000;
 
 /// When a call moves to [`LATER_POLL_MS`].
 const FIRST_POLLS_MS: u64 = 120_000;
+
+/// The longest that one question to OpenRouter takes. The HTTP client
+/// bounds only the connection, so a stalled answer ends here.
+const ASK_MS: u64 = 30_000;
 
 /// The pace of the unattended calls of one agent: who waits for it, and
 /// how much of the wait budget of each tick is spent.
@@ -141,21 +146,37 @@ impl Pace {
     /// Waits `ms` in the spell `spell`, or less when a person comes.
     /// Returns the time it waited.
     async fn wait(&self, spell: &str, ms: u64) -> u64 {
+        self.within(spell, ms, std::future::pending::<()>()).await.1
+    }
+
+    /// Runs `work` for `ms` at most in the spell `spell`, and less when a
+    /// person comes. The time it takes counts against the budget of the
+    /// spell. Returns the output of `work`, or `None` when the time ends
+    /// or a person comes first, and the time it took.
+    async fn within<T>(
+        &self,
+        spell: &str,
+        ms: u64,
+        work: impl Future<Output = T>,
+    ) -> (Option<T>, u64) {
         let start = tokio::time::Instant::now();
         let come = self.come.notified();
         tokio::pin!(come);
         // The future is registered before the check, so a raise between
         // the two still wakes it.
         come.as_mut().enable();
-        if !self.hurried() {
+        let out = if self.hurried() {
+            None
+        } else {
             tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(ms)) => {}
-                () = &mut come => {}
+                out = work => Some(out),
+                () = tokio::time::sleep(Duration::from_millis(ms)) => None,
+                () = &mut come => None,
             }
-        }
-        let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.spend(spell, waited);
-        waited
+        };
+        let took = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.spend(spell, took);
+        (out, took)
     }
 }
 
@@ -309,7 +330,13 @@ impl BatchModel {
         let now = (self.clock)();
         let booked = match self.book.batch_of(&key)? {
             Some(booked) => booked,
-            None => match self.submit(&body, &key).await {
+            None => match self
+                .pace
+                .within(&spell, ASK_MS, self.submit(&body, &key))
+                .await
+                .0
+                .unwrap_or_else(|| Err(Refusal::passing("the batch did not go out in time")))
+            {
                 Ok(id) => {
                     let booked = Booked {
                         batch_id: id,
@@ -335,8 +362,24 @@ impl BatchModel {
         let mut slice_left = self.slice_ms;
         let mut waited_here = 0_u64;
         loop {
-            let status = self.poll(&booked.batch_id, &key).await;
-            let (status, answer) = match status {
+            // A poll counts against the slice and the budget, and a person
+            // ends it, as a wait does.
+            let bound = self
+                .pace
+                .left(&spell, self.budget_ms)
+                .min(slice_left)
+                .min(ASK_MS);
+            // With no time left, the call sends no question it would drop.
+            let (polled, took) = if bound == 0 {
+                (None, 0)
+            } else {
+                self.pace
+                    .within(&spell, bound, self.poll(&booked.batch_id, &key))
+                    .await
+            };
+            waited_here = waited_here.saturating_add(took);
+            slice_left = slice_left.saturating_sub(took);
+            let (status, answer) = match polled.unwrap_or(Polled::Pending) {
                 Polled::Pending => (Status::Pending, None),
                 Polled::Failed => (Status::Failed, None),
                 Polled::Done(answer) => (Status::Done, Some(answer)),

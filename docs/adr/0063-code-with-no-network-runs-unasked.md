@@ -54,5 +54,8 @@ non-root daemon, which is how `lg` runs on a Sprite.
   model reads.
 - The pivot needs user namespaces on the host. A host without them fails
   each run with the engine error, so the owner sees it at the first call.
+  Ubuntu 24.04 refuses them by default through AppArmor. CI turns that off
+  with `sysctl`, and `LG_REQUIRE_PRIVATE_FILES` makes the tests fail rather
+  than skip. Elsewhere a test skips on such a host.
 - zerg can turn this on in its base config for each Sprite. That is a zerg
   change.

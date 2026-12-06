@@ -241,7 +241,7 @@ mod tests {
     mod files {
         use std::os::unix::fs::PermissionsExt as _;
 
-        use autumn_harvest::sandbox::{RunStatus, SandboxRequest};
+        use autumn_harvest::sandbox::{RunStatus, SandboxError, SandboxRequest};
         use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles};
         use tokio_util::sync::CancellationToken;
 
@@ -257,7 +257,15 @@ mod tests {
             (dir, path)
         }
 
-        async fn cat(files: SandboxFiles, path: &str) -> (RunStatus, String) {
+        /// Whether a run may not skip when the host refuses a private file
+        /// system. CI sets it, so the isolation is checked there.
+        fn must_isolate() -> bool {
+            std::env::var_os("LG_REQUIRE_PRIVATE_FILES").is_some()
+        }
+
+        /// The output of `cat path; ls /`, or `None` when the host refuses
+        /// the private file system. A refused run fails closed: no code runs.
+        async fn cat(files: SandboxFiles, path: &str) -> Option<(RunStatus, String)> {
             let runtime = super::super::runtime(&SandboxConfig {
                 backend: SandboxBackend::Process,
                 network: false,
@@ -270,28 +278,37 @@ mod tests {
                     &SandboxRequest::new("sh", format!("cat '{path}'; ls /")),
                     &CancellationToken::new(),
                 )
-                .await
-                .unwrap();
-            (out.status, out.stdout)
+                .await;
+            match out {
+                Ok(out) => Some((out.status, out.stdout)),
+                Err(SandboxError::Unavailable(reason)) if !must_isolate() => {
+                    eprintln!("skipped: {reason}");
+                    None
+                }
+                Err(error) => panic!("{error:?}"),
+            }
         }
 
         #[tokio::test]
         async fn shared_files_show_the_daemon_to_the_code() {
             let (_dir, path) = daemon_file();
-            let (_, stdout) = cat(SandboxFiles::Shared, &path).await;
+            let (_, stdout) = cat(SandboxFiles::Shared, &path).await.unwrap();
             assert!(stdout.contains("the memory of the owner"), "{stdout}");
         }
 
         #[tokio::test]
         async fn private_files_hide_the_daemon_from_the_code() {
             let (_dir, path) = daemon_file();
-            let (status, stdout) = cat(
+            let Some((status, stdout)) = cat(
                 SandboxFiles::Private {
                     read_only: Vec::new(),
                 },
                 &path,
             )
-            .await;
+            .await
+            else {
+                return;
+            };
             assert!(!stdout.contains("the memory of the owner"), "{stdout}");
             assert!(stdout.contains("usr"), "{stdout}");
             assert!(!stdout.contains("home"), "{stdout}");
@@ -301,13 +318,16 @@ mod tests {
         #[tokio::test]
         async fn a_read_only_folder_reaches_the_code() {
             let (dir, path) = daemon_file();
-            let (_, stdout) = cat(
+            let Some((_, stdout)) = cat(
                 SandboxFiles::Private {
                     read_only: vec![dir.path().to_path_buf()],
                 },
                 &path,
             )
-            .await;
+            .await
+            else {
+                return;
+            };
             assert!(stdout.contains("the memory of the owner"), "{stdout}");
         }
     }

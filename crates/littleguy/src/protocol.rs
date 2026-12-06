@@ -204,6 +204,14 @@ pub enum Request {
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
     SqlProfile,
+    /// What the assistant spent on models since `since_ms`, one row for
+    /// each model, from the cost ledger (ADR spend-of-an-agent). The ledger
+    /// keeps the runs of `[runs] keep_days`, so an older window comes back
+    /// short. Only the owner may.
+    Spend {
+        /// The start of the window, in milliseconds since the Unix epoch.
+        since_ms: i64,
+    },
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does, and change nothing (ADR 0061). Only the owner may.
     Recall {
@@ -765,6 +773,23 @@ pub struct Usage {
     pub unpriced_calls: u64,
 }
 
+/// What one model cost in a window, from the cost ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSpend {
+    /// The model id.
+    pub model: String,
+    /// The model calls.
+    pub calls: u64,
+    /// The input tokens.
+    pub input_tokens: u64,
+    /// The output tokens.
+    pub output_tokens: u64,
+    /// The cost of the priced calls, in millionths of a US dollar.
+    pub cost_usd_micros: u64,
+    /// The calls with no price. When it is not zero, the cost is a floor.
+    pub unpriced_calls: u64,
+}
+
 /// The answer of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -981,6 +1006,14 @@ pub enum Response {
     SqlProfile {
         /// The totals, the slow list and the plans.
         profile: Box<littleguy_stores::sql_profile::Snapshot>,
+    },
+    /// What the assistant spent on models in a window, the most
+    /// expensive model first.
+    Spend {
+        /// The start of the window, in milliseconds since the Unix epoch.
+        since_ms: i64,
+        /// One row for each model that the window called.
+        models: Vec<ModelSpend>,
     },
     /// What a `recall` found, best first.
     Recalled {
@@ -1465,6 +1498,27 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    #[test]
+    fn the_spend_request_and_answer_round_trip() {
+        let request = Request::Spend { since_ms: 1_700 };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"spend","since_ms":1700}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Spend {
+            since_ms: 1_700,
+            models: vec![ModelSpend {
+                model: String::from("m"),
+                calls: 2,
+                input_tokens: 10,
+                output_tokens: 3,
+                cost_usd_micros: 40,
+                unpriced_calls: 0,
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 
     #[test]

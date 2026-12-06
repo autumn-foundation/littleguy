@@ -150,6 +150,7 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
+            Request::Spend { since_ms } => self.spend(*since_ms).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
@@ -257,6 +258,29 @@ impl View {
             generation: 0,
         };
         Ok(store.load(&mount).await?)
+    }
+
+    /// What the assistant spent since `since_ms`. The ledger read blocks,
+    /// so it runs on a blocking thread.
+    async fn spend(&self, since_ms: i64) -> Result<Response> {
+        let log = littleguy_stores::runlog::RunLog::new(&self.runtime);
+        let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
+            .await
+            .context("the spend read stopped")?
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        let models = rows
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                calls: count(row.calls),
+                input_tokens: count(row.input_tokens),
+                output_tokens: count(row.output_tokens),
+                cost_usd_micros: count(row.cost_usd_micros),
+                unpriced_calls: count(row.unpriced),
+                model: row.model,
+            })
+            .collect();
+        Ok(Response::Spend { since_ms, models })
     }
 
     async fn workspace_files(&self, state: Option<AgentState>) -> Result<Response> {

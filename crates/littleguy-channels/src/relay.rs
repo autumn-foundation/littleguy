@@ -99,6 +99,16 @@ impl RelayApi {
             .ok_or_else(|| ChannelError::Decode(String::from("the relay named no channel")))
     }
 
+    /// Tells the relay that no request waits any more, so the messages that
+    /// lg held may come again now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the relay does not answer 2xx.
+    pub async fn release(&self) -> Result<(), ChannelError> {
+        self.call("release", &json!({})).await.map(drop)
+    }
+
     /// One JSON call to `<base>/<path>` with the bearer token.
     async fn call(&self, path: &str, body: &Value) -> Result<Value, ChannelError> {
         let response = self

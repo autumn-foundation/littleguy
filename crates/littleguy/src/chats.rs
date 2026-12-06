@@ -54,6 +54,22 @@ impl Chats {
         let _ = self.relay.set(api);
     }
 
+    /// Tells the relay of zerg that no request waits any more, so the
+    /// messages that lg held come again now. The call runs on its own
+    /// task. A failure only logs: zerg tries a held message again later on
+    /// its own.
+    #[cfg(feature = "chat-relay")]
+    pub fn release_relay(&self) {
+        let Some(relay) = self.relay.get().cloned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if let Err(error) = relay.release().await {
+                tracing::warn!(%error, "the relay did not take the release");
+            }
+        });
+    }
+
     /// Sends `text` to `channel` on `service`.
     ///
     /// # Errors

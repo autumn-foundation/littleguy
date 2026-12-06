@@ -10,7 +10,7 @@ use std::sync::Arc;
 use littleguy_channels::{DmMessage, RelayApi, Service};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Daemon, Handle, Job, Press, decide_press, gate, try_deliver};
+use super::{ChatFailure, Daemon, Handle, Job, Press, decide_press, gate, try_deliver};
 use crate::chats::Chats;
 
 /// Gives the chat clients of `daemon` the relay `api`.
@@ -44,9 +44,12 @@ impl RelayInbox {
     ///
     /// # Errors
     ///
-    /// Returns why the run or the send failed, so zerg tries again.
-    pub async fn message(&self, service: Service, message: DmMessage) -> Result<(), String> {
-        try_deliver(&self.chats, &self.jobs, service, message).await
+    /// Returns [`ChatFailure::Held`] while a request waits: zerg keeps the
+    /// message, and lg calls the release of the relay once the wait ends.
+    /// Returns [`ChatFailure::Failed`] when the run or the send failed, so
+    /// zerg tries again.
+    pub async fn message(&self, service: Service, message: DmMessage) -> Result<(), ChatFailure> {
+        try_deliver(&self.chats, &self.jobs, service, message, true).await
     }
 
     /// Decides one button press on `service`. `None` means the daemon

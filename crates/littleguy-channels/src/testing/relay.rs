@@ -31,6 +31,7 @@ pub struct Relayed {
 struct State {
     sent: Vec<Relayed>,
     refused: usize,
+    released: usize,
     down: bool,
 }
 
@@ -92,6 +93,23 @@ impl FakeRelay {
         lock(&self.state).refused
     }
 
+    /// How many times lg said that held messages may come again.
+    #[must_use]
+    pub fn released(&self) -> usize {
+        lock(&self.state).released
+    }
+
+    /// Waits until lg said `count` times that held messages may come.
+    pub async fn wait_for_released(&self, count: usize) {
+        loop {
+            let notified = self.changed.notified();
+            if self.released() >= count {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Makes each send fail with 503, or work again.
     pub fn set_down(&self, down: bool) {
         lock(&self.state).down = down;
@@ -145,6 +163,10 @@ impl FakeRelay {
                 text: body["text"].as_str().unwrap_or_default().to_owned(),
                 buttons,
             });
+            self.changed.notify_waiters();
+            (200, json!({}))
+        } else if target.ends_with("/release") {
+            lock(&self.state).released += 1;
             self.changed.notify_waiters();
             (200, json!({}))
         } else if target.ends_with("/dm") {

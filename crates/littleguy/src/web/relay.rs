@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::Web;
-use crate::daemon::{RelayAnswer, RelayInbox};
+use crate::daemon::{ChatFailure, RelayAnswer, RelayInbox};
 
 /// The routes of the relay hooks.
 pub fn routes() -> Vec<autumn_web::Route> {
@@ -149,10 +149,16 @@ async fn message(State(state): State<AppState>, headers: HeaderMap, body: String
         author_id,
         content,
     };
-    // A failure answers 503, so zerg keeps the message and tries again.
+    // A held message answers 409 and a failure 503. zerg keeps the
+    // message either way and tries again.
     match inbox.message(service, message).await {
         Ok(()) => Json(json!({})).into_response(),
-        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, format!("{error}\n")).into_response(),
+        Err(error @ ChatFailure::Held) => {
+            (StatusCode::CONFLICT, format!("{error}\n")).into_response()
+        }
+        Err(error @ ChatFailure::Failed(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, format!("{error}\n")).into_response()
+        }
     }
 }
 

@@ -26,7 +26,7 @@ const GUIDE: &str = "docs/roadmap.md";
 const ADRS: &str = "docs/adr";
 /// The highest ADR number. A new ADR takes a name instead. This includes the
 /// numbers that open PRs took before the names began.
-const LAST_NUMBERED_ADR: u32 = 66;
+const LAST_NUMBERED_ADR: u32 = 67;
 /// ADR files that share a number from before the names began. Only these
 /// files are exempt, so a third file with that number still fails.
 const LEGACY_DUPLICATE_ADRS: &[&str] = &[

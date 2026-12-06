@@ -35,7 +35,7 @@ not a number.
 
 - `status` is `next`, `planned`, `idea`, `done` or `moved`. Add
   `pr: 42` when the PR is known. Only entries from before the names carry
-  an `id` (M0 to M5.21, F1 to F6, R1). Never give a new entry one.
+  an `id` (M0 to M5.22, F1 to F6, R1). Never give a new entry one.
 - To finish an entry, change `status` in its own file. Never edit this
   page to add an entry: the check refuses a table row here.
 
@@ -43,7 +43,7 @@ not a number.
 
 A new ADR is `docs/adr/<name>.md`, with the heading `# ADR: <Title>`, and
 no number. Cite it by its name, such as "ADR a-browse-tool". Numbers
-stop at 0066, the last one taken before the names. Those files keep
+stop at 0067, the last one taken before the names. Those files keep
 their names, because links point at them. The two files of ADR 0052 are
 from before the check.
 

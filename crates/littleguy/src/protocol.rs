@@ -217,6 +217,21 @@ pub enum Request {
         /// The draft.
         draft: i64,
     },
+    /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
+    /// refuses a name that a skill has, unless `replace` is set. Only the
+    /// owner may.
+    AddSkill {
+        /// The name that the model loads it by.
+        name: String,
+        /// When to load it, on one line.
+        description: String,
+        /// The know-how, in markdown.
+        body: String,
+        /// Write over a skill of that name. Its old file goes to the
+        /// retired folder first.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
+    },
     /// Move the skill `name` to the retired folder. Only the owner may.
     RetireSkill {
         /// The skill.
@@ -1173,6 +1188,33 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(request, Request::ChatStream { .. }));
+    }
+
+    /// ADR 0067: an add that does not replace leaves `replace` off the
+    /// wire, and a caller that omits it adds.
+    #[test]
+    fn an_added_skill_replaces_only_when_asked() {
+        let add = Request::AddSkill {
+            name: String::from("deploy"),
+            description: String::from("Ship the site."),
+            body: String::from("1. Build."),
+            replace: false,
+        };
+        let json = serde_json::json!({
+            "kind": "add_skill", "name": "deploy",
+            "description": "Ship the site.", "body": "1. Build.",
+        });
+        assert_eq!(serde_json::to_value(&add).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), add);
+        let replace = Request::AddSkill {
+            name: String::from("deploy"),
+            description: String::from("Ship the site."),
+            body: String::from("1. Build."),
+            replace: true,
+        };
+        let json = serde_json::to_value(&replace).unwrap();
+        assert_eq!(json["replace"], true);
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), replace);
     }
 
     #[test]

@@ -182,7 +182,8 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `held` holds may only read (ADR 0054).
 /// With `[compaction]`, the assistant saves progress notes near the request
-/// cap, and the engine resets its window (ADR 0043).
+/// cap, and the engine resets its window (ADR 0043). With `[user] about`,
+/// each model call starts with the profile of the owner (ADR 0066).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -210,6 +211,9 @@ pub fn harness(
     if let Some(section) = &config.compaction {
         profile = keep_tick_notes(profile.context_reset(section.context_reset()));
     }
+    // The profile stays out of the system prompt, so a refine overlay
+    // cannot drop it (ADR 0066).
+    let model = crate::owner_profile::wrap(model, &config.user);
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
     let harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
@@ -447,13 +451,17 @@ fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> R
     )
 }
 
-/// The text parts of `message`, trimmed, with a blank line between them.
+/// The text parts of `message`, trimmed, with a blank line between them. A
+/// clock line at the head of a part is not what anyone wrote, so it goes
+/// (ADR 0065).
 fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
     message
         .content
         .iter()
         .filter_map(|part| match part {
-            autumn_harvest_agent::ContentPart::Text(text) => Some(text.trim()),
+            autumn_harvest_agent::ContentPart::Text(text) => {
+                Some(crate::clock::unstamped(text.trim()).trim())
+            }
             _ => None,
         })
         .filter(|text| !text.is_empty())
@@ -881,7 +889,7 @@ impl Daemon {
     }
 
     /// Sets the clock of the daemon and of its runtime. A test seam.
-    #[cfg(all(test, any(feature = "discord", feature = "sandbox")))]
+    #[cfg(all(test, any(feature = "discord", feature = "sandbox", feature = "clock")))]
     fn with_clock(mut self, clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         let clock: Clock = Arc::new(clock);
         let runtime = Arc::clone(&clock);
@@ -983,6 +991,10 @@ impl Daemon {
             routing: self.routing.clone(),
             routes: config.camel.clone(),
             links: self.kit.camel.clone(),
+            #[cfg(feature = "clock")]
+            zone: config
+                .clock_on()
+                .then(|| crate::clock::zone(&config.memory.timezone)),
         }
     }
 
@@ -1099,6 +1111,7 @@ impl Daemon {
             request @ (Request::Skills
             | Request::AcceptSkill { .. }
             | Request::DeclineSkill { .. }
+            | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
@@ -1185,7 +1198,20 @@ impl Daemon {
         let _ = (held, before);
         let key = inbound.message_id.as_str();
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
-            let op = AgentOp::message_with_id(inbound.text.as_str(), key);
+            // The model reads the time at the head of the message (ADR 0065).
+            #[cfg(feature = "clock")]
+            let stamped = self.kit.config.clock_on().then(|| {
+                crate::clock::stamped(
+                    &inbound.text,
+                    (self.clock)(),
+                    &crate::clock::zone(&self.kit.config.memory.timezone),
+                )
+            });
+            #[cfg(feature = "clock")]
+            let text = stamped.as_deref().unwrap_or(&inbound.text);
+            #[cfg(not(feature = "clock"))]
+            let text = inbound.text.as_str();
+            let op = AgentOp::message_with_id(text, key);
             let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
             Ok((mark, outcome.signal_delivered))
         });
@@ -1729,6 +1755,14 @@ impl Daemon {
             #[cfg(not(feature = "self-debug"))]
             let _ = (kind, finished);
         }
+        // The tick reads the time of its wake (ADR 0065).
+        #[cfg(feature = "clock")]
+        wake.set_zone(
+            self.kit
+                .config
+                .clock_on()
+                .then(|| crate::clock::zone(&self.kit.config.memory.timezone)),
+        );
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
         };
@@ -4512,7 +4546,9 @@ mod tests {
                 .content
                 .iter()
                 .filter_map(|part| match part {
-                    autumn_harvest_agent::ContentPart::Text(text) => Some(text.as_str()),
+                    autumn_harvest_agent::ContentPart::Text(text) => {
+                        Some(crate::clock::unstamped(text))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -4571,8 +4607,9 @@ mod tests {
             let user = last.map(Self::text).unwrap_or_default();
             // A tick prompt starts with its mark line. The model reads past it.
             let user = if crate::wake::is_tick(&user) {
-                user.split_once('\n')
-                    .map_or_else(String::new, |(_, rest)| rest.to_owned())
+                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
+                    crate::clock::unstamped(rest).to_owned()
+                })
             } else {
                 user
             };
@@ -7401,6 +7438,78 @@ mod tests {
         ));
     }
 
+    /// ADR 0067: the owner adds a skill through the socket. It is live at
+    /// once, a name that a skill has needs `replace`, and only the owner
+    /// may.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_adds_a_skill_that_reaches_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        let add = |body: &str, replace: bool| Request::AddSkill {
+            name: String::from("deploy"),
+            description: String::from("Ship the site."),
+            body: body.to_owned(),
+            replace,
+        };
+
+        assert!(matches!(
+            daemon.handle_request(UID + 1, add("1. Build.", false)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+        let Response::Skills { skills, .. } =
+            daemon.handle_request(UID, add("1. Build.", false)).await
+        else {
+            panic!("the add failed");
+        };
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].author.as_deref(), Some("owner"));
+        assert_eq!(skills[0].body, "1. Build.");
+        // The add syncs the overlay, so no tick is needed.
+        let recall = daemon.handle_request(UID, request("a-1", "recall")).await;
+        assert!(reply_text(&recall).contains("`deploy`: Ship the site."));
+
+        // The same name again is refused, and changes nothing.
+        assert!(matches!(
+            daemon.handle_request(UID, add("2. Push.", false)).await,
+            Response::Error { message } if message.contains("send replace")
+        ));
+        assert!(!shelf.join(crate::skills::RETIRED).exists());
+
+        // With replace, the old file goes to the retired folder.
+        let Response::Skills { skills, .. } =
+            daemon.handle_request(UID, add("2. Push.", true)).await
+        else {
+            panic!("the replace failed");
+        };
+        assert_eq!(skills[0].body, "2. Push.");
+        assert!(shelf.join(crate::skills::RETIRED).is_dir());
+
+        // A name that the engine refuses never reaches the folder.
+        let bad = Request::AddSkill {
+            name: String::from("../escape"),
+            description: String::from("No."),
+            body: String::new(),
+            replace: false,
+        };
+        assert!(matches!(
+            daemon.handle_request(UID, bad).await,
+            Response::Error { message } if message.contains("the name must hold")
+        ));
+        assert!(!dir.path().join("escape").exists());
+    }
+
     #[cfg(not(feature = "skills"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_build_without_skills_says_so() {
@@ -7491,6 +7600,8 @@ mod tests {
 
     #[cfg(feature = "api")]
     mod api;
+    #[cfg(feature = "clock")]
+    mod clock;
     #[cfg(feature = "compaction")]
     mod compaction;
     #[cfg(feature = "mcp")]

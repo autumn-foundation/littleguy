@@ -420,6 +420,10 @@ pub struct Wake {
     /// Whether a brief is armed now. The brief delivery reads it, so a
     /// heartbeat answer never goes out as a brief.
     brief_armed: Arc<AtomicBool>,
+    /// The time zone of the clock line of each tick (ADR 0065). With
+    /// `None`, a tick has no clock line.
+    #[cfg(feature = "clock")]
+    zone: Option<jiff::tz::TimeZone>,
 }
 
 impl Wake {
@@ -498,6 +502,8 @@ impl Wake {
             followup: None,
             armed: None,
             brief_armed,
+            #[cfg(feature = "clock")]
+            zone: Some(jiff::tz::TimeZone::UTC),
         }))
     }
 
@@ -516,7 +522,16 @@ impl Wake {
             followup: None,
             armed: None,
             brief_armed,
+            #[cfg(feature = "clock")]
+            zone: Some(jiff::tz::TimeZone::UTC),
         }
+    }
+
+    /// Sets the time zone of the clock line of each tick, or `None` for no
+    /// line. The zone is UTC until this call.
+    #[cfg(feature = "clock")]
+    pub fn set_zone(&mut self, zone: Option<jiff::tz::TimeZone>) {
+        self.zone = zone;
     }
 
     /// Sets the next wake that the assistant booked, at `now`. A sooner
@@ -669,6 +684,17 @@ impl Wake {
                 )
             }
         };
+        // The tick reads the time of its wake after its mark (ADR 0065).
+        // The time is in the key already, so the stamp keeps one key per
+        // wake.
+        #[cfg(feature = "clock")]
+        let heartbeat = {
+            let mut heartbeat = heartbeat;
+            if let Some(zone) = &self.zone {
+                heartbeat.prompt = crate::clock::stamped_tick(&heartbeat.prompt, at, zone);
+            }
+            heartbeat
+        };
         Some(Arm::keyed(
             &prefix,
             at,
@@ -801,6 +827,43 @@ mod tests {
     /// arm sets.
     fn base(key: &str) -> &str {
         key.split_once('#').map_or(key, |(wake, _)| wake)
+    }
+
+    #[cfg(feature = "clock")]
+    #[test]
+    fn a_tick_reads_the_local_time_of_its_wake_after_its_mark() {
+        let now = at("2026-11-06T08:00:00Z");
+        let mut wake = plan(
+            Some(&brief(DEFAULT_BRIEF_SCHEDULE, "Europe/London")),
+            None,
+            now,
+        );
+        // UTC until the daemon sets the zone of the owner.
+        let utc = wake.clone().arm(now, 0).unwrap();
+        assert!(
+            set(&utc)
+                .prompt
+                .contains("\n[littleguy clock] Monday 2026-11-09 07:30 UTC, UTC+00:00 (UTC)\n")
+        );
+        wake.set_zone(Some(crate::clock::zone("America/New_York")));
+        let arm = wake.arm(now, 0).unwrap();
+        let prompt = &set(&arm).prompt;
+        assert!(is_tick(prompt));
+        assert!(prompt.starts_with(&format!(
+            "{BRIEF_MARK}\n[littleguy clock] Monday 2026-11-09 02:30 EST, UTC-05:00 \
+             (America/New_York)\n"
+        )));
+        // One wake keeps one key, whatever the zone.
+        assert_eq!(base(&arm.key), base(&utc.key));
+        // With the clock off, the tick has no clock line.
+        let mut off = plan(
+            Some(&brief(DEFAULT_BRIEF_SCHEDULE, "Europe/London")),
+            None,
+            now,
+        );
+        off.set_zone(None);
+        let arm = off.arm(now, 0).unwrap();
+        assert!(!set(&arm).prompt.contains("[littleguy clock]"));
     }
 
     #[test]

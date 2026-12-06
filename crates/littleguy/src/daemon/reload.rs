@@ -201,6 +201,13 @@ impl Kit {
         )
         .with(self.mcp.clone())
         .with(outside);
+        // A fresh reading of the time inside a long run (ADR 0065).
+        #[cfg(feature = "clock")]
+        let tools = tools.with(
+            config
+                .clock_on()
+                .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
+        );
         let tools = self.own_tools(config, tools)?;
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
@@ -833,8 +840,15 @@ pub(super) async fn reload_job(
             };
         }
     };
+    // The mapper writes the clock line of each camel message, so a new
+    // clock switch or time zone needs a new mapper too (ADR 0065). Routes
+    // that did not change run on.
     #[cfg(feature = "camel")]
-    if merge.applied.contains(&"camel")
+    let remap = merge.applied.contains(&"camel")
+        || merge.applied.contains(&"memory")
+        || merge.profile.contains(&"clock");
+    #[cfg(feature = "camel")]
+    if remap
         && let Err(error) = reload_camel(
             daemon.camel_mapper(&daemon.kit.config),
             daemon.kit.runtime.clone(),

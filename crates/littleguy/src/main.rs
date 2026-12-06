@@ -34,6 +34,7 @@ mod camel;
 mod camel;
 mod chats;
 mod client;
+mod clock;
 #[cfg(feature = "self-debug")]
 mod config_view;
 #[cfg(feature = "semantic-reasoning")]
@@ -54,6 +55,7 @@ mod mirror;
 mod notes;
 #[cfg(feature = "oauth")]
 mod oauth;
+mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]
 mod patches;

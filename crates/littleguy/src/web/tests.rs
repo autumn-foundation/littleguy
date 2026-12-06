@@ -1119,8 +1119,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
             .into_iter()
             .flatten()
             .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+        // The model reads past the clock line of the daemon.
         let text = last.into_iter().flatten().find_map(|part| match part {
-            ContentPart::Text(text) => Some(text.clone()),
+            ContentPart::Text(text) => Some(crate::clock::unstamped(text).to_owned()),
             _ => None,
         });
         let save = text
@@ -1522,6 +1523,102 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .send()
         .await
         .assert_status(401);
+}
+
+/// ADR 0067: the owner adds a skill from a form on the skills tab, edits
+/// it, and keeps what they typed when the add is refused.
+#[cfg(feature = "skills")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_adds_and_edits_a_skill_on_the_skills_tab() {
+    let rig = rig_on(&config(true), None, Arc::new(Saver)).await;
+    let token = sign_in(&rig).await;
+    let skills = rig.client.get("/workspace?tab=skills").send().await;
+    skills.assert_selector_count("#plan-view a.new[href='/workspace?tab=skills&new=1']", 1);
+    let form = rig.client.get("/workspace?tab=skills&new=1").send().await;
+    form.assert_selector_count("#file form[hx-post='/skills/add'] input[name='name']", 1);
+    form.assert_selector_count("#file input[name='replace']", 1);
+    form.assert_selector_count("#file input[name='replace'][checked]", 0);
+
+    let body = "name=deploy&description=Ship+the+site.&body=1.+Build+%3Cb%3Eit%3C%2Fb%3E.";
+    rig.client
+        .post("/skills/add")
+        .form(body)
+        .send()
+        .await
+        .assert_status(403);
+    let added = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form(body)
+        .send()
+        .await;
+    added.assert_status(200);
+    added.assert_text_contains("#plan-view #file .doc h2", "deploy");
+    added.assert_text_contains("#plan-view .meta", "by owner");
+    added.assert_selector_count("#file b", 0);
+    added.assert_selector_count("#tabs[hx-swap-oob='true']", 1);
+
+    // The same name without replace is refused, and the form keeps the text.
+    let refused = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form("name=deploy&description=Again.&body=2.")
+        .send()
+        .await;
+    refused.assert_text_contains("#plan-view .error", "send replace");
+    refused.assert_selector_count("#file input[name='description'][value='Again.']", 1);
+
+    // Edit opens the form filled, with replace checked, and the save
+    // replaces the skill.
+    let edit = rig
+        .client
+        .get("/workspace?tab=skills&name=deploy&new=1")
+        .send()
+        .await;
+    edit.assert_text_contains("#file .doc h2", "Edit skill");
+    edit.assert_selector_count("#file input[name='replace'][checked]", 1);
+    edit.assert_selector_count("#file input[name='name'][value='deploy']", 1);
+    let replaced = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form("name=deploy&description=Ship+it.&body=2.+Push.&replace=on")
+        .send()
+        .await;
+    replaced.assert_text_contains("#plan-view #file .doc", "Ship it.");
+    rig.client.log_out();
+    rig.client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form(body)
+        .send()
+        .await
+        .assert_status(401);
+}
+
+/// Each SKILL.md that does not load has its own link, which opens it.
+#[cfg(feature = "skills")]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_skill_file_that_does_not_load_opens() {
+    let rig = rig_on(&config(true), None, Arc::new(Saver)).await;
+    sign_in(&rig).await;
+    let shelf = rig.marker.parent().unwrap().join("skills");
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(shelf.join(name)).unwrap();
+        std::fs::write(shelf.join(name).join("SKILL.md"), "no front matter").unwrap();
+    }
+    let path = shelf.join("b").join("SKILL.md").display().to_string();
+    let link = format!(
+        "/workspace?tab=skills&name={}",
+        form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>()
+    );
+    let tab = rig.client.get("/workspace?tab=skills").send().await;
+    tab.assert_selector_count(&format!("nav.files a[href='{link}']"), 1);
+    let second = rig.client.get(&link).send().await;
+    second.assert_text_contains("#file .doc h2", "Does not load");
+    second.assert_text_contains("#file .doc .meta code", &path);
 }
 
 /// A rig with `[scripts]` on a backend that runs nothing, and the folder of

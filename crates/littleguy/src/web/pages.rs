@@ -435,7 +435,7 @@ struct Open {
     /// A skill, by name.
     name: Option<String>,
     /// Any value opens the form of a new skill on the skills tab, filled
-    /// with the skill `name` when one has it (ADR 0066).
+    /// with the skill `name` when one has it (ADR 0067).
     new: Option<String>,
 }
 
@@ -1232,7 +1232,7 @@ fn skills_view(
     }
 }
 
-/// The form of a skill that the owner writes (ADR 0066). The same fields
+/// The form of a skill that the owner writes (ADR 0067). The same fields
 /// post back, so a refused add keeps what the owner typed.
 #[derive(Debug, Default, Deserialize)]
 struct SkillForm {

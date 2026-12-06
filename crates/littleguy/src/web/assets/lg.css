@@ -662,7 +662,7 @@ button.quiet:hover {
   text-decoration: none;
 }
 
-/* The form of a skill that the owner writes (ADR 0066). */
+/* The form of a skill that the owner writes (ADR 0067). */
 .workspace .skill-form {
   display: grid;
   gap: 0.8rem;

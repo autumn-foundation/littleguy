@@ -76,6 +76,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     keep!(owner, model);
     profile!(
         system,
+        user,
         window,
         max_steps,
         max_request_bytes,

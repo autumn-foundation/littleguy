@@ -217,7 +217,7 @@ pub enum Request {
         /// The draft.
         draft: i64,
     },
-    /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0066). It
+    /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
     /// owner may.
     AddSkill {
@@ -1190,7 +1190,7 @@ mod tests {
         assert!(matches!(request, Request::ChatStream { .. }));
     }
 
-    /// ADR 0066: an add that does not replace leaves `replace` off the
+    /// ADR 0067: an add that does not replace leaves `replace` off the
     /// wire, and a caller that omits it adds.
     #[test]
     fn an_added_skill_replaces_only_when_asked() {

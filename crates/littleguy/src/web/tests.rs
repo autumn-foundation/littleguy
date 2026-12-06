@@ -1525,7 +1525,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .assert_status(401);
 }
 
-/// ADR 0066: the owner adds a skill from a form on the skills tab, edits
+/// ADR 0067: the owner adds a skill from a form on the skills tab, edits
 /// it, and keeps what they typed when the add is refused.
 #[cfg(feature = "skills")]
 #[tokio::test(flavor = "multi_thread")]

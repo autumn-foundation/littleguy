@@ -47,6 +47,17 @@ window = 40
 ## cuts each tool result to about a sixth of it.
 # max_request_bytes = 600000
 
+## ------------------------------------------------------------------ user
+
+## What you want the assistant to know about you: who you are, how you
+## work and how you like answers. Each model call starts with it, and the
+## assistant never edits it. What it learns about you goes into its own
+## memory. At most 4000 characters. zerg sets this from your profile.
+# [user]
+# about = """
+# I am Mark. I build agent harnesses in Rust. Keep answers short.
+# """
+
 ## ------------------------------------------------------------------ runs
 
 [runs]

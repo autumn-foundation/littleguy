@@ -20,7 +20,7 @@ use crate::skills;
 /// The author of a skill that the assistant drafted.
 const ASSISTANT_AUTHOR: &str = "littleguy";
 
-/// The author of a skill that the owner wrote (ADR 0066).
+/// The author of a skill that the owner wrote (ADR 0067).
 const OWNER_AUTHOR: &str = "owner";
 
 /// Why the owner may not add the skill `name` to `shelf`, or `None`.

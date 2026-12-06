@@ -331,3 +331,51 @@ async fn a_tenant_reload_keeps_the_fleet_of_the_host_and_its_rules() {
     );
     assert_eq!(daemon.config().system, "New.");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(
+        &file,
+        "[user]\nabout = \"I am Mark. I like short answers.\"",
+    );
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone());
+    daemon.handle_request(UID, chat("m1")).await;
+    let first = model.last_system();
+    // The profile comes first, ahead of the system prompt (ADR 0066).
+    let profile = first.find("I like short answers.").unwrap();
+    let system = first.find(littleguy_core::config::DEFAULT_SYSTEM).unwrap();
+    assert!(profile < system, "{first}");
+
+    write(&file, "[user]\nabout = \"I am Mark. I like long answers.\"");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: Vec::new(),
+            profile: vec![String::from("user")],
+        }
+    );
+    daemon.handle_request(UID, chat("m2")).await;
+    let second = model.last_system();
+    assert!(second.contains("I like long answers."), "{second}");
+    assert!(!second.contains("short answers"), "{second}");
+
+    // A config with no profile sends none.
+    write(&file, "");
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.handle_request(UID, chat("m3")).await;
+    assert!(!model.last_system().contains("<owner_profile>"));
+}

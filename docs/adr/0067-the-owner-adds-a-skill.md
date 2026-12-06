@@ -1,8 +1,8 @@
-# ADR 0066: The owner adds a skill
+# ADR 0067: The owner adds a skill
 
 ## Status
 
-Accepted, 2026-12-06. Milestone M5.21. Mark asked for it from zerg: "the
+Accepted, 2026-12-06. Milestone M5.22. Mark asked for it from zerg: "the
 workspace is missing skills, and I want a way for someone to add skills".
 
 ## Context

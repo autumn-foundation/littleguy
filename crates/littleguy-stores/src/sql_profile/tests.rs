@@ -278,3 +278,31 @@ fn the_slow_threshold_reads_whole_milliseconds() {
     assert!(slow_of(Some("1.5")).is_err());
     assert!(slow_of(Some("-3")).is_err());
 }
+
+#[test]
+fn a_reused_statement_counts_each_run_once() {
+    let (profiler, mut conn) = profiled(Duration::from_secs(60));
+    let fresh = |profiler: &Profiler| {
+        profiler
+            .snapshot()
+            .statements
+            .into_iter()
+            .find(|stat| stat.sql == "SELECT count(*) FROM notes")
+            .map(|stat| stat.counters.vm_steps)
+    };
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        let mut statement = conn.prepare("SELECT count(*) FROM notes").unwrap();
+        let _: i64 = statement.query_row([], |row| row.get(0)).unwrap();
+    });
+    let once = fresh(&profiler).unwrap();
+    assert!(once > 0);
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        let mut statement = conn.prepare("SELECT count(*) FROM notes").unwrap();
+        for _ in 0..3 {
+            let _: i64 = statement.query_row([], |row| row.get(0)).unwrap();
+        }
+    });
+    // Four runs of the same work: SQLite sums 1, 2 and 3 runs for the
+    // reused statement, and the profile takes each difference.
+    assert_eq!(fresh(&profiler).unwrap(), once * 4);
+}

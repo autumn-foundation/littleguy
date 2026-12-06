@@ -154,6 +154,18 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// The counters of the last run alone, when `self` sums the runs of
+    /// one prepared statement and `before` summed the runs before it.
+    #[must_use]
+    pub const fn since(self, before: Self) -> Self {
+        Self {
+            fullscan_steps: self.fullscan_steps.saturating_sub(before.fullscan_steps),
+            sorts: self.sorts.saturating_sub(before.sorts),
+            autoindex_rows: self.autoindex_rows.saturating_sub(before.autoindex_rows),
+            vm_steps: self.vm_steps.saturating_sub(before.vm_steps),
+        }
+    }
+
     const fn add(&mut self, other: Self) {
         self.fullscan_steps = self.fullscan_steps.saturating_add(other.fullscan_steps);
         self.sorts = self.sorts.saturating_add(other.sorts);
@@ -326,6 +338,10 @@ struct Book {
     sites: HashMap<(DbName, &'static str, u32), SiteStat>,
     dbs: HashMap<DbName, DbStat>,
     slow: VecDeque<Slow>,
+    /// The summed counters of the prepared statement that ran last with
+    /// each text. SQLite sums the counters of a statement over its runs, so
+    /// a statement that runs again reports the difference.
+    sums: HashMap<(DbName, String), Counters>,
     /// The new statements of each database whose plan zerg has not read.
     unplanned: HashMap<DbName, Vec<String>>,
 }
@@ -457,16 +473,41 @@ impl Profiler {
             TraceEventCodes::SQLITE_TRACE_PROFILE,
             Some(move |event: TraceEvent<'_>| {
                 if let TraceEvent::Profile(stmt, took) = event {
-                    let counters = Counters {
+                    let sums = Counters {
                         fullscan_steps: status(&stmt, StatementStatus::FullscanStep),
                         sorts: status(&stmt, StatementStatus::Sort),
                         autoindex_rows: status(&stmt, StatementStatus::AutoIndex),
                         vm_steps: status(&stmt, StatementStatus::VmStep),
                     };
-                    profiler.statement(db, &stmt.sql(), took, counters);
+                    let run = status(&stmt, StatementStatus::Run);
+                    let sql = stmt.sql();
+                    let counters = profiler.run_counters(db, &sql, run, sums);
+                    profiler.statement(db, &sql, took, counters);
                 }
             }),
         )
+    }
+
+    /// The counters of one run of `sql`, from the sums that SQLite keeps
+    /// for its prepared statement over `run` runs. The first run of a
+    /// statement reports its sums. A later run reports the difference from
+    /// the sums of the run before, so a reused statement counts each step
+    /// once.
+    pub fn run_counters(&self, db: DbName, sql: &str, run: u64, sums: Counters) -> Counters {
+        let key = (db, collapse(sql));
+        let before = {
+            let mut book = self.book();
+            let before = if run > 1 {
+                book.sums.get(&key).copied().unwrap_or_default()
+            } else {
+                Counters::default()
+            };
+            if book.sums.len() < MAX_STATEMENTS || book.sums.contains_key(&key) {
+                book.sums.insert(key, sums);
+            }
+            before
+        };
+        sums.since(before)
     }
 
     /// Records one run of the statement `sql`.

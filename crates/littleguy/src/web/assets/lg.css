@@ -802,3 +802,7 @@ details.call pre {
 .answer {
   display: contents;
 }
+
+#thread > .older {
+  align-self: center;
+}

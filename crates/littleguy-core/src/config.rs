@@ -2141,11 +2141,11 @@ pub struct SandboxConfig {
     pub network: bool,
     /// When a call waits for a person.
     pub approve: SandboxApprove,
-    /// What files the code of the `process` backend sees (ADR 0063).
+    /// What files the code of the `process` backend sees (ADR 0064).
     pub files: SandboxFiles,
 }
 
-/// What files the code of the `process` backend sees (ADR 0063).
+/// What files the code of the `process` backend sees (ADR 0064).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SandboxFiles {
     /// The files of the daemon. The code can read its databases and reach
@@ -2178,20 +2178,20 @@ pub enum SandboxApprove {
     /// The code stays on this machine. With `network = false`, a call
     /// never waits, even after untrusted input. With the network, it acts
     /// as `Auto`. It needs a backend that hides the daemon: Firecracker,
-    /// or the process backend with `files = "private"` (ADR 0063).
+    /// or the process backend with `files = "private"` (ADR 0064).
     Local,
 }
 
 impl SandboxConfig {
     /// Whether a `run_code` call never waits: `approve = "local"` with no
-    /// network (ADR 0063).
+    /// network (ADR 0064).
     #[must_use]
     pub fn runs_unasked(&self) -> bool {
         self.approve == SandboxApprove::Local && !self.network
     }
 
     /// Whether a reviewer model decides a call that waits: `approve =
-    /// "auto"`, or `"local"` with the network (ADR 0037, ADR 0063).
+    /// "auto"`, or `"local"` with the network (ADR 0037, ADR 0064).
     #[must_use]
     pub const fn reviews(&self) -> bool {
         match self.approve {

@@ -1536,7 +1536,7 @@
         },
         {
           "const": "local",
-          "description": "The code stays on this machine. With `network = false`, a call\nnever waits, even after untrusted input. With the network, it acts\nas `Auto`. It needs a backend that hides the daemon: Firecracker,\nor the process backend with `files = \"private\"` (ADR 0063).",
+          "description": "The code stays on this machine. With `network = false`, a call\nnever waits, even after untrusted input. With the network, it acts\nas `Auto`. It needs a backend that hides the daemon: Firecracker,\nor the process backend with `files = \"private\"` (ADR 0064).",
           "type": "string"
         }
       ]

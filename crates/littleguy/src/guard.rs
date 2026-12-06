@@ -108,7 +108,7 @@ pub enum Code {
     /// and the daemon share the mark.
     Untrusted(Arc<Untrusted>),
     /// No call waits: the code has no network, and the backend hides the
-    /// daemon from it (ADR 0063).
+    /// daemon from it (ADR 0064).
     Never,
 }
 
@@ -132,7 +132,7 @@ pub struct Guard {
     /// makes each `run_code` call wait (ADR 0033).
     pub untrusted: Option<Arc<Untrusted>>,
     /// With `approve = "local"` and no network, no `run_code` call waits
-    /// (ADR 0063).
+    /// (ADR 0064).
     pub code_unasked: bool,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,

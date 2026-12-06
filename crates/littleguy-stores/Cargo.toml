@@ -14,8 +14,8 @@ plans = []
 followups = []
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
-# The run log and the tick log that the assistant reads to debug itself
-# (`runlog`, `tick_log`).
+# The run log, the tick log and the fetch log that the assistant reads to
+# debug itself (`runlog`, `tick_log`, `fetch_log`).
 self-debug = []
 # What the council of the owner decided (`council`, ADR 0027).
 council = ["plans", "skills"]

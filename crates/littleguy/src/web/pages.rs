@@ -74,6 +74,7 @@ impl autumn_web::plugin::Plugin for Assets {
 pub fn routes() -> Vec<autumn_web::Route> {
     routes![
         index,
+        thread,
         manage,
         workspace,
         history,
@@ -284,7 +285,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                 div #thread aria-live="polite" {
                     @match &history {
                         Answer::History { turns } if turns.is_empty() => p.empty { "Say hi to littleguy." },
-                        Answer::History { turns } => @for each in turns { (turn(each)) },
+                        Answer::History { turns } => (thread_turns(turns, None)),
                         other => (note(other)),
                     }
                 }
@@ -317,6 +318,87 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         }
     };
     page(&unread::titled("Chat", count), Some(csrf.token()), &body).into_response()
+}
+
+/// The turns that one read of the thread shows. A long conversation opens
+/// at its end, and the older turns load as the owner scrolls up.
+const THREAD_WINDOW: usize = 40;
+
+/// The turns `start..end` of `count` to show for a read that ends at
+/// `end`: at most [`THREAD_WINDOW`] of them, the last ones before it.
+pub(super) fn thread_window(count: usize, end: Option<usize>) -> std::ops::Range<usize> {
+    let end = end.map_or(count, |end| end.min(count));
+    end.saturating_sub(THREAD_WINDOW)..end
+}
+
+/// The key of a turn: a hash of who wrote it and its text. The thread is
+/// a rolling transcript, so an index moves as old turns leave it. The key
+/// finds the same turn again.
+pub(super) fn turn_key(turn: &Turn) -> String {
+    format!(
+        "{:016x}",
+        crate::fnv::fnv1a(&format!("{:?}\n{}", turn.from, turn.text))
+    )
+}
+
+/// Where a read before the turn `index` with the key `key` ends now: at
+/// the turn with that key nearest to `index`. A turn that left the
+/// transcript has no older turns left, so the read ends at 0.
+pub(super) fn cursor_end(turns: &[Turn], index: usize, key: &str) -> usize {
+    turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| turn_key(turn) == key)
+        .map(|(at, _)| at)
+        .min_by_key(|at| at.abs_diff(index))
+        .unwrap_or(0)
+}
+
+/// The turns of `turns` that end at `end`, with a button for the older
+/// ones above them. The chat script presses it when the owner scrolls
+/// near the top, and the answer takes its place.
+fn thread_turns(turns: &[Turn], end: Option<usize>) -> Markup {
+    let shown = thread_window(turns.len(), end);
+    html! {
+        @if let Some(first) = turns.get(shown.start).filter(|_| shown.start > 0) {
+            button.quiet.older type="button"
+                hx-get=(format!("/thread?before={}&key={}", shown.start, turn_key(first)))
+                hx-trigger="click, lg-older" hx-target="this" hx-swap="outerHTML"
+                hx-disabled-elt="this" {
+                "Earlier messages"
+            }
+        }
+        @for each in &turns[shown] { (turn(each)) }
+    }
+}
+
+/// The query of a thread read: the index and the key of the first turn
+/// that the page shows.
+#[derive(Debug, Deserialize)]
+struct ThreadQuery {
+    before: usize,
+    key: String,
+}
+
+/// The turns of the conversation before a turn that the page shows, for
+/// the chat to put above it.
+#[get("/thread")]
+async fn thread(
+    State(state): State<AppState>,
+    session: Session,
+    Query(query): Query<ThreadQuery>,
+) -> Response {
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    match ask(&web, Request::History).await {
+        Answer::History { turns } => {
+            let end = cursor_end(&turns, query.before, &query.key);
+            thread_turns(&turns, Some(end)).into_response()
+        }
+        other => note(&other).into_response(),
+    }
 }
 
 /// The page of approvals, pairing, refine and connections.

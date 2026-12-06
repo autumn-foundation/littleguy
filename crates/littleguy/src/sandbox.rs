@@ -75,7 +75,7 @@ pub fn always_asks(config: Option<&SandboxConfig>) -> bool {
 }
 
 /// Whether each `run_code` call of `config` runs with no wait: `approve =
-/// "local"` with no network (ADR 0063).
+/// "local"` with no network (ADR 0064).
 #[must_use]
 pub fn never_asks(config: Option<&SandboxConfig>) -> bool {
     config.is_some_and(SandboxConfig::runs_unasked)
@@ -156,7 +156,7 @@ pub fn runtime_on(
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
 /// A backend that runs code as a host process. With `files = "private"`,
 /// each call gets a new root that holds only the system folders and the
-/// `read_only` folders (ADR 0063).
+/// `read_only` folders (ADR 0064).
 #[expect(
     clippy::unnecessary_wraps,
     reason = "off Linux the same function refuses, so both share one signature"

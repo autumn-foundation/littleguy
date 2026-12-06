@@ -5,6 +5,10 @@
 //! config that it already sends. The owner writes it. The assistant only
 //! reads it. What the assistant learns about the owner goes into its own
 //! `user` memory block, which is a different thing.
+//!
+//! `agents_md` is the second text of the owner: the standing instructions
+//! for every agent of the owner, as an `AGENTS.md` (ADR
+//! `the-agents-md-of-the-owner`). zerg sends the same text to each agent.
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -17,6 +21,12 @@ use super::ConfigError;
 /// four characters. `OpenClaw` gives its `USER.md` the same budget.
 pub const MAX_ABOUT_CHARS: usize = 4000;
 
+/// The most characters of `[user] agents_md`.
+///
+/// The text goes into every model call too. Studies of `AGENTS.md` files
+/// find that passive context over about 8 KB costs more than it helps.
+pub const MAX_AGENTS_MD_CHARS: usize = 8000;
+
 /// The `[user]` section as the file holds it.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +37,12 @@ pub(super) struct RawUser {
     /// no profile.
     #[schemars(extend("maxLength" = MAX_ABOUT_CHARS))]
     about: Option<String>,
+    /// The standing instructions of the owner for every agent, as an
+    /// `AGENTS.md`: the rules and the habits that each agent of the owner
+    /// keeps. Each model call of the assistant starts with it, before the
+    /// profile. At most 8000 characters. An empty text sets none.
+    #[schemars(extend("maxLength" = MAX_AGENTS_MD_CHARS))]
+    agents_md: Option<String>,
 }
 
 /// What the owner wrote about themselves (ADR 0066).
@@ -35,26 +51,42 @@ pub struct UserConfig {
     /// The profile text, trimmed. `None` when the config sets none, or an
     /// empty text.
     pub about: Option<String>,
+    /// The standing instructions for every agent, trimmed (ADR
+    /// `the-agents-md-of-the-owner`). `None` when the config sets none, or
+    /// an empty text.
+    pub agents_md: Option<String>,
+}
+
+/// A trimmed text, or `None` when it is empty.
+fn text(raw: Option<String>) -> Option<String> {
+    raw.map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+/// The count of characters of `text`, when it is over `cap`.
+fn over(text: Option<&String>, cap: usize) -> Option<usize> {
+    text.map(|text| text.chars().count())
+        .filter(|chars| *chars > cap)
 }
 
 /// Checks the `[user]` section.
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::UserAbout`] when the text is over
-/// [`MAX_ABOUT_CHARS`].
+/// Returns [`ConfigError::UserAbout`] when the profile is over
+/// [`MAX_ABOUT_CHARS`], and [`ConfigError::UserAgentsMd`] when the
+/// instructions are over [`MAX_AGENTS_MD_CHARS`].
 pub(super) fn user(raw: Option<RawUser>) -> Result<UserConfig, ConfigError> {
-    let about = raw
-        .and_then(|raw| raw.about)
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
-    if let Some(text) = &about {
-        let chars = text.chars().count();
-        if chars > MAX_ABOUT_CHARS {
-            return Err(ConfigError::UserAbout(chars));
-        }
+    let raw = raw.unwrap_or_default();
+    let about = text(raw.about);
+    if let Some(chars) = over(about.as_ref(), MAX_ABOUT_CHARS) {
+        return Err(ConfigError::UserAbout(chars));
     }
-    Ok(UserConfig { about })
+    let agents_md = text(raw.agents_md);
+    if let Some(chars) = over(agents_md.as_ref(), MAX_AGENTS_MD_CHARS) {
+        return Err(ConfigError::UserAgentsMd(chars));
+    }
+    Ok(UserConfig { about, agents_md })
 }
 
 #[cfg(test)]
@@ -98,6 +130,30 @@ mod tests {
         let error = parse(&format!("[user]\nabout = \"{over}\"")).unwrap_err();
         assert!(matches!(error, ConfigError::UserAbout(n) if n == MAX_ABOUT_CHARS + 1));
         assert!(error.to_string().contains("4000"), "{error}");
+    }
+
+    #[test]
+    fn the_agents_md_is_read_trimmed_and_capped() {
+        let config = parse("[user]\nagents_md = \"\"\"\n# Rules\nShip tests.\n\"\"\"").unwrap();
+        assert_eq!(
+            config.user.agents_md.as_deref(),
+            Some("# Rules\nShip tests.")
+        );
+        assert_eq!(config.user.about, None);
+        assert_eq!(
+            parse("[user]\nagents_md = \" \"").unwrap().user,
+            UserConfig::default()
+        );
+        let at_cap = "é".repeat(MAX_AGENTS_MD_CHARS);
+        let config = parse(&format!("[user]\nagents_md = \"{at_cap}\"")).unwrap();
+        assert_eq!(
+            config.user.agents_md.map(|a| a.chars().count()),
+            Some(MAX_AGENTS_MD_CHARS)
+        );
+        let over = "a".repeat(MAX_AGENTS_MD_CHARS + 1);
+        let error = parse(&format!("[user]\nagents_md = \"{over}\"")).unwrap_err();
+        assert!(matches!(error, ConfigError::UserAgentsMd(n) if n == MAX_AGENTS_MD_CHARS + 1));
+        assert!(error.to_string().contains("8000"), "{error}");
     }
 
     #[test]

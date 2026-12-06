@@ -64,30 +64,66 @@ impl HashingEmbedder {
 
     /// The vector of one text. It has length 1, so the dot product of two
     /// vectors is their cosine.
+    ///
+    /// It hashes the lower-case bytes of each word in place. An ASCII word
+    /// needs no copy, and a pair needs no joined string: FNV-1a reads a
+    /// stream, so the hash of `a b` continues the hash of `a` (ADR
+    /// `profile-under-valgrind`). The words add first, then the pairs, in
+    /// the order of the text, so each float sums as it did before.
     #[must_use]
     pub fn vector(&self, text: &str) -> Vec<f32> {
         let size = self.dimensions as usize;
         let mut vector = vec![0.0_f32; size];
-        let words: Vec<String> = text
+        let words: Vec<Lowered<'_>> = text
             .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
+            .map(Lowered::of)
             .collect();
         for word in &words {
-            add(&mut vector, word, 1.0);
+            add(&mut vector, word.hash_from(FNV_OFFSET), 1.0);
         }
         for pair in words.windows(2) {
-            add(&mut vector, &format!("{} {}", pair[0], pair[1]), 0.5);
+            let first = pair[0].hash_from(FNV_OFFSET);
+            let joined = pair[1].hash_from(fnv1a_from(first, b" "));
+            add(&mut vector, joined, 0.5);
         }
         normalize(&mut vector);
         vector
     }
 }
 
-/// Adds `weight` to the slot of `token`, with a sign from the hash, so
-/// two tokens in one slot can cancel instead of always adding up.
-fn add(vector: &mut [f32], token: &str, weight: f32) {
-    let hash = fnv1a(token.as_bytes());
+/// A word in lower case. An ASCII word lowers each byte as it is read, so
+/// it borrows the text. Any other word takes [`str::to_lowercase`], which
+/// knows the rules of each script.
+enum Lowered<'a> {
+    Ascii(&'a str),
+    Other(String),
+}
+
+impl<'a> Lowered<'a> {
+    fn of(word: &'a str) -> Self {
+        if word.is_ascii() {
+            Self::Ascii(word)
+        } else {
+            Self::Other(word.to_lowercase())
+        }
+    }
+
+    /// The FNV-1a hash of the lower-case word, continued from `hash`.
+    fn hash_from(&self, hash: u64) -> u64 {
+        match self {
+            Self::Ascii(word) => word.bytes().fold(hash, |hash, byte| {
+                fnv1a_step(hash, byte.to_ascii_lowercase())
+            }),
+            Self::Other(word) => fnv1a_from(hash, word.as_bytes()),
+        }
+    }
+}
+
+/// Adds `weight` to the slot of the token whose hash is `hash`, with a
+/// sign from the hash, so two tokens in one slot can cancel instead of
+/// always adding up.
+const fn add(vector: &mut [f32], hash: u64, weight: f32) {
     let len = vector.len() as u64;
     // The modulus is below the length, which is a usize.
     #[expect(
@@ -112,15 +148,26 @@ fn normalize(vector: &mut [f32]) {
     }
 }
 
+/// The offset basis of the 64-bit FNV-1a hash.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// The 64-bit FNV-1a hash. It is stable across builds, so a stored vector
 /// keeps its meaning after an upgrade.
+#[cfg(test)]
 fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    fnv1a_from(FNV_OFFSET, bytes)
+}
+
+/// The FNV-1a hash of `bytes`, continued from `hash`.
+fn fnv1a_from(hash: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(hash, |hash, byte| fnv1a_step(hash, *byte))
+}
+
+/// One byte of FNV-1a.
+fn fnv1a_step(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
 }
 
 impl Embedder for HashingEmbedder {
@@ -233,7 +280,51 @@ mod tests {
         }
     }
 
+    /// The vector before the profile (ADR `profile-under-valgrind`): a
+    /// copy of each word and a joined string for each pair.
+    fn vector_before(dimensions: u32, text: &str) -> Vec<f32> {
+        let mut vector = vec![0.0_f32; dimensions as usize];
+        let words: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        for word in &words {
+            add(&mut vector, fnv1a(word.as_bytes()), 1.0);
+        }
+        for pair in words.windows(2) {
+            add(
+                &mut vector,
+                fnv1a(format!("{} {}", pair[0], pair[1]).as_bytes()),
+                0.5,
+            );
+        }
+        normalize(&mut vector);
+        vector
+    }
+
+    #[test]
+    fn a_stored_vector_keeps_its_bits() {
+        let text = "Ωμέγα ΣΟΦΟΣ said: Green TEA, then tea-time! ÉCOLE";
+        let now = HashingEmbedder::default().vector(text);
+        let before = vector_before(HASHING_DIMENSIONS, text);
+        assert_eq!(
+            now.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            before.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
     proptest! {
+        #[test]
+        fn the_vector_matches_the_vector_before_the_profile(
+            text in "([a-zA-Z0-9 ,.!-]|É|Σ|ß|İ|日本){0,60}",
+            dims in 1_u32..300,
+        ) {
+            let now: Vec<u32> = HashingEmbedder::new(dims).vector(&text).iter().map(|x| x.to_bits()).collect();
+            let before: Vec<u32> = vector_before(dims, &text).iter().map(|x| x.to_bits()).collect();
+            prop_assert_eq!(now, before);
+        }
+
         #[test]
         fn every_vector_has_length_one(text in ".{0,80}", dims in 1_u32..64) {
             let vector = HashingEmbedder::new(dims).vector(&text);

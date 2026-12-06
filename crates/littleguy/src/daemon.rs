@@ -358,6 +358,14 @@ fn notes_listing(config: &Config, stores: Option<&SqliteStores>) -> Result<Respo
 }
 
 /// A build without notes: the listing is off.
+/// The SQL profile of this process (ADR sql-profiling). The profile is
+/// memory of the process, not a store, so any thread reads it.
+fn sql_profile() -> Response {
+    Response::SqlProfile {
+        profile: Box::new(littleguy_stores::sql_profile::global().snapshot()),
+    }
+}
+
 #[cfg(not(feature = "notes"))]
 #[expect(
     clippy::unnecessary_wraps,
@@ -1162,6 +1170,7 @@ impl Daemon {
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
+            | Request::SqlProfile
             | Request::Recall { .. }
             | Request::Plans
             | Request::Conversations
@@ -1186,7 +1195,8 @@ impl Daemon {
             request @ (Request::Scripts
             | Request::AcceptScript { .. }
             | Request::DeclineScript { .. }
-            | Request::RetireScript { .. }) => self.scripts_request(request),
+            | Request::RetireScript { .. }
+            | Request::AddScript { .. }) => self.scripts_request(request),
             #[cfg(feature = "plans")]
             Request::Decide { decision, id } => self.decide_plan(decision, id),
             #[cfg(not(feature = "plans"))]

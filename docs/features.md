@@ -45,7 +45,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
+| `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `batch` | yes | `[model] batch = "unattended"`: the heartbeat, each reflection, each memory pass and the council go through the batch API of OpenRouter, at about half the price. A person who writes sends a waiting call live (ADR `unhurried-turns-go-by-batch`). | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
@@ -78,7 +78,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `sealed-keys` | yes | `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in house-keys.json, so the environment holds one secret (ADR 0040). | `san-mateo` |
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
 | `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and `web_fetch_stats`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
-| `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, `read_skill_draft`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
@@ -110,7 +110,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
+| `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `batch` | no | The batches that unattended model calls sent (`batches`, ADR `unhurried-turns-go-by-batch`). | `littleguy-core` |
 | `camel` | no | The replies of the camel reply routes, by message id, and the run of each op (`camel_replies`, `camel_runs`, ADR 0054). | none |
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |
@@ -122,7 +122,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
-| `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | no | The skill drafts of the assistant (`skill_drafts`). | none |
 
 ### `littleguy-tools`

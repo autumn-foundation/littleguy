@@ -130,6 +130,7 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_request_bytes": config.max_request_bytes,
             // The length only. The text is in every model call already.
             "user_about_chars": config.user.about.as_ref().map(|about| about.chars().count()),
+            "user_agents_md_chars": config.user.agents_md.as_ref().map(|rules| rules.chars().count()),
             "clock": config.clock_on(),
         },
         "tools": {

@@ -287,6 +287,34 @@ impl SqliteStores {
         })
     }
 
+    /// Keeps `script` as an accepted script that came from no draft (ADR
+    /// `the-owner-adds-a-script`). It writes over a script of the name. Its
+    /// `draft` is 0, as no draft has that id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn put_owner_script(&self, script: &Script) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
+                 draft) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) ON CONFLICT (name) DO UPDATE SET \
+                 runtime = excluded.runtime, description = excluded.description, \
+                 file = excluded.file, sha256 = excluded.sha256, \
+                 accepted_ms = excluded.accepted_ms, draft = 0",
+                params![
+                    script.name,
+                    script.runtime,
+                    script.description,
+                    script.file,
+                    script.sha256,
+                    script.accepted_ms
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The accepted scripts, by name.
     ///
     /// # Errors

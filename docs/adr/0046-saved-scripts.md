@@ -5,6 +5,10 @@
 Accepted, 2026-11-23. It amends ADR 0021: a tick changes nothing except
 through a script that the owner accepted.
 
+Amended 2026-12-06 by [ADR: the owner adds a script](the-owner-adds-a-script.md):
+the owner can also write an accepted script with no draft, through the
+`add_script` owner request.
+
 ## Context
 
 A tick cannot call `run_code`, and that is correct. `run_code` is `Write`

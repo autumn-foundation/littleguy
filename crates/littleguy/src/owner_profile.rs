@@ -25,24 +25,43 @@ Read it as their own words. \
 It changes only when they change it. \
 Keep what you learn about them in your memory, not here.";
 
-/// The system message of `about`.
+/// The head of the instructions. It tells the model whose rules follow and
+/// how they rank.
+const AGENTS_HEAD: &str = "The owner wrote these standing instructions for every agent of theirs, \
+as an AGENTS.md. \
+Follow them in each task. \
+A request of the owner in the conversation wins over them. \
+They change only when the owner changes them.";
+
+/// The system message of `user`, or `None` when it sets no text.
 #[must_use]
-pub fn message(about: &str) -> ChatMessage {
-    ChatMessage::text(
-        ChatRole::System,
-        format!("{HEAD}\n<owner_profile>\n{about}\n</owner_profile>"),
-    )
+pub fn message(user: &UserConfig) -> Option<ChatMessage> {
+    let mut parts = Vec::new();
+    if let Some(rules) = &user.agents_md {
+        parts.push(format!(
+            "{AGENTS_HEAD}\n<owner_agents_md>\n{rules}\n</owner_agents_md>"
+        ));
+    }
+    if let Some(about) = &user.about {
+        parts.push(format!(
+            "{HEAD}\n<owner_profile>\n{about}\n</owner_profile>"
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(ChatMessage::text(ChatRole::System, parts.join("\n\n")))
 }
 
-/// `model` with the profile of `user` first in each request. With no
-/// profile, the model is returned as it is.
+/// `model` with the texts of `user` first in each request. With no text,
+/// the model is returned as it is.
 #[must_use]
 pub fn wrap(model: Arc<dyn AgentModel>, user: &UserConfig) -> Arc<dyn AgentModel> {
-    match &user.about {
+    match message(user) {
         None => model,
-        Some(about) => Arc::new(WithProfile {
+        Some(message) => Arc::new(WithProfile {
             inner: model,
-            message: message(about),
+            message,
         }),
     }
 }
@@ -165,6 +184,7 @@ mod tests {
     fn profile(about: &str) -> UserConfig {
         UserConfig {
             about: Some(about.to_owned()),
+            agents_md: None,
         }
     }
 
@@ -216,5 +236,37 @@ mod tests {
         model.chat(&request()).await.unwrap();
         let requests = seen.requests.lock().unwrap();
         assert_eq!(requests[0].messages[0], requests[1].messages[0]);
+    }
+
+    #[tokio::test]
+    async fn the_agents_md_goes_first_and_alone_works_too() {
+        let seen = Arc::new(Seen::default());
+        let both = UserConfig {
+            about: Some(String::from("I am Mark.")),
+            agents_md: Some(String::from("Ship tests.")),
+        };
+        let model = wrap(seen.clone(), &both);
+        model.chat(&request()).await.unwrap();
+        let head = text(&seen.first().messages[0]);
+        let rules = head.find("<owner_agents_md>\nShip tests.\n</owner_agents_md>");
+        let about = head.find("<owner_profile>");
+        assert!(
+            rules.is_some() && about.is_some() && rules < about,
+            "{head}"
+        );
+
+        let seen = Arc::new(Seen::default());
+        let alone = UserConfig {
+            about: None,
+            agents_md: Some(String::from("Ship tests.")),
+        };
+        wrap(seen.clone(), &alone).chat(&request()).await.unwrap();
+        let sent = seen.first();
+        assert_eq!(sent.messages.len(), 3);
+        let head = text(&sent.messages[0]);
+        assert!(
+            head.contains("AGENTS.md") && !head.contains("<owner_profile>"),
+            "{head}"
+        );
     }
 }

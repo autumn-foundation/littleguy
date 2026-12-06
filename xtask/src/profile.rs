@@ -1,0 +1,570 @@
+//! `cargo xtask profile`: the valgrind harness (ADR
+//! `profile-under-valgrind`).
+//!
+//! Two runs share it. `bench` runs the gungraun benches of the workspace
+//! under callgrind, and adds DHAT or memcheck on request. Their counts are
+//! exact, so a baseline comparison finds a regression of one percent.
+//! `daemon` runs a real `lg serve` under one valgrind tool, sends it
+//! messages through `lg chat`, stops it, and writes the profile and a
+//! summary to `target/profile/`.
+
+use std::fmt::Write as _;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+use smop::prelude::*;
+
+/// A valgrind tool that the harness can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Tool {
+    /// Instruction counts and the call graph.
+    Callgrind,
+    /// Heap allocations: how many, how large, how long they live.
+    Dhat,
+    /// Invalid reads and writes, and leaks. It matters for the C code under
+    /// the workspace: SQLite and the TLS provider.
+    Memcheck,
+}
+
+impl Tool {
+    /// The name that valgrind and gungraun take.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Callgrind => "callgrind",
+            Self::Dhat => "dhat",
+            Self::Memcheck => "memcheck",
+        }
+    }
+}
+
+/// Arguments of `cargo xtask profile bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Run this tool too. Callgrind always runs. Repeat it for more.
+    #[arg(long = "tool", value_enum)]
+    pub tools: Vec<Tool>,
+    /// Save the counts as the baseline of this name.
+    #[arg(long)]
+    pub save_baseline: Option<String>,
+    /// Compare the counts with the baseline of this name.
+    #[arg(long)]
+    pub baseline: Option<String>,
+    /// Fail when the instructions of a bench grow by more than this many
+    /// percent. It needs a baseline to compare with.
+    #[arg(long)]
+    pub fail_over: Option<f64>,
+    /// Run only the benches whose path matches this pattern, such as
+    /// `pages::to_text`.
+    pub filter: Option<String>,
+}
+
+/// Arguments of `cargo xtask profile daemon`.
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    /// The valgrind tool that runs `lg serve`.
+    #[arg(long, value_enum, default_value = "callgrind")]
+    pub tool: Tool,
+    /// How many messages `lg chat` sends before the daemon stops.
+    #[arg(long, default_value_t = 5)]
+    pub messages: u32,
+    /// How many seconds the daemon may take to open its socket. Valgrind
+    /// runs code ten to fifty times slower.
+    #[arg(long, default_value_t = 300)]
+    pub start_secs: u64,
+}
+
+/// The version of a package in `Cargo.lock`.
+fn locked_version(lock: &str, package: &str) -> Option<String> {
+    let needle = format!("name = \"{package}\"\nversion = \"");
+    let start = lock.find(&needle)? + needle.len();
+    let end = lock[start..].find('"')?;
+    Some(lock[start..start + end].to_owned())
+}
+
+/// Fails unless valgrind and the gungraun runner of the locked version are
+/// on the path. The runner and the library must match exactly.
+fn check_tools(root: &Path) -> Result<()> {
+    path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
+    let lock = fs::read_string(root.join("Cargo.lock"))?;
+    let version = locked_version(&lock, "gungraun").context("gungraun is not in Cargo.lock")?;
+    let hint = format!("cargo install gungraun-runner --version {version} --locked");
+    path::which("gungraun-runner").with_context(|| format!("install the runner: `{hint}`"))?;
+    let found = sh::cmd("gungraun-runner").arg("--version").output()?;
+    if !found.contains(&version) {
+        bail!(
+            "gungraun-runner is `{}`, the lock needs {version}: `{hint}`",
+            found.trim()
+        );
+    }
+    Ok(())
+}
+
+/// The environment of the bench run: the extra tools, the baselines and
+/// the regression limit, as the gungraun runner reads them.
+pub fn bench_env(args: &BenchArgs) -> Result<Vec<(&'static str, String)>> {
+    let mut env = Vec::new();
+    let extra: Vec<&str> = args
+        .tools
+        .iter()
+        .filter(|tool| **tool != Tool::Callgrind)
+        .map(|tool| tool.name())
+        .collect();
+    if !extra.is_empty() {
+        env.push(("GUNGRAUN_TOOLS", extra.join(",")));
+    }
+    if let Some(name) = &args.save_baseline {
+        env.push(("GUNGRAUN_SAVE_BASELINE", name.clone()));
+    }
+    if let Some(name) = &args.baseline {
+        env.push(("GUNGRAUN_BASELINE", name.clone()));
+    }
+    if let Some(percent) = args.fail_over {
+        if args.baseline.is_none() && args.save_baseline.is_none() {
+            bail!("--fail-over compares with a baseline: add --baseline <name>");
+        }
+        env.push(("GUNGRAUN_CALLGRIND_LIMITS", format!("ir={percent}%")));
+    }
+    Ok(env)
+}
+
+/// Runs the gungraun benches of every crate.
+pub fn bench(root: &Path, args: &BenchArgs) -> Result<()> {
+    check_tools(root)?;
+    let mut command = sh::cargo()
+        .args(["bench", "--workspace", "--bench", "*", "--locked"])
+        .dir(root)
+        .echo();
+    if let Some(filter) = &args.filter {
+        command = command.args(["--", filter.as_str()]);
+    }
+    for (key, value) in bench_env(args)? {
+        command = command.env(key, value);
+    }
+    command.run()?;
+    println!("profiles: {}", root.join("target/gungraun").display());
+    Ok(())
+}
+
+/// The directory of the daemon profiles.
+fn out_dir(root: &Path) -> PathBuf {
+    root.join("target").join("profile")
+}
+
+/// The valgrind arguments of `tool`, writing its output under `out`.
+pub fn valgrind_args(tool: Tool, out: &Path) -> Vec<String> {
+    let file = out.join(format!("daemon.{}", tool.name()));
+    let file = file.display();
+    let mut args = vec![format!("--tool={}", tool.name())];
+    match tool {
+        Tool::Callgrind => {
+            args.push(format!("--callgrind-out-file={file}.out"));
+            // Each thread of the runtime adds its own costs to one file.
+            args.push("--separate-threads=no".to_owned());
+        }
+        Tool::Dhat => args.push(format!("--dhat-out-file={file}.json")),
+        Tool::Memcheck => {
+            args.push(format!("--log-file={file}.log"));
+            args.push("--leak-check=full".to_owned());
+            args.push("--show-leak-kinds=definite".to_owned());
+            args.push("--errors-for-leak-kinds=definite".to_owned());
+        }
+    }
+    args
+}
+
+/// The config of the profiled daemon. Its owner is fixed, its web pages
+/// take any free port, and it reaches no network: the model is offline and
+/// the hashing embedder runs.
+pub const DAEMON_CONFIG: &str = "owner = \"profile\"\n\n\
+     [memory]\nenabled = true\n\n\
+     [tools]\nweb_fetch = false\nweb_search = false\n\n\
+     [ui]\nbind = \"127.0.0.1:0\"\n";
+
+/// Builds `lg` in the `profiling` profile and returns its path.
+fn build_lg(root: &Path) -> Result<PathBuf> {
+    sh::cargo()
+        .args([
+            "build",
+            "--profile",
+            "profiling",
+            "--locked",
+            "-p",
+            "littleguy",
+            "--bin",
+            "lg",
+        ])
+        .dir(root)
+        .echo()
+        .run()?;
+    Ok(root.join("target").join("profiling").join("lg"))
+}
+
+/// A daemon under valgrind. Drop stops it, so a failed run leaves no
+/// process behind.
+struct Daemon {
+    child: Child,
+}
+
+impl Daemon {
+    /// Stops the daemon with SIGTERM. Valgrind writes its output when the
+    /// program ends on a signal, so the profile holds the whole run.
+    fn stop(mut self) -> Result<()> {
+        sh::cmd("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .run()?;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            if self.child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        bail!("the daemon did not stop within 120 seconds")
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // The process can be gone already, and a drop cannot fail.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The search path of the shell, the one variable that the profiled
+/// processes keep.
+fn path_env() -> Vec<(&'static str, String)> {
+    std::env::var("PATH")
+        .map(|path| vec![("PATH", path)])
+        .unwrap_or_default()
+}
+
+/// Waits until `socket` exists, or fails when the daemon exits first.
+fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if socket.exists() {
+            return Ok(());
+        }
+        if let Some(status) = daemon.child.try_wait()? {
+            bail!("the daemon exited before it opened its socket: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    bail!(
+        "the daemon opened no socket within {} seconds",
+        limit.as_secs()
+    )
+}
+
+/// Runs `lg serve` under `args.tool`, sends `args.messages` messages, stops
+/// it, and writes a summary beside the profile.
+pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
+    path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
+    let lg = build_lg(root)?;
+    let out = out_dir(root);
+    fs::create_dir_all(&out)?;
+    let home = out.join("home");
+    if home.exists() {
+        std::fs::remove_dir_all(&home).context("clearing the last profile home")?;
+    }
+    fs::create_dir_all(&home)?;
+    let config = home.join("lg.toml");
+    fs::write_string(&config, DAEMON_CONFIG)?;
+    let socket = home.join("lg.sock");
+    let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
+
+    let mut serve = Process::new("valgrind");
+    serve
+        .args(valgrind_args(args.tool, &out))
+        .arg(&lg)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("serve")
+        .args(["--model", "offline"])
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(home.join("lg.db"))
+        // A clean environment: an `LG_*` variable of the shell, such as
+        // `LG_MODEL` or `LG_REASONING`, would change the workload.
+        .env_clear()
+        .envs(path_env())
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .stdout(File::create(&log)?)
+        .stderr(File::create(&log)?.try_clone()?);
+    println!("$ {serve:?}");
+    let mut daemon = Daemon {
+        child: serve.spawn().context("starting valgrind")?,
+    };
+    let started = Instant::now();
+    wait_for(&socket, &mut daemon, Duration::from_secs(args.start_secs))?;
+    println!("socket open after {:.1}s", started.elapsed().as_secs_f64());
+
+    for n in 0..args.messages {
+        let text = format!("Message {n}: remember that the Lisbon trip is in May.");
+        // A clean environment here too: `LG_TENANT` would send the
+        // message to another socket.
+        let sent = Process::new(&lg)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["chat", &text, "--message-id", &format!("profile-{n}")])
+            .env_clear()
+            .envs(path_env())
+            .env("HOME", &home)
+            .output()
+            .with_context(|| format!("message {n}"))?;
+        if !sent.status.success() {
+            bail!(
+                "message {n} failed: {}",
+                String::from_utf8_lossy(&sent.stderr).trim()
+            );
+        }
+    }
+    println!(
+        "{} messages after {:.1}s",
+        args.messages,
+        started.elapsed().as_secs_f64()
+    );
+    daemon.stop()?;
+    summarize(&out, args.tool)
+}
+
+/// Prints where the profile is, and for callgrind writes the top functions
+/// by inclusive cost to `daemon.callgrind.txt`.
+fn summarize(out: &Path, tool: Tool) -> Result<()> {
+    match tool {
+        Tool::Callgrind => {
+            let profile = out.join("daemon.callgrind.out");
+            let summary = sh::cmd("callgrind_annotate")
+                .args(["--inclusive=yes", "--threshold=99"])
+                .arg(&profile)
+                .output()?;
+            let text = out.join("daemon.callgrind.txt");
+            fs::write_string(&text, &summary)?;
+            let mut head = String::new();
+            for line in summary.lines().take(60) {
+                let _ = writeln!(head, "{line}");
+            }
+            println!(
+                "{head}\nprofile: {}\nsummary: {}",
+                profile.display(),
+                text.display()
+            );
+        }
+        Tool::Dhat => {
+            let profile = out.join("daemon.dhat.json");
+            let dhat: serde_json::Value = serde_json::from_str(&fs::read_string(&profile)?)
+                .context("reading the DHAT profile")?;
+            let summary = dhat_summary(&dhat, 25);
+            let text = out.join("daemon.dhat.txt");
+            fs::write_string(&text, &summary)?;
+            println!(
+                "{summary}\nprofile: {} (open it in dh_view.html)\nsummary: {}",
+                profile.display(),
+                text.display()
+            );
+        }
+        Tool::Memcheck => {
+            let report = out.join("daemon.memcheck.log");
+            let text = fs::read_string(&report)?;
+            let summary: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("ERROR SUMMARY") || line.contains("definitely lost"))
+                .collect();
+            println!("{}\nreport: {}", summary.join("\n"), report.display());
+        }
+    }
+    Ok(())
+}
+
+/// The files of the standard library that allocate for a caller. A frame
+/// of an inlined call names its file without its path, so the base name
+/// is compared.
+const ALLOCATOR_FILES: [&str; 10] = [
+    "alloc.rs",
+    "raw_vec.rs",
+    "mod.rs",
+    "string.rs",
+    "boxed.rs",
+    "slice.rs",
+    "borrow.rs",
+    "spec_from_iter.rs",
+    "spec_from_iter_nested.rs",
+    "spec_from_elem.rs",
+];
+
+/// Whether a DHAT frame is inside the allocator or the standard library,
+/// so the allocation site is a caller of it. A frame reads
+/// `0x1F530: name (file.rs:12)`.
+fn is_allocator_frame(frame: &str) -> bool {
+    let function = frame.split_once(": ").map_or(frame, |(_, rest)| rest);
+    let file = function
+        .rsplit_once(" (")
+        .map(|(_, location)| location.split(':').next().unwrap_or(location))
+        .unwrap_or_default();
+    let library = ["library/alloc/", "library/core/", "library/std/"]
+        .iter()
+        .any(|path| file.contains(path));
+    let generic = !file.contains('/') && ALLOCATOR_FILES.contains(&file);
+    library
+        || generic
+        || [
+            "malloc",
+            "realloc",
+            "calloc",
+            "alloc_impl",
+            "UnknownInlinedFun",
+            "[root]",
+            "???",
+            "__rust",
+        ]
+        .iter()
+        .any(|name| function.starts_with(name))
+}
+
+/// The totals of a DHAT profile and its `top` allocation sites by block
+/// count. A site is the first frame outside the allocator and the standard
+/// library, so many program points of one caller add up.
+pub fn dhat_summary(dhat: &serde_json::Value, top: usize) -> String {
+    let frames: Vec<&str> = dhat["ftbl"]
+        .as_array()
+        .map(|table| table.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let mut sites: std::collections::BTreeMap<&str, (u64, u64)> = std::collections::BTreeMap::new();
+    let (mut blocks, mut bytes) = (0, 0);
+    for point in dhat["pps"].as_array().into_iter().flatten() {
+        let point_blocks = point["tbk"].as_u64().unwrap_or(0);
+        let point_bytes = point["tb"].as_u64().unwrap_or(0);
+        blocks += point_blocks;
+        bytes += point_bytes;
+        let site = point["fs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|index| index.as_u64().and_then(|i| usize::try_from(i).ok()))
+            .filter_map(|index| frames.get(index).copied())
+            .find(|frame| !is_allocator_frame(frame))
+            .unwrap_or("(no frame outside the allocator)");
+        let entry = sites.entry(site).or_default();
+        entry.0 += point_blocks;
+        entry.1 += point_bytes;
+    }
+    let mut ranked: Vec<(&str, (u64, u64))> = sites.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    let mut text = format!("{blocks} blocks, {bytes} bytes in all\nblocks     bytes  site\n");
+    for (site, (site_blocks, site_bytes)) in ranked.into_iter().take(top) {
+        let site = site.split_once(": ").map_or(site, |(_, rest)| rest);
+        let _ = writeln!(text, "{site_blocks:>6} {site_bytes:>9}  {site}");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bench_args(tools: Vec<Tool>) -> BenchArgs {
+        BenchArgs {
+            tools,
+            save_baseline: None,
+            baseline: None,
+            fail_over: None,
+            filter: None,
+        }
+    }
+
+    #[test]
+    fn the_lock_names_the_runner_version() {
+        let lock = "[[package]]\nname = \"gungraun\"\nversion = \"0.20.1\"\n";
+        assert_eq!(locked_version(lock, "gungraun").as_deref(), Some("0.20.1"));
+        assert_eq!(locked_version(lock, "gungraun-runner"), None);
+    }
+
+    #[test]
+    fn the_repository_locks_gungraun() {
+        let lock = std::fs::read_to_string(crate::repo_root().join("Cargo.lock")).unwrap();
+        assert!(locked_version(&lock, "gungraun").is_some());
+    }
+
+    #[test]
+    fn callgrind_alone_sets_no_tools() {
+        assert_eq!(
+            bench_env(&bench_args(vec![Tool::Callgrind])).unwrap(),
+            vec![]
+        );
+        let env = bench_env(&bench_args(vec![Tool::Dhat, Tool::Memcheck])).unwrap();
+        assert_eq!(env, vec![("GUNGRAUN_TOOLS", "dhat,memcheck".to_owned())]);
+    }
+
+    #[test]
+    fn a_limit_needs_a_baseline() {
+        let mut args = bench_args(vec![]);
+        args.fail_over = Some(2.0);
+        assert!(bench_env(&args).is_err());
+        args.baseline = Some("main".to_owned());
+        let env = bench_env(&args).unwrap();
+        assert!(env.contains(&("GUNGRAUN_BASELINE", "main".to_owned())));
+        assert!(env.contains(&("GUNGRAUN_CALLGRIND_LIMITS", "ir=2%".to_owned())));
+    }
+
+    #[test]
+    fn each_tool_writes_under_the_profile_directory() {
+        let out = Path::new("/t");
+        for tool in [Tool::Callgrind, Tool::Dhat, Tool::Memcheck] {
+            let args = valgrind_args(tool, out);
+            assert_eq!(args[0], format!("--tool={}", tool.name()));
+            assert!(
+                args.iter().any(|arg| arg.contains("/t/daemon.")),
+                "{tool:?}"
+            );
+        }
+        assert!(valgrind_args(Tool::Memcheck, out).contains(&"--leak-check=full".to_owned()));
+    }
+
+    #[test]
+    fn dhat_sites_skip_the_allocator_and_add_up() {
+        let dhat = serde_json::json!({
+            "ftbl": [
+                "[root]",
+                "0x4: alloc (alloc.rs:130)",
+                "0x1: alloc_impl (library/alloc/src/alloc.rs:424)",
+                "0x2: lg::daemon::open (daemon.rs:10)",
+                "0x3: autumn_web::router::build (router.rs:5)",
+            ],
+            "pps": [
+                {"tb": 100, "tbk": 2, "fs": [1, 2, 3]},
+                {"tb": 50, "tbk": 3, "fs": [2, 4]},
+                {"tb": 10, "tbk": 1, "fs": [3]},
+            ],
+        });
+        let summary = dhat_summary(&dhat, 5);
+        assert!(
+            summary.starts_with("6 blocks, 160 bytes in all"),
+            "{summary}"
+        );
+        let lines: Vec<&str> = summary.lines().skip(2).collect();
+        assert!(
+            lines[0].ends_with("lg::daemon::open (daemon.rs:10)"),
+            "{summary}"
+        );
+        assert!(lines[0].trim_start().starts_with("3 "), "{summary}");
+        assert!(
+            lines[1].ends_with("autumn_web::router::build (router.rs:5)"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn the_daemon_config_reaches_no_network() {
+        assert!(DAEMON_CONFIG.contains("web_fetch = false"));
+        assert!(DAEMON_CONFIG.contains("web_search = false"));
+        assert!(DAEMON_CONFIG.contains("127.0.0.1:0"));
+    }
+}

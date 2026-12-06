@@ -1592,6 +1592,14 @@
             "string",
             "null"
           ]
+        },
+        "agents_md": {
+          "description": "The standing instructions of the owner for every agent, as an\n`AGENTS.md`: the rules and the habits that each agent of the owner\nkeeps. Each model call of the assistant starts with it, before the\nprofile. At most 8000 characters. An empty text sets none.",
+          "maxLength": 8000,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"

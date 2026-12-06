@@ -141,6 +141,29 @@ fn call_key(ctx: &ToolContext) -> String {
     format!("{}:{}", ctx.run_id.as_str(), ctx.call_id)
 }
 
+/// A script that the owner writes with no draft (ADR
+/// `the-owner-adds-a-script`).
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerScript<'a> {
+    /// The name that `run_script` takes.
+    pub name: &'a str,
+    /// The sandbox runtime, such as `python3`.
+    pub runtime: &'a str,
+    /// What it does, and what its arguments and stdin are.
+    pub description: &'a str,
+    /// The program. The daemon writes these exact bytes.
+    pub code: &'a str,
+}
+
+/// The lock of each owner write to the scripts folder: an accept, an add
+/// and a retire. A write checks the row, writes the file, then writes the
+/// row. Two writes at once could pin one file and leave another. A reload
+/// builds a new [`Scripts`], so the lock lives outside it.
+fn owner_writes() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The saved scripts: the store, the sandbox and the folder.
 #[derive(Debug)]
 pub struct Scripts {
@@ -225,6 +248,7 @@ impl Scripts {
     /// Returns a message when the draft does not wait, the digest differs,
     /// or the folder or the store fails.
     pub fn accept(&self, id: i64, digest: &str) -> Result<String, String> {
+        let _held = owner_writes();
         let dir = self.folder()?;
         let draft = self
             .stores
@@ -281,14 +305,25 @@ impl Scripts {
     }
 
     /// Retires the accepted script `name`: `run_script` refuses it, and its
-    /// file moves to the retired folder. Nothing is deleted.
+    /// file moves to the retired folder. Nothing is deleted. With `sha256`
+    /// set, a script with another hash stays.
     ///
     /// # Errors
     ///
-    /// Returns a message when no script has the name, or the folder or the
-    /// store fails.
-    pub fn retire(&self, name: &str) -> Result<(), String> {
+    /// Returns a message when no script has the name or the hash, or the
+    /// folder or the store fails.
+    pub fn retire(&self, name: &str, sha256: Option<&str>) -> Result<(), String> {
+        let _held = owner_writes();
         let dir = self.folder()?;
+        if let Some(expected) = sha256 {
+            let current = self.current(name)?;
+            if current.as_ref().map(|script| script.sha256.as_str()) != Some(expected) {
+                return Err(format!(
+                    "the script {name} changed since you read it. Read it again before you \
+                     retire it"
+                ));
+            }
+        }
         if !self
             .stores
             .retire_script(name)
@@ -301,6 +336,95 @@ impl Scripts {
         }
         tracing::info!(script = %name, "the owner retired a script");
         Ok(())
+    }
+
+    /// The accepted script `name`, if any.
+    fn current(&self, name: &str) -> Result<Option<Script>, String> {
+        self.stores
+            .script(name)
+            .map_err(|error| error.message().to_owned())
+    }
+
+    /// Writes `script` of the owner as an accepted script, with no draft
+    /// (ADR `the-owner-adds-a-script`). The owner read the code already,
+    /// such as on another agent. It refuses a name that a script has,
+    /// unless `replace` is the hash of that script. So a write never lands
+    /// over a script that changed since the owner read the listing.
+    /// Returns the name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for a bad name, an unknown runtime, an empty
+    /// description or code, a taken name, a stale `replace`, and a failure
+    /// of the folder or the store.
+    pub fn add(&self, script: &OwnerScript<'_>, replace: Option<&str>) -> Result<String, String> {
+        let _held = owner_writes();
+        let dir = self.folder()?;
+        let (name, runtime, description) = (
+            script.name.trim(),
+            script.runtime.trim(),
+            script.description.trim(),
+        );
+        if !is_script_name(name) {
+            return Err(format!(
+                "`{name}` is not a script name: use 1 to {MAX_SCRIPT_NAME} lower-case letters, \
+                 digits and `-`, not starting with `-`"
+            ));
+        }
+        let runtimes = self.runtimes();
+        if !runtimes.iter().any(|known| known == runtime) {
+            return Err(format!(
+                "`{runtime}` is not a runtime of the sandbox of this agent. It has: {}",
+                runtimes.join(", ")
+            ));
+        }
+        if description.is_empty() {
+            return Err(String::from(
+                "say what the script does, and what its arguments and stdin are",
+            ));
+        }
+        if script.code.trim().is_empty() {
+            return Err(String::from("the script has no code"));
+        }
+        let current = self.current(name)?;
+        match (current.as_ref(), replace) {
+            (Some(_), None) => {
+                return Err(format!(
+                    "a script is named {name}. Retire it first, or replace it"
+                ));
+            }
+            (Some(held), Some(expected)) if held.sha256 != expected => {
+                return Err(format!(
+                    "the script {name} changed since you read it. Read it again before you \
+                     replace it"
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(format!("no accepted script is named {name} to replace"));
+            }
+            _ => {}
+        }
+        let file = self.file_name(name, runtime);
+        let fail = |error: std::io::Error| folder_failure(&dir, &error);
+        std::fs::create_dir_all(&dir).map_err(fail)?;
+        retire_files(&dir, name).map_err(fail)?;
+        let path = dir.join(&file);
+        let staged = dir.join(format!(".{file}.new"));
+        std::fs::write(&staged, script.code.as_bytes()).map_err(fail)?;
+        std::fs::rename(&staged, &path).map_err(fail)?;
+        let row = Script {
+            name: name.to_owned(),
+            runtime: runtime.to_owned(),
+            description: description.to_owned(),
+            file,
+            sha256: sha256(script.code.as_bytes()),
+            accepted_ms: now_ms(),
+        };
+        self.stores
+            .put_owner_script(&row)
+            .map_err(|error| error.message().to_owned())?;
+        tracing::info!(script = %row.name, sha256 = %row.sha256, "the owner added a script");
+        Ok(row.name)
     }
 
     /// The owner's listing: the drafts, the accepted scripts with their

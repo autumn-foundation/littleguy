@@ -142,12 +142,15 @@ impl SqliteStores {
     }
 }
 
-/// Keeps the newest `keep` rows of `table`.
+/// Keeps the newest `keep` rows of `table`. The ids grow, so each row at
+/// or below the id of row `keep + 1`, newest first, goes. The read and the
+/// delete use the id order, so neither reads the whole table.
 fn prune(tx: &rusqlite::Transaction<'_>, table: &str, keep: i64) -> Result<(), super::Failure> {
     tx.execute(
         &format!(
-            "DELETE FROM {table} WHERE id NOT IN \
-             (SELECT id FROM {table} ORDER BY id DESC LIMIT ?1)"
+            "DELETE FROM {table} WHERE id <= \
+             (SELECT id FROM {table} ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+             /* scan: the newest keep + 1 rows, in id order */"
         ),
         params![keep],
     )?;

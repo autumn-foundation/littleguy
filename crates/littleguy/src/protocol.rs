@@ -200,6 +200,10 @@ pub enum Request {
     Plans,
     /// The notes of the assistant. Only the owner may.
     Notes,
+    /// The SQL profile of this process: the time of each statement and
+    /// store call, the slow ones and the query plans (ADR sql-profiling).
+    /// It holds no row value. Only the owner may.
+    SqlProfile,
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does, and change nothing (ADR 0061). Only the owner may.
     Recall {
@@ -949,6 +953,11 @@ pub enum Response {
         /// Each note.
         notes: Vec<NoteEntry>,
     },
+    /// The SQL profile of this process (ADR sql-profiling).
+    SqlProfile {
+        /// The totals, the slow list and the plans.
+        profile: Box<littleguy_stores::sql_profile::Snapshot>,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -1384,6 +1393,7 @@ mod tests {
                 name: String::from("deploy"),
             },
             Request::Plans,
+            Request::SqlProfile,
             Request::Decide {
                 decision: PlanDecision::DropIdea,
                 id: 4,

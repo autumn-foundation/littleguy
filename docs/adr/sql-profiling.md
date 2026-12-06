@@ -1,0 +1,75 @@
+# ADR: SQL profiling
+
+## Status
+
+Accepted, 2026-12-06. Mark: "we should start profiling all of our sql".
+zerg takes the same profile in its ADR `sql-profiling` (zerg#65).
+
+## Context
+
+An agent chat in zerg sat on "loading conversation" for a long time after
+a deploy. Nothing in littleguy said which query was slow. Nothing checked
+a query plan either. A statement that scans a whole table is fast in a
+test with ten rows, and slow on a Sprite with a year of approvals, runs
+and signals.
+
+## Decision
+
+- **Each statement reports its time.** `littleguy_stores::sql_profile`
+  attaches a SQLite trace callback for `SQLITE_TRACE_PROFILE` to each
+  connection: the stores, each read of the runtime database (the run log,
+  the conversations, the entity state) and the San Mateo store. It records
+  the time of each statement and the SQLite counters of full-scan steps,
+  sorts, automatic index rows and VM steps, per statement text. Each value
+  is a bound parameter, so a text holds no row. The profiler keeps 1,000
+  texts at most.
+- **Each call reports its wait and its hold.** A store call takes its
+  caller with `#[track_caller]`. A read of the runtime database opens a
+  `Profiled` connection, which records its call when it drops.
+- **A slow one is logged and kept.** At 50 ms or more (`LG_SLOW_QUERY_MS`)
+  it logs at `warn` under the target `littleguy::sql`, with its call site.
+  The last 100 stay in memory.
+- **Each new statement has its plan read once.** After a call, the
+  profiler runs `EXPLAIN QUERY PLAN` on each statement that it has not
+  seen, on the same connection, with each parameter bound as `NULL`. A
+  bare scan of a growing table, or an automatic index on one, is flagged.
+  `sql_profile::growing` names the growing tables. A scan with a `LIMIT`
+  and no filter or sort stops at its limit, so it passes. A statement that
+  must read a whole table says why in a comment that starts `/* scan:`.
+- **A flagged plan fails the tests.** It panics in a test of the stores
+  crate, and with `LG_SQL_STRICT=1`, which `cargo xtask test` sets. So the
+  daemon tests check the plan of each statement that they run.
+- **The owner reads it.** The `sql_profile` owner request answers the
+  snapshot, so zerg can show it. The `/sql` page shows it, linked from the
+  manage page. The profile is memory of the process and no store, so the
+  reset on the page clears it with no request.
+
+The first run flagged forty statements. Fifteen indexes on the stores
+fix the lookups by status, by owner row and by time. An index has
+`IF NOT EXISTS`, so an older file gets it at its next open with no new
+schema version. Three reads change:
+
+- **The turns of a past conversation.** Each turn matched its op against
+  each event of its run in a correlated subquery, and each event against
+  the opening snapshot again. A long run made each page quadratic in its
+  events. Now one pass reads the type, the name and the message id of
+  each event of the run once, and a second read takes the one state that
+  each turn shows.
+- **The run log.** It sorted every run by `coalesce(started_at, 0)`. A run
+  takes its row when it starts, so the row order is the start order, and
+  the newest rows come first with no sort. The failed runs use the state
+  index of the engine.
+- **The prune of the camel logs and the empty check of an import.** The
+  prune reads the id of row `keep + 1` and deletes at or below it. The
+  check reads one row, not a count.
+
+## Consequences
+
+- The profile lives in memory and starts again at each restart.
+- A new table that grows with use joins `sql_profile::growing`.
+- The engine opens its own connections, so its statements do not show. A
+  callgrind run of `lg serve` found that the engine prepares each
+  statement again on each call (18% of the instructions). That is an
+  autumn-harvest change, and the engine can attach this profile then.
+- The trace callback takes a lock of the profiler per statement. That is
+  small next to the disk write of one statement.

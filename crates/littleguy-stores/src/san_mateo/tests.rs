@@ -384,3 +384,26 @@ async fn holds_only_reads_the_old_file() {
     assert!(store.holds(&old).await.is_err());
     assert_eq!(std::fs::read(&old).unwrap(), before);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_oauth_operation_records_its_own_call_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = held(&dir.path().join("san-mateo.db")).await;
+    store
+        .insert_integration(integration("gmail"))
+        .await
+        .unwrap();
+    let sites: Vec<String> = crate::sql_profile::global()
+        .snapshot()
+        .sites
+        .into_iter()
+        .filter(|site| site.db == crate::sql_profile::DbName::OAuth)
+        .map(|site| site.site)
+        .collect();
+    assert!(sites.iter().any(|site| site.starts_with("san_mateo.rs:")));
+    assert!(
+        sites
+            .iter()
+            .any(|site| site.starts_with("san_mateo/sql.rs:"))
+    );
+}

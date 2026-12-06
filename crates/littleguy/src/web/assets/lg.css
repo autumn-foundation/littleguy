@@ -855,3 +855,47 @@ details.call pre {
 #thread > .older {
   align-self: center;
 }
+
+/* The SQL page (ADR sql-profiling). */
+#sql {
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+#sql .muted {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+#sql .table-wrap {
+  overflow-x: auto;
+}
+
+#sql table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.85rem;
+}
+
+#sql th,
+#sql td {
+  padding: 0.3rem 0.5rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+#sql td code {
+  word-break: break-word;
+}
+
+#sql tr.flagged td,
+#sql p.error[role="alert"] {
+  background: var(--error-bg);
+}
+
+#sql details pre {
+  margin: 0.4rem 0 0;
+  white-space: pre-wrap;
+}

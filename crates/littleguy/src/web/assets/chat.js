@@ -98,8 +98,8 @@
   // and that scroll must not stop the thread from following.
   let follow = true;
   let touched = 0;
-  // While the older turns settle, the thread keeps the reader's distance
-  // from its end, so the text in view stays in view.
+  // While the older turns settle, the turn at the top of the view stays
+  // where it is. Text that grows below it never moves the reader.
   let anchor = null;
   const touch = () => {
     touched = Date.now();
@@ -128,9 +128,24 @@
       more();
     }
   });
+  // The turn at the top of the view, and its distance from the top.
+  const pin = () => {
+    const top = scroller.getBoundingClientRect().top;
+    for (const turn of thread.children) {
+      if (turn.classList.contains("older")) {
+        continue;
+      }
+      const box = turn.getBoundingClientRect();
+      if (box.bottom > top) {
+        return { turn, offset: box.top - top };
+      }
+    }
+    return null;
+  };
   const keepUp = () => {
-    if (anchor !== null) {
-      scroller.scrollTop = scroller.scrollHeight - anchor;
+    if (anchor !== null && anchor.turn.isConnected) {
+      const top = scroller.getBoundingClientRect().top;
+      scroller.scrollTop += anchor.turn.getBoundingClientRect().top - top - anchor.offset;
     } else if (follow) {
       toBottom();
     }
@@ -288,7 +303,7 @@
   // The older turns take the place of their button, above the reader.
   document.body.addEventListener("htmx:beforeSwap", (event) => {
     if (event.detail.target?.classList?.contains("older")) {
-      anchor = scroller.scrollHeight - scroller.scrollTop;
+      anchor = pin();
     }
   });
   document.body.addEventListener("htmx:afterSettle", () => {

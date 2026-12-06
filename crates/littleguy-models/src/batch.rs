@@ -575,6 +575,12 @@ fn read_results(results: &Value, key: &str) -> Polled {
     {
         return Polled::Failed;
     }
+    // An upstream fault can come back with status 200 and an error in the
+    // body. It is a fault of the batch, not an answer, so the call goes
+    // live and a retry does not take the same fault again.
+    if response["body"]["error"].is_object() {
+        return Polled::Failed;
+    }
     Polled::Done(parse_response(&response["body"]))
 }
 
@@ -653,6 +659,13 @@ mod tests {
             {"custom_id": custom_id(key), "response": null, "error": {"message": "no"}}
         ]});
         assert!(matches!(read_batch(&row, key), Polled::Failed));
+        let upstream = json!({"status": "completed", "results": [
+            {"custom_id": custom_id(key), "error": null, "response": {
+                "status_code": 200,
+                "body": {"error": {"code": 502, "message": "upstream went away"}}
+            }}
+        ]});
+        assert!(matches!(read_batch(&upstream, key), Polled::Failed));
         for status in ["failed", "expired", "cancelled"] {
             assert!(matches!(
                 read_batch(&json!({"status": status}), key),

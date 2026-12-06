@@ -75,7 +75,7 @@ fn admitted(
     body: &[u8],
 ) -> Result<SlackHook, (StatusCode, &'static str)> {
     let Some(web) = state.extension::<Web>() else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the app is starting\n"));
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "lg is starting\n"));
     };
     let Some(hook) = web.slack.as_ref() else {
         return Err((StatusCode::NOT_FOUND, "Slack does not run over the hooks\n"));

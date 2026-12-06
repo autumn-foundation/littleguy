@@ -99,7 +99,20 @@ works while `lg serve` is still starting. The daemon logs each batch.
   disk stops the copy, and the memory stays as it was.
 - The backup stays until the owner removes it. A later move keeps its own
   backup.
-- `lg serve` does not serve while the move runs. On a Sprite, a restart
-  during the move resumes it.
+- `lg serve` binds its address before the daemons start (amended
+  2026-12-06, after an agent on a Sprite went silent during its move).
+  Until the daemons serve, each hook answers 503 with `Retry-After: 15`
+  and a body that says `lg is starting`, with the progress of each move
+  in flight, such as `embedded 120 of 900`. zerg shows that body. A start
+  that fails stops lg, and its service starts it again. On a Sprite, a restart during the move
+  resumes it.
+- A Sprite pauses about a minute after its last inbound request, and a
+  move answers few. So `lg serve` holds the Sprite task `lg-start` on
+  `/.sprite/api.sock` until its daemons serve, refreshed each minute with
+  an expiry of five minutes ([ADR 0051](0051-littleguy-on-a-sprite.md)).
+  The move then ends with no one awake to poke the Sprite. M5.5 still
+  holds a task for each run.
+- A second `lg serve` on one database fails before it binds, with the
+  lock in its message.
 - The move depends on the folder layout of AletheiaDB 0.3. The tests open
   the moved directory, so an upgrade that changes the layout fails them.

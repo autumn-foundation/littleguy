@@ -12,6 +12,12 @@ tools and one binary, `lg`.
 - One milestone or issue per PR. Write the spec and the failing test first,
   then the code (SPEC, PROOF, RED, GREEN, REFACTOR).
 - Run `cargo xtask ci` before you push. CI runs the same commands.
+- The roadmap is one file per entry in `docs/roadmap/`. Add a file for a
+  new entry, and change `status` in its own file when it ships. Never
+  add a row to `docs/roadmap.md`. `cargo xtask roadmap` prints the table.
+- A new roadmap entry and a new ADR take a name, never a number:
+  `docs/roadmap/<name>.md` and `docs/adr/<name>.md`. Numbers collide
+  across parallel branches. Read [the roadmap guide](docs/roadmap.md).
 
 ## Automation
 

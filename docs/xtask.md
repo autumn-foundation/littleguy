@@ -8,7 +8,8 @@
 | `cargo xtask features` | For each crate with features: clippy on every target with no features, with each feature alone and with all features, warnings denied. Then its tests with no features. |
 | `cargo xtask feature-docs [--write]` | Renders the tables of [`features.md`](features.md) from the manifests, and fails when the file differs. `--write` updates the file. |
 | `cargo xtask config-schema [--write]` | Runs the test that compares [`config/lg-config.schema.json`](config/lg-config.schema.json) with the config types, and fails when the file differs. `--write` renders the file again. `cargo xtask test` runs the same check. |
-| `cargo xtask ci` | `fmt`, then `feature-docs`, then `clippy`, then `test`. Run it before each push. |
+| `cargo xtask ci` | `fmt`, then `feature-docs`, then the roadmap check, then `clippy`, then `test`. Run it before each push. |
+| `cargo xtask roadmap` | Checks each entry in `docs/roadmap/`, its links and the ADR names, then prints the roadmap table. A test runs the same check. |
 | `cargo xtask dist` | Builds the release `lg` with every integration (`--features full`) for `x86_64-unknown-linux-gnu` into `dist/lg-x86_64-unknown-linux-gnu`, with its SHA-256 in `dist/lg-x86_64-unknown-linux-gnu.sha256`. The release workflow publishes both, and `dist/lg-config.schema.json` beside them. |
 | `cargo xtask coverage [--fail-under N]` | `cargo llvm-cov` with all features over every crate except `xtask`. Fails under N% lines, 85 by default. |
 | `cargo xtask container` | Builds the image of `compose.yaml` and runs the namespace step of a `run_code` call in the `lg` service, as its own compose project. Fails when the container cannot run code. Needs docker; CI does not run it. |

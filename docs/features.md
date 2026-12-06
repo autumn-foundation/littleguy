@@ -50,7 +50,8 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
-| `claude` | yes | `--model claude`: Claude over the Messages API. | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `tracing` |
+| `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `clock` | yes | The current time: a clock line at the head of each message and wake, in the `[memory] timezone` of the owner, `clock = false` to turn it off, and the `now` tool (ADR 0065). | none |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide proposals of goals, skills and scripts for the owner (ADR 0027, ADR 0057). | none |
 | `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
@@ -64,7 +65,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing` |
 | `notes` | yes | `write_note` and the other note tools: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On a fleet, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `tracing` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
@@ -74,7 +75,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `scripts` | yes | `[scripts]`: `propose_script`, `run_script` and the Scripts tab. The owner accepts a script once, and a tick may run it (ADR 0046). Needs `sandbox`. | `sha2`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `sealed-keys` | yes | `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in house-keys.json, so the environment holds one secret (ADR 0040). | `san-mateo` |
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
-| `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage` and `recent_wakes`: the assistant reads its own run log and tick log to debug itself. | none |
+| `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and `web_fetch_stats`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, `read_skill_draft`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
@@ -98,8 +99,8 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `claude` | yes | Claude over the Messages API, with its turn store. | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `tracing` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
+| `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `tracing` |
 
 ### `littleguy-stores`
 
@@ -115,7 +116,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
-| `self-debug` | no | The run log and the tick log that the assistant reads to debug itself (`runlog`, `tick_log`). | none |
+| `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | no | The skill drafts of the assistant (`skill_drafts`). | none |
 

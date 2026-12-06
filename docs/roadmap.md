@@ -37,7 +37,9 @@ use.
 | M5.15 | `[model]` in `lg.toml`: the provider, the model name, the reasoning and the council and reviewer models of each agent, over the flags ([ADR 0060](adr/0060-the-model-in-the-config.md)) | Done |
 | M5.16 | The owner reads a `recall`: the `recall` request and `lg recall` search the memory as the tool does, with no model call and no write, beside the loop ([ADR 0061](adr/0061-the-owner-reads-a-recall.md)) | Done |
 | M5.17 | A remote San Mateo: `[san_mateo] remote` sends each provider call to a proxy elsewhere, such as zerg, and lg keeps no token ([ADR 0062](adr/0062-a-remote-san-mateo.md)) | Done |
-| M5.18 | Post-quantum TLS: each outbound client offers the hybrid `X25519MLKEM768` key exchange first, on `aws-lc-rs` ([ADR 0063](adr/0063-post-quantum-tls.md)) | Done |
+| M5.18 | Thin pages before a browser: `web_fetch` flags a page that a script builds and returns its embedded data, a fetch log counts the pages, and `web_fetch_stats` reports the thin share. A `browse` tool waits for the numbers ([ADR 0063](adr/0063-thin-pages-before-a-browser.md)) | Done |
+| M5.20 | The assistant reads the time: a clock line in the owner's zone at the head of each message and wake, the `now` tool, and `clock = false` for an agent in another time ([ADR 0065](adr/0065-the-assistant-reads-the-time.md)) | Done |
+| M5.22 | Post-quantum TLS: each outbound client offers the hybrid `X25519MLKEM768` key exchange first, on `aws-lc-rs` ([ADR 0067](adr/0067-post-quantum-tls.md)) | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |
 | M2.2 | The memory and the episode log in AletheiaDB, every version of each fact kept, embeddings, and a `recall` tool that searches by meaning now or as of a past time ([ADR 0047](adr/0047-memory-on-aletheiadb.md)) | Done |

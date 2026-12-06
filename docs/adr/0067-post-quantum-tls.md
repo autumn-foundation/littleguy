@@ -1,4 +1,4 @@
-# ADR 0063: Post-quantum key exchange for the TLS clients
+# ADR 0067: Post-quantum key exchange for the TLS clients
 
 ## Status
 

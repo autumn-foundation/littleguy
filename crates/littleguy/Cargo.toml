@@ -56,7 +56,7 @@ tokio-util = { version = "0.7", optional = true }
 autumn-plugin-markstream = "0.4"
 
 [features]
-default = ["discord", "slack", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning"]
+default = ["discord", "slack", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "fleet"]
 # Discord direct messages over the gateway.
@@ -101,8 +101,13 @@ reflection = ["plans"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, `read_skill_draft`, and the Skills tab.
 skills = ["refine", "littleguy-stores/skills"]
-# `recent_runs`, `failed_attempts`, `model_usage` and `recent_wakes`: the
-# assistant reads its own run log and tick log to debug itself.
+# The current time: a clock line at the head of each message and wake, in
+# the `[memory] timezone` of the owner, `clock = false` to turn it off, and
+# the `now` tool (ADR 0065).
+clock = []
+# `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and
+# `web_fetch_stats`: the assistant reads its own run log, tick log and
+# fetch log to debug itself.
 self-debug = ["littleguy-stores/self-debug"]
 # `lg history` and the History page: the past conversations of the web
 # and the CLI, read from the runtime database (ADR 0039).

@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 autumn-harvest-agent = { version = "0.11.0", default-features = false }
-littleguy-core = { workspace = true, optional = true }
+littleguy-core = { workspace = true }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "rustls-no-provider"] }
 serde_json = { workspace = true }
 sha2 = { version = "0.11", optional = true }
@@ -17,10 +17,10 @@ sha2 = { version = "0.11", optional = true }
 [features]
 default = ["claude", "openai"]
 # Claude over the Messages API, with its turn store.
-claude = ["dep:littleguy-core", "littleguy-core?/pq-tls", "dep:reqwest", "dep:sha2"]
+claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2"]
 # OpenAI, OpenRouter and any Chat Completions server, and the embeddings
 # API of the same servers.
-openai = ["dep:littleguy-core", "littleguy-core?/pq-tls", "dep:reqwest"]
+openai = ["littleguy-core/pq-tls", "dep:reqwest"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

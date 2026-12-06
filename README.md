@@ -424,7 +424,7 @@ in its own workspace. Each tool is on by default:
 web_fetch = true                # read one http or https page as text
 web_search = true               # needs LG_BRAVE_API_KEY
 files = true                    # read_file, write_file, list_files, delete_file, search_notes, grep_files
-runs = true                     # recent_runs, failed_attempts, model_usage
+runs = true                     # recent_runs, failed_attempts, model_usage, web_fetch_stats
 plans = true                    # goals and ideas; see below
 fetch_max_chars = 20000         # one page of text; `offset` reads on
 ```
@@ -433,6 +433,11 @@ fetch_max_chars = 20000         # one page of text; `offset` reads on
   link-local or reserved address, also after a redirect. So a page cannot
   aim it at your router or a local service. A proof in `formal/verus`
   covers the IPv4 check. It does not use an HTTP proxy.
+- `web_fetch` runs no JavaScript. When a script builds the page, the
+  result says `thin` and carries the meta tags and JSON data that the
+  server sent. `web_fetch_stats` counts the thin pages of a window, so
+  you can ask littleguy whether it needs a browser
+  ([ADR 0063](docs/adr/0063-thin-pages-before-a-browser.md)).
 - `web_search` uses the [Brave Search API](https://brave.com/search/api/).
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.

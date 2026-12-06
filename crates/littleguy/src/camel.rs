@@ -164,6 +164,10 @@ pub struct Mapper {
     pub routes: Vec<CamelRoute>,
     /// What the routes share with the daemon.
     pub links: Links,
+    /// The time zone of the clock line at the head of each message. With
+    /// `None`, a message has no clock line (ADR 0065).
+    #[cfg(feature = "clock")]
+    pub zone: Option<jiff::tz::TimeZone>,
 }
 
 /// What the camel routes share with the daemon: the producers of the tool
@@ -222,7 +226,15 @@ impl Mapper {
                 )));
             }
         }
-        let op = AgentOp::message_with_id(inbound.text.as_str(), message_id.as_str());
+        // The model reads the time at the head of the message (ADR 0065).
+        #[cfg(feature = "clock")]
+        let text = self.zone.as_ref().map_or_else(
+            || inbound.text.clone(),
+            |zone| crate::clock::stamped(&inbound.text, jiff::Timestamp::now(), zone),
+        );
+        #[cfg(not(feature = "clock"))]
+        let text = inbound.text;
+        let op = AgentOp::message_with_id(text.as_str(), message_id.as_str());
         Ok(MappedMessage::new(
             self.assistant.as_str(),
             Agent::payload(&op),
@@ -836,6 +848,8 @@ mod tests {
             routing,
             routes,
             links: Links::default(),
+            #[cfg(feature = "clock")]
+            zone: None,
         }
     }
 
@@ -884,6 +898,22 @@ mod tests {
         assert_eq!(
             mapped.payload,
             Agent::payload(&AgentOp::message_with_id("hello", "camel:inbox:x"))
+        );
+    }
+
+    #[cfg(feature = "clock")]
+    #[test]
+    fn a_message_starts_with_the_clock_line_of_the_owner() {
+        let mut one = table(vec![route("inbox", Some("Read it."))], &["camel:inbox"]);
+        one.zone = Some(crate::clock::zone("America/New_York"));
+        let mapped = one
+            .map(&ctx(&[(ROUTE_HEADER, "inbox")], Some("x"), b"hello"))
+            .unwrap();
+        let payload = mapped.payload.to_string();
+        assert!(payload.contains("[littleguy clock] "), "{payload}");
+        assert!(
+            payload.contains("(America/New_York)\\nRead it."),
+            "{payload}"
         );
     }
 

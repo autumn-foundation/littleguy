@@ -111,3 +111,42 @@ async fn with_the_clock_off_the_model_reads_no_time_and_has_no_now_tool() {
     );
     assert!(!model.tools.lock().unwrap().iter().any(|name| name == "now"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_turns_the_clock_off_and_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "owner = \"mark\"\nclock = false").unwrap();
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Seen::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone());
+    daemon.handle_request(UID, request("t-1", "one")).await;
+    assert_eq!(model.texts.lock().unwrap().last().unwrap(), "one");
+
+    // The switch alone is a change, so the reload applies it.
+    std::fs::write(&file, "owner = \"mark\"\nclock = true").unwrap();
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    let Response::Reloaded { profile, .. } = answer else {
+        panic!("no reload: {answer:?}");
+    };
+    assert_eq!(profile, ["clock"]);
+    daemon.handle_request(UID, request("t-2", "two")).await;
+    assert!(
+        model
+            .texts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .starts_with("[littleguy clock] ")
+    );
+    assert!(model.tools.lock().unwrap().iter().any(|name| name == "now"));
+}

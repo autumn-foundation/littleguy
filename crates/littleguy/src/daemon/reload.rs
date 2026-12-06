@@ -825,8 +825,15 @@ pub(super) async fn reload_job(
             };
         }
     };
+    // The mapper writes the clock line of each camel message, so a new
+    // clock switch or time zone needs a new mapper too (ADR 0065). Routes
+    // that did not change run on.
     #[cfg(feature = "camel")]
-    if merge.applied.contains(&"camel")
+    let remap = merge.applied.contains(&"camel")
+        || merge.applied.contains(&"memory")
+        || merge.profile.contains(&"clock");
+    #[cfg(feature = "camel")]
+    if remap
         && let Err(error) = reload_camel(
             daemon.camel_mapper(&daemon.kit.config),
             daemon.kit.runtime.clone(),

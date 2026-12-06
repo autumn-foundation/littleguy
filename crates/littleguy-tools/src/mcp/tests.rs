@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use autumn_harvest_agent::{ErrorKind, RunId};
 use rmcp::model::ContentBlock;
+use rmcp::service::ServiceExt;
 use serde_json::json;
 
 use super::*;
@@ -268,4 +269,87 @@ async fn a_slow_server_times_out() {
     let listed = connection.tools(&mut BTreeSet::new()).await;
     assert!(matches!(listed, Err(McpError::Timeout(_))));
     assert!(format!("{connection:?}").contains("web"));
+}
+
+/// The answer of a legacy-only server, as zerg's board was before
+/// 2026-12-06: it answers `server/discover` with `200` and "no method".
+async fn legacy_answer(body: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let message: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let id = message["id"].clone();
+    let result = match message["method"].as_str() {
+        None => return axum::http::StatusCode::ACCEPTED.into_response(),
+        Some(_) if id.is_null() => return axum::http::StatusCode::ACCEPTED.into_response(),
+        Some("initialize") => json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "old", "version": "1"}
+        }),
+        Some("tools/list") => json!({"tools": [{
+            "name": "old_echo",
+            "description": "An old tool.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }]}),
+        Some(other) => {
+            let error = json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32_601, "message": format!("no method `{other}`")}});
+            return ([("content-type", "application/json")], error.to_string()).into_response();
+        }
+    };
+    let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+    ([("content-type", "application/json")], answer.to_string()).into_response()
+}
+
+#[tokio::test]
+async fn a_modern_server_is_opened_at_the_newest_revision() {
+    let server = testing::serve_http(None).await.unwrap();
+    let transport = McpTransport::Http {
+        url: server.url.clone(),
+        bearer_env: None,
+    };
+    let client = open(&transport, &vars(&[])).await.unwrap();
+    let version = client.peer_info().map(|info| info.protocol_version.clone());
+    assert_eq!(version, Some(ProtocolVersion::LATEST));
+    let tools = connect(&[http(&server.url, None)], &vars(&[])).await;
+    assert!(tools.failed.is_empty(), "{:?}", tools.failed);
+    assert_eq!(tools.tools.len(), testing::TOOLS.len());
+}
+
+#[tokio::test]
+async fn a_legacy_server_that_refuses_the_probe_falls_back_to_initialize() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/mcp", axum::routing::post(legacy_answer));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let transport = McpTransport::Http {
+        url: url.clone(),
+        bearer_env: None,
+    };
+    let client = open(&transport, &vars(&[])).await.unwrap();
+    let version = client.peer_info().map(|info| info.protocol_version.clone());
+    assert_eq!(
+        version.as_ref().map(ProtocolVersion::as_str),
+        Some("2025-03-26")
+    );
+    let tools = connect(&[http(&url, None)], &vars(&[])).await;
+    assert!(tools.failed.is_empty(), "{:?}", tools.failed);
+    assert_eq!(tools.tools[0].name(), "web__old_echo");
+}
+
+#[test]
+fn the_client_prefers_the_newest_revision_and_keeps_a_fallback() {
+    let ClientLifecycleMode::Auto {
+        preferred_versions,
+        legacy_version,
+    } = lifecycle()
+    else {
+        panic!("the client must probe and fall back");
+    };
+    assert_eq!(preferred_versions, [ProtocolVersion::LATEST]);
+    assert_eq!(
+        legacy_version,
+        Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    );
 }

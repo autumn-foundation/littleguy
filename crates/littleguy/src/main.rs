@@ -55,6 +55,7 @@ mod mirror;
 mod notes;
 #[cfg(feature = "oauth")]
 mod oauth;
+mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]
 mod patches;

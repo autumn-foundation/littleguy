@@ -30,7 +30,7 @@ pub use config::{
     ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
     Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, ScriptsConfig, SkillsConfig, SlackConfig, ToolsConfig, UiConfig,
-    chat_user, discord_sender, san_mateo_integration, slack_sender,
+    UserConfig, chat_user, discord_sender, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
 pub use pairing::{PairingCode, Pending, PendingPairings};

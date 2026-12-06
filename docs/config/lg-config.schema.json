@@ -1484,6 +1484,21 @@
       },
       "type": "object"
     },
+    "RawUser": {
+      "additionalProperties": false,
+      "description": "The `[user]` section as the file holds it.",
+      "properties": {
+        "about": {
+          "description": "What the owner wrote about themselves: who they are, how they work\nand what they want from the assistant. Each model call of the\nassistant starts with it. At most 4000 characters. An empty text sets\nno profile.",
+          "maxLength": 4000,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RefineDimension": {
       "description": "The part of the assistant setup that a refine proposal edits.",
       "oneOf": [
@@ -1762,6 +1777,17 @@
     "ui": {
       "$ref": "#/$defs/RawUi",
       "description": "The web pages."
+    },
+    "user": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawUser"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the owner wrote about themselves, when the config has the\nsection (ADR 0066)."
     },
     "window": {
       "default": 40,

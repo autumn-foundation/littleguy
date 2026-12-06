@@ -81,6 +81,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
         past,
         decide_plan,
         decide_skill,
+        add_skill,
         decide_patch,
         accept_script,
         decide_script,
@@ -433,6 +434,9 @@ struct Open {
     id: Option<i64>,
     /// A skill, by name.
     name: Option<String>,
+    /// Any value opens the form of a new skill on the skills tab, filled
+    /// with the skill `name` when one has it (ADR 0067).
+    new: Option<String>,
 }
 
 /// A tab of the workspace page.
@@ -602,7 +606,11 @@ async fn workspace(
         Tab::Files => files_view(&web, open.path.as_deref()).await,
         Tab::Goals | Tab::Ideas => plans_view(tab, &counts.plans, open.id, None),
         Tab::Notes => notes_view(&ask(&web, Request::Notes).await, open.name.as_deref()),
-        Tab::Skills => skills_view(&counts.skills, open.id, open.name.as_deref(), None),
+        Tab::Skills if open.new.is_some() => {
+            let form = SkillForm::of(&counts.skills, open.name.as_deref());
+            skills_view(&counts.skills, None, None, None, Some(&form))
+        }
+        Tab::Skills => skills_view(&counts.skills, open.id, open.name.as_deref(), None, None),
         Tab::Patches => patches_view(&counts.patches, open.id, None),
         Tab::Scripts => scripts::view(&counts.scripts, open.id, open.name.as_deref(), None),
     };
@@ -1094,7 +1102,12 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
             article.doc {
                 header {
                     h2 { (skill.name) }
-                    div.actions { (skill_button("retire", &skill.name, "Retire")) }
+                    div.actions {
+                        @let edit = format!("{}&new=1", skill_url(&skill.name));
+                        a.button href=(edit) hx-get=(edit) hx-select="#plan-view"
+                            hx-target="#plan-view" hx-swap="outerHTML" hx-push-url="true" { "Edit" }
+                        (skill_button("retire", &skill.name, "Retire"))
+                    }
                 }
                 p.meta {
                     span.tag.active { "active" }
@@ -1125,6 +1138,7 @@ fn skills_view(
     id: Option<i64>,
     name: Option<&str>,
     notice: Option<Markup>,
+    form: Option<&SkillForm>,
 ) -> Markup {
     let Answer::Skills {
         skills,
@@ -1154,25 +1168,36 @@ fn skills_view(
         .chain(
             invalid
                 .iter()
-                .map(|file| (Tab::Skills.url(None), SkillItem::Invalid(file))),
+                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
         )
         .collect();
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
         SkillItem::Skill(skill) => name == Some(skill.name.as_str()),
-        SkillItem::Invalid(_) => false,
+        // A file that does not load opens by its path. A skill name holds
+        // no `/`, so a path never opens a skill.
+        SkillItem::Invalid(file) => name == Some(file.path.as_str()),
     };
     let open = items
         .iter()
         .position(|(_, item)| chosen(item))
-        .or_else(|| (!items.is_empty()).then_some(0));
+        .or_else(|| (!items.is_empty()).then_some(0))
+        .filter(|_| form.is_none());
+    let add = format!("{}&new=1", Tab::Skills.url(None));
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
                 @if items.is_empty() {
-                    p.note { "No skills yet. Put a SKILL.md in the skills folder, or let littleguy draft one." }
+                    p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {
+                    li {
+                        a.new href=(add) aria-current=[form.map(|_| "page")]
+                            hx-get=(add) hx-select="#plan-view" hx-target="#plan-view"
+                            hx-swap="outerHTML" hx-push-url="true" {
+                            span.path { "+ Add skill" }
+                        }
+                    }
                     @for (index, (url, item)) in items.iter().enumerate() {
                         @let current = (open == Some(index)).then_some("page");
                         li {
@@ -1197,13 +1222,117 @@ fn skills_view(
             }
             section #file {
                 @if let Some(notice) = notice { (notice) }
-                @match open.and_then(|index| items.get(index)) {
-                    Some((_, item)) => (skill_doc(item)),
-                    None => p.note { "Nothing to open." },
+                @match (form, open.and_then(|index| items.get(index))) {
+                    (Some(form), _) => (skill_form(form)),
+                    (None, Some((_, item))) => (skill_doc(item)),
+                    (None, None) => p.note { "Nothing to open." },
                 }
             }
         }
     }
+}
+
+/// The form of a skill that the owner writes (ADR 0067). The same fields
+/// post back, so a refused add keeps what the owner typed.
+#[derive(Debug, Default, Deserialize)]
+struct SkillForm {
+    name: String,
+    description: String,
+    body: String,
+    /// A checked box sends a value. An unchecked box sends nothing.
+    replace: Option<String>,
+}
+
+impl SkillForm {
+    /// An empty form, or the form of the skill `name` when one has it, with
+    /// replace checked.
+    fn of(skills: &Answer, name: Option<&str>) -> Self {
+        let found = match (skills, name) {
+            (Answer::Skills { skills, .. }, Some(name)) => {
+                skills.iter().find(|skill| skill.name == name)
+            }
+            _ => None,
+        };
+        found.map_or_else(Self::default, |skill| Self {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            body: skill.body.clone(),
+            replace: Some(String::from("on")),
+        })
+    }
+
+    /// The add request of the form.
+    fn request(&self) -> Request {
+        Request::AddSkill {
+            name: self.name.trim().to_owned(),
+            description: self.description.trim().to_owned(),
+            body: self.body.clone(),
+            replace: self.replace.is_some(),
+        }
+    }
+}
+
+/// The form of a skill, as a document. The engine checks the name, the
+/// length of the description and the size of the body, so the form only
+/// hints at them.
+fn skill_form(form: &SkillForm) -> Markup {
+    html! {
+        article.doc {
+            header { h2 { @if form.replace.is_some() { "Edit skill" } @else { "Add skill" } } }
+            p.meta { "littleguy lists it in its prompt and loads it by name when the description fits." }
+            form.skill-form hx-post="/skills/add" hx-target="#plan-view" hx-swap="outerHTML" {
+                label {
+                    span { "Name" }
+                    input type="text" name="name" required maxlength="64"
+                        pattern="[a-z0-9_\\-]{1,64}" value=(form.name)
+                        placeholder="weekly-digest" autocomplete="off";
+                }
+                label {
+                    span { "Description" }
+                    input type="text" name="description" required maxlength="200"
+                        value=(form.description) placeholder="When to load it, on one line";
+                }
+                label {
+                    span { "SKILL.md body" }
+                    textarea name="body" rows="14" placeholder="The steps, in markdown" { (form.body) }
+                }
+                label.check {
+                    input type="checkbox" name="replace" checked[form.replace.is_some()];
+                    span { "Replace a skill of this name. Its old file goes to the retired folder." }
+                }
+                div.actions { button type="submit" { "Save skill" } }
+            }
+        }
+    }
+}
+
+/// Writes the skill of the owner's form. Answers with the skills tab, the
+/// new skill open, or the form again with the reason it was refused.
+#[post("/skills/add")]
+async fn add_skill(
+    State(state): State<AppState>,
+    session: Session,
+    Form(form): Form<SkillForm>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let name = form.name.trim().to_owned();
+    let answer = ask(&web, form.request()).await;
+    let (skills, view) = if matches!(answer, Answer::Skills { .. }) {
+        let view = skills_view(&answer, None, Some(&name), None, None);
+        (answer, view)
+    } else {
+        let skills = ask(&web, Request::Skills).await;
+        let view = skills_view(&skills, None, None, Some(note(&answer)), Some(&form));
+        (skills, view)
+    };
+    let counts = Counts {
+        skills,
+        ..Counts::of(&web).await
+    };
+    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
 }
 
 /// The owner's decision on a skill: accept or decline a draft, or retire a
@@ -1241,7 +1370,7 @@ async fn decide_skill(
     } else {
         (ask(&web, Request::Skills).await, Some(note(&answer)))
     };
-    let view = skills_view(&skills, None, accepted.as_deref(), notice);
+    let view = skills_view(&skills, None, accepted.as_deref(), notice, None);
     let counts = Counts {
         skills,
         ..Counts::of(&web).await

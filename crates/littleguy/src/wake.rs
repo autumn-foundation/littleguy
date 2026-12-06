@@ -424,6 +424,9 @@ pub struct Wake {
     /// `None`, a tick has no clock line.
     #[cfg(feature = "clock")]
     zone: Option<jiff::tz::TimeZone>,
+    /// Whether the zone changed since the last arm.
+    #[cfg(feature = "clock")]
+    rezone: bool,
 }
 
 impl Wake {
@@ -504,6 +507,8 @@ impl Wake {
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
+            #[cfg(feature = "clock")]
+            rezone: false,
         }))
     }
 
@@ -524,6 +529,8 @@ impl Wake {
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
+            #[cfg(feature = "clock")]
+            rezone: false,
         }
     }
 
@@ -531,7 +538,37 @@ impl Wake {
     /// line. The zone is UTC until this call.
     #[cfg(feature = "clock")]
     pub fn set_zone(&mut self, zone: Option<jiff::tz::TimeZone>) {
-        self.zone = zone;
+        if zone != self.zone {
+            self.zone = zone;
+            self.rezone = true;
+        }
+    }
+
+    /// The armed wake again, when the clock zone changed since its arm and
+    /// it is not due yet. It keeps its time, so only its clock line
+    /// changes, and its new digest gives it a new key (ADR 0065). A
+    /// reflection comes at once, so it keeps its arm.
+    #[cfg(feature = "clock")]
+    fn rezoned(&mut self, armed: Armed, now: Timestamp) -> Option<Arm> {
+        if !self.rezone || now >= armed.at {
+            return None;
+        }
+        #[cfg(feature = "reflection")]
+        if armed.kind == Kind::Reflection {
+            return None;
+        }
+        Some(self.build(armed.kind, armed.at, now))
+    }
+
+    /// With no clock, an armed wake never changes.
+    #[cfg(not(feature = "clock"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::needless_pass_by_ref_mut,
+        reason = "one signature for both builds"
+    )]
+    const fn rezoned(&mut self, _armed: Armed, _now: Timestamp) -> Option<Arm> {
+        None
     }
 
     /// Sets the next wake that the assistant booked, at `now`. A sooner
@@ -613,7 +650,7 @@ impl Wake {
         if let Some(armed) = self.armed {
             let ran = ticks > armed.ticks;
             if now < armed.at || (!ran && now < armed.at + GRACE) {
-                return None;
+                return self.rezoned(armed, now);
             }
         }
         // A reflection comes as soon as the engine allows. Its arm names that
@@ -652,6 +689,23 @@ impl Wake {
         self.armed = Some(Armed { at, kind, ticks });
         self.brief_armed
             .store(kind == Kind::Brief, Ordering::SeqCst);
+        Some(self.build(kind, at, now))
+    }
+
+    /// The arm of the wake of `kind` at `at`, sent at `now`.
+    #[cfg_attr(
+        not(any(feature = "clock", feature = "reflection")),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "the clock and the reflection change the plan"
+        )
+    )]
+    fn build(&mut self, kind: Kind, at: Timestamp, now: Timestamp) -> Arm {
+        // This arm reads the zone that is set now.
+        #[cfg(feature = "clock")]
+        {
+            self.rezone = false;
+        }
         let every = interval(now, at);
         let (prefix, heartbeat) = match kind {
             Kind::Brief => {
@@ -695,11 +749,7 @@ impl Wake {
             }
             heartbeat
         };
-        Some(Arm::keyed(
-            &prefix,
-            at,
-            HeartbeatSetting::Custom { heartbeat },
-        ))
+        Arm::keyed(&prefix, at, HeartbeatSetting::Custom { heartbeat })
     }
 }
 
@@ -855,6 +905,24 @@ mod tests {
         )));
         // One wake keeps one key, whatever the zone.
         assert_eq!(base(&arm.key), base(&utc.key));
+        // A new zone before the wake sends the same wake again, at the same
+        // time, with the new line and a new key.
+        wake.set_zone(Some(crate::clock::zone("Asia/Kolkata")));
+        let again = wake.arm(at("2026-11-08T00:00:00Z"), 0).unwrap();
+        assert_eq!(base(&again.key), base(&arm.key));
+        assert_ne!(again.key, arm.key);
+        assert!(set(&again).prompt.contains("Monday 2026-11-09 13:00 IST"));
+        assert_eq!(
+            wake.armed_at(),
+            Some((at("2026-11-09T07:30:00Z"), Kind::Brief))
+        );
+        // The same zone again changes nothing.
+        wake.set_zone(Some(crate::clock::zone("Asia/Kolkata")));
+        assert_eq!(wake.arm(at("2026-11-08T00:00:01Z"), 0), None);
+        // Turning the clock off takes the line off the waiting wake.
+        wake.set_zone(None);
+        let bare = wake.arm(at("2026-11-08T00:00:02Z"), 0).unwrap();
+        assert!(!set(&bare).prompt.contains("[littleguy clock]"));
         // With the clock off, the tick has no clock line.
         let mut off = plan(
             Some(&brief(DEFAULT_BRIEF_SCHEDULE, "Europe/London")),

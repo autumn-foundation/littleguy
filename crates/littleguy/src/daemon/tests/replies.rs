@@ -497,7 +497,7 @@ async fn a_start_holds_the_runs_of_a_crash_again() {
         .unwrap();
     drop(daemon);
     let daemon = Daemon::open(&db, &config(), Arc::new(OfflineModel::new()), UID, false).unwrap();
-    assert!(daemon.kit.held.holds("life:s7"));
+    assert!(daemon.kit.presence.held.holds("life:s7"));
 }
 
 #[cfg(feature = "mcp")]

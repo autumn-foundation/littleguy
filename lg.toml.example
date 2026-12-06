@@ -116,6 +116,10 @@ runs = true
 ## Goals, ideas, wakes and skill proposals.
 plans = true
 fetch_max_chars = 20000
+## What a tick (a heartbeat, a brief, a reflection or a booked wake) may
+## change: "none", or "workspace" for the files of its own workspace. A
+## tick never sends, drafts or acts outside.
+tick_writes = "none"
 
 ## ------------------------------------------------------------ flow rules
 

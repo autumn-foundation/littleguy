@@ -1450,6 +1450,18 @@
             "null"
           ]
         },
+        "tick_writes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TickWrites"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "none",
+          "description": "What a tick may change: \"none\", or \"workspace\" for the files of its\nown workspace. Each other tool that writes or acts outside stays\nrefused on a tick."
+        },
         "web_fetch": {
           "default": true,
           "description": "Read public web pages.",
@@ -1530,6 +1542,21 @@
         {
           "const": "auto",
           "description": "As `Untrusted`, and a reviewer model decides each call that waits\nfirst. It asks the owner only when it is unsure (ADR 0037).",
+          "type": "string"
+        }
+      ]
+    },
+    "TickWrites": {
+      "description": "What a tick may change: a heartbeat, a brief, a reflection or a\nfollow-up. No person watches a tick (ADR `a-tick-writes-its-workspace`).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "A tick only reads, and keeps its notes and ideas. The engine refuses\neach tool that writes.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "A tick also changes the files of its own workspace. Each other tool\nthat writes or acts outside stays refused.",
           "type": "string"
         }
       ]

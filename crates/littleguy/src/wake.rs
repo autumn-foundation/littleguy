@@ -41,6 +41,11 @@
 //! are `Write`, which the engine refuses there. One tool is the exception:
 //! `run_script` is `ReadOnly`, so a script that the owner accepted keeps
 //! what it changes (ADR 0046).
+//!
+//! With `[tools] tick_writes = "workspace"`, each arm lets the tick act
+//! ([`tick`]). The engine then keeps the workspace of the tick. The tick
+//! rule of [`crate::ticks`] refuses each other tool that writes or acts
+//! outside (ADR `a-tick-writes-its-workspace`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,6 +156,17 @@ pub fn heartbeat(prompt: &str, every: Duration) -> AgentHeartbeat {
     let mut beat = AgentHeartbeat::every(every).prompt(prompt);
     // autumn-harvest-agent 0.11 has no builder for this flag.
     beat.allow_memory_writes = true;
+    beat
+}
+
+/// [`heartbeat`], with the actions of a tick when `actions` is set (ADR
+/// `a-tick-writes-its-workspace`). The engine keeps the flag only when the
+/// profile heartbeat sets it too. The tick rule then takes back each action
+/// save a change of the workspace.
+#[must_use]
+pub fn tick(prompt: &str, every: Duration, actions: bool) -> AgentHeartbeat {
+    let mut beat = heartbeat(prompt, every);
+    beat.allow_actions = actions;
     beat
 }
 
@@ -427,6 +443,9 @@ pub struct Wake {
     /// Whether the zone changed since the last arm.
     #[cfg(feature = "clock")]
     rezone: bool,
+    /// Whether a tick may change its workspace (ADR
+    /// `a-tick-writes-its-workspace`).
+    actions: bool,
 }
 
 impl Wake {
@@ -509,6 +528,7 @@ impl Wake {
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
             rezone: false,
+            actions: false,
         }))
     }
 
@@ -531,7 +551,17 @@ impl Wake {
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
             rezone: false,
+            actions: false,
         }
+    }
+
+    /// Lets each tick that this plan arms from now on change its workspace
+    /// (ADR `a-tick-writes-its-workspace`). The engine keeps the flag only
+    /// when the profile heartbeat sets it too, and the daemon sets it there
+    /// only with the tick rule on. A wake that is armed already keeps its
+    /// flag. With the flag off in the profile, the engine drops it there.
+    pub const fn set_actions(&mut self, on: bool) {
+        self.actions = on;
     }
 
     /// Sets the time zone of the clock line of each tick, or `None` for no
@@ -713,20 +743,20 @@ impl Wake {
                     .brief
                     .as_ref()
                     .map_or("", |brief| brief.prompt.as_str());
-                (String::from(BRIEF_KEY), heartbeat(prompt, every))
+                (String::from(BRIEF_KEY), tick(prompt, every, self.actions))
             }
             #[cfg(feature = "heartbeat")]
             Kind::Heartbeat => {
                 let prompt = self.beat.as_ref().map_or("", |beat| beat.prompt.as_str());
                 (
                     String::from(HEARTBEAT_KEY),
-                    heartbeat(prompt, every).precheck(),
+                    tick(prompt, every, self.actions).precheck(),
                 )
             }
             #[cfg(feature = "followups")]
             Kind::Followup => (
                 String::from(FOLLOWUP_KEY),
-                heartbeat(&marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT), every),
+                tick(&marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT), every, self.actions),
             ),
             #[cfg(feature = "reflection")]
             Kind::Reflection => {
@@ -734,7 +764,7 @@ impl Wake {
                 // The precheck runs it only while its pass is pending.
                 (
                     format!("{REFLECT_KEY}{pass}@"),
-                    heartbeat(&marked(REFLECT_MARK, &prompt), every).precheck(),
+                    tick(&marked(REFLECT_MARK, &prompt), every, self.actions).precheck(),
                 )
             }
         };

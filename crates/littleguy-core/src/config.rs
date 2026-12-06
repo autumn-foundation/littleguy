@@ -67,6 +67,7 @@
 //! runs = true
 //! plans = true
 //! fetch_max_chars = 20000
+//! tick_writes = "workspace"
 //!
 //! [approvals]
 //! approver = "123456789012345678"
@@ -397,6 +398,9 @@ pub enum ConfigError {
     /// The page size of the fetch tool is zero.
     #[error("tools.fetch_max_chars must be at least 1")]
     FetchMaxChars,
+    /// A tick may write the workspace, but the file tools are off.
+    #[error("tools.tick_writes = \"workspace\" needs tools.files = true")]
+    TickWritesNoFiles,
     /// The sandbox section is not valid.
     #[error("the sandbox section is not valid: {0}")]
     Sandbox(String),
@@ -1436,6 +1440,30 @@ pub struct ToolsConfig {
     pub plans: bool,
     /// The most characters of one fetched page.
     pub fetch_max_chars: usize,
+    /// What a tick may change (ADR `a-tick-writes-its-workspace`).
+    pub tick_writes: TickWrites,
+}
+
+/// What a tick may change: a heartbeat, a brief, a reflection or a
+/// follow-up. No person watches a tick (ADR `a-tick-writes-its-workspace`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TickWrites {
+    /// A tick only reads, and keeps its notes and ideas. The engine refuses
+    /// each tool that writes.
+    #[default]
+    None,
+    /// A tick also changes the files of its own workspace. Each other tool
+    /// that writes or acts outside stays refused.
+    Workspace,
+}
+
+impl TickWrites {
+    /// Whether a tick may change its workspace.
+    #[must_use]
+    pub const fn workspace(self) -> bool {
+        matches!(self, Self::Workspace)
+    }
 }
 
 impl Default for ToolsConfig {
@@ -1447,6 +1475,7 @@ impl Default for ToolsConfig {
             runs: true,
             plans: true,
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
+            tick_writes: TickWrites::None,
         }
     }
 }
@@ -1467,6 +1496,10 @@ struct RawTools {
     plans: Option<bool>,
     /// The most characters of one fetched page.
     fetch_max_chars: Option<usize>,
+    /// What a tick may change: "none", or "workspace" for the files of its
+    /// own workspace. Each other tool that writes or acts outside stays
+    /// refused on a tick.
+    tick_writes: Option<TickWrites>,
 }
 
 fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
@@ -1475,13 +1508,21 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
     if fetch_max_chars == 0 {
         return Err(ConfigError::FetchMaxChars);
     }
+    let files = raw.files.unwrap_or(defaults.files);
+    let tick_writes = raw.tick_writes.unwrap_or(defaults.tick_writes);
+    // With no file tools, nothing on a tick can change the workspace. The
+    // key would then promise what it cannot keep.
+    if tick_writes.workspace() && !files {
+        return Err(ConfigError::TickWritesNoFiles);
+    }
     Ok(ToolsConfig {
         web_fetch: raw.web_fetch.unwrap_or(defaults.web_fetch),
         web_search: raw.web_search.unwrap_or(defaults.web_search),
-        files: raw.files.unwrap_or(defaults.files),
+        files,
         runs: raw.runs.unwrap_or(defaults.runs),
         plans: raw.plans.unwrap_or(defaults.plans),
         fetch_max_chars,
+        tick_writes,
     })
 }
 
@@ -3573,8 +3614,24 @@ mod tests {
                 runs: false,
                 plans: false,
                 fetch_max_chars: 500,
+                tick_writes: TickWrites::None,
             }
         );
+        let ticks =
+            Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"workspace\"").unwrap();
+        assert_eq!(ticks.tools.tick_writes, TickWrites::Workspace);
+        assert!(ticks.tools.tick_writes.workspace());
+        let read = Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"none\"").unwrap();
+        assert!(!read.tools.tick_writes.workspace());
+    }
+
+    #[test]
+    fn a_tick_that_writes_the_workspace_needs_the_file_tools() {
+        let none =
+            Config::parse("owner = \"mark\"\n[tools]\nfiles = false\ntick_writes = \"workspace\"");
+        assert!(matches!(none, Err(ConfigError::TickWritesNoFiles)));
+        let other = Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"all\"");
+        assert!(other.is_err(), "a tick never gets every tool");
     }
 
     #[test]

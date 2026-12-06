@@ -183,7 +183,10 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// approval gate. Each run that `held` holds may only read (ADR 0054).
 /// With `[compaction]`, the assistant saves progress notes near the request
 /// cap, and the engine resets its window (ADR 0043). With `[user] about`,
-/// each model call starts with the profile of the owner (ADR 0066).
+/// each model call starts with the profile of the owner (ADR 0066). With
+/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
+/// each run that `runs` does not name as attended gets the tick rule (ADR
+/// `a-tick-writes-its-workspace`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -192,7 +195,7 @@ pub fn harness(
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
-    held: Arc<crate::guard::Unattended>,
+    runs: &crate::ticks::Presence,
 ) -> AgentHarness {
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
@@ -208,8 +211,19 @@ pub fn harness(
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
     #[cfg(feature = "compaction")]
-    if let Some(section) = &config.compaction {
-        profile = keep_tick_notes(profile.context_reset(section.context_reset()));
+    let notes = config
+        .compaction
+        .as_ref()
+        .map(littleguy_core::CompactionConfig::context_reset);
+    #[cfg(not(feature = "compaction"))]
+    let notes: Option<autumn_harvest_agent::ContextReset> = None;
+    let writes = config.tools.tick_writes.workspace();
+    let keep_notes = notes.is_some();
+    if let Some(reset) = notes {
+        profile = profile.context_reset(reset);
+    }
+    if keep_notes || writes {
+        profile = tick_base(profile, keep_notes, writes);
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
@@ -241,7 +255,18 @@ pub fn harness(
             }
         }
     }
-    harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(policy, held)));
+    // A tick runs with actions, and this rule takes them away again, save
+    // the workspace (ADR `a-tick-writes-its-workspace`).
+    if writes {
+        policy = Arc::new(crate::ticks::TickRuns::new(
+            policy,
+            Arc::clone(&runs.attended),
+        ));
+    }
+    harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(
+        policy,
+        Arc::clone(&runs.held),
+    )));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
         profile = crate::memory::profile(profile, &config.memory);
@@ -253,14 +278,20 @@ pub fn harness(
     harness.agent(profile)
 }
 
-/// `profile` with a heartbeat that only lets a tick keep its progress
-/// notes (ADR 0043).
+/// `profile` with a heartbeat that carries the flags of a tick: `notes`
+/// lets a tick keep its progress notes (ADR 0043), and `actions` lets it
+/// change its workspace (ADR `a-tick-writes-its-workspace`).
 ///
 /// The engine gives a tick a context reset only when the tick may write
-/// memory. A `Control::SetHeartbeat` keeps that flag only when the profile
+/// memory. A `Control::SetHeartbeat` keeps a flag only when the profile
 /// heartbeat sets it too (`AgentHeartbeat::narrowed`). The daemon arms each
 /// tick with such a control ([`crate::wake::heartbeat`]). So this heartbeat
-/// exists to carry the flag. It sets no action, so a tick stays read-only.
+/// exists to carry the flags.
+///
+/// `actions` lifts the read-only rule of the engine for a tick. The engine
+/// then saves the workspace after a tick. It also lets every tool run, so
+/// [`crate::ticks::TickRuns`] refuses each tool that a tick may not call.
+/// Never set `actions` without that policy.
 ///
 /// The engine also books this heartbeat itself until the first control
 /// arrives. A daemon with no brief and no heartbeat may never send one. So
@@ -271,12 +302,12 @@ pub fn harness(
 ///
 /// The interval does not stretch a control. `narrowed` takes the profile
 /// interval only as a floor, clamped to 60 seconds.
-#[cfg(feature = "compaction")]
-fn keep_tick_notes(profile: AgentProfile) -> AgentProfile {
+fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile {
     let mut beat = autumn_harvest_agent::AgentHeartbeat::every(Duration::from_secs(1));
     beat.every_secs = u64::MAX;
     // autumn-harvest-agent 0.11 has no builder for this flag.
-    beat.allow_memory_writes = true;
+    beat.allow_memory_writes = notes;
+    beat.allow_actions = actions;
     profile.heartbeat(beat)
 }
 
@@ -834,7 +865,7 @@ impl Daemon {
             #[cfg(feature = "skills")]
             skills_dir: crate::plans::SkillsDir::default(),
             untrusted: Arc::default(),
-            held: Arc::default(),
+            presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
         };
@@ -1181,6 +1212,34 @@ impl Daemon {
         self.handle_op(inbound, reply_to, false).await
     }
 
+    /// Names the run that the next op takes as attended, when a tick may
+    /// change its workspace (ADR `a-tick-writes-its-workspace`). `before` is
+    /// the state after the drive that ran each due tick.
+    ///
+    /// The op takes the next run, unless a tick falls due before the op
+    /// starts. Then the tick takes it. So with a wake due within
+    /// [`crate::ticks::DUE_MARGIN_MS`], the daemon names no run, and this op
+    /// gets the tick rule. That errs the safe way. With no run yet, no tick
+    /// can come first, and the first run that asks is the run of the op.
+    fn attend(&self, before: Option<&autumn_harvest_agent::AgentState>) {
+        if !self.kit.config.tools.tick_writes.workspace() {
+            return;
+        }
+        let Some(state) = before else {
+            self.kit.presence.attended.first(true);
+            return;
+        };
+        let now = (self.clock)().as_millisecond();
+        if crate::ticks::wake_near(state, now) {
+            tracing::info!("a tick is due before this op, so the op gets the tick rule");
+            return;
+        }
+        self.kit
+            .presence
+            .attended
+            .name(&run_id(state, state.segments));
+    }
+
     /// Sends the op of `inbound` to the assistant `id`. Returns the usage
     /// mark before the op, and whether the engine took the op. A duplicate
     /// is not taken. With `held`, the run of the op may only read, and a
@@ -1287,14 +1346,25 @@ impl Daemon {
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
-        let (mark, delivered) = self.send_op(&id, inbound, held, before.as_ref())?;
+        self.attend(before.as_ref());
+        let sent = self.send_op(&id, inbound, held, before.as_ref());
+        let run = match sent {
+            Ok((mark, true)) => sqlite::drive(&mut self.rt, &id)
+                .await
+                .map(|run| (mark, Some(run)))
+                .map_err(anyhow::Error::from),
+            Ok((mark, false)) => Ok((mark, None)),
+            Err(error) => Err(error),
+        };
+        // The first mode ends with the op, also when the op failed.
+        self.kit.presence.attended.first(false);
+        let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
-        if !delivered {
+        let Some(run) = run else {
             return Ok(Response::Duplicate {
                 last_answer: before.and_then(|state| state.last_answer),
             });
-        }
-        let run = sqlite::drive(&mut self.rt, &id).await?;
+        };
         let requester = Service::from_name(inbound.channel.as_str())
             .map_or(Requester::Cli, |service| {
                 Requester::Chat(service, reply_to.to_owned())
@@ -1763,6 +1833,9 @@ impl Daemon {
                 .clock_on()
                 .then(|| crate::clock::zone(&self.kit.config.memory.timezone)),
         );
+        // A tick may change its workspace when the owner lets it (ADR
+        // `a-tick-writes-its-workspace`).
+        wake.set_actions(self.kit.config.tools.tick_writes.workspace());
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
         };
@@ -7620,4 +7693,6 @@ mod tests {
     mod sandboxed;
     #[cfg(feature = "scripts")]
     mod scripts;
+    #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+    mod ticks;
 }

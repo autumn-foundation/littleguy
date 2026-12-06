@@ -1467,6 +1467,18 @@
             "null"
           ]
         },
+        "tick_writes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TickWrites"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "none",
+          "description": "What a tick may change: \"none\", or \"workspace\" for the files of its\nown workspace. Each other tool that writes or acts outside stays\nrefused on a tick."
+        },
         "web_fetch": {
           "default": true,
           "description": "Read public web pages.",
@@ -1552,6 +1564,21 @@
         {
           "const": "local",
           "description": "The code stays on this machine. With `network = false`, a call\nnever waits, even after untrusted input. With the network, it acts\nas `Auto`. It needs a backend that hides the daemon: Firecracker,\nor the process backend with `files = \"private\"` (ADR 0064).",
+          "type": "string"
+        }
+      ]
+    },
+    "TickWrites": {
+      "description": "What a tick may change: a heartbeat, a brief, a reflection or a\nfollow-up. No person watches a tick (ADR `a-tick-writes-its-workspace`).",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "A tick only reads, and keeps its notes and ideas. The engine refuses\neach tool that writes.",
+          "type": "string"
+        },
+        {
+          "const": "workspace",
+          "description": "A tick also changes the files of its own workspace. Each other tool\nthat writes or acts outside stays refused.",
           "type": "string"
         }
       ]

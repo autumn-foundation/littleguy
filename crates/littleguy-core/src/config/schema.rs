@@ -89,6 +89,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["tools", "runs"], json!(tools.runs)),
         (&["tools", "plans"], json!(tools.plans)),
         (&["tools", "fetch_max_chars"], json!(tools.fetch_max_chars)),
+        (&["tools", "tick_writes"], json!(tools.tick_writes)),
         (&["sandbox", "network"], json!(false)),
         (&["sandbox", "approve"], json!(SandboxApprove::default())),
         (

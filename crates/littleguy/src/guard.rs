@@ -300,11 +300,11 @@ impl Guard {
 }
 
 /// What holds the calls of a run beside the approval gate: the read-only
-/// runs (ADR 0054) and the colleague mark.
+/// runs (ADR 0054), the attended runs and the colleague mark.
 #[derive(Debug, Clone, Default)]
 pub struct Holds {
-    /// The runs that may only read.
-    pub runs: Arc<Unattended>,
+    /// Who watches each run, and the runs that may only read.
+    pub runs: crate::ticks::Presence,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
 }

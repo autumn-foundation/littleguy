@@ -1,8 +1,9 @@
 //! The note tools of the assistant (ADR 0029).
 //!
 //! A note is text under a name in `memory.db`, beside the ideas and goals.
-//! A tick is refused `write_file` and `delete_file`, so a note in the
-//! workspace cannot be fixed unattended. These notes can: `write_note` and `delete_note` are
+//! A tick is refused `write_file` and `delete_file`, unless the owner sets
+//! `[tools] tick_writes = "workspace"`. Then a note in the workspace cannot
+//! be fixed unattended. These notes can: `write_note` and `delete_note` are
 //! `Internal`, as `add_idea` is, and they persist on a tick. `read_note`
 //! and `list_notes` only read. A note can hold what a page said, so both
 //! carry the `untrusted_input` label, as `list_plans` does.
@@ -182,7 +183,8 @@ pub fn tools(
             "write_note",
             "Write a note: what you learned and will need again. It replaces a note of the \
              same name. Notes are your own, so this works on a heartbeat too, where \
-             write_file and delete_file are refused. Fix a note as soon as you learn it is wrong.",
+             write_file and delete_file are refused unless the owner lets a heartbeat \
+             change the workspace. Fix a note as soon as you learn it is wrong.",
             name_schema(Some(("text", "The whole note, in markdown."))),
             move |input| {
                 let stores = Arc::clone(&write);

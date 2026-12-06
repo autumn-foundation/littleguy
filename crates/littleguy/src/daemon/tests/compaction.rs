@@ -208,7 +208,7 @@ fn the_profile_heartbeat_only_lets_a_tick_keep_notes() {
     use autumn_harvest_agent::AgentHeartbeat;
     use autumn_harvest_agent::agent::wake::next_heartbeat;
 
-    let profile = super::super::keep_tick_notes(AgentProfile::new(ASSISTANT_KIND));
+    let profile = super::super::tick_base(AgentProfile::new(ASSISTANT_KIND), true, false);
     let beat = profile.heartbeat.clone().unwrap();
     assert!(beat.allow_memory_writes, "a tick may keep notes");
     assert!(!beat.allow_actions, "a tick stays read-only");

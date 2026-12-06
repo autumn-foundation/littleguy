@@ -79,6 +79,7 @@ mod scripts;
 mod skills;
 mod stamp;
 mod tenants;
+mod ticks;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;

@@ -20,7 +20,6 @@ rmcp = { version = "3.9", optional = true, default-features = false, features = 
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
-rustls = { version = "0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -32,9 +31,9 @@ axum = { version = "0.8", optional = true }
 [features]
 default = ["web", "mcp", "google", "search-notes", "grep-files"]
 # `web_fetch` and `web_search`.
-web = ["dep:reqwest", "dep:rustls", "dep:url"]
+web = ["dep:reqwest", "littleguy-core/pq-tls", "dep:url"]
 # The tools of each MCP server in the config.
-mcp = ["dep:rmcp", "dep:rustls"]
+mcp = ["dep:rmcp", "littleguy-core/pq-tls"]
 # Gmail and Google Calendar, through a token proxy.
 google = ["dep:base64"]
 # `api_get` and `api_send`: the API of any connected provider, through a token proxy.

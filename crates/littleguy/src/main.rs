@@ -1731,6 +1731,17 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    // The first install of a process wins. Install the post-quantum
+    // provider before any dependency installs its own (issue #158).
+    #[cfg(any(
+        feature = "claude",
+        feature = "openai",
+        feature = "discord",
+        feature = "slack",
+        feature = "web",
+        feature = "mcp"
+    ))]
+    littleguy_core::tls::install_default();
     match Box::pin(run(Cli::parse())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

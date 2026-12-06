@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use autumn_harvest_agent::{ErrorKind, RunId};
 use rmcp::model::ContentBlock;
+use rmcp::service::ServiceExt;
 use serde_json::json;
 
 use super::*;
@@ -268,4 +269,105 @@ async fn a_slow_server_times_out() {
     let listed = connection.tools(&mut BTreeSet::new()).await;
     assert!(matches!(listed, Err(McpError::Timeout(_))));
     assert!(format!("{connection:?}").contains("web"));
+}
+
+/// The raw JSON token after `"key":` in `body`, up to the next `,` or
+/// `}`. The fake reads only two plain fields, so it parses no JSON.
+fn raw_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let start = body.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = body[start..].trim_start();
+    let end = rest.find([',', '}'])?;
+    Some(rest[..end].trim())
+}
+
+/// The answer of a legacy-only server, as zerg's board was before
+/// 2026-12-06: it answers `server/discover` with `200` and "no method".
+async fn legacy_answer(body: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (Some(id), Some(method)) = (raw_field(&body, "id"), raw_field(&body, "method")) else {
+        // A notification has no id.
+        return axum::http::StatusCode::ACCEPTED.into_response();
+    };
+    let result = match method.trim_matches('"') {
+        "initialize" => json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "old", "version": "1"}
+        }),
+        "tools/list" => json!({"tools": [{
+            "name": "old_echo",
+            "description": "An old tool.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }]}),
+        _ => json!(null),
+    };
+    let tail = if result.is_null() {
+        String::from(r#""error":{"code":-32601,"message":"no method"}"#)
+    } else {
+        format!(r#""result":{result}"#)
+    };
+    let answer = format!(r#"{{"jsonrpc":"2.0","id":{id},{tail}}}"#);
+    ([("content-type", "application/json")], answer).into_response()
+}
+
+#[test]
+fn the_fake_reads_plain_fields() {
+    let body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+    assert_eq!(raw_field(body, "id"), Some("3"));
+    assert_eq!(raw_field(body, "method"), Some("\"tools/list\""));
+    assert_eq!(raw_field(body, "nope"), None);
+}
+
+#[tokio::test]
+async fn a_modern_server_is_opened_at_the_newest_revision() {
+    let server = testing::serve_http(None).await.unwrap();
+    let transport = McpTransport::Http {
+        url: server.url.clone(),
+        bearer_env: None,
+    };
+    let client = open(&transport, &vars(&[])).await.unwrap();
+    let version = client.peer_info().map(|info| info.protocol_version.clone());
+    assert_eq!(version, Some(ProtocolVersion::LATEST));
+    let tools = connect(&[http(&server.url, None)], &vars(&[])).await;
+    assert!(tools.failed.is_empty(), "{:?}", tools.failed);
+    assert_eq!(tools.tools.len(), testing::TOOLS.len());
+}
+
+#[tokio::test]
+async fn a_legacy_server_that_refuses_the_probe_falls_back_to_initialize() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/mcp", axum::routing::post(legacy_answer));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let transport = McpTransport::Http {
+        url: url.clone(),
+        bearer_env: None,
+    };
+    let client = open(&transport, &vars(&[])).await.unwrap();
+    let version = client.peer_info().map(|info| info.protocol_version.clone());
+    assert_eq!(
+        version.as_ref().map(ProtocolVersion::as_str),
+        Some("2025-03-26")
+    );
+    let tools = connect(&[http(&url, None)], &vars(&[])).await;
+    assert!(tools.failed.is_empty(), "{:?}", tools.failed);
+    assert_eq!(tools.tools[0].name(), "web__old_echo");
+}
+
+#[test]
+fn the_client_prefers_the_newest_revision_and_keeps_a_fallback() {
+    let ClientLifecycleMode::Auto {
+        preferred_versions,
+        legacy_version,
+    } = lifecycle()
+    else {
+        panic!("the client must probe and fall back");
+    };
+    assert_eq!(preferred_versions, [ProtocolVersion::LATEST]);
+    assert_eq!(
+        legacy_version,
+        Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    );
 }

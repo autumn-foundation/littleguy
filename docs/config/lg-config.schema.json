@@ -1352,6 +1352,13 @@
           ],
           "type": "string"
         },
+        "files": {
+          "description": "What files the code of the `process` backend sees: `shared` (the\ndefault) or `private`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "firecracker": {
           "anyOf": [
             {
@@ -1368,6 +1375,16 @@
           "description": "Whether the code may use the network of the backend.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "read_only": {
+          "description": "More absolute paths that the code reads with `files = \"private\"`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         }
@@ -1542,6 +1559,11 @@
         {
           "const": "auto",
           "description": "As `Untrusted`, and a reviewer model decides each call that waits\nfirst. It asks the owner only when it is unsure (ADR 0037).",
+          "type": "string"
+        },
+        {
+          "const": "local",
+          "description": "The code stays on this machine. With `network = false`, a call\nnever waits, even after untrusted input. With the network, it acts\nas `Auto`. It needs a backend that hides the daemon: Firecracker,\nor the process backend with `files = \"private\"` (ADR 0064).",
           "type": "string"
         }
       ]

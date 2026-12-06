@@ -128,6 +128,7 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_steps": config.max_steps,
             // null is the engine cap.
             "max_request_bytes": config.max_request_bytes,
+            "clock": config.clock_on(),
         },
         "tools": {
             "web_fetch": config.tools.web_fetch,

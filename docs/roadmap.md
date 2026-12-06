@@ -38,6 +38,7 @@ use.
 | M5.16 | The owner reads a `recall`: the `recall` request and `lg recall` search the memory as the tool does, with no model call and no write, beside the loop ([ADR 0061](adr/0061-the-owner-reads-a-recall.md)) | Done |
 | M5.17 | A remote San Mateo: `[san_mateo] remote` sends each provider call to a proxy elsewhere, such as zerg, and lg keeps no token ([ADR 0062](adr/0062-a-remote-san-mateo.md)) | Done |
 | M5.18 | Thin pages before a browser: `web_fetch` flags a page that a script builds and returns its embedded data, a fetch log counts the pages, and `web_fetch_stats` reports the thin share. A `browse` tool waits for the numbers ([ADR 0063](adr/0063-thin-pages-before-a-browser.md)) | Done |
+| M5.20 | The assistant reads the time: a clock line in the owner's zone at the head of each message and wake, the `now` tool, and `clock = false` for an agent in another time ([ADR 0065](adr/0065-the-assistant-reads-the-time.md)) | Done |
 | M5.21 | The owner adds a skill: the `add_skill` request writes a `SKILL.md` by the owner, through the socket or the owner hook, and lg's skills tab has Add and Edit ([ADR 0066](adr/0066-the-owner-adds-a-skill.md)) | Done |
 | F1 | `[fleet]`: the memory, the episodes and the approvals in a tenant database, replicated by autumn-web to a directory or an S3-compatible store, and restored on a new volume | Done (#19) |
 | R1 | Reload the config without a restart: a file watch and `lg reload`, camel routes added and removed in place | Done |

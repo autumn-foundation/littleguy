@@ -1119,8 +1119,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
             .into_iter()
             .flatten()
             .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+        // The model reads past the clock line of the daemon.
         let text = last.into_iter().flatten().find_map(|part| match part {
-            ContentPart::Text(text) => Some(text.clone()),
+            ContentPart::Text(text) => Some(crate::clock::unstamped(text).to_owned()),
             _ => None,
         });
         let save = text

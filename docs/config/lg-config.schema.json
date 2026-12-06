@@ -1554,6 +1554,13 @@
       "$ref": "#/$defs/RawCamel",
       "description": "The camel routes that feed the assistant."
     },
+    "clock": {
+      "description": "Put the current time at the head of each message and wake, and offer\nthe `now` tool (ADR 0065). When unset, it is on. Turn it off for an\nagent that lives in another time, such as a character of a story.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "compaction": {
       "anyOf": [
         {

@@ -171,8 +171,9 @@ pub fn embedder(
 }
 
 /// Opens the AletheiaDB store beside `db`. The first start moves the memory
-/// rows of `memory.db` into it once, and the rows stay in `memory.db`. Each
-/// start then embeds the facts and episodes that wait for an embedding.
+/// rows of `memory.db` into it once, and the rows stay in `memory.db`. The
+/// nodes that wait for a vector wait for [`fill_forever`], so the open does
+/// not call the embedder.
 ///
 /// # Errors
 ///
@@ -202,12 +203,29 @@ pub async fn open_aletheia(
             stores.mark_imported().await?;
         }
     }
-    match stores.embed_nodes(false).await {
-        Ok(0) => {}
-        Ok(count) => tracing::info!(count, "embedded the facts and episodes that waited"),
-        Err(error) => tracing::warn!(%error, "the embeddings wait for the next start"),
-    }
     Ok(Arc::new(stores))
+}
+
+/// How often the background fill looks for nodes that wait for a vector.
+#[cfg(feature = "aletheia")]
+pub const FILL_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Fills the vectors that wait, at the start and then every
+/// [`FILL_EVERY`], for as long as the daemon runs (ADR
+/// `embeddings-fill-in-the-background`). It never blocks a read or a
+/// write of the memory. A failed pass only logs, and the next tick tries
+/// again.
+#[cfg(feature = "aletheia")]
+pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    let mut ticker = tokio::time::interval(FILL_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if let Err(error) = stores.fill(&settings).await {
+            tracing::warn!(%error, "the vectors that wait fill at the next tick");
+        }
+    }
 }
 
 /// The state of the move of the memory directory `dir` to new embeddings,
@@ -235,13 +253,17 @@ pub fn move_status(dir: &Path, json: bool) -> Result<String> {
     let mut lines = vec![format!("{} -> {}", journal.from, journal.to)];
     lines.push(match journal.phase {
         Phase::Copying => String::from("copying the memory"),
-        Phase::Embedding => format!("embedded {} of {}", journal.done, journal.total),
+        Phase::Embedding => format!(
+            "taking the old vectors off {} nodes of the copy",
+            journal.total
+        ),
         Phase::Ready => String::from("checked; switching to the new directory"),
         Phase::Done if journal.rolled_back => {
             String::from("rolled back: the memory kept its old embeddings")
         }
         Phase::Done => format!(
-            "done: {} embedded; the old memory is at {}",
+            "done: {} nodes wait for new vectors, which fill in the background \
+             (`lg memory` shows the fill); the old memory is at {}",
             journal.done,
             backup.display()
         ),
@@ -496,7 +518,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("embedded 3 of 9"), "{text}");
+        assert!(
+            text.contains("taking the old vectors off 9 nodes"),
+            "{text}"
+        );
         assert!(text.contains("stopped: rate limited"), "{text}");
         assert!(
             move_status(&dir, true)

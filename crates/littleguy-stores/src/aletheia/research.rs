@@ -138,8 +138,8 @@ impl AletheiaStores {
     /// # Errors
     ///
     /// Returns an error when the store cannot read or write. A failed
-    /// embedding leaves the node without one, and the index pass embeds it
-    /// later.
+    /// embedding leaves the node without one, and the background fill embeds
+    /// it later.
     pub async fn keep_research(
         &self,
         scope: &MemoryScope,

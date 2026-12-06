@@ -687,6 +687,11 @@ pub struct Extras {
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
     pub aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open, when it did not. The daemon
+    /// then serves with the memory off, and leaves the directory as it is
+    /// (ADR `a-memory-that-does-not-open`).
+    #[cfg(feature = "aletheia")]
+    pub memory_down: Option<String>,
 }
 
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
@@ -836,6 +841,10 @@ impl Daemon {
     /// # Errors
     ///
     /// As [`Self::open`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the kit takes one field a line, most behind its own feature"
+    )]
     pub fn open_with(
         db: &Path,
         config: &Config,
@@ -880,6 +889,8 @@ impl Daemon {
             keys: extras.keys,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
+            #[cfg(feature = "aletheia")]
+            memory_down: extras.memory_down,
             services,
             stores: None,
             config: config.clone(),
@@ -1023,6 +1034,10 @@ impl Daemon {
             scripts: self.kit.scripts.clone(),
             #[cfg(feature = "aletheia")]
             recaller: self.kit.recaller(),
+            #[cfg(feature = "aletheia")]
+            memory: self.kit.aletheia.clone(),
+            #[cfg(feature = "aletheia")]
+            memory_down: self.kit.memory_down.clone(),
         }
     }
 
@@ -1172,6 +1187,9 @@ impl Daemon {
             | Request::Notes
             | Request::SqlProfile
             | Request::Recall { .. }
+            | Request::MemoryHealth
+            | Request::MemoryNodes { .. }
+            | Request::MemoryNode { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -2829,6 +2847,31 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// Starts the upkeep of the memory beside the loop, when the memory lives
+/// in AletheiaDB: the hourly samples of its health (ADR `memory-health`)
+/// and the fill of the vectors that wait (ADR
+/// `embeddings-fill-in-the-background`). A SQLite store that does not
+/// open only logs: the daemon serves without the samples.
+#[cfg(feature = "aletheia")]
+fn start_memory_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    let Some(memory) = daemon.kit.aletheia.clone() else {
+        return;
+    };
+    // The vectors that wait fill beside the loop, so no read or write of
+    // the memory waits for the embedder.
+    tasks.push(tokio::spawn(crate::memory::fill_forever(Arc::clone(
+        &memory,
+    ))));
+    match daemon.kit.stores() {
+        Ok(stores) => tasks.push(tokio::spawn(crate::memory_health::sample_forever(
+            memory, stores,
+        ))),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the memory health keeps no samples");
+        }
+    }
+}
+
 /// One job on its way to the loop. The job of a person holds the pace
 /// of the agent raised until the job ends (ADR
 /// `unhurried-turns-go-by-batch`).
@@ -2904,6 +2947,8 @@ async fn serve(
         )),
     ];
     start_chats(&daemon, links, &tx, &mut tasks);
+    #[cfg(feature = "aletheia")]
+    start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
@@ -3663,6 +3708,120 @@ mod tests {
         assert!(
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
+        );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_that_does_not_open_leaves_the_daemon_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                memory_down: Some(String::from("a temporal rule was violated")),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
+        let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        // No write went to memory.db in place of the store.
+        let fallback = crate::memory::path_for(&dir.path().join("lg.db"));
+        if fallback.exists() {
+            let episodes = littleguy_stores::SqliteStores::open(&fallback)
+                .unwrap()
+                .memory_rows()
+                .unwrap()
+                .logs;
+            assert_eq!(episodes.iter().map(|(_, log)| log.len()).sum::<usize>(), 0);
+        }
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_keeps_an_episode_that_the_memory_health_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(
+            littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+                Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+                0,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let model = Arc::new(OfflineModel::new());
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                aletheia: Some(Arc::clone(&stores)),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let before = stores.health().await.unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
+        let Response::MemoryHealth { health } =
+            daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("a health");
+        };
+        let episodes = health
+            .labels
+            .iter()
+            .find(|label| label.label == "Episode")
+            .map_or(0, |label| label.nodes);
+        assert_eq!(episodes, 1, "a chat keeps one episode");
+        assert!(health.nodes > before.nodes);
+        // The reads answer the same beside the loop.
+        daemon.publish();
+        assert!(matches!(
+            daemon.reads().answer(UID, &Request::MemoryHealth).await,
+            Some(Response::MemoryHealth { .. })
+        ));
+        let stranger = daemon.handle_request(UID + 1, Request::MemoryHealth).await;
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger reads no memory"
         );
     }
 

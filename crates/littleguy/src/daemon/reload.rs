@@ -92,6 +92,11 @@ pub(super) struct Kit {
     /// opened at start (ADR 0047). It replaces `stores` for those two.
     #[cfg(feature = "aletheia")]
     pub(super) aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open at start. The memory then
+    /// stays off until a restart opens it, so no write goes to `memory.db`
+    /// in its place (ADR `a-memory-that-does-not-open`).
+    #[cfg(feature = "aletheia")]
+    pub(super) memory_down: Option<String>,
     /// The config that runs.
     pub(super) config: Config,
     /// The config file that a reload reads. `None` refuses a reload.
@@ -531,21 +536,27 @@ impl Kit {
         let precheck = self.precheck(config, stores.as_ref());
         #[cfg(feature = "aletheia")]
         let aletheia = self.aletheia.clone();
-        let memory = stores.filter(|_| config.memory.enabled).map(|stores| {
-            // AletheiaDB holds the blocks and the log when it opened at
-            // start (ADR 0047).
-            #[cfg(feature = "aletheia")]
-            if let Some(aletheia) = aletheia {
-                return (
-                    crate::memory::Stores::Aletheia(aletheia),
+        #[cfg(feature = "aletheia")]
+        let memory_up = self.memory_down.is_none();
+        #[cfg(not(feature = "aletheia"))]
+        let memory_up = true;
+        let memory = stores
+            .filter(|_| config.memory.enabled && memory_up)
+            .map(|stores| {
+                // AletheiaDB holds the blocks and the log when it opened at
+                // start (ADR 0047).
+                #[cfg(feature = "aletheia")]
+                if let Some(aletheia) = aletheia {
+                    return (
+                        crate::memory::Stores::Aletheia(aletheia),
+                        self.runtime.as_path(),
+                    );
+                }
+                (
+                    crate::memory::Stores::Sqlite(stores),
                     self.runtime.as_path(),
-                );
-            }
-            (
-                crate::memory::Stores::Sqlite(stores),
-                self.runtime.as_path(),
-            )
-        });
+                )
+            });
         let model = Arc::clone(&self.model);
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]

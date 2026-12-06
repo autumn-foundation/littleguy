@@ -210,6 +210,48 @@ pub async fn open_aletheia(
     Ok(Arc::new(stores))
 }
 
+/// The state of the move of the memory directory `dir` to new embeddings,
+/// as text or as the JSON of its journal (ADR
+/// memory-moves-to-new-embeddings).
+///
+/// # Errors
+///
+/// Returns an error when the journal does not read or decode.
+#[cfg(feature = "aletheia")]
+pub fn move_status(dir: &Path, json: bool) -> Result<String> {
+    use littleguy_core::reembed::Phase;
+    use littleguy_stores::aletheia::reembed;
+    let Some(journal) = reembed::status(dir)? else {
+        return Ok(if json {
+            String::from("null")
+        } else {
+            format!("{} has never moved to new embeddings", dir.display())
+        });
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(&journal)?);
+    }
+    let backup = dir.with_file_name(&journal.backup);
+    let mut lines = vec![format!("{} -> {}", journal.from, journal.to)];
+    lines.push(match journal.phase {
+        Phase::Copying => String::from("copying the memory"),
+        Phase::Embedding => format!("embedded {} of {}", journal.done, journal.total),
+        Phase::Ready => String::from("checked; switching to the new directory"),
+        Phase::Done if journal.rolled_back => {
+            String::from("rolled back: the memory kept its old embeddings")
+        }
+        Phase::Done => format!(
+            "done: {} embedded; the old memory is at {}",
+            journal.done,
+            backup.display()
+        ),
+    });
+    if let Some(error) = &journal.error {
+        lines.push(format!("stopped: {error}"));
+    }
+    Ok(lines.join("\n"))
+}
+
 /// Keeps the memory of the assistant in the store, and an episode log that
 /// the scheduled pass reads.
 #[must_use]
@@ -405,5 +447,65 @@ mod tests {
         assert!(open(&db, Some(&file)).unwrap().was_sent("brief:1").unwrap());
         assert!(path_for(&db).exists());
         drop(keeper);
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[test]
+    fn the_move_status_reads_the_journal() {
+        use littleguy_core::reembed::Phase;
+        use littleguy_stores::aletheia::reembed::{self, Journal, Model};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("memory.aletheia");
+        assert!(move_status(&dir, false).unwrap().contains("never moved"));
+        assert_eq!(move_status(&dir, true).unwrap(), "null");
+        let mut journal = Journal {
+            phase: Phase::Embedding,
+            from: Model {
+                name: String::from("hashing"),
+                dimensions: 256,
+            },
+            to: Model {
+                name: String::from("openai/text-embedding-3-small"),
+                dimensions: 1536,
+            },
+            started_ms: 1,
+            updated_ms: 2,
+            total: 9,
+            done: 3,
+            backup: String::from("memory.aletheia.backup-256-1"),
+            source: Vec::new(),
+            rolled_back: false,
+            error: Some(String::from("rate limited")),
+        };
+        let write = |journal: &Journal| {
+            std::fs::write(
+                reembed::journal_path(&dir),
+                serde_json::to_vec(journal).unwrap(),
+            )
+            .unwrap();
+        };
+        write(&journal);
+        let text = move_status(&dir, false).unwrap();
+        assert!(
+            text.contains(
+                "hashing (256 dimensions) -> openai/text-embedding-3-small (1536 dimensions)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("embedded 3 of 9"), "{text}");
+        assert!(text.contains("stopped: rate limited"), "{text}");
+        assert!(
+            move_status(&dir, true)
+                .unwrap()
+                .contains("\"phase\": \"embedding\"")
+        );
+        journal.phase = Phase::Done;
+        journal.error = None;
+        write(&journal);
+        let text = move_status(&dir, false).unwrap();
+        assert!(text.contains("memory.aletheia.backup-256-1"), "{text}");
+        journal.rolled_back = true;
+        write(&journal);
+        assert!(move_status(&dir, false).unwrap().contains("rolled back"));
     }
 }

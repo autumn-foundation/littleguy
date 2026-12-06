@@ -14,6 +14,7 @@ pub mod house_keys;
 pub mod ids;
 pub mod pairing;
 pub mod patch_path;
+pub mod reembed;
 pub mod reload;
 pub mod route;
 pub mod script_name;

@@ -1074,7 +1074,7 @@ async fn a_colleague_write_waits_for_the_owner() {
     assert!(matches!(refused, Response::Error { .. }));
 
     let answer = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
-    assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reply { .. }));
     let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await else {
         panic!("no workspace");
     };

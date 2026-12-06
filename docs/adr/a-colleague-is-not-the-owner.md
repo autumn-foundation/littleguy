@@ -39,7 +39,11 @@ labels of tool calls, so the Rule of Two cannot see a colleague either.
 3. **A colleague mark, like the untrusted mark of ADR 0033.** At the
    start of each op, the daemon sets it from the transcript: it holds
    while a user turn starts with the frame (after the clock line). An op
-   from a colleague sets it at once. A new conversation clears it.
+   from a colleague sets it at once. A new conversation clears it at
+   once. A restart builds it clear, so before the first job, tick or
+   resumed approval drives a run, the daemon sets it from the
+   transcript. A run that no drive started has no transcript, so its
+   mark stays clear.
 4. **While the mark holds, only reads run unasked.** The kernel
    `colleague::verdict` decides. A call whose effect is `read-only`
    passes. Each other call, `internal` included, waits for the owner

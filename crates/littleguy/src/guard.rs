@@ -115,9 +115,19 @@ impl Untrusted {
 #[derive(Debug, Default)]
 pub struct Colleague {
     seen: AtomicBool,
+    /// Whether a reset set the mark since the start. A restart builds the
+    /// mark clear, so the daemon resets it from the transcript before it
+    /// drives any run.
+    known: AtomicBool,
 }
 
 impl Colleague {
+    /// Whether a reset set the mark since the start of this process.
+    #[must_use]
+    pub fn known(&self) -> bool {
+        self.known.load(Ordering::SeqCst)
+    }
+
     /// Whether the conversation holds a message from a colleague.
     #[must_use]
     pub fn seen(&self) -> bool {
@@ -137,6 +147,7 @@ impl Colleague {
             .flat_map(|message| &message.content)
             .any(|part| matches!(part, ContentPart::Text(text) if is_colleague_text(text)));
         self.seen.store(seen, Ordering::SeqCst);
+        self.known.store(true, Ordering::SeqCst);
     }
 
     /// The verdict of the colleague rule on a call to `tool`. A call to a

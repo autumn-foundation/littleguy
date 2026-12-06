@@ -1566,6 +1566,35 @@ impl Daemon {
         keep_research(&self.kit, transcript);
     }
 
+    /// Sets the colleague mark from the transcript once after the start, so
+    /// a resumed or scheduled run after a restart keeps the rule (ADR
+    /// `a-colleague-is-not-the-owner`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read the state.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    pub(super) async fn know_colleague(&mut self) -> Result<()> {
+        let colleague = Arc::clone(self.kit.untrusted.colleague());
+        if colleague.known() {
+            return Ok(());
+        }
+        // A run that no drive started yet has no state to query. It has no
+        // transcript either, so the mark stays clear and unknown.
+        match sqlite::state(&self.rt, self.routing.assistant()).await {
+            Ok(state) => {
+                colleague.reset(state.as_ref().map_or(&[], |state| &state.transcript));
+            }
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "no state to read the colleague mark from");
+            }
+        }
+        Ok(())
+    }
+
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
             return Ok(Response::Busy { approval });
@@ -1582,6 +1611,7 @@ impl Daemon {
             sqlite::drive(&mut self.rt, &id).await?;
         }
         self.kit.untrusted.reset(&[]);
+        self.kit.untrusted.colleague().reset(&[]);
         tracing::info!("the owner started a new conversation");
         Ok(Response::Cleared)
     }
@@ -2054,6 +2084,7 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot drive the run.
     pub async fn tick(&mut self) -> Result<()> {
+        self.know_colleague().await?;
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
@@ -2474,6 +2505,10 @@ pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
 
 /// Runs one job on the runtime.
 async fn run_job(daemon: &mut Daemon, job: Job) {
+    // Each job may drive a run, so the colleague mark is known first.
+    if let Err(error) = daemon.know_colleague().await {
+        tracing::error!(error = %format!("{error:#}"), "the colleague mark was not read");
+    }
     match job {
         Job::Socket {
             uid,

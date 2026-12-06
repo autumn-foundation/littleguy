@@ -72,7 +72,9 @@ pub fn assess(html: &str, text: &str) -> Option<Thin> {
     let chars = text.chars().count();
     if chars < NOTICE_CHARS {
         let lower = text.to_ascii_lowercase();
-        if NOTICES.iter().any(|notice| lower.contains(notice)) {
+        // The text drops `<noscript>`, and a notice often sits there.
+        let html = html.to_ascii_lowercase();
+        if has_notice(&lower) || noscripts(&html).any(has_notice) {
             return Some(Thin::JsNotice);
         }
     }
@@ -83,6 +85,23 @@ pub fn assess(html: &str, text: &str) -> Option<Thin> {
         return Some(Thin::EmptyRoot);
     }
     (html.len() >= BIG_HTML_BYTES).then_some(Thin::LittleText)
+}
+
+/// Whether the lower-case `text` asks the reader to turn JavaScript on.
+fn has_notice(text: &str) -> bool {
+    NOTICES.iter().any(|notice| text.contains(notice))
+}
+
+/// The body of each `<noscript>` element of the lower-case `html`.
+fn noscripts(html: &str) -> impl Iterator<Item = &str> {
+    html.match_indices("<noscript").filter_map(|(at, _)| {
+        let rest = &html[at..];
+        let start = rest.find('>')? + 1;
+        let end = rest[start..]
+            .find("</noscript")
+            .map_or(rest.len(), |end| start + end);
+        Some(&rest[start..end])
+    })
 }
 
 /// Whether the lower-case `html` holds an app root with nothing in it.
@@ -224,6 +243,21 @@ mod tests {
         let page =
             "<body><noscript>x</noscript><p>Please enable JavaScript to continue.</p></body>";
         assert_eq!(assess_page(page), Some(Thin::JsNotice));
+    }
+
+    #[test]
+    fn a_notice_inside_noscript_is_thin() {
+        let page = "<body><div id=\"main-app\"></div>\
+            <noscript>You need to enable JavaScript to run this app.</noscript></body>";
+        assert_eq!(to_text(page), "");
+        assert_eq!(assess_page(page), Some(Thin::JsNotice));
+        let words = "Green tea comes from the leaves of Camellia sinensis. ".repeat(20);
+        let long = format!("<p>{words}</p><noscript>Please enable JavaScript.</noscript>");
+        assert_eq!(
+            assess_page(&long),
+            None,
+            "a long page with a notice is a page"
+        );
     }
 
     #[test]

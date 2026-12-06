@@ -267,10 +267,14 @@ use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
 mod schema;
+mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
 pub use schema::{SCHEMA_FILE, config_schema};
+pub use telemetry::{
+    DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
+};
 pub use user::{MAX_ABOUT_CHARS, MAX_AGENTS_MD_CHARS, UserConfig};
 
 /// The system prompt when the config names none.
@@ -465,6 +469,9 @@ pub enum ConfigError {
     /// The chat relay section is not valid (ADR `chat-through-zerg`).
     #[error("the chat_relay section is not valid: {0}")]
     ChatRelay(String),
+    /// The telemetry section is not valid (ADR `opentelemetry`).
+    #[error("the telemetry section is not valid: {0}")]
+    Telemetry(String),
     /// The refine section is not valid.
     #[error("the refine section is not valid: {0}")]
     Refine(String),
@@ -2947,6 +2954,9 @@ struct Raw {
     hooks: Option<RawHooks>,
     /// The tenant database on a fleet, when the config has the section.
     fleet: Option<RawFleet>,
+    /// Traces, metrics and logs over OTLP, when the config has the section
+    /// (ADR `opentelemetry`).
+    telemetry: Option<telemetry::RawTelemetry>,
 }
 
 /// The San Mateo settings.
@@ -3608,6 +3618,9 @@ pub struct Config {
     pub hooks: Option<HooksConfig>,
     /// The tenant database on a fleet, when the config has the section.
     pub fleet: Option<FleetConfig>,
+    /// Traces, metrics and logs over OTLP, when the config has the section
+    /// (ADR `opentelemetry`).
+    pub telemetry: Option<TelemetryConfig>,
 }
 
 /// The transcript bound and the step bound of `raw`.
@@ -3670,6 +3683,7 @@ impl Config {
             ui: UiConfig::default(),
             hooks: None,
             fleet: None,
+            telemetry: None,
         }
     }
 
@@ -3779,6 +3793,7 @@ impl Config {
             ui: ui(raw.ui)?,
             hooks: hooks_section,
             fleet: raw.fleet.map(fleet).transpose()?,
+            telemetry: raw.telemetry.map(telemetry::telemetry).transpose()?,
         })
     }
 

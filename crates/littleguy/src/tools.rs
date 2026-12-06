@@ -221,6 +221,18 @@ impl Tools {
         self
     }
 
+    /// Each tool, with a span and metrics for each call (ADR
+    /// `opentelemetry`).
+    #[must_use]
+    pub fn spanned(mut self) -> Self {
+        self.tools = self
+            .tools
+            .into_iter()
+            .map(crate::telemetry::SpannedTool::wrap)
+            .collect();
+        self
+    }
+
     /// The tools, in order.
     #[must_use]
     pub fn all(&self) -> &[Arc<dyn Tool>] {

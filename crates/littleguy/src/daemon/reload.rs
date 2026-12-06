@@ -570,7 +570,8 @@ impl Kit {
             &models,
             memory,
             delivery,
-            tools,
+            // Each tool call gets a span (ADR `opentelemetry`).
+            tools.spanned(),
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
@@ -797,7 +798,7 @@ fn stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
 pub(super) async fn watch(
     file: PathBuf,
     every: Duration,
-    jobs: tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: tokio::sync::mpsc::WeakSender<super::Sent>,
     uid: u32,
 ) {
     let mut seen = stamp(&file);
@@ -821,7 +822,7 @@ pub(super) async fn watch(
             request: crate::protocol::Request::Reload,
             reply,
         };
-        if tx.send(job).await.is_err() {
+        if tx.send(super::Sent::from(job)).await.is_err() {
             return;
         }
         drop(tx);
@@ -845,7 +846,7 @@ pub(super) async fn reload_job(
     daemon: &mut Daemon,
     camel: &mut Option<crate::camel::Camel>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-    jobs: &tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: &tokio::sync::mpsc::WeakSender<super::Sent>,
     uid: u32,
 ) -> Response {
     if uid != daemon.owner_uid {
@@ -918,7 +919,7 @@ async fn reload_camel(
     db: PathBuf,
     camel: &mut Option<crate::camel::Camel>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-    jobs: &tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: &tokio::sync::mpsc::WeakSender<super::Sent>,
 ) -> Result<()> {
     if let Some(running) = camel {
         return running.reload(mapper).await;
@@ -929,7 +930,9 @@ async fn reload_camel(
     let asker = super::replies::asker(jobs.clone());
     let started = crate::camel::Camel::start(mapper, &db, asker).await?;
     if let Some(tx) = jobs.upgrade() {
-        let pump = crate::camel::pump(started.inbound(), tx, super::Job::Camel);
+        let pump = crate::camel::pump(started.inbound(), tx, |apply| {
+            super::Sent::from(super::Job::Camel(apply))
+        });
         tasks.push(tokio::spawn(pump));
     }
     *camel = Some(started);

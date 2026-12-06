@@ -46,7 +46,8 @@ impl Merge {
 /// agent and its rows. `model` builds the model clients. `san_mateo`, `ui` and `hooks` bind a server.
 /// `chat_relay` builds the relay client and its hooks.
 /// `google` needs the San Mateo connections. `sandbox` and `scripts` start a backend,
-/// `mcp` starts the servers, and `fleet` opens the tenant database.
+/// `mcp` starts the servers, `fleet` opens the tenant database, and
+/// `telemetry` starts the exporters.
 #[must_use]
 pub fn merge(current: &Config, mut next: Config) -> Merge {
     let mut applied = Vec::new();
@@ -92,7 +93,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(approvals, flow);
     keep!(mcp);
     live!(refine, council, runs);
-    keep!(ui, hooks, chat_relay, fleet);
+    keep!(ui, hooks, chat_relay, fleet, telemetry);
     Merge {
         config: next,
         applied,

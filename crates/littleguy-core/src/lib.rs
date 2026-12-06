@@ -24,6 +24,7 @@ pub mod tenant_name;
 pub mod tick_calls;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
+pub mod trace_context;
 pub mod unread;
 
 pub use config::{
@@ -35,8 +36,8 @@ pub use config::{
     ModelProvider, ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension,
     RemoteSanMateo, Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
     SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig,
-    SlackConfig, TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender,
-    san_mateo_integration, slack_sender,
+    SlackConfig, TelemetryConfig, TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user,
+    discord_sender, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
 pub use pairing::{PairingCode, Pending, PendingPairings};

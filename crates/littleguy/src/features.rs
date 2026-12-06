@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 36] = [
+pub const ALL: [Feature; 37] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -115,6 +115,10 @@ pub const ALL: [Feature; 36] = [
     Feature {
         name: "clock",
         on: cfg!(feature = "clock"),
+    },
+    Feature {
+        name: "otel",
+        on: cfg!(feature = "otel"),
     },
     Feature {
         name: "compaction",
@@ -235,6 +239,7 @@ pub fn check(config: &Config) -> Result<()> {
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
         (config.fleet.is_some(), "[fleet]", "fleet"),
+        (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
             config.memory.backend == Some(littleguy_core::MemoryBackend::Aletheia),
             "memory.backend = \"aletheia\"",

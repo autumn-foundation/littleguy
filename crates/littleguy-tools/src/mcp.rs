@@ -25,7 +25,9 @@ use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::{McpServer, McpTransport};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
+};
 use rmcp::service::{
     ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
 };
@@ -168,6 +170,24 @@ async fn open(transport: &McpTransport, vars: &Vars) -> Result<Client, McpError>
                 .map_err(handshake)
         }
     }
+}
+
+/// `params` with the trace context `fields` in `_meta`, as MCP SEP-414
+/// names them (ADR `opentelemetry`). So the server, such as the gateway of
+/// zerg, continues the trace of the run.
+#[must_use]
+pub fn with_trace(
+    mut params: CallToolRequestParams,
+    fields: Vec<(String, String)>,
+) -> CallToolRequestParams {
+    if fields.is_empty() {
+        return params;
+    }
+    let meta = params.meta.get_or_insert_with(RequestMetaObject::new);
+    for (name, value) in fields {
+        meta.insert(name, Value::String(value));
+    }
+    params
 }
 
 /// The model name of `tool` on `server`, or `None` when it does not fit.
@@ -351,6 +371,7 @@ impl Connection {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
+        let params = with_trace(params, littleguy_core::trace_context::current());
         let bound = Duration::from_secs(self.server.timeout_secs);
         let Ok(answer) = tokio::time::timeout(bound, client.call_tool(params)).await else {
             return Err(refuse(format!(

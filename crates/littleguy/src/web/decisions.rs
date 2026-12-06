@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use tracing::Instrument as _;
 
 use crate::protocol::Response;
 
@@ -68,12 +69,15 @@ impl Decisions {
             slots.insert(id, (Instant::now(), Slot::Running));
         }
         let decisions = self.clone();
-        tokio::spawn(async move {
-            let answer = decide.await;
-            decisions
-                .slots()
-                .insert(id, (Instant::now(), Slot::Done(answer)));
-        });
+        tokio::spawn(
+            async move {
+                let answer = decide.await;
+                decisions
+                    .slots()
+                    .insert(id, (Instant::now(), Slot::Done(answer)));
+            }
+            .in_current_span(),
+        );
     }
 
     /// Where the decision on approval `id` is. A result is read once.

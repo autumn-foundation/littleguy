@@ -189,6 +189,29 @@ Pairing, `allowed` and the approver work as with a native bot. A native
 bot variable beside `[chat_relay]` stops `lg serve` at start.
 [ADR: chat through zerg](docs/adr/chat-through-zerg.md) explains the design.
 
+### Telemetry
+
+Feature `otel`, on by default.
+
+`[telemetry]` sends traces, metrics and logs over OTLP (HTTP with
+protobuf) to any collector. On a zerg fleet, zerg writes it, and relays
+what it gets to the backend of the fleet:
+
+```toml
+[telemetry]
+endpoint = "https://<zerg>/otlp"
+bearer_env = "ZERG_MCP_TOKEN"
+# service_name = "littleguy"
+# sample_percent = 100
+# metrics_secs = 60
+# traces, metrics and logs each default to true
+```
+
+A hook that carries a `traceparent` continues its trace through the
+daemon, each run, each model call and each tool call. An MCP call sends
+the context on in its `_meta`.
+[ADR: opentelemetry](docs/adr/opentelemetry.md) explains the design.
+
 ## Camel routes
 
 Feature `camel`, off by default.

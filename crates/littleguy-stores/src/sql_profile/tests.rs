@@ -306,3 +306,48 @@ fn a_reused_statement_counts_each_run_once() {
     // reused statement, and the profile takes each difference.
     assert_eq!(fresh(&profiler).unwrap(), once * 4);
 }
+
+#[test]
+fn two_statements_with_one_text_keep_their_own_counters() {
+    let (profiler, mut conn) = profiled(Duration::from_secs(60));
+    let sql = "SELECT count(*) FROM notes WHERE id > ?1";
+    let steps = |profiler: &Profiler| {
+        profiler
+            .snapshot()
+            .statements
+            .into_iter()
+            .find(|stat| stat.sql == sql)
+            .map_or(0, |stat| stat.counters.vm_steps)
+    };
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        for n in 0..40 {
+            conn.execute(
+                "INSERT INTO notes (id, owner, body) VALUES (?1, 'o', 'x')",
+                [n],
+            )
+            .unwrap();
+        }
+    });
+    // One run each, alone, on a fresh statement: a reads every row, b few.
+    let mut alone = |bound: i64| {
+        profiler.reset();
+        profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+            let mut statement = conn.prepare(sql).unwrap();
+            let _: i64 = statement.query_row([bound], |row| row.get(0)).unwrap();
+        });
+        steps(&profiler)
+    };
+    let a = alone(-1);
+    let b = alone(38);
+    assert!(a > b, "{a} {b}");
+    profiler.reset();
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        let mut first = conn.prepare(sql).unwrap();
+        let mut second = conn.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let _: i64 = first.query_row([-1], |row| row.get(0)).unwrap();
+            let _: i64 = second.query_row([38], |row| row.get(0)).unwrap();
+        }
+    });
+    assert_eq!(steps(&profiler), 2 * a + 2 * b);
+}

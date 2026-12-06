@@ -14,6 +14,7 @@
 //! panics, so the test suite fails on a query that a growing table makes
 //! slow.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::panic::Location;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -338,10 +339,10 @@ struct Book {
     sites: HashMap<(DbName, &'static str, u32), SiteStat>,
     dbs: HashMap<DbName, DbStat>,
     slow: VecDeque<Slow>,
-    /// The summed counters of the prepared statement that ran last with
-    /// each text. SQLite sums the counters of a statement over its runs, so
-    /// a statement that runs again reports the difference.
-    sums: HashMap<(DbName, String), Counters>,
+    /// The run count and the summed counters of each prepared statement,
+    /// by [`statement_key`]. SQLite sums the counters of a statement over
+    /// its runs, so a statement that runs again reports the difference.
+    sums: HashMap<usize, (u64, Counters)>,
     /// The new statements of each database whose plan zerg has not read.
     unplanned: HashMap<DbName, Vec<String>>,
 }
@@ -481,33 +482,39 @@ impl Profiler {
                     };
                     let run = status(&stmt, StatementStatus::Run);
                     let sql = stmt.sql();
-                    let counters = profiler.run_counters(db, &sql, run, sums);
+                    let counters = profiler.run_counters(statement_key(&sql), run, sums);
                     profiler.statement(db, &sql, took, counters);
                 }
             }),
         )
     }
 
-    /// The counters of one run of `sql`, from the sums that SQLite keeps
-    /// for its prepared statement over `run` runs. The first run of a
-    /// statement reports its sums. A later run reports the difference from
-    /// the sums of the run before, so a reused statement counts each step
-    /// once.
-    pub fn run_counters(&self, db: DbName, sql: &str, run: u64, sums: Counters) -> Counters {
-        let key = (db, collapse(sql));
+    /// The counters of one run of a prepared statement, from the sums that
+    /// SQLite keeps for it over `run` runs. `key` names the statement, as
+    /// [`statement_key`] gives it. The first run reports its sums. A later
+    /// run reports the difference from the run before it, so a reused
+    /// statement counts each step once. Two statements with one text keep
+    /// their own sums. A run whose run before is unknown reports nothing,
+    /// because its sums hold runs that the profile did not see.
+    pub fn run_counters(&self, key: Option<usize>, run: u64, sums: Counters) -> Counters {
+        let Some(key) = key else {
+            return if run > 1 { Counters::default() } else { sums };
+        };
         let before = {
             let mut book = self.book();
-            let before = if run > 1 {
-                book.sums.get(&key).copied().unwrap_or_default()
-            } else {
-                Counters::default()
-            };
-            if book.sums.len() < MAX_STATEMENTS || book.sums.contains_key(&key) {
-                book.sums.insert(key, sums);
+            let before = book.sums.get(&key).copied();
+            if book.sums.len() >= MAX_STATEMENTS && before.is_none() {
+                // The sums of a finalized statement stay until the map is full.
+                book.sums.clear();
             }
+            book.sums.insert(key, (run, sums));
             before
         };
-        sums.since(before)
+        match before {
+            _ if run <= 1 => sums,
+            Some((last, before)) if last + 1 == run => sums.since(before),
+            _ => Counters::default(),
+        }
     }
 
     /// Records one run of the statement `sql`.
@@ -776,6 +783,24 @@ impl Drop for Profiled {
         }
         SITE.with(|cell| cell.set(self.previous));
         global().call(self.db, self.site, Duration::ZERO, held);
+    }
+}
+
+/// The key of the prepared statement whose text is `sql`.
+///
+/// `StmtRef` hides the statement pointer. `sqlite3_sql` returns the text
+/// that the statement owns, so its address names the statement while it
+/// lives. A finalized statement can leave its address to a new one. The new
+/// one starts at run 1, which starts its sums again. A text that is not
+/// valid UTF-8 is a copy, so it has no key.
+#[expect(
+    clippy::ptr_arg,
+    reason = "the variant says whether the text is the statement's own"
+)]
+fn statement_key(sql: &Cow<'_, str>) -> Option<usize> {
+    match sql {
+        Cow::Borrowed(text) => Some(text.as_ptr() as usize),
+        Cow::Owned(_) => None,
     }
 }
 

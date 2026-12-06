@@ -180,11 +180,13 @@ impl Kit {
         config: &Config,
     ) -> Result<(crate::tools::Tools, crate::guard::Always)> {
         let (outside, always) = self.integration_tools(config);
+        let fetch_log = self.fetch_log(config)?;
         let tools = crate::tools::Tools::new(
             &config.tools,
             &self.db,
             &self.runtime,
             crate::tools::search_key(&self.keys).as_deref(),
+            fetch_log,
         )
         .with(self.mcp.clone())
         .with(outside);
@@ -192,6 +194,25 @@ impl Kit {
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
+    }
+
+    /// Where `web_fetch` reports each page (ADR 0063): the fetch log of the
+    /// memory store, when the run tools and the memory are on. A daemon
+    /// with memory off opens no memory file for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    fn fetch_log(&mut self, config: &Config) -> Result<Option<Arc<dyn littleguy_tools::FetchLog>>> {
+        #[cfg(feature = "self-debug")]
+        if config.tools.runs && config.tools.web_fetch && config.memory.enabled {
+            return Ok(Some(Arc::new(crate::runlog::StoredFetches::new(
+                &self.stores()?,
+            ))));
+        }
+        #[cfg(not(feature = "self-debug"))]
+        let _ = config;
+        Ok(None)
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
@@ -227,6 +248,11 @@ impl Kit {
             if let Some(scripts) = &self.scripts {
                 tools = tools.with(crate::scripts::tools(scripts));
             }
+        }
+        // The fetch counts live in the memory store (ADR 0063).
+        #[cfg(feature = "self-debug")]
+        if config.tools.runs && config.tools.web_fetch && config.memory.enabled {
+            tools = tools.with([crate::runlog::fetch_stats(&self.stores()?)]);
         }
         // Notes are memory, and the file switch covers them too. A daemon
         // with memory off opens no memory file for them.

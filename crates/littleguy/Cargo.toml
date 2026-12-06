@@ -101,8 +101,9 @@ reflection = ["plans"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, `read_skill_draft`, and the Skills tab.
 skills = ["refine", "littleguy-stores/skills"]
-# `recent_runs`, `failed_attempts`, `model_usage` and `recent_wakes`: the
-# assistant reads its own run log and tick log to debug itself.
+# `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and
+# `web_fetch_stats`: the assistant reads its own run log, tick log and
+# fetch log to debug itself.
 self-debug = ["littleguy-stores/self-debug"]
 # `lg history` and the History page: the past conversations of the web
 # and the CLI, read from the runtime database (ADR 0039).

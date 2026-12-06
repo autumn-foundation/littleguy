@@ -20,11 +20,11 @@ use littleguy_core::ApiConfig;
 #[cfg(feature = "google")]
 use littleguy_core::GoogleConfig;
 use littleguy_core::{McpServer, ToolsConfig};
-use littleguy_tools::file_tools;
 #[cfg(feature = "google")]
 use littleguy_tools::google::GoogleApi;
 #[cfg(feature = "mcp")]
 use littleguy_tools::mcp::Vars;
+use littleguy_tools::{FetchLog, file_tools};
 #[cfg(feature = "web")]
 use littleguy_tools::{FetchTool, SearchTool};
 
@@ -129,11 +129,21 @@ pub fn api_tools(config: Option<&ApiConfig>, link: Option<&ApiLink>) -> Vec<Arc<
 }
 
 /// The web tools that `config` turns on. Web search needs `search_key`.
+/// `web_fetch` reports each page to `fetch_log` (ADR 0063).
 #[cfg(feature = "web")]
-fn web_tools(config: &ToolsConfig, search_key: Option<&str>) -> Vec<Arc<dyn Tool>> {
+fn web_tools(
+    config: &ToolsConfig,
+    search_key: Option<&str>,
+    fetch_log: Option<Arc<dyn FetchLog>>,
+) -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     if config.web_fetch {
-        tools.push(Arc::new(FetchTool::new(config.fetch_max_chars)));
+        let fetch = FetchTool::new(config.fetch_max_chars);
+        let fetch = match fetch_log {
+            Some(log) => fetch.log(log),
+            None => fetch,
+        };
+        tools.push(Arc::new(fetch));
     }
     match (config.web_search, search_key) {
         (true, Some(key)) => tools.push(Arc::new(SearchTool::new(key))),
@@ -156,14 +166,21 @@ pub struct Tools {
 
 impl Tools {
     /// The tools of `config`. The workspace lives beside `db`, and the run
-    /// log tools read `runtime`. Web search needs `search_key`.
+    /// log tools read `runtime`. Web search needs `search_key`, and
+    /// `web_fetch` reports each page to `fetch_log`.
     #[must_use]
-    pub fn new(config: &ToolsConfig, db: &Path, runtime: &Path, search_key: Option<&str>) -> Self {
+    pub fn new(
+        config: &ToolsConfig,
+        db: &Path,
+        runtime: &Path,
+        search_key: Option<&str>,
+        fetch_log: Option<Arc<dyn FetchLog>>,
+    ) -> Self {
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         #[cfg(feature = "web")]
-        tools.extend(web_tools(config, search_key));
+        tools.extend(web_tools(config, search_key, fetch_log));
         #[cfg(not(feature = "web"))]
-        let _ = search_key;
+        let _ = (search_key, fetch_log);
         if config.files {
             tools.extend(file_tools());
             // A note is no use when its path is forgotten.
@@ -252,7 +269,7 @@ mod tests {
     #[test]
     fn the_config_picks_the_tools() {
         let db = Path::new("/var/lg/lg.db");
-        let all = Tools::new(&ToolsConfig::default(), db, db, Some("k"));
+        let all = Tools::new(&ToolsConfig::default(), db, db, Some("k"), None);
         let web: &[&str] = if cfg!(feature = "web") {
             &["web_fetch", "web_search"]
         } else {
@@ -283,7 +300,7 @@ mod tests {
         );
 
         // Without a key there is no search.
-        let keyless = Tools::new(&ToolsConfig::default(), db, db, None);
+        let keyless = Tools::new(&ToolsConfig::default(), db, db, None, None);
         assert!(!keyless.names().contains(&"web_search"));
 
         let none = ToolsConfig {
@@ -293,7 +310,7 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let empty = Tools::new(&none, db, db, Some("k"));
+        let empty = Tools::new(&none, db, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
     }
@@ -366,6 +383,7 @@ mod tests {
             &config,
             Path::new("/var/lg/lg.db"),
             Path::new("/var/lg/lg.db"),
+            None,
             None,
         )
         .with(mcp);

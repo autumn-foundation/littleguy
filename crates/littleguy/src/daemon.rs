@@ -187,7 +187,8 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
 /// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`).
+/// `a-tick-writes-its-workspace`). A tick may also call each tool of
+/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -265,6 +266,7 @@ pub fn harness(
         policy = Arc::new(crate::ticks::TickRuns::new(
             policy,
             Arc::clone(&holds.runs.attended),
+            holds.tick_calls,
         ));
     }
     let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);

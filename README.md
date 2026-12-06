@@ -454,6 +454,9 @@ runs = true                     # recent_runs, failed_attempts, model_usage, web
 plans = true                    # goals and ideas; see below
 fetch_max_chars = 20000         # one page of text; `offset` reads on
 tick_writes = "none"            # "workspace": a heartbeat may change its files
+
+[tools.tick_calls]              # needs tick_writes = "workspace"
+# fleet__fleet_chat = 6         # a tick may call this tool 6 times a day
 ```
 
 - `web_fetch` resolves the host first and refuses a private, loopback,
@@ -631,7 +634,11 @@ workspace too, so a heartbeat can keep a file of findings or a draft
 ([ADR](docs/adr/a-tick-writes-its-workspace.md)). Either way, a tick cannot act
 outside or write anything that people see: a mail draft, a calendar
 event, an API send, an MCP tool that writes and code with the network stay
-refused. When it has news, the answer waits in the web chat, labelled
+refused. The one exception is a tool that you name in
+`[tools.tick_calls]`, with a cap of calls in a day. A coordinator can then
+ask its children how the work goes on each heartbeat, and a heartbeat can
+post to the board, up to the cap
+([ADR](docs/adr/a-tick-calls-named-tools.md)). When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the

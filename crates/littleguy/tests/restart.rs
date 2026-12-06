@@ -246,7 +246,10 @@ fn send(
         // A cold start of autumn-web accepts at once, and answers 503 until
         // its startup hooks finish. The barrier refuses before any handler,
         // so the request can go again.
-        if answer == STARTING && Instant::now() < deadline {
+        // lg answers each hook with `lg is starting` until its daemons
+        // serve, as during a move of the memory.
+        let lg_starting = answer.starts_with(LG_STARTING) && head.starts_with("HTTP/1.1 503");
+        if (answer == STARTING || lg_starting) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -256,6 +259,9 @@ fn send(
 
 /// The body of the startup barrier of autumn-web.
 const STARTING: &str = "Service is still starting up";
+
+/// The start of the body of a hook before the daemons of lg serve.
+const LG_STARTING: &str = "lg is starting";
 
 /// The `name=value` of the `Set-Cookie` line of `name` in `head`.
 fn cookie_of(head: &str, name: &str) -> Option<String> {

@@ -22,6 +22,7 @@ pub mod slack;
 pub mod streams;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_web::app::AppBuilder;
@@ -75,6 +76,104 @@ impl Owner {
             decisions: Decisions::default(),
         }
     }
+}
+
+/// What the app answers before the daemons serve (ADR
+/// memory-moves-to-new-embeddings).
+///
+/// The app binds its address before the daemons start. A start can take
+/// minutes, as when the memory moves to new embeddings. So a hook gets a
+/// 503 with `Retry-After` and a body that says what runs, never a refused
+/// connection. A start that fails says why in the same body.
+#[derive(Debug, Default)]
+pub struct Starting {
+    /// The memory directory of each owner, whose move the body reports.
+    memory: Vec<PathBuf>,
+    /// Why the start failed, once it has.
+    failed: Mutex<Option<String>>,
+}
+
+/// The seconds that a 503 of a start asks a caller to wait.
+pub const STARTING_RETRY_SECS: u32 = 15;
+
+impl Starting {
+    /// A start that reports the moves of the memory directories `memory`.
+    #[must_use]
+    pub const fn new(memory: Vec<PathBuf>) -> Self {
+        Self {
+            memory,
+            failed: Mutex::new(None),
+        }
+    }
+
+    /// Records why the start failed.
+    pub fn fail(&self, why: impl Into<String>) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.into());
+    }
+
+    /// The body of the answer: the failure, or each move of the memory in
+    /// flight, or that lg starts.
+    #[must_use]
+    pub fn text(&self) -> String {
+        if let Some(why) = self
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return format!("lg did not start: {why}\n");
+        }
+        let mut lines = moves(&self.memory);
+        lines.insert(0, String::from("lg is starting"));
+        lines.join("\n") + "\n"
+    }
+}
+
+/// A line for each move of the memory in flight among `dirs`.
+#[cfg(feature = "aletheia")]
+fn moves(dirs: &[PathBuf]) -> Vec<String> {
+    use littleguy_core::reembed::Phase;
+    dirs.iter()
+        .filter(|dir| {
+            matches!(
+                littleguy_stores::aletheia::reembed::status(dir),
+                Ok(Some(journal)) if journal.phase != Phase::Done
+            )
+        })
+        .filter_map(|dir| crate::memory::move_status(dir, false).ok())
+        .map(|status| {
+            format!(
+                "the memory moves to new embeddings: {}",
+                status.replace('\n', "; ")
+            )
+        })
+        .collect()
+}
+
+/// A build without `aletheia` moves no memory.
+#[cfg(not(feature = "aletheia"))]
+const fn moves(_dirs: &[PathBuf]) -> Vec<String> {
+    Vec::new()
+}
+
+/// The answer of a route that needs the daemons before they serve.
+#[must_use]
+pub fn starting(state: &autumn_web::AppState) -> autumn_web::reexports::axum::response::Response {
+    use autumn_web::reexports::axum;
+    use axum::response::IntoResponse;
+    let text = state.extension::<Starting>().map_or_else(
+        || String::from("lg is starting\n"),
+        |starting| starting.text(),
+    );
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(
+            axum::http::header::RETRY_AFTER,
+            STARTING_RETRY_SECS.to_string(),
+        )],
+        text,
+    )
+        .into_response()
 }
 
 /// What the routes need from the daemons.
@@ -222,17 +321,6 @@ pub fn routes(plan: &Plan) -> Vec<autumn_web::Route> {
     routes
 }
 
-/// The app of `plan`, with no lifecycle hooks. Tests build it too.
-#[must_use]
-pub fn app(web: Web, plan: &Plan) -> AppBuilder {
-    let app = autumn_web::app()
-        .with_config_loader(Fixed(settings(plan)))
-        .with_telemetry_provider(Quiet)
-        .routes(routes(plan))
-        .state_initializer(move |state| state.insert_extension(web));
-    with_assets(app, plan)
-}
-
 /// Gives `app` the script and style of the pages, when the pages serve. A
 /// public bind serves hooks only (ADR 0015), so it serves no files either.
 #[must_use]
@@ -251,12 +339,16 @@ pub fn with_assets(app: AppBuilder, plan: &Plan) -> AppBuilder {
 /// stop signals before it runs the hooks. So once the daemon answers, a
 /// SIGTERM stops the app cleanly and does not kill the process.
 ///
+/// `daemon` gets a [`Ready`]. The routes answer with [`starting`] until
+/// the daemon gives it the [`Web`]. So the app serves while the daemons
+/// start, as during a move of the memory.
+///
 /// # Errors
 ///
 /// Returns an error when the job loop fails.
-pub async fn serve<F>(web: Web, plan: &Plan, daemon: F) -> anyhow::Result<()>
+pub async fn serve<F>(starting: Starting, plan: &Plan, daemon: F) -> anyhow::Result<()>
 where
-    F: FnOnce(Arc<Notify>) -> JoinHandle<anyhow::Result<()>> + Send + 'static,
+    F: FnOnce(Arc<Notify>, Ready) -> JoinHandle<anyhow::Result<()>> + Send + 'static,
 {
     let stop = Arc::new(Notify::new());
     let task: Arc<Mutex<Option<JoinHandle<anyhow::Result<()>>>>> = Arc::new(Mutex::new(None));
@@ -272,12 +364,12 @@ where
         tracing::info!(url = %base_url(plan.bind), "the hooks serve");
     }
     Box::pin(
-        app(web, plan)
-            .on_startup(move |_state| {
+        app_starting(starting, plan)
+            .on_startup(move |state| {
                 // The hook is `Fn`, and the daemon starts once.
                 let daemon = start.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if let Some((daemon, ended)) = daemon {
-                    let running = daemon(Arc::clone(&start_stop));
+                    let running = daemon(Arc::clone(&start_stop), Ready(state));
                     let watched = tokio::spawn(async move {
                         let result = running.await;
                         let _ = ended.send(true);
@@ -306,6 +398,37 @@ where
     match running {
         Some(running) => running.await?,
         None => Ok(()),
+    }
+}
+
+/// The app of `plan` before its daemons serve: the routes answer with
+/// [`starting`] until [`Ready::serve`] gives them the [`Web`].
+#[must_use]
+pub fn app_starting(starting: Starting, plan: &Plan) -> AppBuilder {
+    let app = autumn_web::app()
+        .with_config_loader(Fixed(settings(plan)))
+        .with_telemetry_provider(Quiet)
+        .routes(routes(plan))
+        .state_initializer(move |state| state.insert_extension(starting));
+    with_assets(app, plan)
+}
+
+/// The way a starting daemon hands the app its [`Web`], or says why it
+/// did not start.
+#[derive(Clone)]
+pub struct Ready(autumn_web::AppState);
+
+impl Ready {
+    /// The routes serve `web` from now on.
+    pub fn serve(&self, web: Web) {
+        self.0.insert_extension(web);
+    }
+
+    /// The routes answer that the start failed, and why.
+    pub fn fail(&self, why: impl Into<String>) {
+        if let Some(starting) = self.0.extension::<Starting>() {
+            starting.fail(why);
+        }
     }
 }
 

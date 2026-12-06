@@ -300,13 +300,16 @@ impl Guard {
 }
 
 /// What holds the calls of a run beside the approval gate: the read-only
-/// runs (ADR 0054), the attended runs and the colleague mark.
+/// runs (ADR 0054), the attended runs, the colleague mark and the caps of
+/// the tools that a tick may call (ADR `a-tick-calls-named-tools`).
 #[derive(Debug, Clone, Default)]
 pub struct Holds {
     /// Who watches each run, and the runs that may only read.
     pub runs: crate::ticks::Presence,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
+    /// The tools that a tick may call beyond its workspace.
+    pub tick_calls: Option<crate::ticks::TickCalls>,
 }
 
 /// The most read-only runs that [`Unattended`] holds. A run that ended

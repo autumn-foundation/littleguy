@@ -1486,6 +1486,19 @@
             "null"
           ]
         },
+        "tick_calls": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default": {},
+          "description": "Tools that a tick may call beyond its workspace, each with the most\ncalls that ticks make in a day, such as `fleet__fleet_chat = 6`. It\nneeds `tick_writes = \"workspace\"`.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "tick_writes": {
           "anyOf": [
             {

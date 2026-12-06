@@ -306,9 +306,12 @@ pub fn write(
     if let Err(reason) = check(&skill) {
         bail!("{reason}");
     }
+    // The skill of the name can live in a folder of another name. Retire
+    // it wherever it is, so the new file is the only one of the name.
+    retire(dir, name)?;
     // The folder of the name can hold a file that loads under another
     // name, or one that does not load. Shelve it too, so no file is lost.
-    if path.exists() && !retire(dir, name)? {
+    if path.exists() {
         shelve(dir, &dir.join(name), name)?;
     }
     std::fs::create_dir_all(dir.join(name))
@@ -549,6 +552,25 @@ mod tests {
         assert_eq!(names, ["alpha"]);
         let kept = std::fs::read_dir(dir.path().join(RETIRED)).unwrap().count();
         assert_eq!(kept, 2, "the legacy file and the broken file are kept");
+    }
+
+    /// A rewrite of a skill that lives in a folder of another name retires
+    /// that folder, so the new file is the one that loads.
+    #[test]
+    fn a_rewrite_retires_the_skill_from_any_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("aaa")).unwrap();
+        std::fs::write(
+            dir.path().join("aaa").join(SKILL_FILE),
+            render("deploy", "Old.", "v0", None),
+        )
+        .unwrap();
+        write(dir.path(), "deploy", "New.", "v1", "owner").unwrap();
+        let shelf = load(dir.path()).unwrap();
+        assert_eq!(shelf.invalid, []);
+        assert_eq!(shelf.skills.len(), 1);
+        assert_eq!(shelf.skills[0].body, "v1");
+        assert!(!dir.path().join("aaa").exists());
     }
 
     #[test]

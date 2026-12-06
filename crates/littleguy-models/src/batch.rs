@@ -76,8 +76,31 @@ pub struct Pace {
     hurry: AtomicUsize,
     /// Wakes a waiting call when a person comes.
     come: Notify,
-    /// The milliseconds that the recent spells waited, newest last.
-    spells: Mutex<VecDeque<(String, u64)>>,
+    /// The recent spells and what each waited, newest last.
+    spells: Mutex<VecDeque<(String, Spell)>>,
+}
+
+/// The wait of one spell. Calls of one spell can wait at the same time,
+/// such as the members of a council. The spell spends wall-clock time, so
+/// two waits that overlap spend their overlap once.
+#[derive(Debug, Default, Clone, Copy)]
+struct Spell {
+    /// The milliseconds of the waits that ended.
+    spent: u64,
+    /// The calls of the spell that wait now.
+    busy: usize,
+    /// When the first of the calls that wait now began.
+    since: Option<tokio::time::Instant>,
+}
+
+impl Spell {
+    /// The milliseconds that the spell waited, up to now.
+    fn waited(&self) -> u64 {
+        let open = self.since.map_or(0, |since| {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        self.spent.saturating_add(open)
+    }
 }
 
 /// The most spells that a pace keeps. A memory pass can run between two
@@ -126,21 +149,53 @@ impl Pace {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(name, _)| name == spell)
-            .map_or(0, |(_, waited)| *waited);
+            .map_or(0, |(_, entry)| entry.waited());
         budget_ms.saturating_sub(waited)
     }
 
     /// Spends `ms` of the budget of the spell `spell`.
     pub fn spend(&self, spell: &str, ms: u64) {
+        self.change(spell, |entry| entry.spent = entry.spent.saturating_add(ms));
+    }
+
+    /// Changes the entry of `spell`, and adds it when it is new. A full
+    /// pace drops its oldest spell that no call waits in.
+    fn change(&self, spell: &str, change: impl FnOnce(&mut Spell)) {
         let mut spells = self.spells.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = spells.iter_mut().find(|(name, _)| name == spell) {
-            entry.1 = entry.1.saturating_add(ms);
+        if let Some((_, entry)) = spells.iter_mut().find(|(name, _)| name == spell) {
+            change(entry);
             return;
         }
-        if spells.len() >= SPELLS {
-            spells.pop_front();
+        if spells.len() >= SPELLS
+            && let Some(idle) = spells.iter().position(|(_, entry)| entry.busy == 0)
+        {
+            spells.remove(idle);
         }
-        spells.push_back((spell.to_owned(), ms));
+        let mut entry = Spell::default();
+        change(&mut entry);
+        spells.push_back((spell.to_owned(), entry));
+    }
+
+    /// A call of `spell` begins to wait.
+    fn enter(&self, spell: &str) {
+        self.change(spell, |entry| {
+            if entry.busy == 0 {
+                entry.since = Some(tokio::time::Instant::now());
+            }
+            entry.busy += 1;
+        });
+    }
+
+    /// A call of `spell` ends its wait. The last one to end spends the
+    /// time since the first one began.
+    fn leave(&self, spell: &str) {
+        self.change(spell, |entry| {
+            entry.busy = entry.busy.saturating_sub(1);
+            if entry.busy == 0 {
+                entry.spent = entry.waited();
+                entry.since = None;
+            }
+        });
     }
 
     /// Waits `ms` in the spell `spell`, or less when a person comes.
@@ -160,6 +215,8 @@ impl Pace {
         work: impl Future<Output = T>,
     ) -> (Option<T>, u64) {
         let start = tokio::time::Instant::now();
+        // The guard ends the wait also when the caller drops this future.
+        let _busy = Busy::new(self, spell);
         let come = self.come.notified();
         tokio::pin!(come);
         // The future is registered before the check, so a raise between
@@ -175,8 +232,26 @@ impl Pace {
             }
         };
         let took = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.spend(spell, took);
         (out, took)
+    }
+}
+
+/// One call that waits in a spell, from its start to its drop.
+struct Busy<'a> {
+    pace: &'a Pace,
+    spell: &'a str,
+}
+
+impl<'a> Busy<'a> {
+    fn new(pace: &'a Pace, spell: &'a str) -> Self {
+        pace.enter(spell);
+        Self { pace, spell }
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.pace.leave(self.spell);
     }
 }
 
@@ -715,6 +790,38 @@ mod tests {
         assert!(!pace.hurried());
         pace.lower();
         assert!(!pace.hurried(), "a lower below zero stays at zero");
+    }
+
+    #[tokio::test]
+    async fn overlapping_waits_of_one_spell_spend_their_overlap_once() {
+        let pace = Pace::shared();
+        let (a, b, c) = (Arc::clone(&pace), Arc::clone(&pace), Arc::clone(&pace));
+        let started = tokio::time::Instant::now();
+        tokio::join!(
+            a.wait("council", 300),
+            b.wait("council", 300),
+            c.wait("council", 300)
+        );
+        let wall = u64::try_from(started.elapsed().as_millis()).unwrap();
+        let spent = 10_000 - pace.left("council", 10_000);
+        assert!(spent >= 300, "{spent}");
+        assert!(
+            spent <= wall,
+            "three waits spent {spent} in {wall} ms of wall clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_stops_spending() {
+        let pace = Pace::shared();
+        let waiter = Arc::clone(&pace);
+        let wait = tokio::spawn(async move { waiter.wait("tick", 60_000).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait.abort();
+        let _ = wait.await;
+        let left = pace.left("tick", 10_000);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(pace.left("tick", 10_000), left);
     }
 
     #[test]

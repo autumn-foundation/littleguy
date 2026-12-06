@@ -80,6 +80,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         window,
         max_steps,
         max_request_bytes,
+        clock,
         compaction
     );
     live!(discord, slack, camel);
@@ -152,6 +153,14 @@ mod tests {
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert_eq!(merge.config.max_request_bytes, Some(600_000));
         assert_eq!(merge.config.compaction.map(|c| c.at_percent), Some(70));
+    }
+
+    #[test]
+    fn the_clock_switch_applies_from_the_next_message() {
+        let merge = merge(&parse(""), parse("clock = false"));
+        assert_eq!(merge.profile, ["clock"]);
+        assert!(!merge.is_empty());
+        assert_eq!(merge.config.clock, Some(false));
     }
 
     #[test]

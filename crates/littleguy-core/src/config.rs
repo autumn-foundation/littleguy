@@ -5,6 +5,7 @@
 //! system = "You are littleguy, a helpful assistant."
 //! window = 40
 //! max_request_bytes = 600000
+//! clock = true
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
@@ -150,9 +151,11 @@
 //! The `[memory]` section is optional. The assistant keeps notes across
 //! runs by default. Each night a consolidation pass turns its recent answers
 //! into facts in those notes. `consolidate` is a cron expression in
-//! `timezone`. Set `enabled = false` to keep no notes. `backend` picks the
-//! store, `aletheia` or `sqlite` (ADR 0047). `[memory.embeddings]` names an
-//! endpoint of the OpenAI embeddings API for the `recall` tool.
+//! `timezone`. That zone is also the zone of the clock line at the head of
+//! each message to the assistant (ADR 0065). Set `enabled = false` to keep
+//! no notes. `backend` picks the store, `aletheia` or `sqlite` (ADR 0047).
+//! `[memory.embeddings]` names an endpoint of the OpenAI embeddings API for
+//! the `recall` tool.
 //!
 //! The `[brief]` section turns on a morning brief. At each `schedule` slot,
 //! in `timezone`, the assistant writes a short brief. It sends the brief as
@@ -168,6 +171,12 @@
 //! `max_request_bytes` caps one model request, in bytes. With no value the
 //! engine cap of 2 MiB applies. Set it under the context window of the
 //! model, so that the engine stops an op before the provider refuses it.
+//!
+//! `clock` puts the current time in the `[memory] timezone` at the head of
+//! each message and wake, and offers the `now` tool (ADR 0065). It is on by
+//! default. Set `clock = false` for an agent that lives in another time,
+//! such as a character of a story, so that it reads only the date of its
+//! prompt.
 //!
 //! The `[compaction]` section turns on compaction (ADR 0043). When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
@@ -2629,6 +2638,10 @@ struct Raw {
     /// of 2 MiB. A request
     /// over the cap is not sent, and the op stops.
     max_request_bytes: Option<u64>,
+    /// Put the current time at the head of each message and wake, and offer
+    /// the `now` tool (ADR 0065). When unset, it is on. Turn it off for an
+    /// agent that lives in another time, such as a character of a story.
+    clock: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3273,21 +3286,6 @@ pub fn chat_user(text: &str) -> Result<SenderId, ConfigError> {
     discord_sender(text.strip_prefix("discord:").unwrap_or(text))
 }
 
-/// Checks the transcript bound and the tool rounds of one op.
-const fn bounds(raw: &Raw) -> Result<(u32, Option<u32>), ConfigError> {
-    let window = match raw.window {
-        Some(0) => return Err(ConfigError::Window),
-        Some(window) => window,
-        None => DEFAULT_WINDOW,
-    };
-    // Only zero cannot work. A bound is the owner's call, and none is the
-    // default.
-    if matches!(raw.max_steps, Some(0)) {
-        return Err(ConfigError::MaxSteps);
-    }
-    Ok((window, raw.max_steps))
-}
-
 /// The checked config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -3307,6 +3305,10 @@ pub struct Config {
     /// of 2 MiB ([`crate::compaction::DEFAULT_REQUEST_CAP`]). A request
     /// over the cap is not sent, and the op stops.
     pub max_request_bytes: Option<u64>,
+    /// The clock line and the `now` tool (ADR 0065). `None` is the
+    /// default, which is on. A build without the `clock` feature refuses
+    /// `Some(true)`.
+    pub clock: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3362,7 +3364,28 @@ pub struct Config {
     pub fleet: Option<FleetConfig>,
 }
 
+/// The transcript bound and the step bound of `raw`.
+fn loop_bounds(raw: &Raw) -> Result<(u32, Option<u32>), ConfigError> {
+    let window = raw.window.unwrap_or(DEFAULT_WINDOW);
+    if window == 0 {
+        return Err(ConfigError::Window);
+    }
+    // Only zero cannot work. A bound is the owner's call, and none is the
+    // default.
+    if raw.max_steps == Some(0) {
+        return Err(ConfigError::MaxSteps);
+    }
+    Ok((window, raw.max_steps))
+}
+
 impl Config {
+    /// Whether the assistant reads the time: on unless `clock = false`
+    /// (ADR 0065).
+    #[must_use]
+    pub fn clock_on(&self) -> bool {
+        self.clock != Some(false)
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -3373,6 +3396,7 @@ impl Config {
             window: DEFAULT_WINDOW,
             max_steps: None,
             max_request_bytes: None,
+            clock: None,
             compaction: None,
             research: None,
             discord: DiscordConfig::default(),
@@ -3412,7 +3436,7 @@ impl Config {
     /// a bad camel route, memory or San Mateo setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
-        let (window, max_steps) = bounds(&raw)?;
+        let (window, max_steps) = loop_bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
         let compaction_section = request_cap(max_request_bytes, raw.compaction.as_ref())?;
         let research_section = raw.research.as_ref().map(research).transpose()?;
@@ -3465,6 +3489,7 @@ impl Config {
             window,
             max_steps,
             max_request_bytes,
+            clock: raw.clock,
             compaction: compaction_section,
             research: research_section,
             discord: DiscordConfig {
@@ -4512,6 +4537,16 @@ mod tests {
     fn the_request_cap_is_the_owners_call() {
         let bare = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(bare.max_request_bytes, None, "the engine cap by default");
+        assert_eq!(bare.clock, None, "the clock is on by default");
+        assert!(bare.clock_on());
+        let off = Config::parse("owner = \"mark\"\nclock = false").unwrap();
+        assert_eq!(off.clock, Some(false));
+        assert!(!off.clock_on());
+        assert!(
+            Config::parse("owner = \"mark\"\nclock = true")
+                .unwrap()
+                .clock_on()
+        );
         let set = Config::parse("owner = \"mark\"\nmax_request_bytes = 600000").unwrap();
         assert_eq!(set.max_request_bytes, Some(600_000));
         assert!(matches!(

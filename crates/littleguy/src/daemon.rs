@@ -451,13 +451,17 @@ fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> R
     )
 }
 
-/// The text parts of `message`, trimmed, with a blank line between them.
+/// The text parts of `message`, trimmed, with a blank line between them. A
+/// clock line at the head of a part is not what anyone wrote, so it goes
+/// (ADR 0065).
 fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
     message
         .content
         .iter()
         .filter_map(|part| match part {
-            autumn_harvest_agent::ContentPart::Text(text) => Some(text.trim()),
+            autumn_harvest_agent::ContentPart::Text(text) => {
+                Some(crate::clock::unstamped(text.trim()).trim())
+            }
             _ => None,
         })
         .filter(|text| !text.is_empty())
@@ -885,7 +889,7 @@ impl Daemon {
     }
 
     /// Sets the clock of the daemon and of its runtime. A test seam.
-    #[cfg(all(test, any(feature = "discord", feature = "sandbox")))]
+    #[cfg(all(test, any(feature = "discord", feature = "sandbox", feature = "clock")))]
     fn with_clock(mut self, clock: impl Fn() -> Timestamp + Send + Sync + 'static) -> Self {
         let clock: Clock = Arc::new(clock);
         let runtime = Arc::clone(&clock);
@@ -987,6 +991,10 @@ impl Daemon {
             routing: self.routing.clone(),
             routes: config.camel.clone(),
             links: self.kit.camel.clone(),
+            #[cfg(feature = "clock")]
+            zone: config
+                .clock_on()
+                .then(|| crate::clock::zone(&config.memory.timezone)),
         }
     }
 
@@ -1189,7 +1197,20 @@ impl Daemon {
         let _ = (held, before);
         let key = inbound.message_id.as_str();
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
-            let op = AgentOp::message_with_id(inbound.text.as_str(), key);
+            // The model reads the time at the head of the message (ADR 0065).
+            #[cfg(feature = "clock")]
+            let stamped = self.kit.config.clock_on().then(|| {
+                crate::clock::stamped(
+                    &inbound.text,
+                    (self.clock)(),
+                    &crate::clock::zone(&self.kit.config.memory.timezone),
+                )
+            });
+            #[cfg(feature = "clock")]
+            let text = stamped.as_deref().unwrap_or(&inbound.text);
+            #[cfg(not(feature = "clock"))]
+            let text = inbound.text.as_str();
+            let op = AgentOp::message_with_id(text, key);
             let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
             Ok((mark, outcome.signal_delivered))
         });
@@ -1733,6 +1754,14 @@ impl Daemon {
             #[cfg(not(feature = "self-debug"))]
             let _ = (kind, finished);
         }
+        // The tick reads the time of its wake (ADR 0065).
+        #[cfg(feature = "clock")]
+        wake.set_zone(
+            self.kit
+                .config
+                .clock_on()
+                .then(|| crate::clock::zone(&self.kit.config.memory.timezone)),
+        );
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
         };
@@ -4516,7 +4545,9 @@ mod tests {
                 .content
                 .iter()
                 .filter_map(|part| match part {
-                    autumn_harvest_agent::ContentPart::Text(text) => Some(text.as_str()),
+                    autumn_harvest_agent::ContentPart::Text(text) => {
+                        Some(crate::clock::unstamped(text))
+                    }
                     _ => None,
                 })
                 .collect()
@@ -4575,8 +4606,9 @@ mod tests {
             let user = last.map(Self::text).unwrap_or_default();
             // A tick prompt starts with its mark line. The model reads past it.
             let user = if crate::wake::is_tick(&user) {
-                user.split_once('\n')
-                    .map_or_else(String::new, |(_, rest)| rest.to_owned())
+                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
+                    crate::clock::unstamped(rest).to_owned()
+                })
             } else {
                 user
             };
@@ -7495,6 +7527,8 @@ mod tests {
 
     #[cfg(feature = "api")]
     mod api;
+    #[cfg(feature = "clock")]
+    mod clock;
     #[cfg(feature = "compaction")]
     mod compaction;
     #[cfg(feature = "mcp")]

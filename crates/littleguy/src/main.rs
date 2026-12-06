@@ -721,7 +721,9 @@ fn build_model(
                 .with_context(|| format!("--model {flag} needs --model-name"))?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
-            if name.ends_with(littleguy_models::openai::BATCH_SUFFIX) {
+            if provider == Provider::OpenRouter
+                && name.ends_with(littleguy_models::openai::BATCH_SUFFIX)
+            {
                 tracing::warn!(
                     model = name,
                     "a `:batch` model name answers 404 live, so lg calls the base model. \

@@ -110,11 +110,17 @@ impl OpenAiModel {
     ///
     /// OpenRouter lists the batch price of a model under the name with
     /// `:batch`, and that name answers 404 on the live endpoint. The batch
-    /// endpoint takes the base name too. So the model drops the suffix, and
-    /// `[model] batch` turns the batch API on (ADR
-    /// `unhurried-turns-go-by-batch`).
+    /// endpoint takes the base name too. So an OpenRouter model drops the
+    /// suffix, and `[model] batch` turns the batch API on (ADR
+    /// `unhurried-turns-go-by-batch`). Another provider keeps its name as
+    /// it is, since `:batch` can be a real tag there.
     pub fn new(provider: Provider, api_key: impl Into<String>, model: impl Into<String>) -> Self {
-        let model = base_name(model.into());
+        let model = model.into();
+        let model = if provider == Provider::OpenRouter {
+            base_name(model)
+        } else {
+            model
+        };
         Self {
             provider,
             api_key: api_key.into(),
@@ -700,6 +706,9 @@ mod tests {
         );
         let model = OpenAiModel::new(Provider::OpenRouter, "k", "vendor/m:batch");
         assert_eq!(model.body(&request())["model"], "vendor/m");
+        // `:batch` is a convention of OpenRouter alone.
+        let local = OpenAiModel::new(Provider::OpenAi, "k", "local-model:batch");
+        assert_eq!(local.body(&request())["model"], "local-model:batch");
     }
 
     fn request() -> ChatRequest {

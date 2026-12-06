@@ -87,4 +87,6 @@ noise, not effect.
 - The policy reads the system clock. A test that moves the clock of the
   daemon does not move the window.
 - An approval on a tick still waits for the owner. A tool that always
-  asks is no use on a tick.
+  asks is no use on a tick. A call that waits for approval keeps its place
+  under the cap, also when the owner later denies it or it times out. The
+  count then errs high, which is the safe way.

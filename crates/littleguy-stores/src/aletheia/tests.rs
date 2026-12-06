@@ -137,7 +137,7 @@ async fn a_second_process_cannot_open_the_directory() {
 }
 
 #[tokio::test]
-async fn other_dimensions_fail_the_open() {
+async fn other_dimensions_move_the_memory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
     drop(
@@ -145,20 +145,18 @@ async fn other_dimensions_fail_the_open() {
             .await
             .unwrap(),
     );
-    let error = AletheiaStores::open(&path, Arc::new(HashingEmbedder::new(32)), TEST_HISTORY)
+    AletheiaStores::open(&path, Arc::new(HashingEmbedder::new(32)), TEST_HISTORY)
         .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OpenError::Dimensions {
-                stored: 64,
-                configured: 32
-            }
+        .unwrap();
+    let journal = reembed::status(&path).unwrap().unwrap();
+    assert_eq!(
+        (
+            journal.from.dimensions,
+            journal.to.dimensions,
+            journal.phase
         ),
-        "{error}"
+        (64, 32, littleguy_core::reembed::Phase::Done)
     );
-    assert!(error.to_string().contains("memory.embeddings.dimensions"));
 }
 
 #[tokio::test]

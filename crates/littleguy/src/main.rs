@@ -216,6 +216,44 @@ enum Command {
     /// `LG_SAN_MATEO_KEY`. A change applies at the next start.
     #[cfg(feature = "sealed-keys")]
     Keys(KeysArgs),
+    /// Show the move of the memory to new embeddings: its phase, how many
+    /// nodes it embedded, and the backup. It reads the journal beside the
+    /// memory, so it works while `lg serve` starts.
+    #[cfg(feature = "aletheia")]
+    Embeddings(EmbeddingsArgs),
+}
+
+/// The arguments of `lg embeddings`.
+#[cfg(feature = "aletheia")]
+#[derive(Debug, clap::Args)]
+struct EmbeddingsArgs {
+    /// The database. The memory directory lives beside it.
+    #[arg(long, env = "LG_DB")]
+    db: Option<PathBuf>,
+    /// Print the journal as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+/// Prints the state of the move of the memory to new embeddings.
+#[cfg(feature = "aletheia")]
+fn embeddings(
+    args: &EmbeddingsArgs,
+    env: &Env,
+    #[cfg(feature = "fleet")] tenant: Option<&OwnerName>,
+) -> Result<bool> {
+    let db = match &args.db {
+        Some(db) => db.clone(),
+        None => env.db()?,
+    };
+    #[cfg(feature = "fleet")]
+    let db = match tenant {
+        Some(owner) => tenants::home_of(&db, owner).join(tenants::HOME_DB),
+        None => db,
+    };
+    let dir = littleguy_stores::aletheia::path_for(&db);
+    println!("{}", memory::move_status(&dir, args.json)?);
+    Ok(true)
 }
 
 /// The arguments of `lg keys`.
@@ -1714,6 +1752,13 @@ async fn run(cli: Cli) -> Result<bool> {
         #[cfg(feature = "sealed-keys")]
         Command::Keys(args) => keys(
             args,
+            &env,
+            #[cfg(feature = "fleet")]
+            tenant.as_ref(),
+        ),
+        #[cfg(feature = "aletheia")]
+        Command::Embeddings(args) => embeddings(
+            &args,
             &env,
             #[cfg(feature = "fleet")]
             tenant.as_ref(),

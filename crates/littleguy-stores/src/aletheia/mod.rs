@@ -36,6 +36,7 @@ mod graph;
 mod log;
 mod mirror;
 mod recall;
+pub mod reembed;
 mod research;
 
 use std::collections::BTreeSet;
@@ -62,9 +63,8 @@ use serde_json::Value;
 #[cfg(feature = "semantic-reasoning")]
 pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, GOAL, IDEA, LOG, LOG_ENTRY,
-    LOG_KEY, META, NOTE, PAGE, Reads, SCOPE, SCRIPT, SKILL, find_all, find_one, flag, int, join,
-    patch, props, retract_all, text, uint, vector,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, Reads,
+    SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,
 };
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
@@ -101,10 +101,12 @@ pub enum OpenError {
     /// The database does not open.
     #[error("the memory directory does not open: {0}")]
     Db(#[from] AletheiaDbError),
-    /// The directory holds vectors of other dimensions.
+    /// The directory holds vectors of other dimensions. [`open`](AletheiaStores::open)
+    /// moves the directory to the new length on this error, so it reaches a
+    /// caller only when the moved directory still holds the old length.
     #[error(
         "memory.embeddings.dimensions is {configured}, but the memory directory holds vectors \
-         of {stored}: set it back to {stored}, or start a new directory"
+         of {stored}, even after a move to new embeddings: read `lg embeddings`"
     )]
     Dimensions {
         /// The dimensions in the directory.
@@ -115,6 +117,10 @@ pub enum OpenError {
     /// A store call failed while the store opened.
     #[error("{0}")]
     Agent(#[from] AgentError),
+    /// The move to an embedder of other dimensions stopped (ADR
+    /// memory-moves-to-new-embeddings).
+    #[error("{0}")]
+    Move(#[from] reembed::MoveError),
 }
 
 /// The memory and the episode log of littleguy in AletheiaDB.
@@ -129,7 +135,9 @@ pub struct AletheiaStores {
     /// directory no longer uses.
     history_from_ms: AtomicI64,
     /// The lock file of the directory. It is held while the store is open.
-    _lock: Option<std::fs::File>,
+    /// The open keeps a second handle, so a failed start does not let go
+    /// of the lock while a move of the directory runs.
+    _lock: Option<Arc<std::fs::File>>,
 }
 
 impl std::fmt::Debug for AletheiaStores {
@@ -247,6 +255,25 @@ impl AletheiaStores {
         embedder: Arc<dyn Embedder>,
         history: usize,
     ) -> Result<Self, OpenError> {
+        Self::open_with(dir, embedder, history, &reembed::Settings::default()).await
+    }
+
+    /// [`open`](Self::open), with the settings of a move to an embedder of
+    /// other dimensions. A journal of a move in flight resumes it first.
+    /// Other dimensions in the directory start a move: a copy at the new
+    /// length, embedded again, checked, then switched in, with the old
+    /// directory kept as a backup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError`] when another process holds the directory, the
+    /// database does not open, or a move stops.
+    pub async fn open_with(
+        dir: impl AsRef<Path>,
+        embedder: Arc<dyn Embedder>,
+        history: usize,
+        settings: &reembed::Settings,
+    ) -> Result<Self, OpenError> {
         let dir = dir.as_ref();
         if let Some(parent) = dir.parent()
             && !parent.as_os_str().is_empty()
@@ -263,13 +290,23 @@ impl AletheiaStores {
             .open(&lock_path)?;
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
-        Self::start(
-            dir.to_string_lossy().into_owned(),
-            embedder,
-            Some(lock),
+        let lock = Arc::new(lock);
+        reembed::settle(dir, &embedder, settings).await?;
+        let path = dir.to_string_lossy().into_owned();
+        match Self::start(
+            path.clone(),
+            Arc::clone(&embedder),
+            Some(Arc::clone(&lock)),
             history,
         )
         .await
+        {
+            Err(OpenError::Dimensions { stored, .. }) => {
+                reembed::begin(dir, &embedder, stored, settings).await?;
+                Self::start(path, embedder, Some(lock), history).await
+            }
+            opened => opened,
+        }
     }
 
     /// Opens a store in process memory, for tests. It keeps `history`
@@ -288,7 +325,7 @@ impl AletheiaStores {
     async fn start(
         path: String,
         embedder: Arc<dyn Embedder>,
-        lock: Option<std::fs::File>,
+        lock: Option<Arc<std::fs::File>>,
         history: usize,
     ) -> Result<Self, OpenError> {
         let on_disk = path != IN_MEMORY;
@@ -533,25 +570,14 @@ impl AletheiaStores {
     pub async fn embed_nodes(&self, all: bool) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
         let mut done = 0;
-        for label in [
-            FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE,
-        ] {
+        for label in reembed::EMBEDDED {
             let waiting: Vec<(u64, String)> = self
                 .db
                 .read(move |tx| {
                     Ok(find_all(tx, label, "kind", label)?
                         .into_iter()
                         .filter(|node| all || !node.properties.contains_key(EMBEDDING))
-                        .filter_map(|node| {
-                            let body = text(&node, "text")?;
-                            let input = match text(&node, "name") {
-                                Some(name) if label == NOTE || label == SKILL => {
-                                    mirror::embed_input(&name, &body)
-                                }
-                                _ => body,
-                            };
-                            Some((node.id, input))
-                        })
+                        .filter_map(|node| Some((node.id, reembed::input(label, &node)?)))
                         .collect())
                 })
                 .await
@@ -1342,5 +1368,7 @@ mod history_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;
+#[cfg(test)]
+mod reembed_tests;
 #[cfg(test)]
 mod tests;

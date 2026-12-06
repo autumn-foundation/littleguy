@@ -118,9 +118,9 @@ durable workflow continues as new. The temporal vector index waited for
     that fails leaves the node without one. The edit still lands.
   - An index pass at each start embeds each node that has no embedding.
   - The directory records the embedder and its dimensions. A start with
-    other dimensions fails, with a message that names
-    `memory.embeddings.dimensions`. Another model of the same dimensions
-    embeds every node again at start.
+    other dimensions moves the memory to a new directory of that length
+    ([ADR: the memory moves to new embeddings](memory-moves-to-new-embeddings.md)).
+    Another model of the same dimensions embeds every node again at start.
 - **The `recall` tool.** It embeds a query and returns the closest facts
   and episodes, with their scores, their times and whether each is still
   current. The facts live in the scope `agent:<id>` and the episodes in

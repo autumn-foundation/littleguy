@@ -112,16 +112,21 @@ impl SanMateoStore {
     }
 
     /// Runs `f` with a connection, on the blocking thread pool.
-    pub(crate) async fn run<T, F>(&self, f: F) -> Result<T>
+    ///
+    /// The function is not `async`, so `#[track_caller]` sees the
+    /// operation that calls it. The profile records that call site.
+    #[track_caller]
+    pub(crate) fn run<T, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, F>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.call(f).await
+        self.call(f)
     }
 
     /// [`Self::run`] for a step whose error is not a SQLite error.
-    async fn call<T, E, F>(&self, f: F) -> Result<T>
+    #[track_caller]
+    fn call<T, E, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, E, F>
     where
         T: Send + 'static,
         E: std::fmt::Display,
@@ -129,25 +134,27 @@ impl SanMateoStore {
     {
         let source = Arc::clone(&self.source);
         let site = std::panic::Location::caller();
-        tokio::task::spawn_blocking(move || {
-            // A panic in `f` drops its transaction, which rolls back. So the
-            // source stays usable after a poisoned lock.
-            let profiler = crate::sql_profile::global();
-            let name = crate::sql_profile::DbName::OAuth;
-            let asked = std::time::Instant::now();
-            let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
-            let waited = asked.elapsed();
-            match &mut *source {
-                Source::Held(conn) => profiler.run(name, site, waited, conn, f).map_err(db),
-                Source::Shared(path) => {
-                    let mut conn = connect(path).map_err(db)?;
-                    profiler.attach(&mut conn, name).map_err(db)?;
-                    profiler.run(name, site, waited, &mut conn, f).map_err(db)
+        async move {
+            tokio::task::spawn_blocking(move || {
+                // A panic in `f` drops its transaction, which rolls back. So the
+                // source stays usable after a poisoned lock.
+                let profiler = crate::sql_profile::global();
+                let name = crate::sql_profile::DbName::OAuth;
+                let asked = std::time::Instant::now();
+                let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
+                let waited = asked.elapsed();
+                match &mut *source {
+                    Source::Held(conn) => profiler.run(name, site, waited, conn, f).map_err(db),
+                    Source::Shared(path) => {
+                        let mut conn = connect(path).map_err(db)?;
+                        profiler.attach(&mut conn, name).map_err(db)?;
+                        profiler.run(name, site, waited, &mut conn, f).map_err(db)
+                    }
                 }
-            }
-        })
-        .await
-        .map_err(db)?
+            })
+            .await
+            .map_err(db)?
+        }
     }
 
     /// Applies the migrations of `san-mateo-sqlite` that are not applied

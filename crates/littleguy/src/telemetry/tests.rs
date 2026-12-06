@@ -262,4 +262,40 @@ mod otel {
         assert!(!quiet("littleguy::daemon"));
         assert!(!quiet("hyperlocal_agent"));
     }
+
+    #[cfg(feature = "batch")]
+    #[test]
+    fn a_batch_model_call_has_its_span_too() {
+        use littleguy_models::{OpenAiModel, Pace, Provider};
+        let plan = crate::batch::Plan {
+            // Nothing listens there, so the call fails at once.
+            live: OpenAiModel::new(Provider::OpenRouter, "sk-test", "vendor/small:batch")
+                .base_url("http://127.0.0.1:1"),
+            council: None,
+            minutes: 1,
+        };
+        let book: Arc<dyn littleguy_core::batch_wait::BatchBook> =
+            Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let models = [
+            plan.model(Arc::clone(&book), Pace::shared()).unwrap(),
+            plan.council_model(book, Pace::shared()).unwrap(),
+        ];
+        for model in models {
+            let spans = spans_of(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _ = runtime.block_on(model.chat(&request()));
+            });
+            let span = spans
+                .iter()
+                .find(|span| span.name.starts_with("chat "))
+                .unwrap_or_else(|| panic!("no chat span in {spans:?}"));
+            assert_eq!(
+                attribute(span, "gen_ai.provider.name"),
+                Some(Value::from("openrouter"))
+            );
+        }
+    }
 }

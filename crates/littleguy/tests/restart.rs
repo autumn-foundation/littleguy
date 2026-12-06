@@ -241,7 +241,20 @@ fn send(
             body.len()
         )?;
         let mut text = String::new();
-        stream.read_to_string(&mut text)?;
+        // The startup barrier answers 503 and closes, maybe before it reads
+        // the whole request. The kernel then resets the connection, so a
+        // reset before the deadline means the same as the 503: go again.
+        match stream.read_to_string(&mut text) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ConnectionReset
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
         let (head, answer) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         // A cold start of autumn-web accepts at once, and answers 503 until
         // its startup hooks finish. The barrier refuses before any handler,

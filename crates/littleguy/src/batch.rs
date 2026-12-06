@@ -63,12 +63,15 @@ impl Plan {
         book: Arc<dyn littleguy_core::batch_wait::BatchBook>,
         pace: Arc<littleguy_models::Pace>,
     ) -> anyhow::Result<Arc<dyn AgentModel>> {
-        Ok(Arc::new(littleguy_models::BatchModel::new(
+        // Each call gets a span and its metrics, as a live call does (ADR
+        // `opentelemetry`).
+        let model: Arc<dyn AgentModel> = Arc::new(littleguy_models::BatchModel::new(
             self.live.clone(),
             book,
             pace,
             self.minutes,
-        )?))
+        )?);
+        Ok(crate::telemetry::SpannedModel::wrap(model, "openrouter"))
     }
 
     /// The batch model of the council. The council calls its model outside
@@ -84,9 +87,9 @@ impl Plan {
         pace: Arc<littleguy_models::Pace>,
     ) -> anyhow::Result<Arc<dyn AgentModel>> {
         let live = self.council.clone().unwrap_or_else(|| self.live.clone());
-        Ok(Arc::new(
-            littleguy_models::BatchModel::new(live, book, pace, self.minutes)?.unsliced(),
-        ))
+        let model: Arc<dyn AgentModel> =
+            Arc::new(littleguy_models::BatchModel::new(live, book, pace, self.minutes)?.unsliced());
+        Ok(crate::telemetry::SpannedModel::wrap(model, "openrouter"))
     }
 }
 

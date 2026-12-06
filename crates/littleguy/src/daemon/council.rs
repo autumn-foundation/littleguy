@@ -12,6 +12,9 @@
 //! majority leaves the proposal to the owner. Each decision is a row in the
 //! council log.
 
+#[cfg(feature = "batch")]
+use std::sync::Arc;
+
 use anyhow::Result;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{
@@ -144,6 +147,37 @@ fn open_work(stores: &SqliteStores, skills: &[(String, String)]) -> String {
     }
 }
 
+/// The votes of `members` members on `brief`, in member order.
+///
+/// With a batch model, the members vote by batch, all at the same time, so
+/// the council waits for one batch and not one per member (ADR
+/// `unhurried-turns-go-by-batch`). The live model votes one member after
+/// the other.
+async fn votes(
+    live: &dyn AgentModel,
+    #[cfg(feature = "batch")] batch: Option<Arc<dyn AgentModel>>,
+    brief: &str,
+    members: u32,
+) -> Vec<Vote> {
+    #[cfg(feature = "batch")]
+    if let Some(model) = batch {
+        let mut set = tokio::task::JoinSet::new();
+        for member in 0..members {
+            let model = Arc::clone(&model);
+            let brief = brief.to_owned();
+            set.spawn(async move { (member, ask_member(model.as_ref(), &brief, member).await) });
+        }
+        let mut votes: Vec<(u32, Vote)> = set.join_all().await;
+        votes.sort_by_key(|(member, _)| *member);
+        return votes.into_iter().map(|(_, vote)| vote).collect();
+    }
+    let mut votes = Vec::new();
+    for member in 0..members {
+        votes.push(ask_member(live, brief, member).await);
+    }
+    votes
+}
+
 /// One member's vote on `brief`. Each member is its own draw, so a cache
 /// never gives two members one answer.
 async fn ask_member(model: &dyn AgentModel, brief: &str, member: u32) -> Vote {
@@ -254,10 +288,14 @@ impl Daemon {
             .clone()
             .unwrap_or_else(|| self.kit.config.system.clone());
         let brief = brief(&charter, &open_work(&stores, &loaded), &proposal);
-        let mut votes = Vec::new();
-        for member in 0..council.members {
-            votes.push(ask_member(self.kit.council_model.as_ref(), &brief, member).await);
-        }
+        let votes = votes(
+            self.kit.council_model.as_ref(),
+            #[cfg(feature = "batch")]
+            self.kit.batching.council.clone(),
+            &brief,
+            council.members,
+        )
+        .await;
         let outcome = outcome(&votes, council.split);
         let now = (self.clock)();
         let reasons: Vec<&str> = votes

@@ -42,6 +42,9 @@ pub(super) struct Kit {
     pub(super) runtime: PathBuf,
     /// The model of the assistant.
     pub(super) model: Arc<dyn AgentModel>,
+    /// The batch parts of the unattended calls (ADR
+    /// `unhurried-turns-go-by-batch`).
+    pub(super) batching: crate::batch::Batching,
     /// The model of the reviewer of `approve = "auto"` (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub(super) reviewer: Arc<dyn AgentModel>,
@@ -462,6 +465,26 @@ impl Kit {
         }
     }
 
+    /// Sets the configured block sizes, for new scopes and the stored ones.
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
+    )]
+    fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
+        let limits = [
+            ("memory", config.memory.memory_chars),
+            ("user", config.memory.user_chars),
+        ];
+        if let Some(stores) = stores {
+            stores.set_limits(&limits)?;
+        }
+        #[cfg(feature = "aletheia")]
+        if let Some(aletheia) = &self.aletheia {
+            aletheia.set_limits_soon(&limits);
+        }
+        Ok(())
+    }
+
     /// Builds the assistant and the parts around it from `config`.
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(
@@ -475,23 +498,13 @@ impl Kit {
         let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
         let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
-        let stores = if needs_stores(config, asks) {
-            Some(self.stores()?)
-        } else {
-            None
-        };
-        // The configured block sizes, for new scopes and the stored ones.
-        let limits = [
-            ("memory", config.memory.memory_chars),
-            ("user", config.memory.user_chars),
-        ];
-        if let Some(stores) = &stores {
-            stores.set_limits(&limits)?;
-        }
-        #[cfg(feature = "aletheia")]
-        if let Some(aletheia) = &self.aletheia {
-            aletheia.set_limits_soon(&limits);
-        }
+        let stores = needs_stores(config, asks)
+            .then(|| self.stores())
+            .transpose()?;
+        let models = self
+            .batching
+            .models(Arc::clone(&self.model), stores.as_ref())?;
+        self.set_limits(config, stores.as_ref())?;
         let delivery = config
             .brief
             .as_ref()
@@ -543,7 +556,7 @@ impl Kit {
         let tools = tools.traced(self.live.traces());
         let assistant = harness(
             config,
-            Arc::clone(&model),
+            &models,
             memory,
             delivery,
             // Each tool call gets a span (ADR `opentelemetry`).
@@ -584,6 +597,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         || asks
         || config.tools.plans
         || !config.tools.tick_calls.is_empty()
+        || config.model.batches()
 }
 
 /// Refuses a section that this build leaves out, so a reload fails as the

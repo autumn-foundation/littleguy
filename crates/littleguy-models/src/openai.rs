@@ -107,13 +107,25 @@ impl std::fmt::Debug for OpenAiModel {
 impl OpenAiModel {
     /// A model `model` of `provider`, with `api_key`.
     #[must_use]
+    ///
+    /// OpenRouter lists the batch price of a model under the name with
+    /// `:batch`, and that name answers 404 on the live endpoint. The batch
+    /// endpoint takes the base name too. So an OpenRouter model drops the
+    /// suffix, and `[model] batch` turns the batch API on (ADR
+    /// `unhurried-turns-go-by-batch`). Another provider keeps its name as
+    /// it is, since `:batch` can be a real tag there.
     pub fn new(provider: Provider, api_key: impl Into<String>, model: impl Into<String>) -> Self {
         let model = model.into();
+        let model = if provider == Provider::OpenRouter {
+            base_name(model)
+        } else {
+            model
+        };
         Self {
             provider,
             api_key: api_key.into(),
             base_url: provider.base_url().into(),
-            id: format!("{}:{model}", provider.label()),
+            id: ledger_id(provider, &model),
             model,
             reasoning: None,
             client: client(),
@@ -129,7 +141,7 @@ impl OpenAiModel {
     }
 
     /// The JSON body of `request` for this model.
-    fn body(&self, request: &ChatRequest) -> Value {
+    pub(crate) fn body(&self, request: &ChatRequest) -> Value {
         let mut body = request_body(request, &self.model, self.provider);
         with_reasoning(&mut body, self.provider, self.reasoning);
         body
@@ -146,6 +158,47 @@ impl OpenAiModel {
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
+
+    /// The URL of `path` under the base URL.
+    #[cfg(feature = "batch")]
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base_url.trim_end_matches('/'))
+    }
+
+    /// A request builder for `method` at `url`, with the key and the name
+    /// of the app.
+    #[cfg(feature = "batch")]
+    pub(crate) fn call(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        let mut call = self.client.request(method, url).bearer_auth(&self.api_key);
+        if self.provider == Provider::OpenRouter {
+            call = call.header("X-Title", APP_TITLE);
+        }
+        call
+    }
+
+    /// The name of the model.
+    #[cfg(feature = "batch")]
+    pub(crate) fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    /// The provider of the model.
+    #[cfg(feature = "batch")]
+    pub(crate) const fn provider(&self) -> Provider {
+        self.provider
+    }
+}
+
+/// The suffix of a model name that names the batch price on OpenRouter.
+pub const BATCH_SUFFIX: &str = ":batch";
+
+/// `name` without [`BATCH_SUFFIX`].
+#[must_use]
+pub fn base_name(name: String) -> String {
+    if let Some(base) = name.strip_suffix(BATCH_SUFFIX) {
+        return base.to_owned();
+    }
+    name
 }
 
 impl OpenAiModel {
@@ -224,6 +277,22 @@ impl AgentModel for OpenAiModel {
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+}
+
+/// The id of `model` of `provider`, in the characters that the engine cost
+/// ledger accepts.
+///
+/// OpenRouter names a moving alias with a leading `~`, such as
+/// `~google/gemini-neon-latest`. The engine ledger of autumn-harvest 0.11
+/// refuses `~`, so it records each such turn as "unknown". The id spells the
+/// alias as `alias:` instead. The engine accepts `~` from its next release
+/// on. Drop this mapping when littleguy adopts that release.
+fn ledger_id(provider: Provider, model: &str) -> String {
+    let label = provider.label();
+    model.strip_prefix('~').map_or_else(
+        || format!("{label}:{model}"),
+        |alias| format!("{label}:alias:{alias}"),
+    )
 }
 
 /// The text parts of `parts`, joined.
@@ -641,6 +710,23 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_batch_name_calls_the_base_model() {
+        assert_eq!(
+            base_name(String::from("google/gemini-4-neon:batch")),
+            "google/gemini-4-neon"
+        );
+        assert_eq!(
+            base_name(String::from("~google/gemini-neon-latest")),
+            "~google/gemini-neon-latest"
+        );
+        let model = OpenAiModel::new(Provider::OpenRouter, "k", "vendor/m:batch");
+        assert_eq!(model.body(&request())["model"], "vendor/m");
+        // `:batch` is a convention of OpenRouter alone.
+        let local = OpenAiModel::new(Provider::OpenAi, "k", "local-model:batch");
+        assert_eq!(local.body(&request())["model"], "local-model:batch");
+    }
+
     fn request() -> ChatRequest {
         ChatRequest {
             messages: vec![
@@ -893,6 +979,16 @@ mod tests {
         assert_eq!(
             model.model_id(),
             Some("openrouter:anthropic/claude-opus-5.5")
+        );
+        let alias = OpenAiModel::new(Provider::OpenRouter, "k", "~google/gemini-neon-latest");
+        assert_eq!(
+            alias.model_id(),
+            Some("openrouter:alias:google/gemini-neon-latest"),
+            "the engine ledger of 0.11 refuses `~`"
+        );
+        assert_eq!(
+            alias.model, "~google/gemini-neon-latest",
+            "the request keeps the alias"
         );
         let local = OpenAiModel::new(Provider::OpenAi, "k", "m").base_url("http://h:1/v1/");
         assert_eq!(local.endpoint(), "http://h:1/v1/chat/completions");

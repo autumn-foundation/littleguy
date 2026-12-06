@@ -63,7 +63,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "fleet"]
 # Discord direct messages over the gateway.
@@ -78,6 +78,11 @@ chat-relay = ["littleguy-channels/relay"]
 claude = ["littleguy-models/claude"]
 # `--model openai` and `--model openrouter`.
 openai = ["littleguy-models/openai"]
+# `[model] batch = "unattended"`: the heartbeat, each reflection, each
+# memory pass and the council go through the batch API of OpenRouter, at
+# about half the price. A person who writes sends a waiting call live (ADR
+# `unhurried-turns-go-by-batch`).
+batch = ["openai", "littleguy-models/batch", "littleguy-stores/batch"]
 # The `web_fetch` and `web_search` tools.
 web = ["littleguy-tools/web"]
 # The tools of each `[[mcp.server]]`.

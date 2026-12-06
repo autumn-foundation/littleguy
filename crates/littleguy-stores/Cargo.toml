@@ -33,6 +33,9 @@ scripts = []
 # The replies of the camel reply routes, by message id, and the run of each
 # op (`camel_replies`, `camel_runs`, ADR 0054).
 camel = []
+# The batches that unattended model calls sent (`batches`, ADR
+# `unhurried-turns-go-by-batch`).
+batch = ["dep:littleguy-core"]
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
 aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio"]

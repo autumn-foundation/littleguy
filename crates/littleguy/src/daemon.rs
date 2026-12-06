@@ -1212,32 +1212,43 @@ impl Daemon {
         self.handle_op(inbound, reply_to, false).await
     }
 
-    /// Names the run that the next op takes as attended, when a tick may
+    /// The run that the next op takes, to name as attended when a tick may
     /// change its workspace (ADR `a-tick-writes-its-workspace`). `before` is
-    /// the state after the drive that ran each due tick.
+    /// the state after the drive that ran each due tick. The daemon names
+    /// it with [`Self::attend`] only once the engine took the op.
     ///
     /// The op takes the next run, unless a tick falls due before the op
     /// starts. Then the tick takes it. So with a wake due within
-    /// [`crate::ticks::DUE_MARGIN_MS`], the daemon names no run, and this op
+    /// [`crate::ticks::DUE_MARGIN_MS`], there is no run to name, and this op
     /// gets the tick rule. That errs the safe way. With no run yet, no tick
     /// can come first, and the first run that asks is the run of the op.
-    fn attend(&self, before: Option<&autumn_harvest_agent::AgentState>) {
+    fn attendance(
+        &self,
+        before: Option<&autumn_harvest_agent::AgentState>,
+    ) -> crate::ticks::Attendance {
+        use crate::ticks::Attendance;
         if !self.kit.config.tools.tick_writes.workspace() {
-            return;
+            return Attendance::None;
         }
         let Some(state) = before else {
-            self.kit.presence.attended.first(true);
-            return;
+            return Attendance::First;
         };
         let now = (self.clock)().as_millisecond();
         if crate::ticks::wake_near(state, now) {
             tracing::info!("a tick is due before this op, so the op gets the tick rule");
-            return;
+            return Attendance::None;
         }
-        self.kit
-            .presence
-            .attended
-            .name(&run_id(state, state.segments));
+        Attendance::Run(run_id(state, state.segments))
+    }
+
+    /// Names the run of an op that the engine took.
+    fn attend(&self, attendance: crate::ticks::Attendance) {
+        let attended = &self.kit.presence.attended;
+        match attendance {
+            crate::ticks::Attendance::None => {}
+            crate::ticks::Attendance::First => attended.first(true),
+            crate::ticks::Attendance::Run(run) => attended.name(&run),
+        }
     }
 
     /// Sends the op of `inbound` to the assistant `id`. Returns the usage
@@ -1346,13 +1357,18 @@ impl Daemon {
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
-        self.attend(before.as_ref());
+        let attend = self.attendance(before.as_ref());
         let sent = self.send_op(&id, inbound, held, before.as_ref());
         let run = match sent {
-            Ok((mark, true)) => sqlite::drive(&mut self.rt, &id)
-                .await
-                .map(|run| (mark, Some(run)))
-                .map_err(anyhow::Error::from),
+            Ok((mark, true)) => {
+                // Only an op that the engine took runs. A duplicate names no
+                // run, or the next tick would take its name.
+                self.attend(attend);
+                sqlite::drive(&mut self.rt, &id)
+                    .await
+                    .map(|run| (mark, Some(run)))
+                    .map_err(anyhow::Error::from)
+            }
             Ok((mark, false)) => Ok((mark, None)),
             Err(error) => Err(error),
         };

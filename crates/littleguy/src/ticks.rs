@@ -92,6 +92,18 @@ impl Attended {
     }
 }
 
+/// The run that an op of a person takes, as the daemon knows it before
+/// the send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attendance {
+    /// No run to name: the tick rule is off, or a tick may come first.
+    None,
+    /// No run yet. The first run that asks is the run of the op.
+    First,
+    /// The op takes this run.
+    Run(String),
+}
+
 /// What the daemon knows about who watches each run.
 #[derive(Debug, Clone, Default)]
 pub struct Presence {

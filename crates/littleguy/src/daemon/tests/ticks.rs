@@ -190,10 +190,10 @@ async fn an_op_just_before_a_tick_gets_the_tick_rule() {
     // the op expects, so the daemon names no run, and the op gets the
     // rule of a tick.
     clock.set("2026-11-14T12:59:58Z");
-    let answer = daemon
+    daemon
         .handle_request(UID, request("p-2", "use send {}"))
         .await;
-    assert_eq!(outside.calls(), 0, "{answer:?}");
+    assert_eq!(outside.calls(), 0, "the op sent");
     // Past the tick, a person gets every tool again.
     run_the_tick(&mut daemon, &clock).await;
     let later = daemon
@@ -216,4 +216,30 @@ async fn ticks_stay_read_only_by_default() {
         .handle_request(UID, request("p-2", "use send {}"))
         .await;
     assert_eq!(reply_text(&answer), "got: done");
+}
+
+/// A message that the engine took before runs no op. So it names no run,
+/// or the tick that takes that run would get every tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_message_names_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let config = tick_config(TickWrites::Workspace, "use send {}");
+    let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
+    clock.set("2026-11-14T12:30:00Z");
+    let again = daemon
+        .handle_request(
+            UID,
+            request(
+                "p-1",
+                r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(again, Response::Duplicate { .. }),
+        "not a duplicate"
+    );
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(outside.calls(), 0, "the tick took the run of the duplicate");
 }

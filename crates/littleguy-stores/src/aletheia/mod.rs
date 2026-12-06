@@ -24,12 +24,18 @@
 //! other one looks for. The embedding calls run before each write, while
 //! the lock waits.
 //!
+//! Upkeep never blocks a read or a write. A node that waits for its vector
+//! is filled by [`AletheiaStores::fill`], in the background, one short
+//! write at a time (ADR `embeddings-fill-in-the-background`). The engine
+//! saves its indexes on its own thread.
+//!
 //! Each call to AletheiaDB goes through `health::Db`, which counts it,
 //! so [`AletheiaStores::health`] reports latency and errors (ADR
 //! `memory-health`).
 
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
+mod fill;
 mod graph;
 pub mod health;
 mod log;
@@ -135,6 +141,8 @@ pub struct AletheiaStores {
     open_millis: u64,
     embedder: Arc<dyn Embedder>,
     writer: tokio::sync::Mutex<()>,
+    /// The background fill of the vectors that wait.
+    filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
     /// The earliest time in epoch milliseconds that a recall reads the
     /// temporal vector index for, or [`NO_HISTORY`] when the index is off.
@@ -253,33 +261,20 @@ impl AletheiaStores {
     /// temporal vector index keeps `history` snapshots, and zero turns it
     /// off.
     ///
-    /// # Errors
-    ///
-    /// Returns [`OpenError`] when another process holds the directory, the
-    /// database does not open, or it holds vectors of other dimensions.
-    pub async fn open(
-        dir: impl AsRef<Path>,
-        embedder: Arc<dyn Embedder>,
-        history: usize,
-    ) -> Result<Self, OpenError> {
-        Self::open_with(dir, embedder, history, &reembed::Settings::default()).await
-    }
-
-    /// [`open`](Self::open), with the settings of a move to an embedder of
-    /// other dimensions. A journal of a move in flight resumes it first.
-    /// Other dimensions in the directory start a move: a copy at the new
-    /// length, embedded again, checked, then switched in, with the old
-    /// directory kept as a backup.
+    /// A journal of a move in flight resumes it first. Other dimensions in
+    /// the directory start a move: a copy at the new length with the old
+    /// vectors off, checked, then switched in, with the old directory kept
+    /// as a backup. The open never calls the embedder for a node that
+    /// waits: [`fill`](Self::fill) embeds it in the background.
     ///
     /// # Errors
     ///
     /// Returns [`OpenError`] when another process holds the directory, the
     /// database does not open, or a move stops.
-    pub async fn open_with(
+    pub async fn open(
         dir: impl AsRef<Path>,
         embedder: Arc<dyn Embedder>,
         history: usize,
-        settings: &reembed::Settings,
     ) -> Result<Self, OpenError> {
         let dir = dir.as_ref();
         if let Some(parent) = dir.parent()
@@ -298,7 +293,7 @@ impl AletheiaStores {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
-        reembed::settle(dir, &embedder, settings).await?;
+        reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(
             path.clone(),
@@ -309,7 +304,7 @@ impl AletheiaStores {
         .await
         {
             Err(OpenError::Dimensions { stored, .. }) => {
-                reembed::begin(dir, &embedder, stored, settings).await?;
+                reembed::begin(dir, &embedder, stored).await?;
                 Self::start(path, embedder, Some(lock), history).await
             }
             opened => opened,
@@ -361,6 +356,7 @@ impl AletheiaStores {
             open_millis,
             embedder,
             writer: tokio::sync::Mutex::new(()),
+            filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),
             _lock: lock,
@@ -394,7 +390,8 @@ impl AletheiaStores {
 
     /// Reads the embedder that the directory records. A new directory
     /// records this one. Other dimensions fail the open. Another model of
-    /// the same dimensions embeds every node again.
+    /// the same dimensions takes every vector off, and the background fill
+    /// embeds each node again.
     ///
     /// Returns the time of the last change of embedder, in epoch
     /// milliseconds: 0 when the directory never changed it.
@@ -433,7 +430,8 @@ impl AletheiaStores {
         if text(&meta, "embedder").as_deref() == Some(name.as_str()) {
             return Ok(int(&meta, "embedded_ms"));
         }
-        self.embed_nodes(true).await?;
+        let cleared = self.clear_vectors().await?;
+        tracing::info!(cleared, to = %name, "a new model: the vectors wait for the fill");
         // A snapshot before this time holds vectors of the old model, so a
         // recall does not read it.
         let embedded_ms = now_ms();
@@ -552,7 +550,7 @@ impl AletheiaStores {
     }
 
     /// Embeds `texts`. A failure embeds nothing: the node then waits for
-    /// the next index pass, and the edit still lands.
+    /// the background fill, and the edit still lands.
     async fn embed_quietly(&self, texts: &[String]) -> Vec<Option<Vec<f32>>> {
         if texts.is_empty() {
             return Vec::new();
@@ -568,57 +566,10 @@ impl AletheiaStores {
                 vec![None; texts.len()]
             }
             Err(error) => {
-                tracing::warn!(%error, "the embedder failed; the index pass embeds later");
+                tracing::warn!(%error, "the embedder failed; the background fill embeds later");
                 vec![None; texts.len()]
             }
         }
-    }
-
-    /// Embeds each fact, episode and mirrored node that has no embedding,
-    /// or every one with `all`. Returns how many it embedded.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store cannot read or write, or the
-    /// embedder fails.
-    pub async fn embed_nodes(&self, all: bool) -> Result<usize, AgentError> {
-        let _writer = self.writer.lock().await;
-        let mut done = 0;
-        for label in reembed::EMBEDDED {
-            let waiting: Vec<(u64, String)> = self
-                .db
-                .read(move |tx| {
-                    Ok(find_all(tx, label, "kind", label)?
-                        .into_iter()
-                        .filter(|node| all || !node.properties.contains_key(EMBEDDING))
-                        .filter_map(|node| Some((node.id, reembed::input(label, &node)?)))
-                        .collect())
-                })
-                .await
-                .map_err(|e| agent(&e))?;
-            for batch in waiting.chunks(32) {
-                let texts: Vec<String> = batch.iter().map(|(_, t)| t.clone()).collect();
-                let vectors = self.embedder.embed(&texts).await?;
-                let dims = self.embedder.dimensions() as usize;
-                let pairs: Vec<(u64, Vec<f32>)> = batch
-                    .iter()
-                    .zip(vectors)
-                    .filter(|(_, v)| v.len() == dims)
-                    .map(|((id, _), v)| (*id, v))
-                    .collect();
-                done += pairs.len();
-                self.db
-                    .write(move |tx| {
-                        for (id, v) in &pairs {
-                            tx.update_node(*id, &patch(vec![(EMBEDDING, vector(v))]))?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| agent(&e))?;
-            }
-        }
-        Ok(done)
     }
 
     /// Applies one memory edit once for its key.
@@ -1258,7 +1209,7 @@ impl AletheiaStores {
 
     /// Moves `rows` into the store once. Returns `false` and writes
     /// nothing when [`imported`](Self::imported) holds. The facts and the
-    /// episodes wait for the index pass for their embeddings.
+    /// episodes wait for the background fill for their vectors.
     ///
     /// # Errors
     ///
@@ -1353,7 +1304,6 @@ impl AletheiaStores {
             .await
             .map_err(|e| agent(&e))?;
         drop(writer);
-        self.embed_nodes(false).await?;
         Ok(true)
     }
 

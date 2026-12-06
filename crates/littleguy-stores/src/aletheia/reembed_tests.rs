@@ -13,6 +13,7 @@ use littleguy_core::reembed::Phase;
 use super::reembed::{self, MoveError, Settings};
 use super::tests::{add, episode, log_scope, recall, remove, scope};
 use super::*;
+use crate::memory_health::Fill;
 
 /// The old embedder: 64 dimensions.
 fn old() -> Arc<dyn Embedder> {
@@ -30,6 +31,8 @@ struct Scripted {
     kind: ErrorKind,
     /// Calls after this many fail too, with `kind`.
     stop_after: usize,
+    /// The first call waits for this, when it is set.
+    gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Scripted {
@@ -41,6 +44,7 @@ impl Scripted {
             fail: 0,
             kind: ErrorKind::Authentication,
             stop_after: usize::MAX,
+            gate: None,
         }
     }
 
@@ -65,6 +69,14 @@ impl Embedder for Scripted {
         if call < self.fail || call >= self.stop_after {
             let error = AgentError::new(self.kind, "scripted failure");
             return Box::pin(std::future::ready(Err(error)));
+        }
+        if call == 0
+            && let Some(gate) = self.gate.clone()
+        {
+            return Box::pin(async move {
+                gate.notified().await;
+                self.inner.embed(texts).await
+            });
         }
         self.inner.embed(texts)
     }
@@ -136,30 +148,74 @@ fn backup_of(path: &Path) -> PathBuf {
     path.with_file_name(journal.backup)
 }
 
+/// Moves the memory of `path` to 32 dimensions. The move calls no
+/// embedder.
+async fn moved(path: &Path) {
+    let embedder = Arc::new(Scripted::new());
+    drop(
+        AletheiaStores::open(path, embedder.clone(), 0)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(embedder.calls(), 0);
+}
+
+/// Puts the disk back into the state of a crash before the switch ended.
+/// The moved directory becomes the copy again. With `retired`, the old
+/// directory stays the backup. Else it takes its name back. The journal
+/// gets `phase`.
+fn crash_before_the_end(path: &Path, retired: bool, phase: &str) {
+    let backup = backup_of(path);
+    let next = reembed::next_path(path);
+    std::fs::rename(path, &next).unwrap();
+    if !retired {
+        std::fs::rename(&backup, path).unwrap();
+    }
+    let journal_path = reembed::journal_path(path);
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    journal["phase"] = serde_json::Value::from(phase);
+    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn a_new_length_moves_every_fact_and_keeps_a_backup() {
     let root = tempfile::tempdir().unwrap();
     let (path, facts) = seeded(root.path()).await;
     assert!(reembed::status(&path).unwrap().is_none());
     let embedder = Arc::new(Scripted::new());
-    let store = AletheiaStores::open_with(&path, embedder.clone(), 0, &quick(4))
+    let store = AletheiaStores::open(&path, embedder.clone(), 0)
         .await
         .unwrap();
     assert_eq!(entries(&store).await, facts);
-    // Twelve nodes in batches of four.
-    assert_eq!(embedder.calls(), 3);
-    let hits = store.recall(&recall("tea", Vec::new())).await.unwrap();
-    assert_ne!(hits.len(), 0);
+    // The open calls no embedder: each node waits for the fill.
+    assert_eq!(embedder.calls(), 0);
     let journal = reembed::status(&path).unwrap().unwrap();
     assert_eq!(journal.phase, Phase::Done);
     assert_eq!(journal.from.name, "hashing");
     assert_eq!(journal.from.dimensions, 64);
     assert_eq!(journal.to.dimensions, 32);
-    // Ten facts and two episodes wait. The removed fact counts too: its
-    // node stays, with its valid time ended.
+    // Ten facts and two episodes held an old vector. The removed fact
+    // counts too: its node stays, with its valid time ended.
     assert_eq!(journal.total, 12);
     assert_eq!(journal.done, 12);
     assert!(!reembed::next_path(&path).exists());
+
+    // Twelve nodes in batches of four.
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
+    assert_eq!(embedder.calls(), 3);
+    let hits = store.recall(&recall("tea", Vec::new())).await.unwrap();
+    assert_ne!(hits.len(), 0);
+    let health = store.health().await.unwrap();
+    assert_eq!(health.vectors, 12);
+    assert_eq!(
+        (
+            health.embedding.running,
+            health.embedding.waiting,
+            health.embedding.done
+        ),
+        (false, 12, 12)
+    );
     drop(store);
 
     // The backup is the old directory, whole, at the old length.
@@ -168,12 +224,11 @@ async fn a_new_length_moves_every_fact_and_keeps_a_backup() {
     assert_eq!(entries(&old_store).await, facts);
     drop(old_store);
 
-    // A second start opens the new directory and embeds nothing.
+    // A second start opens the new directory, and nothing waits.
     let again = Arc::new(Scripted::new());
-    let store = AletheiaStores::open_with(&path, again.clone(), 0, &quick(4))
-        .await
-        .unwrap();
+    let store = AletheiaStores::open(&path, again.clone(), 0).await.unwrap();
     assert_eq!(entries(&store).await, facts);
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 0);
     assert_eq!(again.calls(), 0);
     // A new fact embeds alone.
     store
@@ -184,55 +239,28 @@ async fn a_new_length_moves_every_fact_and_keeps_a_backup() {
 }
 
 #[tokio::test]
-async fn an_interrupted_move_resumes_where_it_stopped() {
+async fn a_crash_before_the_check_resumes_at_the_next_start() {
     let root = tempfile::tempdir().unwrap();
     let (path, facts) = seeded(root.path()).await;
-    let mut broken = Scripted::new();
-    broken.stop_after = 2;
-    let error = AletheiaStores::open_with(&path, Arc::new(broken), 0, &quick(2))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OpenError::Move(MoveError::Embed {
-                done: 4,
-                total: 12,
-                ..
-            })
-        ),
-        "{error}"
-    );
-    assert!(error.to_string().contains("roll back"), "{error}");
-    let journal = reembed::status(&path).unwrap().unwrap();
-    assert_eq!(journal.phase, Phase::Embedding);
-    assert_eq!(journal.done, 4);
-    assert!(journal.error.is_some());
-    assert!(reembed::next_path(&path).exists());
-
+    moved(&path).await;
+    crash_before_the_end(&path, false, "embedding");
     let embedder = Arc::new(Scripted::new());
-    let store = AletheiaStores::open_with(&path, embedder.clone(), 0, &quick(2))
+    let store = AletheiaStores::open(&path, embedder.clone(), 0)
         .await
         .unwrap();
-    // Eight nodes waited: four calls of two.
-    assert_eq!(embedder.calls(), 4);
+    assert_eq!(embedder.calls(), 0);
     assert_eq!(entries(&store).await, facts);
     let journal = reembed::status(&path).unwrap().unwrap();
-    assert_eq!(
-        (journal.phase, journal.done, journal.error),
-        (Phase::Done, 12, None)
-    );
+    assert_eq!((journal.phase, journal.error), (Phase::Done, None));
+    assert!(backup_of(&path).exists());
 }
 
 #[tokio::test]
 async fn the_old_model_rolls_an_unchecked_move_back() {
     let root = tempfile::tempdir().unwrap();
     let (path, facts) = seeded(root.path()).await;
-    let mut broken = Scripted::new();
-    broken.stop_after = 1;
-    AletheiaStores::open_with(&path, Arc::new(broken), 0, &quick(2))
-        .await
-        .unwrap_err();
+    moved(&path).await;
+    crash_before_the_end(&path, false, "embedding");
     let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
     assert_eq!(entries(&store).await, facts);
     assert!(!reembed::next_path(&path).exists());
@@ -240,56 +268,91 @@ async fn the_old_model_rolls_an_unchecked_move_back() {
     assert!(journal.rolled_back);
     assert_eq!(journal.phase, Phase::Done);
     assert!(!backup_of(&path).exists());
+    // The old vectors stayed, so nothing waits.
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 0);
 }
 
 #[tokio::test]
 async fn a_rate_limit_halves_the_batch_and_waits() {
     let root = tempfile::tempdir().unwrap();
     let (path, facts) = seeded(root.path()).await;
+    moved(&path).await;
     let mut limited = Scripted::new();
     limited.fail = 2;
     limited.kind = ErrorKind::RateLimited;
     let limited = Arc::new(limited);
-    let store = AletheiaStores::open_with(&path, limited.clone(), 0, &quick(8))
+    let store = AletheiaStores::open(&path, limited.clone(), 0)
         .await
         .unwrap();
+    assert_eq!(store.fill(&quick(8)).await.unwrap(), 12);
     assert_eq!(entries(&store).await, facts);
     let sizes = limited.sizes.lock().unwrap().clone();
     assert_eq!(&sizes[..3], &[8, 4, 2], "{sizes:?}");
 }
 
 #[tokio::test]
-async fn a_rate_limit_that_never_ends_stops_the_move() {
+async fn a_rate_limit_that_never_ends_stops_the_pass_and_keeps_serving() {
     let root = tempfile::tempdir().unwrap();
-    let (path, _) = seeded(root.path()).await;
+    let (path, facts) = seeded(root.path()).await;
+    moved(&path).await;
     let mut limited = Scripted::new();
     limited.fail = usize::MAX;
     limited.kind = ErrorKind::RateLimited;
     let limited = Arc::new(limited);
-    let error = AletheiaStores::open_with(&path, limited.clone(), 0, &quick(8))
+    let store = AletheiaStores::open(&path, limited.clone(), 0)
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, OpenError::Move(MoveError::Embed { done: 0, .. })),
-        "{error}"
-    );
+        .unwrap();
+    let error = store.fill(&quick(8)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RateLimited);
     assert_eq!(limited.calls(), 5);
+    let fill = store.health().await.unwrap().embedding;
+    assert!(!fill.running);
+    assert_eq!((fill.waiting, fill.done), (12, 0));
+    assert!(fill.last_error.is_some());
+    // The memory still reads and writes.
+    assert_eq!(entries(&store).await, facts);
+    store
+        .apply(
+            &scope(),
+            add("written while the fill fails"),
+            &EditKey::new("w"),
+        )
+        .await
+        .unwrap();
 }
 
-/// Puts the disk back into the state of a crash in the switch: `retired`
-/// says whether the old directory had become the backup.
-fn crash_in_switch(path: &Path, retired: bool) {
-    let backup = backup_of(path);
-    let next = reembed::next_path(path);
-    std::fs::rename(path, &next).unwrap();
-    if !retired {
-        std::fs::rename(&backup, path).unwrap();
+#[tokio::test]
+async fn a_write_does_not_wait_for_the_fill() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, _) = seeded(root.path()).await;
+    moved(&path).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut slow = Scripted::new();
+    slow.gate = Some(Arc::clone(&gate));
+    let slow = Arc::new(slow);
+    let store = Arc::new(AletheiaStores::open(&path, slow.clone(), 0).await.unwrap());
+    let filling = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.fill(&quick(4)).await }
+    });
+    // The first call of the fill holds until the gate opens.
+    while slow.calls() == 0 {
+        tokio::task::yield_now().await;
     }
-    let journal_path = reembed::journal_path(path);
-    let mut journal: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-    journal["phase"] = serde_json::Value::from("ready");
-    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert!(store.health().await.unwrap().embedding.running);
+    let (in_scope, key) = (scope(), EditKey::new("w"));
+    let write = store.apply(&in_scope, add("a write in the fill"), &key);
+    tokio::time::timeout(Duration::from_secs(5), write)
+        .await
+        .expect("the write waited for the fill")
+        .unwrap();
+    // A second pass does not start beside the first.
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 0);
+    gate.notify_one();
+    assert_eq!(filling.await.unwrap().unwrap(), 12);
+    let fill: Fill = store.health().await.unwrap().embedding;
+    assert_eq!((fill.running, fill.done), (false, 12));
+    assert!(fill.finished_ms.is_some());
 }
 
 #[tokio::test]
@@ -297,16 +360,12 @@ async fn a_crash_in_the_switch_finishes_at_the_next_start() {
     for retired in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (path, facts) = seeded(root.path()).await;
-        drop(
-            AletheiaStores::open_with(&path, Arc::new(Scripted::new()), 0, &quick(4))
-                .await
-                .unwrap(),
-        );
-        crash_in_switch(&path, retired);
+        moved(&path).await;
+        crash_before_the_end(&path, retired, "ready");
         // A checked copy goes forward, even when the config asks for the
         // old model again.
         let embedder = Arc::new(Scripted::new());
-        let store = AletheiaStores::open_with(&path, embedder.clone(), 0, &quick(4))
+        let store = AletheiaStores::open(&path, embedder.clone(), 0)
             .await
             .unwrap();
         assert_eq!(entries(&store).await, facts, "retired {retired}");
@@ -321,37 +380,27 @@ async fn a_crash_in_the_switch_finishes_at_the_next_start() {
 async fn a_crash_in_the_copy_copies_again() {
     let root = tempfile::tempdir().unwrap();
     let (path, facts) = seeded(root.path()).await;
-    let mut broken = Scripted::new();
-    broken.stop_after = 0;
-    AletheiaStores::open_with(&path, Arc::new(broken), 0, &quick(4))
-        .await
-        .unwrap_err();
+    moved(&path).await;
     // A part copy and a journal that says the copy runs.
+    crash_before_the_end(&path, false, "copying");
     let next = reembed::next_path(&path);
     std::fs::remove_dir_all(next.join("wal")).unwrap();
-    let journal_path = reembed::journal_path(&path);
-    let mut journal: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-    journal["phase"] = serde_json::Value::from("copying");
-    std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
-    let store = AletheiaStores::open_with(&path, Arc::new(Scripted::new()), 0, &quick(4))
+    let store = AletheiaStores::open(&path, Arc::new(Scripted::new()), 0)
         .await
         .unwrap();
     assert_eq!(entries(&store).await, facts);
+    assert_eq!(reembed::status(&path).unwrap().unwrap().phase, Phase::Done);
 }
 
 #[tokio::test]
 async fn a_missing_memory_in_a_move_touches_nothing() {
     let root = tempfile::tempdir().unwrap();
     let (path, _) = seeded(root.path()).await;
-    let mut broken = Scripted::new();
-    broken.stop_after = 0;
-    AletheiaStores::open_with(&path, Arc::new(broken), 0, &quick(4))
-        .await
-        .unwrap_err();
+    moved(&path).await;
+    crash_before_the_end(&path, false, "embedding");
     let moved = root.path().join("elsewhere");
     std::fs::rename(&path, &moved).unwrap();
-    let error = AletheiaStores::open_with(&path, Arc::new(Scripted::new()), 0, &quick(4))
+    let error = AletheiaStores::open(&path, Arc::new(Scripted::new()), 0)
         .await
         .unwrap_err();
     assert!(
@@ -366,7 +415,7 @@ async fn a_missing_memory_in_a_move_touches_nothing() {
 async fn a_move_keeps_the_history_of_a_fact() {
     let root = tempfile::tempdir().unwrap();
     let (path, _) = seeded(root.path()).await;
-    let store = AletheiaStores::open_with(&path, Arc::new(Scripted::new()), 8, &quick(4))
+    let store = AletheiaStores::open(&path, Arc::new(Scripted::new()), 8)
         .await
         .unwrap();
     // The removed fact is still a node with its text, with its valid time
@@ -400,11 +449,13 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
             .unwrap();
     }
     let embedder = Arc::new(Scripted::new());
-    let store = AletheiaStores::open_with(&path, embedder.clone(), 0, &quick(4))
+    let store = AletheiaStores::open(&path, embedder.clone(), 0)
         .await
         .unwrap();
     assert_eq!(entries(&store).await, facts);
-    assert_eq!(embedder.calls(), 3);
     let journal = reembed::status(&path).unwrap().unwrap();
     assert_eq!(journal.total, 13);
+    // The node with no text has nothing to embed, so the fill skips it.
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
+    assert_eq!(embedder.calls(), 3);
 }

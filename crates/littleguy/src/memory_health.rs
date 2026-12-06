@@ -112,6 +112,7 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
         }
     );
     let _ = writeln!(out, "open: {} ms", health.open_millis);
+    let _ = writeln!(out, "{}", fill_line(&health.embedding));
     for calls in &health.calls {
         let _ = writeln!(
             out,
@@ -128,6 +129,24 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
         let _ = writeln!(out, "last error ({}): {}", error.kind, error.message);
     }
     out.trim_end().to_owned()
+}
+
+/// The state of the background fill of vectors, in one line.
+#[must_use]
+pub fn fill_line(fill: &littleguy_stores::memory_health::Fill) -> String {
+    let state = if fill.running {
+        format!("filling, {} of {} nodes", fill.done, fill.waiting)
+    } else if fill.finished_ms.is_none() {
+        String::from("no pass yet")
+    } else if fill.done < fill.waiting {
+        format!("{} of {} nodes, then stopped", fill.done, fill.waiting)
+    } else {
+        format!("done, {} nodes in the last pass", fill.done)
+    };
+    fill.last_error.as_ref().map_or_else(
+        || format!("vector fill: {state}"),
+        |error| format!("vector fill: {state} ({error})"),
+    )
 }
 
 /// A browse as text, one node a line.
@@ -244,8 +263,6 @@ pub async fn sample_if_due(
     }
     let health = memory.health().await?;
     stores.record_memory_sample(&health.sample(now_ms))?;
-    // The hourly save of the indexes keeps the replay at each start short.
-    memory.checkpoint().await?;
     Ok(true)
 }
 
@@ -371,5 +388,29 @@ mod tests {
         assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
         let off = answer(None, None, &Request::MemoryHealth).await;
         assert!(matches!(off, Response::Off { .. }), "{off:?}");
+    }
+
+    #[test]
+    fn the_fill_line_says_what_the_fill_does() {
+        use littleguy_stores::memory_health::Fill;
+        let mut fill = Fill::default();
+        assert_eq!(fill_line(&fill), "vector fill: no pass yet");
+        fill.running = true;
+        fill.waiting = 900;
+        fill.done = 120;
+        assert_eq!(fill_line(&fill), "vector fill: filling, 120 of 900 nodes");
+        fill.running = false;
+        fill.finished_ms = Some(1);
+        fill.last_error = Some(String::from("rate limited"));
+        assert_eq!(
+            fill_line(&fill),
+            "vector fill: 120 of 900 nodes, then stopped (rate limited)"
+        );
+        fill.done = 900;
+        fill.last_error = None;
+        assert_eq!(
+            fill_line(&fill),
+            "vector fill: done, 900 nodes in the last pass"
+        );
     }
 }

@@ -514,7 +514,13 @@ impl Embedder for Broken {
 }
 
 #[tokio::test]
-async fn an_edit_lands_when_the_embedder_fails_and_the_index_pass_embeds_it_later() {
+async fn an_edit_lands_when_the_embedder_fails_and_the_fill_embeds_it_later() {
+    let settings = super::reembed::Settings {
+        batch: 64,
+        tries: 2,
+        first_wait: std::time::Duration::from_millis(1),
+        max_wait: std::time::Duration::from_millis(1),
+    };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DIRECTORY);
     {
@@ -535,19 +541,19 @@ async fn an_edit_lands_when_the_embedder_fails_and_the_index_pass_embeds_it_late
             .await
             .unwrap();
         assert_eq!(entries(&store).await, vec![String::from("tea")]);
-        assert!(store.embed_nodes(false).await.is_err());
+        assert!(store.fill(&settings).await.is_err());
     }
     let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
         .await
         .unwrap();
-    assert_eq!(store.embed_nodes(false).await.unwrap(), 2);
-    assert_eq!(store.embed_nodes(false).await.unwrap(), 0);
+    assert_eq!(store.fill(&settings).await.unwrap(), 2);
+    assert_eq!(store.fill(&settings).await.unwrap(), 0);
     let hits = store.recall(&recall("tea", Vec::new())).await.unwrap();
     assert_eq!(hits.len(), 2);
 }
 
 #[tokio::test]
-async fn another_model_of_the_same_dimensions_embeds_every_node_again() {
+async fn another_model_of_the_same_dimensions_waits_for_the_fill() {
     #[derive(Debug)]
     struct Renamed(HashingEmbedder);
     impl Embedder for Renamed {
@@ -589,6 +595,16 @@ async fn another_model_of_the_same_dimensions_embeds_every_node_again() {
         .unwrap()
         .unwrap();
     assert_eq!(text(&meta, "embedder").as_deref(), Some("renamed"));
+    // The old vectors came off at the open, and the fill embeds again.
+    assert_eq!(store.health().await.unwrap().vectors, 0);
+    assert_eq!(
+        store
+            .fill(&super::reembed::Settings::default())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.health().await.unwrap().vectors, 1);
     assert_eq!(
         store
             .recall(&recall("tea", Vec::new()))
@@ -647,7 +663,14 @@ async fn the_rows_of_memory_db_move_in_once() {
         .await
         .unwrap();
     assert_eq!(cleared.episodes, 0);
-    // The imported nodes get their embeddings.
+    // The imported nodes get their embeddings from the background fill.
+    assert_eq!(
+        store
+            .fill(&super::reembed::Settings::default())
+            .await
+            .unwrap(),
+        2
+    );
     let hits = store.recall(&recall("tea", Vec::new())).await.unwrap();
     assert_eq!(hits.len(), 2);
 }

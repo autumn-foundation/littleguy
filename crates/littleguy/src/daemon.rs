@@ -2800,14 +2800,21 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
-/// Starts the hourly samples of the memory health (ADR `memory-health`),
-/// when the memory lives in AletheiaDB. A memory store that does not open
-/// only logs: the daemon serves without the samples.
+/// Starts the upkeep of the memory beside the loop, when the memory lives
+/// in AletheiaDB: the hourly samples of its health (ADR `memory-health`)
+/// and the fill of the vectors that wait (ADR
+/// `embeddings-fill-in-the-background`). A SQLite store that does not
+/// open only logs: the daemon serves without the samples.
 #[cfg(feature = "aletheia")]
-fn start_samples(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+fn start_memory_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
     let Some(memory) = daemon.kit.aletheia.clone() else {
         return;
     };
+    // The vectors that wait fill beside the loop, so no read or write of
+    // the memory waits for the embedder.
+    tasks.push(tokio::spawn(crate::memory::fill_forever(Arc::clone(
+        &memory,
+    ))));
     match daemon.kit.stores() {
         Ok(stores) => tasks.push(tokio::spawn(crate::memory_health::sample_forever(
             memory, stores,
@@ -2837,7 +2844,7 @@ async fn serve(
     ))];
     start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "aletheia")]
-    start_samples(&mut daemon, &mut tasks);
+    start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);

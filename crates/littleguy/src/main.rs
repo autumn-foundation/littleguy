@@ -235,7 +235,7 @@ enum Command {
     #[cfg(feature = "sealed-keys")]
     Keys(KeysArgs),
     /// Show the move of the memory to new embeddings: its phase, how many
-    /// nodes it embedded, and the backup. It reads the journal beside the
+    /// old vectors it took off, and the backup. It reads the journal beside the
     /// memory, so it works while `lg serve` starts.
     #[cfg(feature = "aletheia")]
     Embeddings(EmbeddingsArgs),

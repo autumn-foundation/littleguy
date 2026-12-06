@@ -55,6 +55,27 @@ pub struct Health {
     /// The hourly samples, oldest first.
     #[serde(default)]
     pub samples: Vec<Sample>,
+    /// The fill of the vectors that wait, in the background.
+    #[serde(default)]
+    pub embedding: Fill,
+}
+
+/// The fill of the vectors that wait (ADR
+/// `embeddings-fill-in-the-background`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fill {
+    /// A pass runs now.
+    pub running: bool,
+    /// The nodes that waited when the last pass started.
+    pub waiting: u64,
+    /// The nodes of those that the pass embedded or found embedded.
+    pub done: u64,
+    /// When the last pass ended, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    /// Why the last pass stopped, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// The current nodes of one label.

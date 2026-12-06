@@ -2520,7 +2520,7 @@ async fn a_hook_during_a_memory_move_reports_its_progress() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("the memory moves to new embeddings");
-    answer.assert_body_contains("embedded 3 of 9");
+    answer.assert_body_contains("taking the old vectors off 9 nodes");
 
     // A finished move is no news.
     let done = Journal {

@@ -3,12 +3,18 @@
 //!
 //! The vector index of AletheiaDB has one length. So a new length cannot
 //! go into the directory in place. The move copies the whole directory to
-//! `<dir>.next`, without its vector index. It embeds every node of the
-//! copy with the new model, in batches, and records each batch in a
-//! journal. Then it checks the copy: each label keeps its node count and
-//! the digest of its texts, links and other properties, and the index
-//! builds at the new length. Only then does it switch. The old directory
-//! becomes `<dir>.backup-<dims>-<ms>`, and the copy takes its name.
+//! `<dir>.next`, without its vector index. It takes the old vector off
+//! every node of the copy, and records the count in a journal. Then it
+//! checks the copy: each label keeps its node count and the digest of its
+//! texts, links and other properties, and the index builds at the new
+//! length. Only then does it switch. The old directory becomes
+//! `<dir>.backup-<dims>-<ms>`, and the copy takes its name.
+//!
+//! The move never calls the embedder. Each step is local to the disk, so
+//! the store opens soon after it. The nodes then wait for their vectors,
+//! and the background fill embeds them while the agent serves (ADR
+//! `embeddings-fill-in-the-background`). A recall finds a node by its
+//! meaning once the fill reaches it.
 //!
 //! Each version, each link and each time stays, because the copy is a copy
 //! of the files. Only the current `embedding` of each node changes. An old
@@ -27,7 +33,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaDb, AletheiaDbConfig, AletheiaDbError, NodeView};
 use littleguy_core::embed::Embedder;
 use littleguy_core::reembed::{Phase, Seen, Step, may_switch, step};
@@ -36,7 +41,7 @@ use serde_json::Value;
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, GOAL, IDEA, LOG, LOG_ENTRY,
-    LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text, vector,
+    LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
 
@@ -60,12 +65,12 @@ const META_KEYS: [&str; 3] = ["embedder", "dimensions", "embedded_ms"];
 /// new length.
 const VECTOR_INDEX: [&str; 3] = ["indexes", "indexes", "vector"];
 
-/// How the move calls the embedder.
+/// How the background fill calls the embedder.
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// The most texts in one call.
     pub batch: usize,
-    /// The most calls for one batch before the move stops.
+    /// The most calls for one batch before the pass stops.
     pub tries: u32,
     /// The first wait after a call that may pass on a retry.
     pub first_wait: Duration,
@@ -132,19 +137,20 @@ pub struct Journal {
     pub phase: Phase,
     /// The embedder that the directory used.
     pub from: Model,
-    /// The embedder that the move embeds with.
+    /// The embedder that the move switches to.
     pub to: Model,
     /// When the move started, in epoch milliseconds.
     pub started_ms: i64,
     /// When the journal last changed, in epoch milliseconds.
     pub updated_ms: i64,
-    /// The nodes that wait for an embedding when the copy is whole.
+    /// The nodes that hold a vector of the old length when the copy is
+    /// whole.
     pub total: u64,
-    /// The nodes that the move embedded so far.
+    /// The nodes whose old vector the move took off.
     pub done: u64,
     /// The file name of the backup, beside the directory.
     pub backup: String,
-    /// The node counts and digests of the copy before any embedding.
+    /// The node counts and digests of the copy before any vector came off.
     #[serde(default)]
     pub source: Vec<LabelSum>,
     /// The owner asked for the old model again before the check, so the
@@ -168,24 +174,6 @@ pub enum MoveError {
     /// The journal does not decode.
     #[error("the journal of the memory move does not decode: {0}")]
     Journal(#[from] serde_json::Error),
-    /// The embedder failed for good.
-    #[error(
-        "the memory move to {to} stopped at {done} of {total} embeddings: {error}. The memory \
-         is untouched. Fix the embedder and start again to resume, or set \
-         memory.embeddings back to {from} to roll back"
-    )]
-    Embed {
-        /// The embedder that the directory used.
-        from: Model,
-        /// The embedder of the move.
-        to: Model,
-        /// The nodes embedded so far.
-        done: u64,
-        /// The nodes to embed.
-        total: u64,
-        /// The last error of the embedder.
-        error: AgentError,
-    },
     /// The copy failed its check.
     #[error(
         "the copy of the memory failed its check ({0}). The memory is untouched. Set \
@@ -258,7 +246,7 @@ fn sync_parent(dir: &Path) -> Result<(), MoveError> {
 }
 
 /// Starts a move of `dir`, which holds vectors of `stored` dimensions, to
-/// `embedder`, and runs it to the end.
+/// `embedder`, and runs it to the end. It does not call the embedder.
 ///
 /// # Errors
 ///
@@ -268,7 +256,6 @@ pub(super) async fn begin(
     dir: &Path,
     embedder: &Arc<dyn Embedder>,
     stored: u32,
-    settings: &Settings,
 ) -> Result<(), MoveError> {
     let started_ms = now_ms();
     let mut backup = dir.file_name().unwrap_or_default().to_os_string();
@@ -291,7 +278,7 @@ pub(super) async fn begin(
     };
     tracing::info!(from = %journal.from, to = %journal.to, "the memory moves to new embeddings");
     save(dir, &mut journal)?;
-    settle(dir, embedder, settings).await
+    settle(dir, embedder).await
 }
 
 /// Runs a move that the journal of `dir` records to its end. It does
@@ -300,11 +287,7 @@ pub(super) async fn begin(
 /// # Errors
 ///
 /// Returns [`MoveError`] when the move stops.
-pub(super) async fn settle(
-    dir: &Path,
-    embedder: &Arc<dyn Embedder>,
-    settings: &Settings,
-) -> Result<(), MoveError> {
+pub(super) async fn settle(dir: &Path, embedder: &Arc<dyn Embedder>) -> Result<(), MoveError> {
     let Some(mut journal) = status(dir)? else {
         return Ok(());
     };
@@ -339,7 +322,7 @@ pub(super) async fn settle(
                 Ok(())
             }
             Step::Copy => copy(dir, &next, &mut journal).await,
-            Step::Embed => embed(dir, &next, &mut journal, embedder, settings).await,
+            Step::Embed => strip(dir, &next, &mut journal).await,
             Step::Retire => rename(&dir.to_path_buf(), &backup, dir),
             Step::Promote => rename(&next, &dir.to_path_buf(), dir),
             Step::Finish => {
@@ -387,7 +370,7 @@ async fn copy(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Move
         .and_then(|meta| text(&meta, "embedder"))
         .unwrap_or_default();
     let dims = journal.to.dimensions as usize;
-    let total = waiting(&db, dims).await?.len() as u64;
+    let total = stale(&db, dims).await?.len() as u64;
     drop(db);
     journal.from.name = name;
     journal.source = source;
@@ -498,12 +481,8 @@ impl Fnv {
     }
 }
 
-/// One node that waits: its id, and the text to embed, or `None` for a
-/// node with no text whose stale vector goes.
-type Waiting = (u64, Option<String>);
-
-/// The current nodes whose embedding does not have `dims` values.
-async fn waiting(db: &AletheiaDb, dims: usize) -> Result<Vec<Waiting>, AletheiaDbError> {
+/// The current nodes that hold a vector of another length than `dims`.
+async fn stale(db: &AletheiaDb, dims: usize) -> Result<Vec<u64>, AletheiaDbError> {
     db.read(move |tx| {
         let mut out = Vec::new();
         for label in EMBEDDED {
@@ -513,12 +492,8 @@ async fn waiting(db: &AletheiaDb, dims: usize) -> Result<Vec<Waiting>, AletheiaD
                     .get(EMBEDDING)
                     .and_then(Value::as_array)
                     .map(Vec::len);
-                let input = input(label, &node);
-                match (length, input) {
-                    (Some(n), _) if n == dims => {}
-                    (_, Some(input)) => out.push((node.id, Some(input))),
-                    (Some(_), None) => out.push((node.id, None)),
-                    (None, None) => {}
+                if length.is_some_and(|n| n != dims) {
+                    out.push(node.id);
                 }
             }
         }
@@ -536,124 +511,46 @@ pub(super) fn input(label: &str, node: &NodeView) -> Option<String> {
     })
 }
 
-/// Embeds every node of the copy that waits, checks the copy, and marks
-/// the journal ready.
-async fn embed(
-    dir: &Path,
-    next: &Path,
-    journal: &mut Journal,
-    embedder: &Arc<dyn Embedder>,
-    settings: &Settings,
-) -> Result<(), MoveError> {
+/// Takes the old vector off every node of the copy, records the new
+/// embedder, checks the copy, and marks the journal ready. It writes the
+/// copy only, in one transaction, and calls no embedder.
+async fn strip(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), MoveError> {
     let db = open_raw(next).await?;
     let dims = journal.to.dimensions as usize;
-    let mut queue = waiting(&db, dims).await?;
-    journal.done = journal.total.saturating_sub(queue.len() as u64);
-    // A node with no text keeps no stale vector: the index of the new
-    // length refuses one.
-    let (bare, rest): (Vec<Waiting>, Vec<Waiting>) =
-        queue.into_iter().partition(|(_, t)| t.is_none());
-    queue = rest;
-    if !bare.is_empty() {
-        let ids: Vec<u64> = bare.iter().map(|(id, _)| *id).collect();
-        db.write(move |tx| {
-            for id in &ids {
-                tx.update_node(*id, &patch(vec![(EMBEDDING, Value::Null)]))?;
-            }
-            Ok(())
-        })
-        .await?;
-        journal.done += bare.len() as u64;
-    }
-    let mut size = settings.batch.max(1);
-    let mut tries = 0_u32;
-    let mut wait = settings.first_wait;
-    while !queue.is_empty() {
-        let take = size.min(queue.len());
-        let texts: Vec<String> = queue[..take]
-            .iter()
-            .filter_map(|(_, t)| t.clone())
-            .collect();
-        match embedder.embed(&texts).await {
-            Ok(vectors) if vectors.len() == take && vectors.iter().all(|v| v.len() == dims) => {
-                let pairs: Vec<(u64, Vec<f32>)> =
-                    queue.drain(..take).map(|(id, _)| id).zip(vectors).collect();
-                db.write(move |tx| {
-                    for (id, v) in &pairs {
-                        tx.update_node(*id, &patch(vec![(EMBEDDING, vector(v))]))?;
-                    }
-                    Ok(())
-                })
-                .await?;
-                journal.done += take as u64;
-                journal.error = None;
-                save(dir, journal)?;
-                tracing::info!(
-                    done = journal.done,
-                    total = journal.total,
-                    "the memory move embedded a batch"
-                );
-                tries = 0;
-                wait = settings.first_wait;
-            }
-            Ok(_) => {
-                return Err(stopped(
-                    journal,
-                    AgentError::new(
-                        ErrorKind::Decode,
-                        format!(
-                            "the embedder answered another number of vectors, or vectors that do not \
-                         have {dims} values"
-                        ),
-                    ),
-                ));
-            }
-            Err(error) if error.kind().is_retryable() && tries + 1 < settings.tries => {
-                tries += 1;
-                if error.kind() == ErrorKind::RateLimited {
-                    size = (take / 2).max(1);
-                }
-                tracing::warn!(%error, wait_ms = wait.as_millis(), batch = size, "the memory move waits for the embedder");
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(settings.max_wait);
-            }
-            Err(error) => return Err(stopped(journal, error)),
-        }
-    }
+    let old = stale(&db, dims).await?;
+    let count = old.len() as u64;
     let to = journal.to.clone();
-    let meta = db.read(|tx| find_one(tx, META, "kind", META)).await?;
-    if let Some(meta) = meta {
-        let id = meta.id;
-        let embedded_ms = now_ms();
-        db.write(move |tx| {
+    let embedded_ms = now_ms();
+    db.write(move |tx| {
+        for id in &old {
+            tx.update_node(*id, &patch(vec![(EMBEDDING, Value::Null)]))?;
+        }
+        if let Some(meta) = find_one(tx, META, "kind", META)? {
+            // A snapshot before this time holds vectors of the old model,
+            // so a recall does not read it.
             tx.update_node(
-                id,
+                meta.id,
                 &patch(vec![
                     ("embedder", Value::from(to.name)),
                     ("dimensions", Value::from(to.dimensions)),
                     ("embedded_ms", Value::from(embedded_ms)),
                 ]),
-            )
-        })
-        .await?;
-    }
-    let stale = waiting(&db, dims).await?.len() as u64;
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+    journal.done = journal.total.min(count + journal.done);
+    let left = stale(&db, dims).await?.len() as u64;
     drop(db);
-    check(next, journal, stale).await?;
+    check(next, journal, left).await?;
     journal.phase = Phase::Ready;
     journal.error = None;
+    tracing::info!(
+        cleared = count,
+        "the memory move took the old vectors off the copy"
+    );
     save(dir, journal)
-}
-
-/// The error of a move that the embedder stopped.
-fn stopped(journal: &Journal, error: AgentError) -> MoveError {
-    MoveError::Embed {
-        from: journal.from.clone(),
-        to: journal.to.clone(),
-        done: journal.done,
-        total: journal.total,
-        error,
-    }
 }
 
 /// Opens the copy with an index of the new length, and compares its sums

@@ -410,6 +410,7 @@ impl AletheiaStores {
             calls: self.db.calls().stats(),
             last_error: self.db.calls().last_error(),
             samples: Vec::new(),
+            embedding: self.filler.progress(),
         })
     }
 
@@ -500,26 +501,6 @@ impl AletheiaStores {
             outgoing: outgoing.into_iter().map(memory_edge).collect(),
             incoming: incoming.into_iter().map(memory_edge).collect(),
         }))
-    }
-
-    /// Saves the indexes to the directory, so the next open restores them
-    /// and replays only the log entries after this point. AletheiaDB saves
-    /// them at a clean close only, and a Sprite often stops `lg` with no
-    /// clean close. Each start then replays the whole log since the last
-    /// clean close, and it grows. A store in memory saves nothing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the engine cannot write the indexes.
-    pub async fn checkpoint(&self) -> Result<(), AgentError> {
-        if self.dir.is_none() {
-            return Ok(());
-        }
-        let _writer = self.writer.lock().await;
-        self.db
-            .with_engine("persist_indexes", |engine| engine.persist_indexes())
-            .await
-            .map_err(|e| agent(&e))
     }
 
     /// The directory of the store, or `None` in memory.

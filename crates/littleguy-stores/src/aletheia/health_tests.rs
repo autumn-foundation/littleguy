@@ -129,25 +129,3 @@ async fn a_node_shows_its_versions_and_edges() {
     }
     assert!(store.node_detail(u64::MAX / 2).await.unwrap().is_none());
 }
-
-#[tokio::test]
-async fn a_checkpoint_saves_the_indexes_for_the_next_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(DIRECTORY);
-    let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
-    store
-        .apply(&scope(), add("Mark likes tea"), &EditKey::new("k1"))
-        .await
-        .unwrap();
-    store.checkpoint().await.unwrap();
-    let saved = disk_of(&path);
-    assert!(
-        saved
-            .parts
-            .iter()
-            .any(|part| part.name == "indexes" && part.bytes > 0),
-        "{saved:?}"
-    );
-    // A store in memory has nothing to save.
-    super::tests::store().await.checkpoint().await.unwrap();
-}

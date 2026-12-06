@@ -52,9 +52,13 @@ statistics of its planner. Each one is an O(1) read.
   SQLite store, which keeps 30 days. The health carries the samples, so a
   page shows the growth with nothing kept in zerg. A paused Sprite runs no
   task, so a sample never wakes one.
-- **Each sample also saves the indexes** (`persist_indexes`). A start after
-  a stop with no clean close then replays at most an hour of the log, and
-  its start lines show the store as it was an hour ago at worst.
+- **lg does not save the indexes itself.** AletheiaDB saves them on its
+  own thread every five to ten minutes, and a start replays the log after
+  that save. A save from lg would also hold the memory write lock, and no
+  upkeep may block a read or a write (ADR
+  `embeddings-fill-in-the-background`).
+- **The health carries the vector fill:** whether a pass runs, how many
+  nodes waited and how many it filled, and why the last pass stopped.
 - **`lg memory`** prints the health, and `--label` and `--node` browse.
 
 ## Consequences

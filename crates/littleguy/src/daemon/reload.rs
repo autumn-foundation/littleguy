@@ -180,7 +180,18 @@ impl Kit {
         config: &Config,
     ) -> Result<(crate::tools::Tools, crate::guard::Always)> {
         let (outside, always) = self.integration_tools(config);
-        let fetch_log = self.fetch_log(config)?;
+        // `web_fetch` reports each page to the fetch log of the memory
+        // store (ADR 0063). A daemon with memory off opens no memory file
+        // for it.
+        #[cfg(feature = "self-debug")]
+        let fetch_log = if config.tools.runs && config.tools.web_fetch && config.memory.enabled {
+            Some(Arc::new(crate::runlog::StoredFetches::new(&self.stores()?))
+                as Arc<dyn littleguy_tools::FetchLog>)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "self-debug"))]
+        let fetch_log = None;
         let tools = crate::tools::Tools::new(
             &config.tools,
             &self.db,
@@ -194,25 +205,6 @@ impl Kit {
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
-    }
-
-    /// Where `web_fetch` reports each page (ADR 0063): the fetch log of the
-    /// memory store, when the run tools and the memory are on. A daemon
-    /// with memory off opens no memory file for it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the memory store does not open.
-    fn fetch_log(&mut self, config: &Config) -> Result<Option<Arc<dyn littleguy_tools::FetchLog>>> {
-        #[cfg(feature = "self-debug")]
-        if config.tools.runs && config.tools.web_fetch && config.memory.enabled {
-            return Ok(Some(Arc::new(crate::runlog::StoredFetches::new(
-                &self.stores()?,
-            ))));
-        }
-        #[cfg(not(feature = "self-debug"))]
-        let _ = config;
-        Ok(None)
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,

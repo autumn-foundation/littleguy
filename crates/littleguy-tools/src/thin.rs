@@ -365,6 +365,12 @@ mod tests {
     #[test]
     fn many_open_tags_take_one_pass() {
         let started = std::time::Instant::now();
+        let amps = format!(
+            "<meta name=\"description\" content=\"{}\"><div id=\"root\"></div>",
+            "&".repeat(1024 * 1024)
+        );
+        assert_eq!(assess_page(&amps), Some(Thin::EmptyRoot));
+        assert_eq!(salvage(&amps).chars().count(), MAX_EMBEDDED_CHARS);
         for unit in ["<noscript>", "<div id=\"root\"", "<meta name=\"x\""] {
             let page = unit.repeat(1024 * 1024 / unit.len());
             let _ = assess_page(&page);

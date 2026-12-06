@@ -458,6 +458,7 @@ impl Kit {
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
             always,
+            colleague: Arc::clone(self.untrusted.colleague()),
         }
     }
 
@@ -556,9 +557,10 @@ impl Kit {
             delivery,
             tools,
             guard,
-            crate::ticks::Ticks {
-                presence: &self.presence,
-                calls,
+            crate::guard::Holds {
+                runs: self.presence.clone(),
+                colleague: Arc::clone(self.untrusted.colleague()),
+                tick_calls: calls,
             },
         );
         #[cfg(feature = "refine")]

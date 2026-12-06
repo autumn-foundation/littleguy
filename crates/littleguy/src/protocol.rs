@@ -72,6 +72,19 @@ pub enum Request {
         /// The text.
         text: String,
     },
+    /// A message for the assistant from a colleague: an agent that is not
+    /// the owner, such as the agent that raised this one on zerg. The
+    /// daemon frames the text with the name of the colleague. While it is
+    /// in the conversation, each call that does more than read waits for
+    /// the owner (ADR `a-colleague-is-not-the-owner`).
+    ChatFrom {
+        /// The id of the message. A retry with the same id delivers it once.
+        message_id: String,
+        /// Who wrote it, such as `guest:vesper`. It never names the owner.
+        from: String,
+        /// The text.
+        text: String,
+    },
     /// Redeem a pairing code. Only the owner may.
     Pair {
         /// The code, as the stranger read it out.
@@ -1188,6 +1201,25 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(request, Request::ChatStream { .. }));
+    }
+
+    /// ADR `a-colleague-is-not-the-owner`: a colleague names itself on the
+    /// wire. An old daemon refuses the kind, so a caller never reaches it
+    /// as the owner by mistake.
+    #[test]
+    fn a_colleague_names_itself() {
+        let request = Request::ChatFrom {
+            message_id: String::from("m-1"),
+            from: String::from("guest:vesper"),
+            text: String::from("hello"),
+        };
+        let wire = serde_json::json!({
+            "kind": "chat_from", "message_id": "m-1", "from": "guest:vesper", "text": "hello",
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), request);
+        let missing = serde_json::json!({"kind": "chat_from", "message_id": "m-1", "text": "hi"});
+        assert!(serde_json::from_value::<Request>(missing).is_err());
     }
 
     /// ADR 0067: an add that does not replace leaves `replace` off the

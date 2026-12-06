@@ -123,15 +123,6 @@ pub struct Presence {
     pub attended: Arc<Attended>,
 }
 
-/// What the tick rule of one load of the config takes.
-#[derive(Debug)]
-pub struct Ticks<'a> {
-    /// Who watches each run.
-    pub presence: &'a Presence,
-    /// The tools that a tick may call beyond its workspace.
-    pub calls: Option<TickCalls>,
-}
-
 /// Whether `named` is `run_id`, or a run that started it. The engine names
 /// a child run `<parent>:<name>`.
 fn starts(named: &str, run_id: &str) -> bool {
@@ -153,7 +144,7 @@ pub fn tick_may_call(tool: &dyn Tool) -> bool {
 
 /// The tools that a tick may call beyond its workspace, each with its cap
 /// of calls in a day, and the log that counts those calls.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TickCalls {
     caps: BTreeMap<String, u32>,
     log: Arc<SqliteStores>,

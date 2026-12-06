@@ -180,14 +180,15 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// answer of each heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
-/// approval gate. Each run that `held` holds may only read (ADR 0054).
+/// approval gate. Each run that `holds` holds may only read (ADR 0054),
+/// and a colleague gets only reads with no gate.
 /// With `[compaction]`, the assistant saves progress notes near the request
 /// cap, and the engine resets its window (ADR 0043). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `ticks` does not name as attended gets the tick rule (ADR
+/// each run that `holds` does not name as attended gets the tick rule (ADR
 /// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `ticks.calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -196,9 +197,8 @@ pub fn harness(
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
-    ticks: crate::ticks::Ticks<'_>,
+    holds: crate::guard::Holds,
 ) -> AgentHarness {
-    let runs = ticks.presence;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -242,6 +242,9 @@ pub fn harness(
     }
     let mut policy: Arc<dyn autumn_harvest_agent::ToolPolicy> =
         Arc::new(autumn_harvest_agent::AllowAll);
+    // With no gate, no person can approve a call that a colleague asked
+    // for, so such a call does not run (ADR `a-colleague-is-not-the-owner`).
+    let refusing = guard.is_none().then_some(holds.colleague);
     if let Some(guard) = guard {
         (harness, profile, policy) = guard.apply(harness, profile);
     } else {
@@ -262,14 +265,15 @@ pub fn harness(
     if writes {
         policy = Arc::new(crate::ticks::TickRuns::new(
             policy,
-            Arc::clone(&runs.attended),
-            ticks.calls,
+            Arc::clone(&holds.runs.attended),
+            holds.tick_calls,
         ));
     }
-    harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(
-        policy,
-        Arc::clone(&runs.held),
-    )));
+    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
+    if let Some(colleague) = refusing {
+        outer = outer.refusing_after(colleague);
+    }
+    harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
         profile = crate::memory::profile(profile, &config.memory);
@@ -1095,6 +1099,19 @@ impl Daemon {
             Request::Chat { message_id, text } | Request::ChatStream { message_id, text } => {
                 self.chat_request(uid, message_id, text).await
             }
+            Request::ChatFrom {
+                message_id,
+                from,
+                text,
+            } => match littleguy_core::colleague::ColleagueId::new(from) {
+                Ok(from) => {
+                    let text = littleguy_core::colleague::framed(&from, &text);
+                    self.chat_request(uid, message_id, text).await
+                }
+                Err(error) => Ok(Response::Error {
+                    message: error.to_string(),
+                }),
+            },
             owner_only if uid != self.owner_uid => {
                 tracing::warn!(uid, request = ?owner_only, "refused an owner request");
                 Ok(Response::Error {
@@ -1313,6 +1330,21 @@ impl Daemon {
         }
     }
 
+    /// Sets the marks of the op of `inbound` from the transcript of
+    /// `before`. The transcript says whether the conversation holds
+    /// untrusted input. A colleague is not the owner. While its message is
+    /// in the conversation, each call that does more than read waits for
+    /// the owner (ADR `a-colleague-is-not-the-owner`).
+    fn mark_input(&self, before: Option<&autumn_harvest_agent::AgentState>, inbound: &Inbound) {
+        let transcript = before.map_or(&[][..], |state| &state.transcript);
+        self.kit.untrusted.reset(transcript);
+        let colleague = self.kit.untrusted.colleague();
+        colleague.reset(transcript);
+        if crate::guard::is_colleague_text(&inbound.text) {
+            colleague.see();
+        }
+    }
+
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
     async fn handle_op(
@@ -1349,11 +1381,7 @@ impl Daemon {
         sqlite::drive(&mut self.rt, &id).await?;
         let before = sqlite::state(&self.rt, &id).await?;
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
-        // The transcript says at the start of each op whether the
-        // conversation holds untrusted input.
-        self.kit
-            .untrusted
-            .reset(before.as_ref().map_or(&[], |state| &state.transcript));
+        self.mark_input(before.as_ref(), inbound);
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run.
         match &before {
@@ -1626,6 +1654,35 @@ impl Daemon {
         keep_research(&self.kit, transcript);
     }
 
+    /// Sets the colleague mark from the transcript once after the start, so
+    /// a resumed or scheduled run after a restart keeps the rule (ADR
+    /// `a-colleague-is-not-the-owner`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read the state.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    pub(super) async fn know_colleague(&mut self) -> Result<()> {
+        let colleague = Arc::clone(self.kit.untrusted.colleague());
+        if colleague.known() {
+            return Ok(());
+        }
+        // A run that no drive started yet has no state to query. It has no
+        // transcript either, so the mark stays clear and unknown.
+        match sqlite::state(&self.rt, self.routing.assistant()).await {
+            Ok(state) => {
+                colleague.reset(state.as_ref().map_or(&[], |state| &state.transcript));
+            }
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "no state to read the colleague mark from");
+            }
+        }
+        Ok(())
+    }
+
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
             return Ok(Response::Busy { approval });
@@ -1642,6 +1699,7 @@ impl Daemon {
             sqlite::drive(&mut self.rt, &id).await?;
         }
         self.kit.untrusted.reset(&[]);
+        self.kit.untrusted.colleague().reset(&[]);
         tracing::info!("the owner started a new conversation");
         Ok(Response::Cleared)
     }
@@ -2117,6 +2175,7 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot drive the run.
     pub async fn tick(&mut self) -> Result<()> {
+        self.know_colleague().await?;
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
@@ -2537,6 +2596,10 @@ pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
 
 /// Runs one job on the runtime.
 async fn run_job(daemon: &mut Daemon, job: Job) {
+    // Each job may drive a run, so the colleague mark is known first.
+    if let Err(error) = daemon.know_colleague().await {
+        tracing::error!(error = %format!("{error:#}"), "the colleague mark was not read");
+    }
     match job {
         Job::Socket {
             uid,
@@ -4687,6 +4750,21 @@ mod tests {
                 .or(logged)
         }
 
+        /// The text of a user turn past its heads. A tick prompt starts
+        /// with its mark line, and a colleague's message with its frame.
+        fn past_heads(user: String) -> String {
+            if crate::wake::is_tick(&user) {
+                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
+                    crate::clock::unstamped(rest).to_owned()
+                })
+            } else if littleguy_core::colleague::is_framed(&user) {
+                user.split_once("]\n\n")
+                    .map_or_else(String::new, |(_, rest)| rest.to_owned())
+            } else {
+                user
+            }
+        }
+
         fn reply(request: &autumn_harvest_agent::ChatRequest) -> autumn_harvest_agent::ContentPart {
             use autumn_harvest_agent::{ChatRole, ContentPart};
             let system = request
@@ -4697,14 +4775,7 @@ mod tests {
                 .unwrap_or_default();
             let last = request.messages.last();
             let user = last.map(Self::text).unwrap_or_default();
-            // A tick prompt starts with its mark line. The model reads past it.
-            let user = if crate::wake::is_tick(&user) {
-                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
-                    crate::clock::unstamped(rest).to_owned()
-                })
-            } else {
-                user
-            };
+            let user = Self::past_heads(user);
             if system == autumn_harvest_agent::consolidate::PASS_SYSTEM {
                 let facts: Vec<serde_json::Value> = user
                     .lines()
@@ -7694,6 +7765,7 @@ mod tests {
     mod api;
     #[cfg(feature = "clock")]
     mod clock;
+    mod colleague;
     #[cfg(feature = "compaction")]
     mod compaction;
     #[cfg(feature = "mcp")]

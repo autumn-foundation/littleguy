@@ -1,5 +1,6 @@
 //! The owner's side of saved scripts (ADR 0046): list them with the run
-//! log, accept or decline a draft, or retire a script.
+//! log, accept or decline a draft, add a script of the owner (ADR
+//! `the-owner-adds-a-script`), or retire a script.
 //!
 //! Each request touches only `memory.db` and the scripts folder. So it
 //! answers at once, and the listing also answers beside the loop.
@@ -45,7 +46,22 @@ fn answer(scripts: &crate::scripts::Scripts, request: Request) -> Result<Respons
     let done = match request {
         Request::AcceptScript { id, digest } => scripts.accept(id, &digest).map(|_| ()),
         Request::DeclineScript { id } => scripts.decline(id),
-        Request::RetireScript { name } => scripts.retire(&name),
+        Request::RetireScript { name, sha256 } => scripts.retire(&name, sha256.as_deref()),
+        Request::AddScript {
+            name,
+            runtime,
+            description,
+            code,
+            replace,
+        } => {
+            let script = crate::scripts::OwnerScript {
+                name: &name,
+                runtime: &runtime,
+                description: &description,
+                code: &code,
+            };
+            scripts.add(&script, replace.as_deref()).map(|_| ())
+        }
         _ => Ok(()),
     };
     match done {

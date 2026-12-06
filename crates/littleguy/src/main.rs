@@ -459,7 +459,14 @@ enum ScriptCommand {
 async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
     let id = match &command {
         ScriptCommand::Retire { name } => {
-            return ask(socket, &Request::RetireScript { name: name.clone() }).await;
+            return ask(
+                socket,
+                &Request::RetireScript {
+                    name: name.clone(),
+                    sha256: None,
+                },
+            )
+            .await;
         }
         ScriptCommand::Decline { id } => {
             return ask(socket, &Request::DeclineScript { id: *id }).await;

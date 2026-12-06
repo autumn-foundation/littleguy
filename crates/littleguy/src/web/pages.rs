@@ -1540,6 +1540,7 @@ async fn decide_script(
         ("decline", Ok(id)) => Request::DeclineScript { id },
         ("retire", _) => Request::RetireScript {
             name: target.clone(),
+            sha256: None,
         },
         _ => return StatusCode::NOT_FOUND.into_response(),
     };

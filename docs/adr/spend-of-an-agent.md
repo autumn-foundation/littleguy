@@ -24,7 +24,8 @@ agent spent, and the ticks and heartbeats never reach zerg as replies.
   read only through the run log, with one fixed query, so it never waits
   for a run and never writes.
 - Only the owner may. A request from anyone else gets the owner error.
-- `lg` prints one line for each model and a total. A cost with unpriced
+- `lg spend [--days N]` (one day by default) prints one line for each
+  model and a total. A cost with unpriced
   calls is a floor and carries a `+`.
 
 ## Consequences

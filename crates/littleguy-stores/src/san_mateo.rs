@@ -76,7 +76,10 @@ impl SanMateoStore {
     ///
     /// [`Error::Store`] when SQLite cannot open the file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path).map_err(db)?;
+        let mut conn = Connection::open(path).map_err(db)?;
+        crate::sql_profile::global()
+            .attach(&mut conn, crate::sql_profile::DbName::OAuth)
+            .map_err(db)?;
         conn.busy_timeout(crate::BUSY_TIMEOUT).map_err(db)?;
         conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
         let mode: String = conn
@@ -125,15 +128,21 @@ impl SanMateoStore {
         F: FnOnce(&mut Connection) -> std::result::Result<T, E> + Send + 'static,
     {
         let source = Arc::clone(&self.source);
+        let site = std::panic::Location::caller();
         tokio::task::spawn_blocking(move || {
             // A panic in `f` drops its transaction, which rolls back. So the
             // source stays usable after a poisoned lock.
+            let profiler = crate::sql_profile::global();
+            let name = crate::sql_profile::DbName::OAuth;
+            let asked = std::time::Instant::now();
             let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
+            let waited = asked.elapsed();
             match &mut *source {
-                Source::Held(conn) => f(conn).map_err(db),
+                Source::Held(conn) => profiler.run(name, site, waited, conn, f).map_err(db),
                 Source::Shared(path) => {
                     let mut conn = connect(path).map_err(db)?;
-                    f(&mut conn).map_err(db)
+                    profiler.attach(&mut conn, name).map_err(db)?;
+                    profiler.run(name, site, waited, &mut conn, f).map_err(db)
                 }
             }
         })

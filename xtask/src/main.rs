@@ -102,8 +102,14 @@ fn clippy() -> Result<()> {
     ])
 }
 
+/// Runs the tests. A slow query plan fails them (ADR sql-profiling).
 fn test() -> Result<()> {
-    cargo(&["test", "--workspace", "--all-features", "--locked"])
+    sh::cargo()
+        .args(["test", "--workspace", "--all-features", "--locked"])
+        .dir(repo_root())
+        .env("LG_SQL_STRICT", "1")
+        .echo()
+        .run()
 }
 
 /// The arguments of the coverage run. The xtask crate is excluded: it drives

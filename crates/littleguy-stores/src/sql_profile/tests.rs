@@ -1,0 +1,280 @@
+use std::panic::Location;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use super::*;
+
+/// A profiler and a connection that reports to it under the database
+/// with no growing table, so no plan panics.
+fn profiled(slow: Duration) -> (Arc<Profiler>, Connection) {
+    let profiler = Arc::new(Profiler::new(slow));
+    let mut conn = Connection::open_in_memory().unwrap();
+    profiler.attach(&mut conn, DbName::OAuth).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL);",
+    )
+    .unwrap();
+    (profiler, conn)
+}
+
+#[track_caller]
+fn here() -> &'static Location<'static> {
+    Location::caller()
+}
+
+#[test]
+fn a_statement_counts_its_runs_and_its_plan() {
+    let (profiler, mut conn) = profiled(Duration::from_secs(60));
+    for owner in ["ann", "bob", "cy"] {
+        profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+            conn.execute(
+                "INSERT INTO notes (owner, body)
+                 VALUES (?1, 'x')",
+                [owner],
+            )
+            .unwrap();
+        });
+    }
+    let snapshot = profiler.snapshot();
+    let insert = snapshot
+        .statements
+        .iter()
+        .find(|stat| stat.sql.starts_with("INSERT INTO notes"))
+        .unwrap();
+    assert_eq!(
+        insert.sql,
+        "INSERT INTO notes (owner, body) VALUES (?1, 'x')"
+    );
+    assert_eq!(insert.runs, 3);
+    assert!(insert.max <= insert.total);
+    assert!(matches!(insert.plan, Some(Plan::Lines(_))));
+    assert!(insert.counters.vm_steps > 0);
+    // The plan read is not a statement of zerg.
+    assert!(
+        snapshot
+            .statements
+            .iter()
+            .all(|stat| !stat.sql.starts_with("EXPLAIN"))
+    );
+    let (db, stat) = &snapshot.dbs[0];
+    assert_eq!(*db, DbName::OAuth);
+    assert_eq!(stat.calls, 3);
+    assert_eq!(snapshot.sites.len(), 1);
+    assert!(snapshot.sites[0].site.starts_with("sql_profile/tests.rs:"));
+    assert_eq!(snapshot.slow_list.len(), 0);
+}
+
+#[test]
+fn a_full_scan_shows_in_the_counters() {
+    let (profiler, mut conn) = profiled(Duration::from_secs(60));
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        for n in 0..50 {
+            conn.execute(
+                "INSERT INTO notes (owner, body) VALUES (?1, 'x')",
+                [format!("o{n}")],
+            )
+            .unwrap();
+        }
+        let found: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM notes WHERE owner = ?1",
+                ["o7"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+    });
+    let snapshot = profiler.snapshot();
+    let select = snapshot
+        .statements
+        .iter()
+        .find(|stat| stat.sql.starts_with("SELECT count(*)"))
+        .unwrap();
+    assert!(select.counters.fullscan_steps >= 49, "{select:?}");
+    let Some(Plan::Lines(lines)) = &select.plan else {
+        panic!("no plan: {select:?}");
+    };
+    assert_eq!(lines, &["SCAN notes"]);
+}
+
+#[test]
+fn a_slow_statement_and_call_are_kept_with_their_site() {
+    let (profiler, mut conn) = profiled(Duration::ZERO);
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |conn| {
+        conn.execute("DELETE FROM notes", []).unwrap();
+    });
+    let snapshot = profiler.snapshot();
+    let statement = snapshot
+        .slow_list
+        .iter()
+        .find(|slow| matches!(&slow.kind, SlowKind::Statement(sql) if sql == "DELETE FROM notes"))
+        .unwrap();
+    assert!(
+        statement
+            .site
+            .as_deref()
+            .is_some_and(|site| site.starts_with("sql_profile/tests.rs:"))
+    );
+    assert!(
+        snapshot
+            .slow_list
+            .iter()
+            .any(|slow| slow.kind == SlowKind::Call)
+    );
+    assert!(
+        snapshot
+            .slow_list
+            .iter()
+            .any(|slow| slow.kind == SlowKind::Wait)
+    );
+}
+
+#[test]
+fn the_slow_list_keeps_the_last_ones() {
+    let profiler = Profiler::new(Duration::ZERO);
+    for n in 0..(RECENT_SLOW + 5) {
+        profiler.statement(
+            DbName::Stores,
+            &format!("SELECT {n}"),
+            Duration::from_millis(1),
+            Counters::default(),
+        );
+    }
+    let snapshot = profiler.snapshot();
+    assert_eq!(snapshot.slow_list.len(), RECENT_SLOW);
+    let last = format!("SELECT {}", RECENT_SLOW + 4);
+    assert_eq!(snapshot.slow_list[0].kind, SlowKind::Statement(last));
+}
+
+#[test]
+fn statements_past_the_limit_count_as_other() {
+    let profiler = Profiler::new(Duration::from_secs(60));
+    for n in 0..(MAX_STATEMENTS + 3) {
+        profiler.statement(
+            DbName::Stores,
+            &format!("SELECT {n}"),
+            Duration::from_millis(1),
+            Counters::default(),
+        );
+    }
+    let snapshot = profiler.snapshot();
+    assert_eq!(snapshot.statements.len(), MAX_STATEMENTS + 1);
+    let other = snapshot
+        .statements
+        .iter()
+        .find(|stat| stat.sql == OTHER)
+        .unwrap();
+    assert_eq!(other.runs, 3);
+}
+
+#[test]
+fn a_reset_clears_the_totals() {
+    let profiler = Profiler::new(Duration::ZERO);
+    profiler.statement(
+        DbName::Stores,
+        "SELECT 1",
+        Duration::from_millis(3),
+        Counters::default(),
+    );
+    profiler.reset();
+    let snapshot = profiler.snapshot();
+    assert_eq!(snapshot.statements.len(), 0);
+    assert_eq!(snapshot.slow_list.len(), 0);
+    assert_eq!(snapshot.dbs.len(), 0);
+}
+
+#[test]
+fn a_plan_flags_a_bare_scan_of_a_growing_table_by_its_alias() {
+    let lines = |all: &[&str]| {
+        all.iter()
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let tables = &["wakes"];
+    let flags = flags_of(
+        "SELECT * FROM wakes w JOIN agents a ON a.name = w.agent WHERE w.status = ?1",
+        &lines(&[
+            "SCAN w",
+            "SEARCH a USING INDEX sqlite_autoindex_agents_1 (name=?)",
+        ]),
+        tables,
+    );
+    assert_eq!(flags.scans, ["wakes"]);
+    let flags = flags_of(
+        "SELECT * FROM wakes AS w WHERE w.owner = ?1 ORDER BY w.due_ms",
+        &lines(&[
+            "SEARCH w USING INDEX wakes_owner (owner=?)",
+            "USE TEMP B-TREE FOR ORDER BY",
+        ]),
+        tables,
+    );
+    assert_eq!(flags.scans.len(), 0);
+    assert!(flags.temp_sort);
+    assert!(flags.is_clean());
+    // A scan of a small table, or through an index, is fine.
+    let flags = flags_of(
+        "SELECT * FROM agents a JOIN wakes ON wakes.agent = a.name ORDER BY wakes.id LIMIT 5",
+        &lines(&["SCAN a", "SCAN wakes USING INDEX wakes_due"]),
+        tables,
+    );
+    assert!(flags.is_clean());
+    let flags = flags_of(
+        "SELECT * FROM agents a JOIN wakes ON wakes.agent = a.name",
+        &lines(&[
+            "SCAN a",
+            "SEARCH wakes USING AUTOMATIC COVERING INDEX (agent=?)",
+        ]),
+        tables,
+    );
+    assert!(flags.auto_index);
+    assert!(!flags.is_clean());
+}
+
+#[test]
+fn a_scan_note_marks_a_whole_table_read_on_purpose() {
+    let lines = vec![String::from("SCAN wakes")];
+    let tables = &["wakes"];
+    assert!(!flags_of("SELECT count(*) FROM wakes", &lines, tables).is_clean());
+    let noted = "SELECT count(*) FROM wakes /* scan: the import counts each row */";
+    assert!(flags_of(noted, &lines, tables).is_clean());
+}
+
+#[test]
+fn an_automatic_index_on_a_common_table_expression_is_no_missing_index() {
+    let lines = vec![String::from(
+        "SEARCH marked USING AUTOMATIC PARTIAL COVERING INDEX (signal_seq=?)",
+    )];
+    let sql = "WITH marked AS (SELECT * FROM wakes) SELECT * FROM marked WHERE signal_seq = ?1";
+    assert!(flags_of(sql, &lines, &["wakes"]).is_clean());
+}
+
+#[test]
+fn an_unknown_table_leaves_a_failed_plan() {
+    let conn = Connection::open_in_memory().unwrap();
+    assert!(matches!(
+        explain(&conn, "SELECT * FROM nothing"),
+        Plan::Failed(_)
+    ));
+    assert_eq!(
+        explain(&conn, "SELECT ?1 + ?2"),
+        Plan::Lines(vec![String::from("SCAN CONSTANT ROW")])
+    );
+}
+
+#[test]
+fn millis_reads_as_a_page_shows_it() {
+    assert_eq!(millis(Duration::from_micros(1250)), "1.25 ms");
+    assert_eq!(millis(Duration::from_secs(2)), "2000.00 ms");
+}
+
+#[test]
+fn the_slow_threshold_reads_whole_milliseconds() {
+    assert_eq!(slow_of(None), Ok(DEFAULT_SLOW));
+    assert_eq!(slow_of(Some(" ")), Ok(DEFAULT_SLOW));
+    assert_eq!(slow_of(Some("250")), Ok(Duration::from_millis(250)));
+    assert_eq!(slow_of(Some("0")), Ok(Duration::ZERO));
+    assert!(slow_of(Some("1.5")).is_err());
+    assert!(slow_of(Some("-3")).is_err());
+}

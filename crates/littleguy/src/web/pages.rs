@@ -24,6 +24,7 @@ use super::{Owner, Web};
 
 mod answer;
 mod scripts;
+mod sql;
 mod unread;
 use crate::client::render;
 use crate::protocol::{
@@ -107,6 +108,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
         rollback,
         unread::unread,
         unread::news,
+        sql::sql_page,
+        sql::reset,
     ]
 }
 
@@ -421,6 +424,13 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
             (pairs)
             (overlays)
             (connections)
+            section {
+                h2 { "SQL" }
+                p {
+                    a href="/sql" { "SQL profile" }
+                    ": the slow queries and the query plans of this littleguy."
+                }
+            }
         }
     };
     page(&unread::titled("Manage", count), Some(csrf.token()), &body).into_response()

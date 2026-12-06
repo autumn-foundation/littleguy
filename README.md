@@ -1170,7 +1170,11 @@ The manage page shows the
 calls that wait for approval, who can talk to the assistant, the refine
 overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
-the next model turn ends. The binary holds every script and style. The pages serve on a loopback address only:
+the next model turn ends. It links to the SQL page, `/sql`: the time of
+each statement and store call, the slow ones and the query plans. A
+statement or call of 50 ms or more logs at `warn`; `LG_SLOW_QUERY_MS`
+changes the threshold ([ADR sql-profiling](docs/adr/sql-profiling.md)).
+The binary holds every script and style. The pages serve on a loopback address only:
 
 ```toml
 [ui]

@@ -35,7 +35,7 @@ scripts = []
 camel = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
-aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:tracing"]
+aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
@@ -51,8 +51,8 @@ chrono = { version = "0.4", optional = true, default-features = false, features 
 littleguy-core = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
-rusqlite = { version = "0.42", features = ["bundled"] }
+tracing = { workspace = true }
+rusqlite = { version = "0.42", features = ["bundled", "trace"] }
 san-mateo = { version = "0.1", optional = true }
 san-mateo-sqlite = { version = "0.2", optional = true }
 serde = { workspace = true }

@@ -348,6 +348,14 @@ fn notes_listing(config: &Config, stores: Option<&SqliteStores>) -> Result<Respo
 }
 
 /// A build without notes: the listing is off.
+/// The SQL profile of this process (ADR sql-profiling). The profile is
+/// memory of the process, not a store, so any thread reads it.
+fn sql_profile() -> Response {
+    Response::SqlProfile {
+        profile: Box::new(littleguy_stores::sql_profile::global().snapshot()),
+    }
+}
+
 #[cfg(not(feature = "notes"))]
 #[expect(
     clippy::unnecessary_wraps,
@@ -1148,6 +1156,7 @@ impl Daemon {
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
+            | Request::SqlProfile
             | Request::Recall { .. }
             | Request::Plans
             | Request::Conversations

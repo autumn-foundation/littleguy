@@ -1694,6 +1694,13 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
     let config = load_config(explicit.as_deref(), env)?;
     features::check(&config)?;
+    let slow = littleguy_stores::sql_profile::slow_of(
+        std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    littleguy_stores::sql_profile::global().set_slow(slow);
     let db = match args.db.clone() {
         Some(db) => db,
         None => env.db()?,

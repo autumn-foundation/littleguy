@@ -2380,6 +2380,10 @@ pub struct Links {
     /// Slack, when it is on.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackLink>,
+    /// The chat relay of zerg, which carries both services (ADR
+    /// `chat-through-zerg`).
+    #[cfg(feature = "chat-relay")]
+    pub relay: Option<littleguy_channels::RelayApi>,
 }
 
 /// How Slack reaches the daemon.
@@ -2409,6 +2413,8 @@ impl Links {
             discord: Some(link),
             #[cfg(feature = "slack")]
             slack: None,
+            #[cfg(feature = "chat-relay")]
+            relay: None,
         }
     }
 
@@ -2419,6 +2425,8 @@ impl Links {
             #[cfg(feature = "discord")]
             discord: None,
             slack: Some(link),
+            #[cfg(feature = "chat-relay")]
+            relay: None,
         }
     }
 }
@@ -2733,11 +2741,23 @@ async fn serve(
     if let Some(link) = links.slack {
         slack::start(&daemon, link, &tx, &mut tasks);
     }
+    #[cfg(feature = "chat-relay")]
+    if let Some(api) = links.relay {
+        relay::start(&daemon, api);
+    }
     // A build with no chat service and no camel starts no task here.
-    #[cfg(not(any(feature = "discord", feature = "slack", feature = "camel")))]
+    #[cfg(not(any(
+        feature = "discord",
+        feature = "slack",
+        feature = "camel",
+        feature = "chat-relay"
+    )))]
     let _ = (&links, &mut tasks);
-    #[cfg(all(feature = "camel", not(any(feature = "discord", feature = "slack"))))]
-    let _ = &links;
+    #[cfg(all(
+        any(feature = "camel", feature = "chat-relay"),
+        not(any(feature = "discord", feature = "slack"))
+    ))]
+    let _ = &mut tasks;
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
@@ -2825,7 +2845,7 @@ async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Curso
 /// Runs one message and sends its reply. A failed send moves no cursor, so
 /// the history read after the next reconnect tries it again.
 #[cfg_attr(
-    not(any(feature = "discord", feature = "slack")),
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
@@ -2864,7 +2884,7 @@ async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, mess
 
 /// Hands one press to the daemon, and returns its answer.
 #[cfg_attr(
-    not(any(feature = "discord", feature = "slack")),
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
@@ -3113,6 +3133,10 @@ mod skills;
 mod usage;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
+#[cfg(feature = "chat-relay")]
+mod relay;
+#[cfg(feature = "chat-relay")]
+pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
 mod slack;
 #[cfg(feature = "slack")]

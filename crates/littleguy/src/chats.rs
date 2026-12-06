@@ -1,17 +1,23 @@
 //! The outbound side of each chat service: one place that sends a reply, a
 //! notice with buttons, or a brief, on Discord or on Slack.
 //!
+//! With `[chat_relay]`, the relay of zerg carries each send of both
+//! services (ADR `chat-through-zerg`). The relay wins over a native client,
+//! and lg refuses a config that asks for both.
+//!
 //! A client arrives when its channel starts, after the daemon opens. So
 //! each client sits in a `OnceLock`, and a send to a service that has no
 //! client yet fails with [`ChannelError::Off`]. A build without the
 //! feature of a service has no client for it, so each send to it fails
 //! the same way.
 
-#[cfg(any(feature = "discord", feature = "slack"))]
+#[cfg(any(feature = "discord", feature = "slack", feature = "chat-relay"))]
 use std::sync::OnceLock;
 
 #[cfg(feature = "discord")]
 use littleguy_channels::DiscordRest;
+#[cfg(feature = "chat-relay")]
+use littleguy_channels::RelayApi;
 #[cfg(feature = "slack")]
 use littleguy_channels::SlackApi;
 use littleguy_channels::{Button, ChannelError, Service};
@@ -24,6 +30,8 @@ pub struct Chats {
     discord: OnceLock<DiscordRest>,
     #[cfg(feature = "slack")]
     slack: OnceLock<SlackApi>,
+    #[cfg(feature = "chat-relay")]
+    relay: OnceLock<RelayApi>,
 }
 
 impl Chats {
@@ -38,6 +46,12 @@ impl Chats {
     #[cfg(feature = "slack")]
     pub fn set_slack(&self, api: SlackApi) {
         let _ = self.slack.set(api);
+    }
+
+    /// Gives both services the relay of zerg. The first relay stays.
+    #[cfg(feature = "chat-relay")]
+    pub fn set_relay(&self, api: RelayApi) {
+        let _ = self.relay.set(api);
     }
 
     /// Sends `text` to `channel` on `service`.
@@ -60,7 +74,7 @@ impl Chats {
     ///
     /// Returns an error when the service is off or the send fails.
     #[cfg_attr(
-        not(any(feature = "discord", feature = "slack")),
+        not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
@@ -74,6 +88,12 @@ impl Chats {
         text: &str,
         buttons: &[Button],
     ) -> Result<(), ChannelError> {
+        #[cfg(feature = "chat-relay")]
+        if let Some(relay) = self.relay.get() {
+            return relay
+                .send_with_buttons(service, channel, text, buttons)
+                .await;
+        }
         match service {
             #[cfg(feature = "discord")]
             Service::Discord => {
@@ -119,7 +139,7 @@ impl Chats {
 
     /// Opens the direct message channel of the user `id` on `service`.
     #[cfg_attr(
-        not(any(feature = "discord", feature = "slack")),
+        not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
         expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
@@ -127,6 +147,10 @@ impl Chats {
         )
     )]
     async fn open_dm(&self, service: Service, id: &str) -> Result<String, ChannelError> {
+        #[cfg(feature = "chat-relay")]
+        if let Some(relay) = self.relay.get() {
+            return relay.open_dm(service, id).await;
+        }
         match service {
             #[cfg(feature = "discord")]
             Service::Discord => {
@@ -197,5 +221,41 @@ mod tests {
         assert_eq!(slack.posted()[0].text, "to slack");
         assert_eq!(discord.sent()[0].channel_id, "dm7");
         assert_eq!(discord.sent()[0].content, "to discord");
+    }
+}
+
+#[cfg(all(test, feature = "chat-relay"))]
+mod relay_tests {
+    use littleguy_channels::testing::relay::{FakeRelay, RELAY_TOKEN};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_relay_carries_both_services() {
+        let fake = FakeRelay::start().await.unwrap();
+        let chats = Chats::default();
+        chats.set_relay(RelayApi::new(fake.url.clone(), RELAY_TOKEN));
+        let slack_user = SenderId::new("slack:U1").unwrap();
+        chats.dm(&slack_user, "to slack", &[]).await.unwrap();
+        let button = Button {
+            custom_id: String::from("approve:3"),
+            label: String::from("Approve"),
+            style: littleguy_channels::ButtonStyle::Success,
+        };
+        chats
+            .send_with_buttons(Service::Discord, "c9", "to discord", &[button])
+            .await
+            .unwrap();
+        let sent = fake.wait_for_sent(2).await;
+        assert_eq!(
+            (sent[0].service.as_str(), sent[0].channel.as_str()),
+            ("slack", "dm-U1")
+        );
+        assert_eq!(sent[0].text, "to slack");
+        assert_eq!(
+            (sent[1].service.as_str(), sent[1].channel.as_str()),
+            ("discord", "c9")
+        );
+        assert_eq!(sent[1].buttons, ["approve:3"]);
     }
 }

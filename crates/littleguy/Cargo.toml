@@ -56,13 +56,17 @@ tokio-util = { version = "0.7", optional = true }
 autumn-plugin-markstream = "0.4"
 
 [features]
-default = ["discord", "slack", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "fleet"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
 slack = ["littleguy-channels/slack", "dep:autumn-plugin-slack"]
+# `[chat_relay]`: Discord and Slack through the chat relay of zerg, which
+# holds the one bot of a fleet and calls the relay hooks (ADR
+# `chat-through-zerg`).
+chat-relay = ["littleguy-channels/relay"]
 # `--model claude`: Claude over the Messages API.
 claude = ["littleguy-models/claude"]
 # `--model openai` and `--model openrouter`.

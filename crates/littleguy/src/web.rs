@@ -15,6 +15,8 @@ pub mod decisions;
 pub mod hooks;
 pub mod logins;
 mod pages;
+#[cfg(feature = "chat-relay")]
+pub mod relay;
 #[cfg(feature = "slack")]
 pub mod slack;
 pub mod streams;
@@ -35,6 +37,8 @@ use tokio::task::JoinHandle;
 pub use decisions::Decisions;
 pub use hooks::HookToken;
 pub use logins::Logins;
+#[cfg(feature = "chat-relay")]
+pub use relay::RelayHook;
 #[cfg(feature = "slack")]
 pub use slack::SlackHook;
 pub use streams::Streams;
@@ -88,6 +92,10 @@ pub struct Web {
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackHook>,
+    /// The relay hooks, when chat runs through zerg (ADR
+    /// `chat-through-zerg`).
+    #[cfg(feature = "chat-relay")]
+    pub relay: Option<RelayHook>,
 }
 
 impl Web {
@@ -208,6 +216,8 @@ pub fn routes(plan: &Plan) -> Vec<autumn_web::Route> {
         routes.extend(hooks::routes());
         #[cfg(feature = "slack")]
         routes.extend(slack::routes());
+        #[cfg(feature = "chat-relay")]
+        routes.extend(relay::routes());
     }
     routes
 }

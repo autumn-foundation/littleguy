@@ -260,9 +260,11 @@ use thiserror::Error;
 
 use crate::ids::{IdError, OwnerName, SenderId};
 
+mod chat_relay;
 mod schema;
 mod user;
 
+pub use chat_relay::ChatRelayConfig;
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use user::{MAX_ABOUT_CHARS, UserConfig};
 
@@ -436,6 +438,9 @@ pub enum ConfigError {
     /// The hooks section is not valid.
     #[error("the hooks section is not valid: {0}")]
     Hooks(String),
+    /// The chat relay section is not valid (ADR `chat-through-zerg`).
+    #[error("the chat_relay section is not valid: {0}")]
+    ChatRelay(String),
     /// The refine section is not valid.
     #[error("the refine section is not valid: {0}")]
     Refine(String),
@@ -624,7 +629,7 @@ impl Default for HooksConfig {
 /// address is no place for them.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RawHooks {
+pub(super) struct RawHooks {
     /// The address of the app. Port 0 picks a free port.
     bind: Option<String>,
     /// The environment variable that holds the bearer token of the hooks.
@@ -637,7 +642,7 @@ struct RawHooks {
 }
 
 /// Checks the hooks section.
-fn hooks(raw: RawHooks) -> Result<HooksConfig, ConfigError> {
+pub(super) fn hooks(raw: RawHooks) -> Result<HooksConfig, ConfigError> {
     let text = raw.bind.unwrap_or_else(|| String::from(DEFAULT_HOOKS_BIND));
     let bind = text.parse().map_err(|_| {
         ConfigError::Hooks(format!(
@@ -2787,6 +2792,9 @@ struct Raw {
     /// The Slack settings.
     #[serde(default)]
     slack: RawDiscord,
+    /// Discord and Slack through the chat relay of zerg, when the config
+    /// has the section (ADR `chat-through-zerg`).
+    chat_relay: Option<chat_relay::RawChatRelay>,
     /// The camel routes that feed the assistant.
     #[serde(default)]
     camel: RawCamel,
@@ -3452,6 +3460,9 @@ pub struct Config {
     pub discord: DiscordConfig,
     /// The Slack settings.
     pub slack: SlackConfig,
+    /// Discord and Slack through the chat relay of zerg, when the config
+    /// has the section (ADR `chat-through-zerg`).
+    pub chat_relay: Option<ChatRelayConfig>,
     /// The camel routes that feed the assistant.
     pub camel: Vec<CamelRoute>,
     /// The San Mateo settings, when the config has the section.
@@ -3536,6 +3547,7 @@ impl Config {
             research: None,
             discord: DiscordConfig::default(),
             slack: SlackConfig::default(),
+            chat_relay: None,
             camel: Vec::new(),
             san_mateo: None,
             google: None,
@@ -3617,6 +3629,8 @@ impl Config {
             .transpose()?;
         let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
         let owner = fleet_owner(OwnerName::new(raw.owner)?, raw.fleet.is_some())?;
+        let (hooks_section, chat_relay_section) =
+            chat_relay::with_hooks(raw.hooks, raw.chat_relay)?;
         Ok(Self {
             owner,
             system: raw.system.unwrap_or_else(|| String::from(DEFAULT_SYSTEM)),
@@ -3635,6 +3649,7 @@ impl Config {
                 pairing: raw.slack.pairing.unwrap_or(true),
                 allowed: slack_allowed,
             },
+            chat_relay: chat_relay_section,
             camel: camel_routes(raw.camel.route)?,
             san_mateo: san_mateo_section,
             google: google_section,
@@ -3662,7 +3677,7 @@ impl Config {
                 keep_days: raw.runs.keep_days.unwrap_or(DEFAULT_KEEP_DAYS),
             },
             ui: ui(raw.ui)?,
-            hooks: raw.hooks.map(hooks).transpose()?,
+            hooks: hooks_section,
             fleet: raw.fleet.map(fleet).transpose()?,
         })
     }

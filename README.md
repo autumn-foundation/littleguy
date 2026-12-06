@@ -168,6 +168,27 @@ request needs a good Slack signature. Both the app token and the signing
 secret stop `lg serve` at start.
 [ADR 0016](docs/adr/0016-slack-over-the-events-api.md) explains the design.
 
+### Chat through zerg
+
+Feature `chat-relay`, on by default.
+
+On a zerg fleet, zerg holds the one Slack app and the one Discord bot. It
+calls the relay hooks of each agent, and the agent sends each reply back
+to zerg. zerg writes this section, with no bot token on the Sprite:
+
+```toml
+[hooks]
+owner_token_env = "LG_OWNER_HOOK_TOKEN"
+
+[chat_relay]
+url = "https://<zerg>/chat/v1"
+bearer_env = "ZERG_MCP_TOKEN"
+```
+
+Pairing, `allowed` and the approver work as with a native bot. A native
+bot variable beside `[chat_relay]` stops `lg serve` at start.
+[ADR: chat through zerg](docs/adr/chat-through-zerg.md) explains the design.
+
 ## Camel routes
 
 Feature `camel`, off by default.

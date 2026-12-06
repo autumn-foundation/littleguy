@@ -26,8 +26,10 @@ needs an owner request.
   `_` and `-`, an empty or long description, or a large body is refused
   with the engine's reason. So a name never leaves the skills folder.
 - **A name that a skill has needs `replace`.** Without it the answer is an
-  error and the file stays. With it the old folder goes to the retired
-  folder first, as an accepted revision does. Nothing is deleted.
+  error and the file stays. So does a folder of that name whose file
+  loads under another name, or not at all. With `replace` the old folder
+  goes to the retired folder first, as an accepted revision does, whatever
+  its file holds. Nothing is deleted.
 - **A new name needs room.** At 32 skills, the engine's limit, an add of
   a new name is refused. A replace keeps the count, so it goes through.
 - **Only the owner may.** The loop refuses another uid. The owner hook

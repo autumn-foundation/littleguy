@@ -7,6 +7,13 @@
 //! The same ring seals the house keys ([`crate::house_keys`], ADR 0040), and
 //! its retired keys open the tokens that they sealed.
 //!
+//! In the remote mode (ADR 0062), another San Mateo keeps the connections,
+//! such as zerg (zerg ADR 0018). lg then serves no page and keeps no
+//! token. It runs San Mateo in memory with one connection for each
+//! integration. That connection holds the bearer token of the remote, and
+//! its provider sends each call to `<remote>/<integration>/proxy`. So the
+//! Google tools, the API tools and the camel steps work unchanged.
+//!
 //! The connect pages and the OAuth callback listen on a loopback address.
 //! The owner runs `lg connect <integration>` and opens the link in a
 //! browser on the same machine. The REST API needs a secret key that the
@@ -17,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use littleguy_core::{Integration, SanMateoConfig};
+use littleguy_core::{Integration, RemoteSanMateo, SanMateoConfig};
 use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::store::ConnectionFilter;
 use san_mateo::{
@@ -81,6 +88,12 @@ pub struct Connections {
     server_url: String,
     /// Each integration key with its provider.
     integrations: Vec<(String, String)>,
+    /// The refresh loop and the pages, in the local mode only.
+    local: Option<Local>,
+}
+
+/// What the local mode runs beside the service.
+struct Local {
     background: Background,
     stop: oneshot::Sender<()>,
     serving: tokio::task::JoinHandle<()>,
@@ -222,10 +235,82 @@ impl Connections {
                 .iter()
                 .map(|i| (i.key.clone(), i.provider.clone()))
                 .collect(),
-            background,
-            stop,
-            serving,
+            local: Some(Local {
+                background,
+                stop,
+                serving,
+            }),
         })
+    }
+
+    /// Starts the remote mode of `config` (ADR 0062). San Mateo runs in
+    /// memory, with one connection of `owner` for each integration. Each
+    /// connection holds the bearer token of the remote, which `secret`
+    /// reads, and sends each call to `<remote>/<integration>/proxy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the section has no remote, the token is
+    /// unset, or San Mateo refuses the setup.
+    pub async fn start_remote(
+        config: &SanMateoConfig,
+        owner: &str,
+        secret: impl Fn(&str) -> Option<String> + Sync,
+        hooks: Hooks,
+    ) -> Result<Self> {
+        let remote = config
+            .remote
+            .as_ref()
+            .context("the San Mateo section has no remote")?;
+        let token = secret(&remote.bearer_env)
+            .filter(|value| !value.trim().is_empty())
+            .with_context(|| {
+                format!(
+                    "set {}, the bearer token of the San Mateo remote",
+                    remote.bearer_env
+                )
+            })?;
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).context("reading randomness for the San Mateo key")?;
+        let base = match hooks.catalog {
+            Some(base) => base,
+            None => Catalog::builtin().context("reading the built-in San Mateo catalog")?,
+        };
+        let catalog = base.merge(
+            Catalog::from_yaml_str(&remote_catalog(remote, &config.integrations))
+                .context("building the catalog of the remote")?,
+        );
+        let mut builder = SanMateo::builder()
+            .server_url(remote.url.as_str())
+            .environment(EnvironmentConfig::new(ENVIRONMENT, fresh_secret_key()?))
+            .key_ring(KeyRing::new("remote", key).context("making the San Mateo key")?)
+            .store(Arc::new(san_mateo::MemoryStore::new()))
+            .catalog(catalog);
+        if let Some(transport) = hooks.transport {
+            builder = builder.transport(transport);
+        }
+        let san = builder.build().context("building San Mateo")?;
+        for integration in &config.integrations {
+            add_remote(&san, integration, owner, &token).await?;
+        }
+        tracing::info!(remote = %remote.url, integrations = config.integrations.len(), "San Mateo calls a remote");
+        Ok(Self {
+            san,
+            owner: owner.to_owned(),
+            server_url: remote.url.clone(),
+            integrations: config
+                .integrations
+                .iter()
+                .map(|i| (i.key.clone(), i.provider.clone()))
+                .collect(),
+            local: None,
+        })
+    }
+
+    /// Whether another San Mateo keeps the connections.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        self.local.is_none()
     }
 
     /// The base URL of the connect pages.
@@ -245,6 +330,12 @@ impl Connections {
     /// Returns an error when the config has no such integration, or the
     /// session does not save.
     pub async fn connect(&self, integration: &str) -> Result<String> {
+        if self.is_remote() {
+            bail!(
+                "the San Mateo remote at {} keeps the connections. Connect `{integration}` there",
+                self.server_url
+            );
+        }
         let Some((_, provider)) = self.integrations.iter().find(|(key, _)| key == integration)
         else {
             bail!("the config has no integration `{integration}`. Add a [[san_mateo.integration]]");
@@ -325,6 +416,12 @@ impl Connections {
     ///
     /// Returns an error when the store fails.
     pub async fn disconnect(&self, integration: &str, connection: &str) -> Result<bool> {
+        if self.is_remote() {
+            bail!(
+                "the San Mateo remote at {} keeps the connections. Disconnect there",
+                self.server_url
+            );
+        }
         let key = ConnectionKey::new(integration, connection);
         match self.san.delete_connection(ENVIRONMENT, &key).await {
             Ok(()) => Ok(true),
@@ -335,11 +432,76 @@ impl Connections {
 
     /// Stops the refresh loop and the pages.
     pub async fn stop(self) {
-        self.background.stop().await;
-        let _ = self.stop.send(());
-        let _ = self.serving.await;
+        if let Some(local) = self.local {
+            local.background.stop().await;
+            let _ = local.stop.send(());
+            let _ = local.serving.await;
+        }
         self.san.flush().await;
     }
+}
+
+/// The provider of the remote for the integration `key`.
+fn remote_provider(key: &str) -> String {
+    format!("lg-remote-{key}")
+}
+
+/// One provider for each integration: an API key provider whose key is
+/// the bearer token of the remote, and whose base URL is the proxy of the
+/// remote for that integration. The config checks the URL and each key,
+/// so neither one holds a quote.
+fn remote_catalog(remote: &RemoteSanMateo, integrations: &[Integration]) -> String {
+    use std::fmt::Write as _;
+    let mut yaml = String::new();
+    for integration in integrations {
+        let _ = write!(
+            yaml,
+            "\"{name}\":\n  display_name: \"{key} through the remote\"\n  auth_mode: API_KEY\n  \
+             proxy:\n    base_url: \"{url}/{key}/proxy\"\n    headers:\n      \
+             authorization: \"Bearer ${{apiKey}}\"\n",
+            name = remote_provider(&integration.key),
+            key = integration.key,
+            url = remote.url,
+        );
+    }
+    yaml
+}
+
+/// Adds the integration of the remote for `integration`, and the one
+/// connection of `owner` that holds `token`.
+async fn add_remote(
+    san: &SanMateo,
+    integration: &Integration,
+    owner: &str,
+    token: &str,
+) -> Result<()> {
+    let input = NewIntegration {
+        unique_key: integration.key.clone(),
+        provider: remote_provider(&integration.key),
+        ..NewIntegration::default()
+    };
+    san.create_integration(ENVIRONMENT, input)
+        .await
+        .with_context(|| format!("adding integration `{}`", integration.key))?;
+    let connection = san_mateo::ImportConnection {
+        connection_id: Some(String::from("remote")),
+        provider_config_key: integration.key.clone(),
+        credentials: san_mateo::Credentials::ApiKey {
+            api_key: Secret::new(token.to_owned()),
+        },
+        connection_config: serde_json::Map::new(),
+        metadata: serde_json::Map::new(),
+        tags: san_mateo::Tags::default(),
+        end_user: Some(EndUser {
+            id: owner.to_owned(),
+            ..EndUser::default()
+        }),
+        webhook_url_override: None,
+    };
+    san.import_connection(ENVIRONMENT, connection)
+        .await
+        .with_context(|| format!("adding the connection of `{}`", integration.key))?;
+    Ok(())
 }
 
 /// Opens the San Mateo store: in the `tenant` database of a fleet, or in
@@ -772,6 +934,7 @@ widgets:
 
     pub fn section(provider: &str, secret_env: Option<&str>) -> SanMateoConfig {
         SanMateoConfig {
+            remote: None,
             bind: "127.0.0.1:0".parse().unwrap(),
             integrations: vec![Integration {
                 key: String::from("acme"),
@@ -1258,5 +1421,144 @@ widgets:
         // `assert_ne!` prints both keys on failure, so compare them plainly.
         let differ = a != fresh_secret_key().unwrap();
         assert!(differ);
+    }
+
+    /// The proxy of zerg in the remote tests.
+    const REMOTE: &str = "https://zerg.example.com/sm";
+
+    /// A section of the remote mode with `acme` and `google`.
+    fn remote_section() -> SanMateoConfig {
+        let mut config = section("acme", None);
+        config.integrations[0].client_id = None;
+        config.integrations[0].scopes = Vec::new();
+        config.integrations.push(Integration {
+            key: String::from("google"),
+            provider: String::from("google"),
+            client_id: None,
+            client_secret_env: None,
+            scopes: Vec::new(),
+        });
+        config.remote = Some(RemoteSanMateo {
+            url: String::from(REMOTE),
+            bearer_env: String::from("ZERG_MCP_TOKEN"),
+        });
+        config
+    }
+
+    async fn start_remote_on(fake: &MemoryTransport) -> Connections {
+        Connections::start_remote(
+            &remote_section(),
+            "mark",
+            |var| (var == "ZERG_MCP_TOKEN").then(|| String::from("zmcp.mark.mac")),
+            hooks(fake),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_remote_mode_needs_its_token() {
+        let error =
+            Connections::start_remote(&remote_section(), "mark", |_| None, Hooks::default())
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("ZERG_MCP_TOKEN"), "{error}");
+        let error =
+            Connections::start_remote(&section("acme", None), "mark", |_| None, Hooks::default())
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("no remote"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_remote_mode_serves_no_connect_and_no_disconnect() {
+        let fake = MemoryTransport::new();
+        let connections = start_remote_on(&fake).await;
+        assert!(connections.is_remote());
+        let error = connections.connect("acme").await.unwrap_err();
+        assert!(error.to_string().contains(REMOTE), "{error}");
+        assert!(connections.disconnect("acme", "remote").await.is_err());
+        let listed = connections.list().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        connections.stop().await;
+    }
+
+    #[cfg(feature = "api")]
+    #[tokio::test]
+    async fn an_api_call_goes_to_the_remote_with_its_token() {
+        use littleguy_tools::api::{ApiCall, ProviderApi};
+        let fake = MemoryTransport::new();
+        let connections = start_remote_on(&fake).await;
+        fake.reply(
+            "POST",
+            "https://zerg.example.com/sm/acme/proxy/v1/notes?a=1",
+            HttpResponse::json(201, &serde_json::json!({"id": 7})),
+        );
+        let (proxy, integrations) = connections.api(&[String::from("acme")]);
+        assert_eq!(integrations[0].provider, "acme");
+        assert_eq!(
+            integrations[0].base_url.as_deref(),
+            Some("https://api.acme.example.com")
+        );
+        let answer = proxy
+            .send(ApiCall {
+                integration: String::from("acme"),
+                method: String::from("POST"),
+                path: String::from("/v1/notes"),
+                params: vec![(String::from("a"), String::from("1"))],
+                headers: vec![(
+                    String::from("content-type"),
+                    String::from("application/json"),
+                )],
+                body: br#"{"text":"hi"}"#.to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 201);
+        let sent = &fake.requests_to("https://zerg.example.com/sm/acme/proxy/v1/notes?a=1")[0];
+        assert_eq!(
+            sent.header_value("authorization"),
+            Some("Bearer zmcp.mark.mac")
+        );
+        assert_eq!(sent.body, br#"{"text":"hi"}"#);
+        connections.stop().await;
+    }
+
+    #[cfg(feature = "google")]
+    #[tokio::test]
+    async fn a_google_call_goes_to_the_remote() {
+        let fake = MemoryTransport::new();
+        let connections = start_remote_on(&fake).await;
+        fake.reply(
+            "GET",
+            "https://zerg.example.com/sm/google/proxy/gmail/v1/users/me/profile",
+            HttpResponse::json(200, &serde_json::json!({"emailAddress": "m@example.com"})),
+        );
+        let answer = connections
+            .google("google")
+            .send(ApiRequest {
+                method: "GET",
+                endpoint: String::from("/gmail/v1/users/me/profile"),
+                params: Vec::new(),
+                body: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(fake.requests().len(), 1);
+        connections.stop().await;
+    }
+
+    #[test]
+    fn the_remote_catalog_parses_with_one_provider_for_each_key() {
+        let config = remote_section();
+        let yaml = remote_catalog(config.remote.as_ref().unwrap(), &config.integrations);
+        let catalog = Catalog::from_yaml_str(&yaml).unwrap();
+        let acme = catalog.get("lg-remote-acme").unwrap();
+        assert_eq!(
+            acme.base_url(),
+            Some("https://zerg.example.com/sm/acme/proxy")
+        );
+        assert!(catalog.get("lg-remote-google").is_some());
     }
 }

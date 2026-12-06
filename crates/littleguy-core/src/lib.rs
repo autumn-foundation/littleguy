@@ -24,8 +24,8 @@ pub use config::{
     DiscordConfig, EmbeddingsConfig, FirecrackerConfig, FleetConfig, FleetOwnership, FlowConfig,
     FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig, Integration,
     McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelConfig, ModelProvider,
-    ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, Replica,
-    ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
+    Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, ScriptsConfig, SkillsConfig, SlackConfig, ToolsConfig, UiConfig,
     chat_user, discord_sender, san_mateo_integration, slack_sender,
 };

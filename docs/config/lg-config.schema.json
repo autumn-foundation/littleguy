@@ -1129,6 +1129,25 @@
       },
       "type": "object"
     },
+    "RawRemote": {
+      "additionalProperties": false,
+      "description": "A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).",
+      "properties": {
+        "bearer_env": {
+          "description": "The variable that holds the bearer token of the proxy.",
+          "type": "string"
+        },
+        "url": {
+          "description": "The base URL of the proxy. A call goes to\n`<url>/<integration>/proxy/<path>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "bearer_env"
+      ],
+      "type": "object"
+    },
     "RawReplica": {
       "additionalProperties": false,
       "description": "Where the fleet ships the tenant database. Set one of the keys.",
@@ -1301,6 +1320,17 @@
             "$ref": "#/$defs/RawIntegration"
           },
           "type": "array"
+        },
+        "remote": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawRemote"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A San Mateo proxy elsewhere, such as zerg, that keeps the\nconnections. Each call then goes there, and lg keeps no token."
         }
       },
       "type": "object"

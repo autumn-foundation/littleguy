@@ -268,6 +268,7 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
                 .iter()
                 .filter_map(|i| i.client_secret_env.clone()),
         );
+        names.extend(section.remote.iter().map(|r| r.bearer_env.clone()));
     }
     if let Some(name) = config
         .memory

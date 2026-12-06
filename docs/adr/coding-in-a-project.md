@@ -63,20 +63,29 @@ workspace, that `run_code` can work in. Nothing in it names a language.
   `repos-through-zerg`). The daemon passes its MCP token to `git` in the
   environment of that one call, never in a file. Code in `run_code`
   never sees the token, and needs no network to reach the repository.
+- **The git metadata stays outside the checkout.** The daemon keeps the
+  git folder of a project under `<data>/projects/.git/<name>`, which no
+  run binds, and calls `git` with `GIT_DIR` and `GIT_WORK_TREE` set.
+  A `.git` entry in the checkout is ignored. Each daemon call sets
+  `core.hooksPath=/dev/null`, `core.fsmonitor=false` and no credential
+  helper, and reads no system or global config. So code in a run can
+  write any file of the checkout, but it cannot add a hook, a filter or
+  a helper that the daemon later runs outside the private root.
 - **`run_code` takes `project`.** The run then binds the project folder
   read-write as its work folder, instead of copying files in and out.
   The size bounds of the request no longer limit the checkout. The run
   keeps the private root, so `lg.db`, `memory.db`, the config and the
   socket stay out of reach.
 - **A toolchain is config, not code.** `[[projects.toolchain]]` names
-  the folders that a run may read, the variables that it gets, and one
-  writable cache folder:
+  the folders that a run may read, the variables that it gets, one
+  writable cache folder and its fetch command:
 
   ```toml
   [[projects.toolchain]]
   name = "rust"
   read_only = ["/home/sprite/.rustup", "/home/sprite/.cargo/bin"]
   cache = "cargo"
+  fetch = ["cargo", "fetch"]
   env = { RUSTUP_HOME = "/home/sprite/.rustup", CARGO_HOME = "$CACHE" }
   ```
 
@@ -85,14 +94,18 @@ workspace, that `run_code` can work in. Nothing in it names a language.
   owner writes this by hand. A tool that the image lacks
   goes in a custom image of Sprites 2, or in a script that the owner
   accepted (ADR 0046) and that installs into a toolchain folder.
-- **Two phases: fetch, then build.** A run with `network = "fetch"`
-  may reach the network, to download what the build needs (`cargo
-  fetch`, `npm ci`, `pip download`, `go mod download`). It follows the
-  `approve` rules of a networked run: the reviewer decides, and asks
-  the owner when it is unsure. Every other run in a project has no
-  network, so with `approve = "local"` it runs unasked. Build and test
-  run offline from the cache. Code from a repository (a `build.rs`, a
-  `postinstall`) then runs with no network and no secrets.
+- **Two phases: fetch, then build.** `project_fetch` runs the fetch
+  command of each toolchain of the project, with the network, to fill
+  the cache. The command is config, not model code, and each preset
+  runs no code of the repository: `cargo fetch`, `npm ci
+  --ignore-scripts`, `pip download --only-binary=:all:`, `go mod
+  download`. A command that the owner adds follows the `approve` rules
+  of a networked run: the reviewer decides, and asks the owner when it
+  is unsure. Every `run_code` call in a project has no network, so with
+  `approve = "local"` it runs unasked. Build and test run offline from
+  the cache. Code from a repository (a `build.rs`, a `postinstall`)
+  runs only there, with no network and no secrets. A lifecycle script
+  that the fetch skipped runs in that offline phase.
 - **Limits per project.** `[projects] limits` raises the wall clock,
   the CPU time and the memory of a project run, up to what the Sprite
   has. The engine maximum of the request still bounds the output.
@@ -113,7 +126,7 @@ sequenceDiagram
   M->>D: project_sync
   D->>Z: git fetch (MCP token)
   Z->>G: git fetch (owner token)
-  M->>S: run_code fetch phase (network, reviewed)
+  M->>D: project_fetch (preset command, network)
   M->>S: run_code build and test (no network, unasked)
   M->>D: propose_branch
   D->>Z: git push lg/agent/topic
@@ -145,9 +158,9 @@ checkout in and out, which is slow for a large repository.
 - Does a heartbeat code? Today a tick writes only its workspace. A
   project folder is outside it, and the zerg rules say a new tick write
   needs the owner.
-- Does a fetch phase run unasked when zerg holds the Sprite to an
-  egress policy of package registries only (zerg ADR
-  `repos-through-zerg`)?
+- Does a fetch command that the owner adds run unasked when zerg holds
+  the Sprite to an egress policy of package registries only (zerg ADR
+  `repos-through-zerg`)? The presets run unasked either way.
 
 ## Consequences
 

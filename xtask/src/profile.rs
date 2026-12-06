@@ -361,13 +361,37 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
     Ok(())
 }
 
+/// The files of the standard library that allocate for a caller. A frame
+/// of an inlined call names its file without its path, so the base name
+/// is compared.
+const ALLOCATOR_FILES: [&str; 10] = [
+    "alloc.rs",
+    "raw_vec.rs",
+    "mod.rs",
+    "string.rs",
+    "boxed.rs",
+    "slice.rs",
+    "borrow.rs",
+    "spec_from_iter.rs",
+    "spec_from_iter_nested.rs",
+    "spec_from_elem.rs",
+];
+
 /// Whether a DHAT frame is inside the allocator or the standard library,
-/// so the allocation site is a caller of it.
+/// so the allocation site is a caller of it. A frame reads
+/// `0x1F530: name (file.rs:12)`.
 fn is_allocator_frame(frame: &str) -> bool {
     let function = frame.split_once(": ").map_or(frame, |(_, rest)| rest);
-    ["library/alloc/", "library/core/", "library/std/"]
+    let file = function
+        .rsplit_once(" (")
+        .map(|(_, location)| location.split(':').next().unwrap_or(location))
+        .unwrap_or_default();
+    let library = ["library/alloc/", "library/core/", "library/std/"]
         .iter()
-        .any(|path| function.contains(path))
+        .any(|path| file.contains(path));
+    let generic = !file.contains('/') && ALLOCATOR_FILES.contains(&file);
+    library
+        || generic
         || [
             "malloc",
             "realloc",
@@ -486,14 +510,15 @@ mod tests {
         let dhat = serde_json::json!({
             "ftbl": [
                 "[root]",
+                "0x4: alloc (alloc.rs:130)",
                 "0x1: alloc_impl (library/alloc/src/alloc.rs:424)",
                 "0x2: lg::daemon::open (daemon.rs:10)",
                 "0x3: autumn_web::router::build (router.rs:5)",
             ],
             "pps": [
-                {"tb": 100, "tbk": 2, "fs": [1, 2]},
-                {"tb": 50, "tbk": 3, "fs": [1, 3]},
-                {"tb": 10, "tbk": 1, "fs": [2]},
+                {"tb": 100, "tbk": 2, "fs": [1, 2, 3]},
+                {"tb": 50, "tbk": 3, "fs": [2, 4]},
+                {"tb": 10, "tbk": 1, "fs": [3]},
             ],
         });
         let summary = dhat_summary(&dhat, 5);

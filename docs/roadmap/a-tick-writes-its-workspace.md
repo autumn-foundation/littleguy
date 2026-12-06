@@ -1,5 +1,6 @@
 ---
 status: done
+pr: 187
 ---
 
 A tick writes its workspace: with `[tools] tick_writes = "workspace"`, a

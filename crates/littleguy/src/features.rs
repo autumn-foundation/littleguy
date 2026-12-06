@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 35] = [
+pub const ALL: [Feature; 36] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -43,6 +43,10 @@ pub const ALL: [Feature; 35] = [
     Feature {
         name: "openai",
         on: cfg!(feature = "openai"),
+    },
+    Feature {
+        name: "batch",
+        on: cfg!(feature = "batch"),
     },
     Feature {
         name: "web",
@@ -222,6 +226,7 @@ pub fn check(config: &Config) -> Result<()> {
             "approve = \"auto\", or \"local\" with the network",
             "auto-approve",
         ),
+        (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
@@ -338,6 +343,11 @@ mod tests {
                 "mcp",
             ),
             ("owner = \"mark\"\n[refine]", "[refine]", "refine"),
+            (
+                "owner = \"mark\"\n[model]\nbatch = \"unattended\"",
+                "[model] batch",
+                "batch",
+            ),
             ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
             (
                 "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",

@@ -45,6 +45,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
 pub mod approvals;
+#[cfg(feature = "batch")]
+pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
 #[cfg(feature = "history")]
@@ -281,6 +283,13 @@ CREATE TABLE IF NOT EXISTS camel_replies (
     text       TEXT NOT NULL,
     at_ms      INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS model_batches (
+    key      TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    at_ms    INTEGER NOT NULL,
+    outcome  TEXT NOT NULL DEFAULT 'waiting'
+);
+CREATE INDEX IF NOT EXISTS model_batches_at ON model_batches (at_ms);
 CREATE TABLE IF NOT EXISTS camel_runs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id     TEXT NOT NULL UNIQUE,
@@ -326,6 +335,8 @@ pub enum StoreError {
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
 /// copy adds a row, so the old file would never go (ADR 0063).
+/// `model_batches` is not copied either. A row only matters for the 25
+/// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
 const TABLES: [&str; 23] = [

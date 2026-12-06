@@ -5,6 +5,7 @@
 
 pub mod addr;
 pub mod argv;
+pub mod batch_wait;
 pub mod clock;
 pub mod colleague;
 pub mod compaction;
@@ -29,11 +30,11 @@ pub use config::{
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
     CouncilSplit, DiscordConfig, EmbeddingsConfig, FirecrackerConfig, FleetConfig, FleetOwnership,
     FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig,
-    Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelConfig, ModelProvider,
-    ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
-    Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
-    SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig, SlackConfig,
-    TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender,
+    Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelBatch, ModelConfig,
+    ModelProvider, ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension,
+    RemoteSanMateo, Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
+    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig,
+    SlackConfig, TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender,
     san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};

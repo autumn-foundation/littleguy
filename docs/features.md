@@ -74,7 +74,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `scripts` | yes | `[scripts]`: `propose_script`, `run_script` and the Scripts tab. The owner accepts a script once, and a tick may run it (ADR 0046). Needs `sandbox`. | `sha2`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `sealed-keys` | yes | `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in house-keys.json, so the environment holds one secret (ADR 0040). | `san-mateo` |
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
-| `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage` and `recent_wakes`: the assistant reads its own run log and tick log to debug itself. | none |
+| `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and `web_fetch_stats`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, `read_skill_draft`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `reqwest`, `rustls`, `tokio-tungstenite` |
@@ -109,7 +109,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
-| `self-debug` | no | The run log and the tick log that the assistant reads to debug itself (`runlog`, `tick_log`). | none |
+| `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | no | The skill drafts of the assistant (`skill_drafts`). | none |
 

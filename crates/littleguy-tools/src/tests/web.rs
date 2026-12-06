@@ -13,7 +13,7 @@ use axum::routing::get;
 use serde_json::json;
 
 use super::ctx;
-use crate::{FetchTool, MAX_BODY_BYTES, MAX_REDIRECTS, SearchTool};
+use crate::{FetchLog, FetchTool, MAX_BODY_BYTES, MAX_REDIRECTS, SearchTool};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -34,6 +34,16 @@ async fn site() -> SocketAddr {
         .route(
             "/page",
             get(|| async { html("<h1>Tea</h1><p>Green &amp; black.</p><script>x()</script>") }),
+        )
+        .route(
+            "/spa",
+            get(|| async {
+                html(
+                    "<head><meta name=\"description\" content=\"A tea shop\">\
+                     <script id=\"__NEXT_DATA__\" type=\"application/json\">{\"tea\":1}</script>\
+                     </head><body><div id=\"__next\"></div></body>",
+                )
+            }),
         )
         .route("/plain", get(|| async { "just text" }))
         .route(
@@ -83,6 +93,61 @@ async fn a_page_comes_back_as_text() {
             .as_str()
             .unwrap()
             .starts_with("text/html")
+    );
+}
+
+/// A log that keeps each report.
+#[derive(Debug, Default)]
+struct Kept(Mutex<Vec<(String, Option<&'static str>)>>);
+
+impl FetchLog for Kept {
+    fn fetched(&self, host: &str, thin: Option<&'static str>) {
+        self.0.lock().unwrap().push((host.to_owned(), thin));
+    }
+}
+
+#[tokio::test]
+async fn a_client_rendered_page_is_flagged_thin_with_its_embedded_data() {
+    let addr = site().await;
+    let page = local_fetch(1000)
+        .execute(json!({"url": format!("http://{addr}/spa")}), &ctx(None))
+        .await
+        .unwrap();
+    assert_eq!(page["thin"], "empty_root");
+    assert_eq!(
+        page["embedded"],
+        "description: A tea shop\nnext-data: {\"tea\":1}"
+    );
+    let plain = local_fetch(1000)
+        .execute(json!({"url": format!("http://{addr}/page")}), &ctx(None))
+        .await
+        .unwrap();
+    assert!(plain.get("thin").is_none(), "{plain}");
+    assert!(plain.get("embedded").is_none(), "{plain}");
+}
+
+#[tokio::test]
+async fn each_page_is_reported_to_the_log_and_a_refusal_is_not() {
+    let addr = site().await;
+    let kept = Arc::new(Kept::default());
+    let tool = local_fetch(1000).log(kept.clone());
+    for path in ["spa", "page", "plain"] {
+        tool.execute(json!({"url": format!("http://{addr}/{path}")}), &ctx(None))
+            .await
+            .unwrap();
+    }
+    let refused = tool
+        .execute(json!({"url": format!("http://{addr}/image")}), &ctx(None))
+        .await;
+    assert!(refused.is_err());
+    let host = addr.ip().to_string();
+    assert_eq!(
+        *kept.0.lock().unwrap(),
+        [
+            (host.clone(), Some("empty_root")),
+            (host.clone(), None),
+            (host, None),
+        ]
     );
 }
 

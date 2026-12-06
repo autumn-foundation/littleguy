@@ -3,6 +3,7 @@
 //! - [`FetchTool`] reads one web page as text. It resolves the host first
 //!   and refuses an address that is not public, so a page or a model cannot
 //!   aim it at the router, a metadata service or a local daemon.
+//!   It flags a page that a script builds in the browser ([`thin`]).
 //! - [`SearchTool`] asks the Brave Search API for web results.
 //! - [`file_tools`] read and write the files of the persistent workspace of
 //!   the agent.
@@ -46,6 +47,8 @@ mod search;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "web")]
+pub mod thin;
 
 #[cfg(feature = "web")]
 pub use fetch::{FetchTool, MAX_BODY_BYTES, MAX_REDIRECTS};
@@ -58,6 +61,15 @@ pub use notes::{DEFAULT_MATCHES, Hit, limit_of, rank, search_notes_tool};
 pub use search::{BRAVE_ENDPOINT, SearchTool};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
+
+/// Where `web_fetch` reports each page that it read (ADR 0063).
+///
+/// The daemon keeps a small log of hosts and thin pages, so the owner
+/// learns how often a page needs a browser. A report never fails a fetch.
+pub trait FetchLog: Send + Sync + std::fmt::Debug {
+    /// Notes one page of `host`, with the reason when it came back thin.
+    fn fetched(&self, host: &str, thin: Option<&'static str>);
+}
 
 /// A tool failure that the model reads and can act on. It never retries.
 fn refuse(message: impl Into<String>) -> AgentError {

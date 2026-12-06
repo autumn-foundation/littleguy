@@ -111,9 +111,13 @@ pub fn decode(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
+        // An entity is short, so the `;` is looked for in the next bytes
+        // only. A search of the whole rest would make text with many `&`
+        // quadratic.
         let entity = rest
-            .find(';')
-            .filter(|end| *end <= 10)
+            .bytes()
+            .take(11)
+            .position(|b| b == b';')
             .and_then(|end| entity(&rest[1..end]).map(|c| (c, end)));
         if let Some((c, end)) = entity {
             out.push(c);
@@ -196,6 +200,19 @@ mod tests {
             "&bogus; & &#xZZ; &#99999999;"
         );
         assert_eq!(decode("R&amp;D &mdash; ok&hellip;"), "R&D — ok…");
+    }
+
+    #[test]
+    fn many_ampersands_decode_in_one_pass() {
+        let started = std::time::Instant::now();
+        let text = "&".repeat(1024 * 1024);
+        assert_eq!(decode(&text), text);
+        assert_eq!(to_text(&text), text);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     proptest! {

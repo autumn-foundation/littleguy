@@ -4,12 +4,17 @@
 //! - `failed_attempts`: the newest model or tool attempts that failed, and
 //!   why.
 //! - `model_usage`: the model calls of a window: tokens, cost and latency.
+//! - `web_fetch_stats`: how many pages `web_fetch` read in a window, and
+//!   how many came back thin because a script builds them (ADR 0063).
 //!
 //! Each tool runs one fixed, read-only query through
 //! [`littleguy_stores::RunLog`]. None of them reads a message. An error text
 //! can quote what failed, for example a page that a fetch read. So the two
 //! tools that return error text carry the `untrusted_input` label, as the
-//! web tools do. `[tools] runs` turns the three tools on or off.
+//! web tools do. `[tools] runs` turns the tools on or off.
+//!
+//! `web_fetch_stats` reads the fetch log of the memory store, not the
+//! runtime database. A thin page answers 200, so no failure shows it.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -17,8 +22,10 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
-use littleguy_stores::RunLog;
+use littleguy_stores::fetch_log::{Fetch, FetchStats};
 use littleguy_stores::runlog::{Failure, Run, Usage};
+use littleguy_stores::{RunLog, SqliteStores};
+use littleguy_tools::FetchLog;
 use serde_json::{Value, json};
 
 /// The rows of a call that names no limit.
@@ -195,6 +202,113 @@ pub fn tools(db: &Path) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
+/// The thin hosts that `web_fetch_stats` lists.
+const TOP_HOSTS: u32 = 10;
+
+/// The fetch log in the memory store, which `web_fetch` reports to.
+#[derive(Debug)]
+pub struct StoredFetches {
+    stores: Arc<SqliteStores>,
+}
+
+impl StoredFetches {
+    /// A log that writes to `stores`.
+    #[must_use]
+    pub fn new(stores: &Arc<SqliteStores>) -> Self {
+        Self {
+            stores: Arc::clone(stores),
+        }
+    }
+}
+
+impl FetchLog for StoredFetches {
+    fn fetched(&self, host: &str, thin: Option<&'static str>) {
+        let stores = Arc::clone(&self.stores);
+        let fetch = Fetch {
+            at_ms: Timestamp::now().as_millisecond(),
+            host: host.to_owned(),
+            thin: thin.map(str::to_owned),
+        };
+        let write = move || {
+            if let Err(error) = stores.record_fetch(&fetch) {
+                tracing::warn!(%error, "the fetch log did not write");
+            }
+        };
+        // A write waits on the store lock, so it runs off the async thread.
+        // The count is a hint, and a lost row costs nothing.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(write)),
+            Err(_) => write(),
+        }
+    }
+}
+
+/// The share of thin pages, in percent with one decimal.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the log keeps 5000 rows at most, far below 2^53"
+)]
+fn percent(stats: &FetchStats) -> f64 {
+    if stats.total == 0 {
+        return 0.0;
+    }
+    (stats.thin as f64 * 1000.0 / stats.total as f64).round() / 10.0
+}
+
+fn stats_json(since_ms: i64, stats: &FetchStats) -> Value {
+    let counts = |rows: &[(String, u64)], key: &str| {
+        rows.iter()
+            .map(|(name, n)| json!({key: name, "thin": n}))
+            .collect::<Vec<_>>()
+    };
+    json!({
+        "since": time(Some(since_ms)),
+        "pages": stats.total,
+        "thin": stats.thin,
+        "thin_percent": percent(stats),
+        "reasons": counts(&stats.reasons, "reason"),
+        "hosts": counts(&stats.hosts, "host"),
+    })
+}
+
+/// `web_fetch_stats` over the fetch log of `stores` (ADR 0063).
+#[must_use]
+pub fn fetch_stats(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
+    let stores = Arc::clone(stores);
+    FnTool::new(
+        "web_fetch_stats",
+        "Count the pages that web_fetch read in the last hours, and how many came back \
+         thin: a script builds the page in a browser, so the fetch got little text. It \
+         lists the reasons and the hosts with the most thin pages. Use it when the owner \
+         asks whether you need a browser.",
+        json!({
+            "type": "object",
+            "properties": {
+                "hours": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_HOURS,
+                    "description": "The window, in hours. Default 168, one week.",
+                },
+            },
+        }),
+        move |input| {
+            let stores = Arc::clone(&stores);
+            async move {
+                let hours = bounded(&input, "hours", 7 * 24, MAX_HOURS);
+                let since = Timestamp::now() - jiff::SignedDuration::from_hours(i64::from(hours));
+                let since_ms = since.as_millisecond();
+                let stats = blocking(move || stores.fetch_stats(since_ms, TOP_HOSTS)).await?;
+                Ok(stats_json(since_ms, &stats))
+            }
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    // A host comes from a URL that a page can name.
+    .label(labels::UNTRUSTED_INPUT)
+    .shared()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +320,52 @@ mod tests {
         assert_eq!(bounded(&json!({"limit": 500}), "limit", 10, 50), 50);
         assert_eq!(bounded(&json!({"limit": -3}), "limit", 10, 50), 10);
         assert_eq!(bounded(&json!({"limit": "7"}), "limit", 10, 50), 10);
+    }
+
+    #[tokio::test]
+    async fn fetch_stats_count_what_the_log_recorded() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let log = StoredFetches::new(&stores);
+        // Outside a runtime the write runs at once.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                log.fetched("notion.site", Some("empty_root"));
+                log.fetched("arxiv.org", None);
+                log.fetched("arxiv.org", None);
+                log.fetched("arxiv.org", None);
+            });
+        });
+        let tool = fetch_stats(&stores);
+        assert_eq!(tool.effect(), ToolEffect::ReadOnly);
+        let out = tool
+            .execute(
+                json!({"hours": 1}),
+                &autumn_harvest_agent::ToolContext {
+                    run_id: autumn_harvest_agent::RunId::new("run-1"),
+                    call_id: String::from("call-1"),
+                    session_id: None,
+                    step: 0,
+                    workspace: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["pages"], 4);
+        assert_eq!(out["thin"], 1);
+        assert_eq!(out["thin_percent"], 25.0);
+        assert_eq!(out["reasons"], json!([{"reason": "empty_root", "thin": 1}]));
+        assert_eq!(out["hosts"], json!([{"host": "notion.site", "thin": 1}]));
+    }
+
+    #[test]
+    fn no_pages_is_no_percent() {
+        assert!(percent(&FetchStats::default()).abs() < f64::EPSILON);
+        let stats = FetchStats {
+            total: 3,
+            thin: 1,
+            ..FetchStats::default()
+        };
+        assert!((percent(&stats) - 33.3).abs() < f64::EPSILON);
     }
 
     #[test]

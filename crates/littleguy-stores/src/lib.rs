@@ -51,6 +51,8 @@ pub mod camel_replies;
 pub mod conversations;
 #[cfg(feature = "council")]
 pub mod council;
+#[cfg(feature = "self-debug")]
+pub mod fetch_log;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -78,7 +80,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -169,6 +171,13 @@ CREATE TABLE IF NOT EXISTS tick_log (
     seen_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fetch_log (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    host  TEXT NOT NULL,
+    thin  TEXT
+);
+CREATE INDEX IF NOT EXISTS fetch_log_at ON fetch_log (at_ms);
 CREATE TABLE IF NOT EXISTS council_marks (
     kind    TEXT NOT NULL,
     item    INTEGER NOT NULL,
@@ -287,6 +296,9 @@ pub enum StoreError {
 ///
 /// Some rows change after a copy, such as the one row of `seen_marks`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
+///
+/// `fetch_log` is not copied. It only counts pages, and a fetch after the
+/// copy adds a row, so the old file would never go (ADR 0063).
 const TABLES: [&str; 23] = [
     "memory_scopes",
     "memory_edits",

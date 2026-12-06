@@ -475,15 +475,11 @@ impl Kit {
         let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
         let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
-        // The brief keeps its sent reports in the memory store, and the
-        // guard keeps its calls that wait. So each opens the store even
-        // when memory is off.
-        let stores =
-            if config.memory.enabled || config.brief.is_some() || asks || config.tools.plans {
-                Some(self.stores()?)
-            } else {
-                None
-            };
+        let stores = if needs_stores(config, asks) {
+            Some(self.stores()?)
+        } else {
+            None
+        };
         // The configured block sizes, for new scopes and the stored ones.
         let limits = [
             ("memory", config.memory.memory_chars),
@@ -509,6 +505,9 @@ impl Kit {
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
+        let calls = stores
+            .clone()
+            .and_then(|log| crate::ticks::TickCalls::new(&config.tools.tick_calls, log));
         let guard = approvals
             .clone()
             .map(|stores| self.guard(config, stores, flow, runtime, always));
@@ -552,6 +551,7 @@ impl Kit {
             crate::guard::Holds {
                 runs: self.presence.clone(),
                 colleague: Arc::clone(self.untrusted.colleague()),
+                tick_calls: calls,
             },
         );
         #[cfg(feature = "refine")]
@@ -571,6 +571,18 @@ impl Kit {
             refine,
         })
     }
+}
+
+/// Whether a load of `config` opens the memory store. The brief keeps its
+/// sent reports there, and the guard keeps its calls that wait, when `asks`.
+/// The tick rule counts the calls of named tools there too. So each opens
+/// the store even when memory is off.
+fn needs_stores(config: &Config, asks: bool) -> bool {
+    config.memory.enabled
+        || config.brief.is_some()
+        || asks
+        || config.tools.plans
+        || !config.tools.tick_calls.is_empty()
 }
 
 /// Refuses a section that this build leaves out, so a reload fails as the

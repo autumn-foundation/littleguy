@@ -69,6 +69,7 @@ pub mod scripts;
 pub mod seen;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
+pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
 pub mod waiting;
@@ -80,7 +81,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -178,6 +179,12 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     thin  TEXT
 );
 CREATE INDEX IF NOT EXISTS fetch_log_at ON fetch_log (at_ms);
+CREATE TABLE IF NOT EXISTS tick_calls (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    tool  TEXT NOT NULL,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tick_calls_tool_at ON tick_calls (tool, at_ms);
 CREATE TABLE IF NOT EXISTS council_marks (
     kind    TEXT NOT NULL,
     item    INTEGER NOT NULL,
@@ -299,6 +306,8 @@ pub enum StoreError {
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
 /// copy adds a row, so the old file would never go (ADR 0063).
+/// `tick_calls` is not copied for the same reason. A cap then starts again
+/// at the move, once.
 const TABLES: [&str; 23] = [
     "memory_scopes",
     "memory_edits",

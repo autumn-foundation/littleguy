@@ -1,5 +1,6 @@
 //! A tick that writes its workspace, end to end on the daemon (ADR
-//! `a-tick-writes-its-workspace`).
+//! `a-tick-writes-its-workspace`), and a tick that calls the tools that the
+//! owner names (ADR `a-tick-calls-named-tools`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -88,9 +89,14 @@ async fn noon(dir: &Path, config: &Config, outside: &Outside) -> (Daemon, HandCl
 
 /// Runs the heartbeat that falls due at 13:00.
 async fn run_the_tick(daemon: &mut Daemon, clock: &HandClock) {
+    run_the_tick_at(daemon, clock, "2026-11-14T13:00:01Z").await;
+}
+
+/// Runs the heartbeat that falls due just before `at`.
+async fn run_the_tick_at(daemon: &mut Daemon, clock: &HandClock, at: &str) {
     let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
     let before = stores.recent_ticks(8).unwrap().len();
-    clock.set("2026-11-14T13:00:01Z");
+    clock.set(at);
     for _ in 0..20 {
         daemon.tick().await.unwrap();
         if stores.recent_ticks(8).unwrap().len() > before {
@@ -242,4 +248,49 @@ async fn a_duplicate_message_names_no_run() {
     );
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick took the run of the duplicate");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_calls_a_named_tool_up_to_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "use send {}");
+    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 1)]);
+    let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(
+        outside.sends.load(Ordering::SeqCst),
+        1,
+        "the named tool ran"
+    );
+    // The next heartbeat is in the same day, so the cap holds.
+    run_the_tick_at(&mut daemon, &clock, "2026-11-14T14:00:01Z").await;
+    assert_eq!(
+        outside.sends.load(Ordering::SeqCst),
+        1,
+        "a tick passed the cap"
+    );
+    #[cfg(feature = "self-debug")]
+    {
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
+        assert!(outcome.contains("which is its cap"), "{outcome}");
+    }
+    // A person is never held to the cap of a tick.
+    clock.set("2026-11-14T14:30:00Z");
+    let answer = daemon
+        .handle_request(UID, request("p-2", "use send {}"))
+        .await;
+    assert_eq!(reply_text(&answer), "got: done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_tool_leaves_each_other_tool_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "use draft {}");
+    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 5)]);
+    let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(outside.calls(), 0, "the tick ran a tool that no one named");
 }

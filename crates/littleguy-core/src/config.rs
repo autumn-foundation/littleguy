@@ -69,6 +69,9 @@
 //! fetch_max_chars = 20000
 //! tick_writes = "workspace"
 //!
+//! [tools.tick_calls]
+//! fleet__fleet_chat = 6
+//!
 //! [approvals]
 //! approver = "123456789012345678"
 //! timeout_secs = 3600
@@ -250,6 +253,7 @@
 //! San Mateo integrations that it names, or on all of them (ADR 0031). Each
 //! `api_send` waits for a person.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use autumn_harvest_agent::ToolEffect;
@@ -401,6 +405,18 @@ pub enum ConfigError {
     /// A tick may write the workspace, but the file tools are off.
     #[error("tools.tick_writes = \"workspace\" needs tools.files = true")]
     TickWritesNoFiles,
+    /// A tick may call a named tool, but ticks run read-only.
+    #[error("tools.tick_calls needs tools.tick_writes = \"workspace\"")]
+    TickCallsNoWrites,
+    /// A name in `[tools.tick_calls]` cannot be a tool name.
+    #[error(
+        "tools.tick_calls: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`, \
+         such as fleet__fleet_chat"
+    )]
+    TickCallName(String),
+    /// A cap in `[tools.tick_calls]` is out of range.
+    #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
+    TickCallCap(String),
     /// The sandbox section is not valid.
     #[error("the sandbox section is not valid: {0}")]
     Sandbox(String),
@@ -1442,6 +1458,9 @@ pub struct ToolsConfig {
     pub fetch_max_chars: usize,
     /// What a tick may change (ADR `a-tick-writes-its-workspace`).
     pub tick_writes: TickWrites,
+    /// The tools that a tick may call beyond its workspace, each with the
+    /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
+    pub tick_calls: BTreeMap<String, u32>,
 }
 
 /// What a tick may change: a heartbeat, a brief, a reflection or a
@@ -1476,6 +1495,7 @@ impl Default for ToolsConfig {
             plans: true,
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
             tick_writes: TickWrites::None,
+            tick_calls: BTreeMap::new(),
         }
     }
 }
@@ -1500,6 +1520,37 @@ struct RawTools {
     /// own workspace. Each other tool that writes or acts outside stays
     /// refused on a tick.
     tick_writes: Option<TickWrites>,
+    /// Tools that a tick may call beyond its workspace, each with the most
+    /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
+    /// needs `tick_writes = "workspace"`.
+    tick_calls: Option<BTreeMap<String, u32>>,
+}
+
+/// Checks `[tools.tick_calls]`. A name is one that a tool can have, and a
+/// cap is from 1 to the proved bound.
+fn tick_calls(
+    raw: Option<&BTreeMap<String, u32>>,
+    writes: TickWrites,
+) -> Result<BTreeMap<String, u32>, ConfigError> {
+    let calls = raw.cloned().unwrap_or_default();
+    // Without actions on a tick, the engine refuses each call that writes.
+    // The key would then promise what it cannot keep.
+    if !calls.is_empty() && !writes.workspace() {
+        return Err(ConfigError::TickCallsNoWrites);
+    }
+    for (name, cap) in &calls {
+        let fits = (1..=64).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !fits {
+            return Err(ConfigError::TickCallName(name.clone()));
+        }
+        if !(1..=crate::tick_calls::MAX_TICK_CALLS).contains(cap) {
+            return Err(ConfigError::TickCallCap(name.clone()));
+        }
+    }
+    Ok(calls)
 }
 
 fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
@@ -1515,6 +1566,7 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
     if tick_writes.workspace() && !files {
         return Err(ConfigError::TickWritesNoFiles);
     }
+    let tick_calls = tick_calls(raw.tick_calls.as_ref(), tick_writes)?;
     Ok(ToolsConfig {
         web_fetch: raw.web_fetch.unwrap_or(defaults.web_fetch),
         web_search: raw.web_search.unwrap_or(defaults.web_search),
@@ -1523,6 +1575,7 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         plans: raw.plans.unwrap_or(defaults.plans),
         fetch_max_chars,
         tick_writes,
+        tick_calls,
     })
 }
 
@@ -3709,6 +3762,7 @@ mod tests {
                 plans: false,
                 fetch_max_chars: 500,
                 tick_writes: TickWrites::None,
+                tick_calls: BTreeMap::new(),
             }
         );
         let ticks =
@@ -3726,6 +3780,66 @@ mod tests {
         assert!(matches!(none, Err(ConfigError::TickWritesNoFiles)));
         let other = Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"all\"");
         assert!(other.is_err(), "a tick never gets every tool");
+    }
+
+    #[test]
+    fn a_tick_calls_the_tools_that_the_owner_names() {
+        let config = Config::parse(
+            "owner = \"mark\"\n[tools]\ntick_writes = \"workspace\"\n\
+             [tools.tick_calls]\nfleet__fleet_chat = 6\nboard__board_post = 1000",
+        )
+        .unwrap();
+        assert_eq!(
+            config.tools.tick_calls,
+            BTreeMap::from([
+                (String::from("board__board_post"), 1000),
+                (String::from("fleet__fleet_chat"), 6),
+            ])
+        );
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert!(none.tools.tick_calls.is_empty());
+    }
+
+    #[test]
+    fn a_tick_call_needs_a_tick_that_writes() {
+        let read =
+            Config::parse("owner = \"mark\"\n[tools]\n[tools.tick_calls]\nfleet__fleet_chat = 6");
+        assert!(matches!(read, Err(ConfigError::TickCallsNoWrites)));
+        // An empty table names no tool, so it needs nothing.
+        let empty = Config::parse("owner = \"mark\"\n[tools.tick_calls]\n").unwrap();
+        assert!(empty.tools.tick_calls.is_empty());
+    }
+
+    #[test]
+    fn a_bad_tick_call_is_refused() {
+        let parse = |table: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[tools]\ntick_writes = \"workspace\"\n[tools.tick_calls]\n{table}"
+            ))
+        };
+        assert!(matches!(
+            parse("fleet__fleet_chat = 0"),
+            Err(ConfigError::TickCallCap(_))
+        ));
+        assert!(matches!(
+            parse("fleet__fleet_chat = 1001"),
+            Err(ConfigError::TickCallCap(_))
+        ));
+        assert!(matches!(
+            parse("\"a.b\" = 1"),
+            Err(ConfigError::TickCallName(_))
+        ));
+        assert!(matches!(
+            parse("\"\" = 1"),
+            Err(ConfigError::TickCallName(_))
+        ));
+        let long = "a".repeat(65);
+        assert!(matches!(
+            parse(&format!("{long} = 1")),
+            Err(ConfigError::TickCallName(_))
+        ));
+        assert!(parse(&format!("{} = 1", "a".repeat(64))).is_ok());
+        assert!(parse("fleet__fleet_chat = -1").is_err());
     }
 
     #[test]

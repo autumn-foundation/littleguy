@@ -143,3 +143,11 @@ fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/reembed.rs",
     )
 }
+
+#[test]
+fn the_tick_calls_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tick_calls.rs",
+        "formal/verus/src/tick_calls.rs",
+    )
+}

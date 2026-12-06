@@ -17,6 +17,7 @@ pub mod patch_path;
 pub mod route;
 pub mod script_name;
 pub mod tenant_name;
+pub mod tick_calls;
 pub mod unread;
 
 verus! {

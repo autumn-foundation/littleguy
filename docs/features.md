@@ -45,9 +45,10 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
+| `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
+| `batch` | yes | `[model] batch = "unattended"`: the heartbeat, each reflection, each memory pass and the council go through the batch API of OpenRouter, at about half the price. A person who writes sends a waiting call live (ADR `unhurried-turns-go-by-batch`). | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
 | `chat-relay` | yes | `[chat_relay]`: Discord and Slack through the chat relay of zerg, which holds the one bot of a fleet and calls the relay hooks (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
@@ -58,7 +59,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `fleet` | no | `[fleet]`: a tenant per owner on the database fleet of autumn-web. The tenant holds the memory, the episodes, the approvals, the refine overlays and the OAuth connections. The fleet ships each tenant to a directory or an S3-compatible store. One `lg serve` serves each owner of `tenants` (ADR 0048). The runtime ships beside each tenant. With `[fleet.ownership]`, the fleet claims its slots in zerg and ships under the epoch (ADR 0053). The fleet needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-web/http-client`, `autumn-web/sqlite` |
 | `followups` | yes | `wake_me` and `cancel_wake`: the assistant books a wake to look at something again later. | none |
-| `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-core`, `regex`, `reqwest`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite` |
+| `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-core`, `regex`, `reqwest`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `thiserror`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite` |
 | `google` | no | `[google]`: the Gmail and Google Calendar tools. Needs `oauth`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
@@ -77,7 +78,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `sealed-keys` | yes | `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in house-keys.json, so the environment holds one secret (ADR 0040). | `san-mateo` |
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
 | `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and `web_fetch_stats`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
-| `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, `read_skill_draft`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
@@ -101,6 +102,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
+| `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
 | `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
 | `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `tracing` |
 
@@ -108,7 +110,8 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing` |
+| `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
+| `batch` | no | The batches that unattended model calls sent (`batches`, ADR `unhurried-turns-go-by-batch`). | `littleguy-core` |
 | `camel` | no | The replies of the camel reply routes, by message id, and the run of each op (`camel_replies`, `camel_runs`, ADR 0054). | none |
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |
 | `followups` | no | The wakes that the assistant books (`wakes`). | none |
@@ -119,7 +122,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
-| `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | no | The skill drafts of the assistant (`skill_drafts`). | none |
 
 ### `littleguy-tools`

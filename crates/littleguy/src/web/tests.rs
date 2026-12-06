@@ -1097,6 +1097,28 @@ async fn the_pages_load_their_script_and_style_from_the_binary() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_sql_page_shows_the_profile_of_the_daemon() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/sql").send().await.assert_status(401);
+    let token = sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/sql\"]", 1);
+    let page = rig.client.get("/sql").send().await;
+    page.assert_status(200);
+    page.assert_body_contains("LG_SLOW_QUERY_MS");
+    for id in ["connections", "slow", "statements", "sites"] {
+        page.assert_selector_count(&format!("section#{id}"), 1);
+    }
+    let reset = rig
+        .client
+        .post("/sql/reset")
+        .form(&format!("_csrf={token}"))
+        .send()
+        .await;
+    reset.assert_status(303);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_manage_page_holds_the_sections() {
     let rig = rig(&config(false)).await;
     rig.client.get("/manage").send().await.assert_status(401);
@@ -2119,7 +2141,7 @@ async fn the_pages_open_while_the_assistant_thinks() {
     tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
         .await
         .unwrap();
-    for path in ["/", "/workspace", "/manage"] {
+    for path in ["/", "/workspace", "/manage", "/sql"] {
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             rig.client.get(path).send(),

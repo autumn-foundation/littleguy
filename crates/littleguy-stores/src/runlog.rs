@@ -20,6 +20,8 @@ use std::time::Duration;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::{Connection, OpenFlags, params};
 
+use crate::sql_profile::{DbName, Profiled};
+
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -109,10 +111,13 @@ impl RunLog {
         }
     }
 
-    /// A connection that cannot write.
-    fn open(&self) -> Result<Connection, AgentError> {
+    /// A connection that cannot write. The SQL profile records it under
+    /// the caller (ADR sql-profiling).
+    #[track_caller]
+    fn open(&self) -> Result<Profiled, AgentError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&self.db, flags).map_err(|e| read_error(&e))?;
+        let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
         conn.busy_timeout(BUSY_TIMEOUT)
             .map_err(|e| read_error(&e))?;
         // Read only twice: the flag above, and the pragma for any statement
@@ -130,18 +135,27 @@ impl RunLog {
     /// Returns a `Tool` error when the file cannot be read.
     pub fn runs(&self, limit: u32, failed_only: bool) -> Result<Vec<Run>, AgentError> {
         let conn = self.open()?;
+        // A run takes its row when it starts, so the row order is the start
+        // order. The newest rows come first with no sort of the table. The
+        // failed runs come through the state index of the engine, which
+        // indexes `cast(state as blob)` (ADR sql-profiling).
+        let filter = if failed_only {
+            "WHERE cast(state as blob) IN (cast('FAILED' as blob), cast('TIMED_OUT' as blob), \
+                    cast('CANCELLED' as blob), cast('TERMINATED' as blob))"
+        } else {
+            ""
+        };
         let mut statement = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT exec_id, workflow_name, state, started_at, closed_at, \
                         workflow_attempt, schedule_name, error \
-                 FROM harvest_executions \
-                 WHERE ?1 = 0 OR state IN ('FAILED', 'TIMED_OUT', 'CANCELLED', 'TERMINATED') \
-                 ORDER BY coalesce(started_at, 0) DESC, rowid DESC \
-                 LIMIT ?2",
-            )
+                 FROM harvest_executions {filter} \
+                 ORDER BY rowid DESC \
+                 LIMIT ?1"
+            ))
             .map_err(|e| read_error(&e))?;
         let rows = statement
-            .query_map(params![i64::from(failed_only), cap(limit)], |row| {
+            .query_map(params![cap(limit)], |row| {
                 let micros = |at: Option<i64>| at.map(|at| at / 1000);
                 Ok(Run {
                     id: row.get(0)?,

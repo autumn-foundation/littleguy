@@ -132,8 +132,13 @@
     scroller.scrollTop = scroller.scrollHeight;
   };
   // A thread too short to scroll loads its older turns at once. A reader
-  // near the top loads them too.
+  // near the top loads them too. A hidden thread, such as one behind
+  // another tab on a phone, has no height at all. It loads nothing, or it
+  // would load the whole history.
   const more = () => {
+    if (scroller.clientHeight === 0) {
+      return;
+    }
     const button = older();
     const room = scroller.scrollHeight <= scroller.clientHeight;
     if (button && (room || (scroller.scrollTop < 240 && !follow))) {
@@ -332,7 +337,11 @@
 
   // Markdown, fonts and pictures change the height of the thread with no
   // change to its nodes, so a change of size keeps the place too.
-  new ResizeObserver(keepUp).observe(thread);
+  // A thread that shows again checks whether it fills its pane.
+  new ResizeObserver(() => {
+    keepUp();
+    more();
+  }).observe(thread);
 
   // Each piece of text changes the thread. Text hides the dots. A model
   // call that starts again, after a tool, clears the text, so the dots

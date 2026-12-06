@@ -166,6 +166,7 @@ impl View {
             }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
+            Request::SqlProfile => Ok(super::sql_profile()),
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)

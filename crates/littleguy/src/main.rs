@@ -26,6 +26,7 @@
 //! a feature that this build leaves out fails at start.
 
 mod approvals;
+mod batch;
 mod brief;
 #[cfg(feature = "camel")]
 mod camel;
@@ -475,7 +476,14 @@ enum ScriptCommand {
 async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
     let id = match &command {
         ScriptCommand::Retire { name } => {
-            return ask(socket, &Request::RetireScript { name: name.clone() }).await;
+            return ask(
+                socket,
+                &Request::RetireScript {
+                    name: name.clone(),
+                    sha256: None,
+                },
+            )
+            .await;
         }
         ScriptCommand::Decline { id } => {
             return ask(socket, &Request::DeclineScript { id: *id }).await;
@@ -727,6 +735,17 @@ fn build_model(
                 .model_name
                 .as_deref()
                 .with_context(|| format!("--model {flag} needs --model-name"))?;
+            // The `:batch` name answers 404 on the live endpoint, so the
+            // model calls the base name (ADR `unhurried-turns-go-by-batch`).
+            if provider == Provider::OpenRouter
+                && name.ends_with(littleguy_models::openai::BATCH_SUFFIX)
+            {
+                tracing::warn!(
+                    model = name,
+                    "a `:batch` model name answers 404 live, so lg calls the base model. \
+                     Set [model] batch = \"unattended\" for the batch price"
+                );
+            }
             let mut model = OpenAiModel::new(provider, api_key, name);
             if let Some(base_url) = &args.base_url {
                 model = model.base_url(base_url);
@@ -792,6 +811,69 @@ fn build_council(
         db,
         key,
     )
+}
+
+/// The plan of the batch model, when `[model] batch = "unattended"` (ADR
+/// `unhurried-turns-go-by-batch`). Only OpenRouter has the batch API that
+/// lg speaks, so another provider fails the start.
+#[cfg(feature = "batch")]
+fn build_batch(
+    args: &ServeArgs,
+    config: &littleguy_core::Config,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Option<batch::Plan>> {
+    if !config.model.batches() {
+        return Ok(None);
+    }
+    if args.model != ModelChoice::OpenRouter {
+        anyhow::bail!(
+            "[model] batch = \"unattended\" needs provider = \"openrouter\": only OpenRouter has the batch API that lg speaks"
+        );
+    }
+    let provider = Provider::OpenRouter;
+    let api_key = live_key(&key);
+    if api_key.is_empty() {
+        anyhow::bail!("set {} to batch with OpenRouter", provider.key_var());
+    }
+    let name = args
+        .model_name
+        .as_deref()
+        .context("[model] batch needs a model name")?;
+    let mut live = OpenAiModel::new(provider, api_key, name);
+    if let Some(base_url) = &args.base_url {
+        live = live.base_url(base_url);
+    }
+    if let Some(effort) = args.reasoning {
+        live = live.reasoning(effort.into());
+    }
+    #[cfg(feature = "council")]
+    let council = args.council_model_name.as_deref().map(|name| {
+        let mut council = OpenAiModel::new(provider, live_key(&key), name);
+        if let Some(base_url) = &args.base_url {
+            council = council.base_url(base_url);
+        }
+        council
+    });
+    #[cfg(not(feature = "council"))]
+    let council = None;
+    let minutes = littleguy_core::batch_wait::wait_minutes(
+        config.model.batch_wait_minutes,
+        config.heartbeat.as_ref().map(|beat| beat.every_minutes),
+    );
+    tracing::info!(model = name, minutes, "unattended calls go by batch");
+    Ok(Some(batch::Plan {
+        live,
+        council,
+        minutes,
+    }))
+}
+
+/// The OpenRouter key that `key` reads, or an empty one.
+#[cfg(feature = "batch")]
+fn live_key(key: &impl Fn(&str) -> Option<String>) -> String {
+    key(Provider::OpenRouter.key_var())
+        .filter(|key| !key.trim().is_empty())
+        .unwrap_or_default()
 }
 
 /// The Discord link, when `key` holds a bot token.
@@ -1546,6 +1628,10 @@ async fn start_owner(
             reviewer: build_reviewer(args, &db, secret)?,
             #[cfg(feature = "council")]
             council: build_council(args, &db, secret)?,
+            #[cfg(feature = "batch")]
+            batch: build_batch(args, &config, secret)?,
+            #[cfg(not(feature = "batch"))]
+            batch: None,
             keys: Arc::clone(&keys),
             #[cfg(feature = "aletheia")]
             aletheia,
@@ -1710,6 +1796,13 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
     let config = load_config(explicit.as_deref(), env)?;
     features::check(&config)?;
+    let slow = littleguy_stores::sql_profile::slow_of(
+        std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    littleguy_stores::sql_profile::global().set_slow(slow);
     let db = match args.db.clone() {
         Some(db) => db,
         None => env.db()?,
@@ -2175,6 +2268,42 @@ mod tests {
             with_model(&args, &offline.model).model,
             ModelChoice::Offline
         );
+    }
+
+    #[cfg(feature = "batch")]
+    #[test]
+    fn batches_need_openrouter_and_a_key_and_take_the_heartbeat_budget() {
+        let config = |text: &str| {
+            littleguy_core::Config::parse(&format!(
+                "owner = \"mark\"\n[model]\nbatch = \"unattended\"\n{text}"
+            ))
+            .unwrap()
+        };
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let none = |_: &str| None;
+        let router = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "a/b",
+        ]);
+        let on = config("[heartbeat]\nevery_minutes = 10");
+        let plan = build_batch(&router, &on, key).unwrap().unwrap();
+        assert_eq!(plan.minutes, 5, "half the heartbeat interval");
+        let set = config("batch_wait_minutes = 12");
+        assert_eq!(
+            build_batch(&router, &set, key).unwrap().unwrap().minutes,
+            12
+        );
+        let error = build_batch(&router, &on, none).unwrap_err();
+        assert!(error.to_string().contains("OPENROUTER_API_KEY"), "{error}");
+        let claude = serve_args(&["lg", "serve", "--model", "claude"]);
+        let error = build_batch(&claude, &on, key).unwrap_err();
+        assert!(error.to_string().contains("openrouter"), "{error}");
+        let off = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
+        assert!(build_batch(&claude, &off, key).unwrap().is_none());
     }
 
     fn serve_args(words: &[&str]) -> ServeArgs {

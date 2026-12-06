@@ -9,6 +9,7 @@
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
+//! agents_md = "Cite each source. Never push to main."
 //!
 //! [compaction]
 //! at_percent = 80
@@ -270,7 +271,7 @@ mod user;
 
 pub use chat_relay::ChatRelayConfig;
 pub use schema::{SCHEMA_FILE, config_schema};
-pub use user::{MAX_ABOUT_CHARS, UserConfig};
+pub use user::{MAX_ABOUT_CHARS, MAX_AGENTS_MD_CHARS, UserConfig};
 
 /// The system prompt when the config names none.
 pub const DEFAULT_SYSTEM: &str = "You are littleguy, a small and helpful personal assistant.";
@@ -292,6 +293,9 @@ pub enum ConfigError {
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
     ModelName(&'static str),
+    /// The wait budget of a batched tick is out of its bounds.
+    #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
+    BatchWait(u32),
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
     Parse(#[from] toml::de::Error),
@@ -310,6 +314,10 @@ pub enum ConfigError {
     /// The profile of the owner is too long (ADR 0066).
     #[error("user.about holds {0} characters, over the cap of {MAX_ABOUT_CHARS}")]
     UserAbout(usize),
+    /// The instructions of the owner for every agent are too long (ADR
+    /// `the-agents-md-of-the-owner`).
+    #[error("user.agents_md holds {0} characters, over the cap of {MAX_AGENTS_MD_CHARS}")]
+    UserAgentsMd(usize),
     /// The compaction percent is not from 1 to 100.
     #[error("compaction.at_percent must be from 1 to 100, not {0}")]
     CompactionPercent(u8),
@@ -1089,7 +1097,9 @@ pub enum ModelReasoning {
 pub struct ModelConfig {
     /// The provider, as `--model`.
     pub provider: Option<ModelProvider>,
-    /// The model name, as `--model-name`.
+    /// The model name, as `--model-name`. It wins over `LG_MODEL_NAME`.
+    /// Name the base model: a `:batch` name answers 404 for a chat, so
+    /// lg calls the base model. Set `batch` for the batch price.
     pub name: Option<String>,
     /// The reasoning effort, as `--reasoning`.
     pub reasoning: Option<ModelReasoning>,
@@ -1097,6 +1107,38 @@ pub struct ModelConfig {
     pub council_name: Option<String>,
     /// The model of the reviewer, as `--reviewer-model-name`.
     pub reviewer_name: Option<String>,
+    /// Which calls go through the batch API of OpenRouter, at about half
+    /// the price (ADR `unhurried-turns-go-by-batch`). `unattended` batches
+    /// the heartbeat, each reflection, each memory pass and the council.
+    /// A chat, the brief and a booked wake stay live. A person who writes
+    /// sends a waiting call live at once. Provider `openrouter` only.
+    pub batch: Option<ModelBatch>,
+    /// The most minutes that one tick waits for its batches, across every
+    /// step of its tool loop. A step after that goes live. Empty is half
+    /// the heartbeat interval, 20 at most. 25 at most.
+    #[schemars(range(min = 1, max = 25))]
+    pub batch_wait_minutes: Option<u32>,
+}
+
+/// Which model calls go through the batch API, in `[model]` (ADR
+/// `unhurried-turns-go-by-batch`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelBatch {
+    /// Every call is live.
+    #[default]
+    Off,
+    /// The heartbeat, each reflection, each memory pass and the council go
+    /// by batch.
+    Unattended,
+}
+
+impl ModelConfig {
+    /// Whether the unattended calls go by batch.
+    #[must_use]
+    pub fn batches(&self) -> bool {
+        self.batch == Some(ModelBatch::Unattended)
+    }
 }
 
 /// Checks `[model]`: a name that is set is not empty.
@@ -1109,6 +1151,11 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         if value.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(ConfigError::ModelName(key));
         }
+    }
+    if let Some(minutes) = raw.batch_wait_minutes
+        && !(1..=crate::batch_wait::MAX_WAIT_MINUTES).contains(&minutes)
+    {
+        return Err(ConfigError::BatchWait(minutes));
     }
     Ok(ModelConfig {
         name: raw.name.map(|name| name.trim().to_owned()),
@@ -5500,6 +5547,22 @@ mod tests {
         assert!(empty.to_string().contains("model.name"), "{empty}");
         assert!(parse("[model]\nprovider = \"gemini\"").is_err());
         assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
+    }
+
+    #[test]
+    fn the_model_section_turns_batches_on_and_bounds_their_wait() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"));
+        let off = parse("").unwrap();
+        assert!(!off.model.batches());
+        assert!(!parse("batch = \"off\"").unwrap().model.batches());
+        let on = parse("batch = \"unattended\"\nbatch_wait_minutes = 12").unwrap();
+        assert!(on.model.batches());
+        assert_eq!(on.model.batch_wait_minutes, Some(12));
+        for bad in [0, 26] {
+            let error = parse(&format!("batch_wait_minutes = {bad}")).unwrap_err();
+            assert!(error.to_string().contains("batch_wait_minutes"), "{error}");
+        }
+        assert!(parse("batch = \"always\"").is_err());
     }
 
     #[test]

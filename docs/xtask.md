@@ -4,7 +4,7 @@
 |---|---|
 | `cargo xtask fmt` | `cargo fmt --all --check` |
 | `cargo xtask clippy` | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` |
-| `cargo xtask test` | `cargo test --workspace --all-features --locked` |
+| `cargo xtask test` | `cargo test --workspace --all-features --locked`, with `LG_SQL_STRICT=1`: a query plan that scans a growing table fails the test that runs it (ADR sql-profiling). |
 | `cargo xtask features` | For each crate with features: clippy on every target with no features, with each feature alone and with all features, warnings denied. Then its tests with no features. |
 | `cargo xtask feature-docs [--write]` | Renders the tables of [`features.md`](features.md) from the manifests, and fails when the file differs. `--write` updates the file. |
 | `cargo xtask config-schema [--write]` | Runs the test that compares [`config/lg-config.schema.json`](config/lg-config.schema.json) with the config types, and fails when the file differs. `--write` renders the file again. `cargo xtask test` runs the same check. |

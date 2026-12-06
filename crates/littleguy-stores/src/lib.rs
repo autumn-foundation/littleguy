@@ -45,6 +45,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
 pub mod approvals;
+#[cfg(feature = "batch")]
+pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
 #[cfg(feature = "history")]
@@ -70,6 +72,7 @@ pub mod scripts;
 pub mod seen;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
+pub mod sql_profile;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
@@ -89,6 +92,10 @@ pub const SCHEMA_VERSION: i64 = 16;
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
 
+/// The tables of the stores, and the indexes that the SQL profile asked
+/// for (ADR sql-profiling). An index serves a lookup by status, by owner
+/// row or by time. Each `IF NOT EXISTS` runs at each open, so an older
+/// file gets the indexes with no new version.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS memory_scopes (
     scope  TEXT PRIMARY KEY,
@@ -286,6 +293,13 @@ CREATE TABLE IF NOT EXISTS memory_samples (
     versions INTEGER NOT NULL,
     bytes    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS model_batches (
+    key      TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    at_ms    INTEGER NOT NULL,
+    outcome  TEXT NOT NULL DEFAULT 'waiting'
+);
+CREATE INDEX IF NOT EXISTS model_batches_at ON model_batches (at_ms);
 CREATE TABLE IF NOT EXISTS camel_runs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id     TEXT NOT NULL UNIQUE,
@@ -293,6 +307,21 @@ CREATE TABLE IF NOT EXISTS camel_runs (
     held       INTEGER NOT NULL,
     at_ms      INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
+CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
+CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
+CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
+CREATE INDEX IF NOT EXISTS goal_notes_goal ON goal_notes (goal, id);
+CREATE INDEX IF NOT EXISTS skill_drafts_status ON skill_drafts (status, name);
+CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
+CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
+CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
+CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
+CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
+CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
+CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
+CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
+CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
 ";
 
 /// An error that opens no store.
@@ -316,6 +345,8 @@ pub enum StoreError {
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
 /// copy adds a row, so the old file would never go (ADR 0063).
+/// `model_batches` is not copied either. A row only matters for the 25
+/// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
 const TABLES: [&str; 23] = [
@@ -430,7 +461,8 @@ impl SqliteStores {
         prepare(&conn)
     }
 
-    fn with_connection(conn: Connection) -> Result<Self, StoreError> {
+    fn with_connection(mut conn: Connection) -> Result<Self, StoreError> {
+        sql_profile::global().attach(&mut conn, sql_profile::DbName::Stores)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         prepare(&conn)?;
         Ok(Self {
@@ -499,8 +531,10 @@ impl SqliteStores {
                 rows.logs.push((scope, decode(&log)?));
             }
             {
-                let mut statement =
-                    conn.prepare("SELECT scope, key, error FROM memory_edits ORDER BY seq")?;
+                let mut statement = conn.prepare(
+                    "SELECT scope, key, error FROM memory_edits ORDER BY seq \
+                     /* scan: the move to AletheiaDB copies each row */",
+                )?;
                 let edits =
                     statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 rows.edits = edits.collect::<rusqlite::Result<_>>()?;
@@ -524,22 +558,31 @@ impl SqliteStores {
         })
     }
 
-    /// Runs `f` on a connection of the stores.
+    /// Runs `f` on a connection of the stores. The SQL profile records the
+    /// call under the file and line of its caller (ADR sql-profiling).
+    #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, E>,
     ) -> Result<T, E> {
+        let site = std::panic::Location::caller();
+        let profiler = sql_profile::global();
+        let db = sql_profile::DbName::Stores;
+        let asked = std::time::Instant::now();
         let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = asked.elapsed();
         match &mut *source {
-            Source::Held(conn) => f(conn),
+            Source::Held(conn) => profiler.run(db, site, waited, conn, f),
             Source::Shared(path) => {
                 let mut conn = connect_shared(path)?;
-                f(&mut conn)
+                profiler.attach(&mut conn, db)?;
+                profiler.run(db, site, waited, &mut conn, f)
             }
         }
     }
 
     /// Runs `f` in one immediate transaction, and commits when it succeeds.
+    #[track_caller]
     fn write<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
@@ -554,6 +597,7 @@ impl SqliteStores {
     }
 
     /// Runs `f` on the connection, for a read.
+    #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
         self.connected(|conn| f(conn)).map_err(Failure::into_agent)
     }
@@ -967,11 +1011,13 @@ pub fn tables_empty(conn: &Connection, tables: &[&str]) -> Result<bool, StoreErr
 
 fn tables_are_empty(conn: &Connection, tables: &[&str]) -> rusqlite::Result<bool> {
     tables.iter().try_fold(true, |empty, table| {
-        let rows: i64 =
-            conn.query_row(&format!("SELECT COUNT(*) FROM main.{table}"), [], |row| {
-                row.get(0)
-            })?;
-        Ok(empty && rows == 0)
+        // One row answers, so the read never counts the whole table.
+        let any: bool = conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM main.{table} LIMIT 1)"),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(empty && !any)
     })
 }
 

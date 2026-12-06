@@ -130,6 +130,7 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_request_bytes": config.max_request_bytes,
             // The length only. The text is in every model call already.
             "user_about_chars": config.user.about.as_ref().map(|about| about.chars().count()),
+            "user_agents_md_chars": config.user.agents_md.as_ref().map(|rules| rules.chars().count()),
             "clock": config.clock_on(),
         },
         "tools": {
@@ -191,6 +192,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "reasoning": config.model.reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
             "council_name": config.model.council_name,
             "reviewer_name": config.model.reviewer_name,
+            "batch": config.model.batches(),
+            "batch_wait_minutes": config.model.batch_wait_minutes,
         },
         "council": config.council.as_ref().map(|council| json!({
             "accept": council.accept.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),

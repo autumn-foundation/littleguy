@@ -482,10 +482,10 @@ async fn a_revision_retires_the_old_file_and_pins_the_new_one() {
 async fn retire_and_decline_leave_nothing_to_run() {
     let bench = Bench::new(false);
     bench.accepted("echo-args", ECHO).await;
-    bench.scripts.retire("echo-args").unwrap();
+    bench.scripts.retire("echo-args", None).unwrap();
     assert!(!bench.folder().join("echo-args.sh").exists());
     assert!(bench.folder().join(RETIRED).is_dir(), "nothing is deleted");
-    assert!(bench.scripts.retire("echo-args").is_err());
+    assert!(bench.scripts.retire("echo-args", None).is_err());
     assert!(
         bench
             .call("run_script", json!({"name": "echo-args"}), "r1")
@@ -621,4 +621,114 @@ async fn acceptance_into_a_folder_that_fails_names_the_folder() {
     let (drafts, scripts, _) = bench.listing();
     assert_eq!(drafts.len(), 1, "the draft still waits");
     assert_eq!(scripts, []);
+}
+
+fn owner_script<'a>(name: &'a str, code: &'a str) -> OwnerScript<'a> {
+    OwnerScript {
+        name,
+        runtime: "sh",
+        description: "Print each argument on a line.",
+        code,
+    }
+}
+
+#[tokio::test]
+async fn the_owner_adds_a_script_that_runs_with_no_draft() {
+    let bench = Bench::new(false);
+    let name = bench.scripts.add(&owner_script("echo-args", ECHO), None);
+    assert_eq!(name.as_deref(), Ok("echo-args"));
+    let (drafts, scripts, _) = bench.listing();
+    assert_eq!(drafts, []);
+    assert_eq!(scripts[0].sha256, sha256(ECHO.as_bytes()));
+    assert_eq!(scripts[0].code.as_deref(), Some(ECHO), "the exact bytes");
+    assert!(scripts[0].fault.is_none());
+    bench
+        .call(
+            "run_script",
+            json!({"name": "echo-args", "args": ["a"]}),
+            "r1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench.jobs(), 1);
+}
+
+#[tokio::test]
+async fn an_add_never_lands_over_a_script_that_it_did_not_read() {
+    let bench = Bench::new(false);
+    bench.accepted("echo-args", ECHO).await;
+    // A taken name needs the hash of the script that it replaces.
+    let refused = bench
+        .scripts
+        .add(&owner_script("echo-args", "echo two\n"), None);
+    assert!(refused.unwrap_err().contains("Retire it first"));
+    let stale = bench
+        .scripts
+        .add(&owner_script("echo-args", "echo two\n"), Some("00"));
+    assert!(stale.unwrap_err().contains("changed since you read it"));
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(
+        scripts[0].sha256,
+        sha256(ECHO.as_bytes()),
+        "nothing changed"
+    );
+    let pinned = scripts[0].sha256.clone();
+    bench
+        .scripts
+        .add(&owner_script("echo-args", "echo two\n"), Some(&pinned))
+        .unwrap();
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(scripts[0].sha256, sha256(b"echo two\n"));
+    assert!(
+        bench.folder().join(RETIRED).is_dir(),
+        "the old file is kept"
+    );
+    // A replace of a name that no script has is refused too.
+    let missing = bench
+        .scripts
+        .add(&owner_script("other", ECHO), Some(&pinned));
+    assert!(missing.unwrap_err().contains("no accepted script"));
+}
+
+#[tokio::test]
+async fn an_add_checks_the_name_runtime_description_and_code() {
+    let bench = Bench::new(false);
+    let bad_name = owner_script("../x", ECHO);
+    assert!(bench.scripts.add(&bad_name, None).is_err());
+    let bad_runtime = OwnerScript {
+        runtime: "ruby",
+        ..owner_script("echo-args", ECHO)
+    };
+    assert!(
+        bench
+            .scripts
+            .add(&bad_runtime, None)
+            .unwrap_err()
+            .contains("ruby")
+    );
+    let no_description = OwnerScript {
+        description: "  ",
+        ..owner_script("echo-args", ECHO)
+    };
+    assert!(bench.scripts.add(&no_description, None).is_err());
+    assert!(
+        bench
+            .scripts
+            .add(&owner_script("echo-args", " \n"), None)
+            .is_err()
+    );
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(scripts, []);
+}
+
+#[tokio::test]
+async fn a_retire_with_a_hash_keeps_a_script_that_changed() {
+    let bench = Bench::new(false);
+    bench.accepted("echo-args", ECHO).await;
+    let stale = bench.scripts.retire("echo-args", Some("00"));
+    assert!(stale.unwrap_err().contains("changed since you read it"));
+    assert_eq!(bench.listing().1.len(), 1, "the script stays");
+    let pinned = sha256(ECHO.as_bytes());
+    bench.scripts.retire("echo-args", Some(&pinned)).unwrap();
+    assert_eq!(bench.listing().1, []);
 }

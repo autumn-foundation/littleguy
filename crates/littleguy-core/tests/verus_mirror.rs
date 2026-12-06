@@ -159,3 +159,11 @@ fn the_latency_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/latency.rs",
     )
 }
+
+#[test]
+fn the_batch_wait_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/batch_wait.rs",
+        "formal/verus/src/batch_wait.rs",
+    )
+}

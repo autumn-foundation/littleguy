@@ -211,6 +211,7 @@ pub fn render(response: &Response) -> (String, bool) {
             ideas,
             answered,
         } => (render_plans(goals, ideas, answered), true),
+        Response::SqlProfile { profile } => (render_sql(profile), true),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -405,6 +406,34 @@ pub fn render_patch(patch: &PatchEntry) -> String {
 }
 
 /// One line per goal and per idea, with its number.
+/// The SQL profile as lines: the slowest statements by total time, each
+/// with its runs and the flags of its plan (ADR sql-profiling).
+fn render_sql(profile: &littleguy_stores::sql_profile::Snapshot) -> String {
+    use littleguy_stores::sql_profile::millis;
+    let mut lines = vec![format!(
+        "{} statement(s), {} slow, slow at {}",
+        profile.statements.len(),
+        profile.slow_list.len(),
+        millis(profile.slow)
+    )];
+    for stat in profile.statements.iter().take(10) {
+        let flag = if stat.flags.is_clean() {
+            String::new()
+        } else {
+            format!(" [scans {}]", stat.flags.scans.join(", "))
+        };
+        lines.push(format!(
+            "{} {} runs, {} total, {} max: {}{flag}",
+            stat.db,
+            stat.runs,
+            millis(stat.total),
+            millis(stat.max),
+            stat.sql
+        ));
+    }
+    lines.join("\n")
+}
+
 fn render_plans(goals: &[GoalEntry], ideas: &[IdeaEntry], answered: &[IdeaEntry]) -> String {
     let mut lines = Vec::new();
     for goal in goals {

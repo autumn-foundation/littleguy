@@ -12,6 +12,8 @@ use std::time::Duration;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
+use crate::sql_profile::{DbName, Profiled};
+
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -34,10 +36,13 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
     )
 }
 
-/// A connection to `db` that cannot write.
-fn open(db: &Path) -> Result<Connection, AgentError> {
+/// A connection to `db` that cannot write. The SQL profile records it
+/// under the caller (ADR sql-profiling).
+#[track_caller]
+fn open(db: &Path) -> Result<Profiled, AgentError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db, flags).map_err(|e| read_error(&e))?;
+    let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| read_error(&e))?;
     conn.pragma_update(None, "query_only", true)

@@ -65,10 +65,46 @@
         }
       ]
     },
+    "ModelBatch": {
+      "description": "Which model calls go through the batch API, in `[model]` (ADR\n`unhurried-turns-go-by-batch`).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Every call is live.",
+          "type": "string"
+        },
+        {
+          "const": "unattended",
+          "description": "The heartbeat, each reflection, each memory pass and the council go\nby batch.",
+          "type": "string"
+        }
+      ]
+    },
     "ModelConfig": {
       "additionalProperties": false,
       "description": "The models of the agent, from `[model]` (ADR 0060).\n\nEach key that is set wins over its flag and its variable. So a control\nplane that writes the config picks the model of each agent. The API\nkeys stay in the environment.",
       "properties": {
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelBatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which calls go through the batch API of OpenRouter, at about half\nthe price (ADR `unhurried-turns-go-by-batch`). `unattended` batches\nthe heartbeat, each reflection, each memory pass and the council.\nA chat, the brief and a booked wake stay live. A person who writes\nsends a waiting call live at once. Provider `openrouter` only."
+        },
+        "batch_wait_minutes": {
+          "description": "The most minutes that one tick waits for its batches, across every\nstep of its tool loop. A step after that goes live. Empty is half\nthe heartbeat interval, 20 at most. 25 at most.",
+          "format": "uint32",
+          "maximum": 25,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "council_name": {
           "description": "The model of the council, as `--council-model-name`.",
           "type": [
@@ -77,7 +113,7 @@
           ]
         },
         "name": {
-          "description": "The model name, as `--model-name`.",
+          "description": "The model name, as `--model-name`. It wins over `LG_MODEL_NAME`.\nName the base model: a `:batch` name answers 404 for a chat, so\nlg calls the base model. Set `batch` for the batch price.",
           "type": [
             "string",
             "null"
@@ -1552,6 +1588,14 @@
         "about": {
           "description": "What the owner wrote about themselves: who they are, how they work\nand what they want from the assistant. Each model call of the\nassistant starts with it. At most 4000 characters. An empty text sets\nno profile.",
           "maxLength": 4000,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agents_md": {
+          "description": "The standing instructions of the owner for every agent, as an\n`AGENTS.md`: the rules and the habits that each agent of the owner\nkeeps. Each model call of the assistant starts with it, before the\nprofile. At most 8000 characters. An empty text sets none.",
+          "maxLength": 8000,
           "type": [
             "string",
             "null"

@@ -276,9 +276,13 @@ pub fn move_status(dir: &Path, json: bool) -> Result<String> {
 
 /// Keeps the memory of the assistant in the store, and an episode log that
 /// the scheduled pass reads.
+///
+/// `model` names the harness model of each pass, such as the batch model
+/// (ADR `unhurried-turns-go-by-batch`). `None` takes the profile model.
 #[must_use]
-pub fn profile(profile: AgentProfile, config: &MemoryConfig) -> AgentProfile {
+pub fn profile(profile: AgentProfile, config: &MemoryConfig, model: Option<&str>) -> AgentProfile {
     let mut episodes = EpisodeSettings::default();
+    episodes.model = model.map(str::to_owned);
     // A batch that fits the output cap of a pass (ADR 0030).
     episodes.max_pass_episodes = config.pass_episodes;
     // A pass goes with no cap unless `[memory] pass_tokens` sets one (ADR

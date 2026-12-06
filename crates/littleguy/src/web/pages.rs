@@ -324,22 +324,45 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
 /// at its end, and the older turns load as the owner scrolls up.
 const THREAD_WINDOW: usize = 40;
 
-/// The turns `start..end` of `count` to show for a read before `before`:
-/// at most [`THREAD_WINDOW`] of them, the last ones before it.
-pub(super) fn thread_window(count: usize, before: Option<usize>) -> std::ops::Range<usize> {
-    let end = before.map_or(count, |before| before.min(count));
+/// The turns `start..end` of `count` to show for a read that ends at
+/// `end`: at most [`THREAD_WINDOW`] of them, the last ones before it.
+pub(super) fn thread_window(count: usize, end: Option<usize>) -> std::ops::Range<usize> {
+    let end = end.map_or(count, |end| end.min(count));
     end.saturating_sub(THREAD_WINDOW)..end
 }
 
-/// The turns of `turns` before `before`, with a button for the older ones
-/// above them. The chat script presses it when the owner scrolls near the
-/// top, and the answer takes its place.
-fn thread_turns(turns: &[Turn], before: Option<usize>) -> Markup {
-    let shown = thread_window(turns.len(), before);
+/// The key of a turn: a hash of who wrote it and its text. The thread is
+/// a rolling transcript, so an index moves as old turns leave it. The key
+/// finds the same turn again.
+pub(super) fn turn_key(turn: &Turn) -> String {
+    format!(
+        "{:016x}",
+        crate::fnv::fnv1a(&format!("{:?}\n{}", turn.from, turn.text))
+    )
+}
+
+/// Where a read before the turn `index` with the key `key` ends now: at
+/// the turn with that key nearest to `index`. A turn that left the
+/// transcript has no older turns left, so the read ends at 0.
+pub(super) fn cursor_end(turns: &[Turn], index: usize, key: &str) -> usize {
+    turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| turn_key(turn) == key)
+        .map(|(at, _)| at)
+        .min_by_key(|at| at.abs_diff(index))
+        .unwrap_or(0)
+}
+
+/// The turns of `turns` that end at `end`, with a button for the older
+/// ones above them. The chat script presses it when the owner scrolls
+/// near the top, and the answer takes its place.
+fn thread_turns(turns: &[Turn], end: Option<usize>) -> Markup {
+    let shown = thread_window(turns.len(), end);
     html! {
-        @if shown.start > 0 {
+        @if let Some(first) = turns.get(shown.start).filter(|_| shown.start > 0) {
             button.quiet.older type="button"
-                hx-get=(format!("/thread?before={}", shown.start))
+                hx-get=(format!("/thread?before={}&key={}", shown.start, turn_key(first)))
                 hx-trigger="click, lg-older" hx-target="this" hx-swap="outerHTML"
                 hx-disabled-elt="this" {
                 "Earlier messages"
@@ -349,14 +372,16 @@ fn thread_turns(turns: &[Turn], before: Option<usize>) -> Markup {
     }
 }
 
-/// The query of a thread read.
+/// The query of a thread read: the index and the key of the first turn
+/// that the page shows.
 #[derive(Debug, Deserialize)]
 struct ThreadQuery {
-    before: Option<usize>,
+    before: usize,
+    key: String,
 }
 
-/// The turns of the conversation before `before`, for the chat to put
-/// above the turns that it shows.
+/// The turns of the conversation before a turn that the page shows, for
+/// the chat to put above it.
 #[get("/thread")]
 async fn thread(
     State(state): State<AppState>,
@@ -368,7 +393,10 @@ async fn thread(
         Err(refused) => return *refused,
     };
     match ask(&web, Request::History).await {
-        Answer::History { turns } => thread_turns(&turns, query.before).into_response(),
+        Answer::History { turns } => {
+            let end = cursor_end(&turns, query.before, &query.key);
+            thread_turns(&turns, Some(end)).into_response()
+        }
         other => note(&other).into_response(),
     }
 }

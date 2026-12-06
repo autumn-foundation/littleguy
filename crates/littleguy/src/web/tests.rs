@@ -2276,8 +2276,36 @@ fn a_thread_read_shows_the_last_turns_before_its_mark() {
     assert_eq!(thread_window(95, None), 55..95);
     assert_eq!(thread_window(95, Some(55)), 15..55);
     assert_eq!(thread_window(95, Some(15)), 0..15);
-    // A mark past the end, after a new conversation, reads the end.
     assert_eq!(thread_window(10, Some(55)), 0..10);
+}
+
+#[test]
+fn a_cursor_finds_its_turn_after_the_transcript_rolls() {
+    use crate::protocol::{Speaker, Turn};
+    use crate::web::pages::{cursor_end, turn_key};
+    let turns: Vec<Turn> = (0..100)
+        .map(|n| Turn {
+            from: Speaker::Person,
+            text: format!("turn {n}"),
+        })
+        .collect();
+    let key = turn_key(&turns[60]);
+    assert_eq!(cursor_end(&turns, 60, &key), 60);
+    // Two turns leave the transcript and two arrive: turn 60 is at 58.
+    let rolled: Vec<Turn> = turns[2..]
+        .iter()
+        .cloned()
+        .chain((100..102).map(|n| Turn {
+            from: Speaker::Person,
+            text: format!("turn {n}"),
+        }))
+        .collect();
+    assert_eq!(cursor_end(&rolled, 60, &key), 58);
+    // A turn that left has no older turns left.
+    assert_eq!(cursor_end(&rolled, 0, &turn_key(&turns[0])), 0);
+    // Of two equal turns, the one nearest the index wins.
+    let twice = vec![turns[5].clone(), turns[1].clone(), turns[5].clone()];
+    assert_eq!(cursor_end(&twice, 2, &turn_key(&turns[5])), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2301,11 +2329,11 @@ async fn a_long_chat_opens_at_its_end_and_loads_older_turns() {
     }
     let home = rig.client.get("/").send().await;
     home.assert_selector_count("#thread .msg", 40);
-    assert_eq!(
-        home.selector_attr("#thread > button.older", "hx-get"),
-        [Some("/thread?before=2".to_owned())]
-    );
-    let older = rig.client.get("/thread?before=2").send().await;
+    let more = home.selector_attr("#thread > button.older", "hx-get");
+    assert_eq!(more.len(), 1);
+    let more = more[0].clone().unwrap();
+    assert!(more.starts_with("/thread?before=2&key="), "{more}");
+    let older = rig.client.get(&more).send().await;
     older.assert_status(200);
     assert_eq!(older.selector_text(".msg.you .body"), ["message 0"]);
     assert_eq!(older.selector_count(".msg"), 2);

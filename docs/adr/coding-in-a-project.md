@@ -94,14 +94,19 @@ workspace, that `run_code` can work in. Nothing in it names a language.
   owner writes this by hand. A tool that the image lacks
   goes in a custom image of Sprites 2, or in a script that the owner
   accepted (ADR 0046) and that installs into a toolchain folder.
-- **Two phases: fetch, then build.** `project_fetch` runs the fetch
-  command of each toolchain of the project, with the network, to fill
-  the cache. The command is config, not model code, and each preset
-  runs no code of the repository: `cargo fetch`, `npm ci
-  --ignore-scripts`, `pip download --only-binary=:all:`, `go mod
-  download`. A command that the owner adds follows the `approve` rules
-  of a networked run: the reviewer decides, and asks the owner when it
-  is unsure. Every `run_code` call in a project has no network, so with
+- **Two phases: fetch, then build.** `project_fetch` fills the cache
+  with the network. It runs the fetch command of each toolchain, which
+  is config, not model code. A fixed command is not enough, because the
+  checkout configures the tool: a `.cargo/config.toml` can name a
+  `rustc-wrapper`, and an `.npmrc` can name a script shell. So the fetch
+  never runs in the checkout. The daemon copies only the manifest files
+  that the toolchain names (for Rust, each `Cargo.toml` and
+  `Cargo.lock`) into a clean fetch folder, and runs the command there,
+  in the private root, with a tool config that the daemon writes. The
+  presets: `cargo fetch`, `npm ci --ignore-scripts`, `pip download
+  --only-binary=:all:`, `go mod download`. The fetch still runs the
+  tool on text of the repository, so it may still be steered to reach
+  a host. Every `run_code` call in a project has no network, so with
   `approve = "local"` it runs unasked. Build and test run offline from
   the cache. Code from a repository (a `build.rs`, a `postinstall`)
   runs only there, with no network and no secrets. A lifecycle script
@@ -167,9 +172,9 @@ Mark answered both questions on 2026-12-06.
 - **A fetch skips the reviewer under an egress policy.** zerg writes
   `[projects] egress = "registries"` only when it holds the Sprite to the
   package registries policy of Sprites 2 (zerg ADR `repos-through-zerg`).
-  With that key, every fetch command runs unasked, the ones that an owner
-  adds included. Without it, a command that the owner adds goes through
-  the reviewer, and a preset runs unasked.
+  With that key, every fetch runs unasked, since the policy bounds the
+  hosts that it can reach. Without it, every fetch goes through the
+  reviewer.
 
 ## Consequences
 

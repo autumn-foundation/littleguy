@@ -1168,13 +1168,15 @@ fn skills_view(
         .chain(
             invalid
                 .iter()
-                .map(|file| (Tab::Skills.url(None), SkillItem::Invalid(file))),
+                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
         )
         .collect();
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
         SkillItem::Skill(skill) => name == Some(skill.name.as_str()),
-        SkillItem::Invalid(_) => false,
+        // A file that does not load opens by its path. A skill name holds
+        // no `/`, so a path never opens a skill.
+        SkillItem::Invalid(file) => name == Some(file.path.as_str()),
     };
     let open = items
         .iter()

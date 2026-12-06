@@ -1597,6 +1597,29 @@ async fn the_owner_adds_and_edits_a_skill_on_the_skills_tab() {
         .assert_status(401);
 }
 
+/// Each SKILL.md that does not load has its own link, which opens it.
+#[cfg(feature = "skills")]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_skill_file_that_does_not_load_opens() {
+    let rig = rig_on(&config(true), None, Arc::new(Saver)).await;
+    sign_in(&rig).await;
+    let shelf = rig.marker.parent().unwrap().join("skills");
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(shelf.join(name)).unwrap();
+        std::fs::write(shelf.join(name).join("SKILL.md"), "no front matter").unwrap();
+    }
+    let path = shelf.join("b").join("SKILL.md").display().to_string();
+    let link = format!(
+        "/workspace?tab=skills&name={}",
+        form_urlencoded::byte_serialize(path.as_bytes()).collect::<String>()
+    );
+    let tab = rig.client.get("/workspace?tab=skills").send().await;
+    tab.assert_selector_count(&format!("nav.files a[href='{link}']"), 1);
+    let second = rig.client.get(&link).send().await;
+    second.assert_text_contains("#file .doc h2", "Does not load");
+    second.assert_text_contains("#file .doc .meta code", &path);
+}
+
 /// A rig with `[scripts]` on a backend that runs nothing, and the folder of
 /// the scripts.
 #[cfg(feature = "scripts")]

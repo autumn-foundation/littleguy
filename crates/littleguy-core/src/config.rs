@@ -6,6 +6,9 @@
 //! window = 40
 //! max_request_bytes = 600000
 //!
+//! [user]
+//! about = "I am Mark. I write Rust, and I like short answers."
+//!
 //! [compaction]
 //! at_percent = 80
 //! max_resets = 20
@@ -248,8 +251,10 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod schema;
+mod user;
 
 pub use schema::{SCHEMA_FILE, config_schema};
+pub use user::{MAX_ABOUT_CHARS, UserConfig};
 
 /// The system prompt when the config names none.
 pub const DEFAULT_SYSTEM: &str = "You are littleguy, a small and helpful personal assistant.";
@@ -286,6 +291,9 @@ pub enum ConfigError {
     /// The request cap is zero.
     #[error("max_request_bytes must be at least 1")]
     MaxRequestBytes,
+    /// The profile of the owner is too long (ADR 0066).
+    #[error("user.about holds {0} characters, over the cap of {MAX_ABOUT_CHARS}")]
+    UserAbout(usize),
     /// The compaction percent is not from 1 to 100.
     #[error("compaction.at_percent must be from 1 to 100, not {0}")]
     CompactionPercent(u8),
@@ -2605,6 +2613,9 @@ struct Raw {
     owner: String,
     /// The system prompt of the assistant.
     system: Option<String>,
+    /// What the owner wrote about themselves, when the config has the
+    /// section (ADR 0066).
+    user: Option<user::RawUser>,
     /// The models of the assistant (ADR 0060).
     #[serde(default)]
     model: ModelConfig,
@@ -3262,6 +3273,21 @@ pub fn chat_user(text: &str) -> Result<SenderId, ConfigError> {
     discord_sender(text.strip_prefix("discord:").unwrap_or(text))
 }
 
+/// Checks the transcript bound and the tool rounds of one op.
+const fn bounds(raw: &Raw) -> Result<(u32, Option<u32>), ConfigError> {
+    let window = match raw.window {
+        Some(0) => return Err(ConfigError::Window),
+        Some(window) => window,
+        None => DEFAULT_WINDOW,
+    };
+    // Only zero cannot work. A bound is the owner's call, and none is the
+    // default.
+    if matches!(raw.max_steps, Some(0)) {
+        return Err(ConfigError::MaxSteps);
+    }
+    Ok((window, raw.max_steps))
+}
+
 /// The checked config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -3269,6 +3295,8 @@ pub struct Config {
     pub owner: OwnerName,
     /// The system prompt of the assistant.
     pub system: String,
+    /// What the owner wrote about themselves (ADR 0066).
+    pub user: UserConfig,
     /// The transcript bound of the assistant, in messages.
     pub window: u32,
     /// The most tool rounds of one op, a message or a tick. An op that
@@ -3341,6 +3369,7 @@ impl Config {
         Self {
             owner,
             system: String::from(DEFAULT_SYSTEM),
+            user: UserConfig::default(),
             window: DEFAULT_WINDOW,
             max_steps: None,
             max_request_bytes: None,
@@ -3383,16 +3412,7 @@ impl Config {
     /// a bad camel route, memory or San Mateo setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
-        let window = raw.window.unwrap_or(DEFAULT_WINDOW);
-        if window == 0 {
-            return Err(ConfigError::Window);
-        }
-        // Only zero cannot work. A bound is the owner's call, and none
-        // is the default.
-        let max_steps = raw.max_steps;
-        if max_steps == Some(0) {
-            return Err(ConfigError::MaxSteps);
-        }
+        let (window, max_steps) = bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
         let compaction_section = request_cap(max_request_bytes, raw.compaction.as_ref())?;
         let research_section = raw.research.as_ref().map(research).transpose()?;
@@ -3441,6 +3461,7 @@ impl Config {
         Ok(Self {
             owner,
             system: raw.system.unwrap_or_else(|| String::from(DEFAULT_SYSTEM)),
+            user: user::user(raw.user)?,
             window,
             max_steps,
             max_request_bytes,

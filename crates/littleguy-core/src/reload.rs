@@ -74,7 +74,14 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         };
     }
     keep!(owner, model);
-    profile!(system, window, max_steps, max_request_bytes, compaction);
+    profile!(
+        system,
+        user,
+        window,
+        max_steps,
+        max_request_bytes,
+        compaction
+    );
     live!(discord, slack, camel);
     keep!(san_mateo, google);
     live!(memory, brief, heartbeat, skills);

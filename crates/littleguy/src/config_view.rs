@@ -128,6 +128,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_steps": config.max_steps,
             // null is the engine cap.
             "max_request_bytes": config.max_request_bytes,
+            // The length only. The text is in every model call already.
+            "user_about_chars": config.user.about.as_ref().map(|about| about.chars().count()),
         },
         "tools": {
             "web_fetch": config.tools.web_fetch,
@@ -315,6 +317,7 @@ mod tests {
     fn full() -> Config {
         Config::parse(&format!(
             "owner = \"mark\"\nsystem = \"Private prompt text.\"\nmax_request_bytes = 600000\n\
+             [user]\nabout = \"Private profile.\"\n\
              [discord]\nallowed = [\"123456789012345678\"]\n\
              [approvals]\napprover = \"876543210987654321\"\n\
              [compaction]\nmax_resets = 4\n\
@@ -337,6 +340,7 @@ mod tests {
             "mcp.example",
             "private-inbox",
             "Private prompt text",
+            "Private profile",
             "LG_TEST_HOOK_TOKEN_NAME",
             "\"mark\"",
         ] {
@@ -352,6 +356,7 @@ mod tests {
         assert_eq!(value["camel_routes"][0], "inbox");
         assert_eq!(value["hooks"]["token_set"], false);
         assert_eq!(value["agent"]["max_request_bytes"], 600_000);
+        assert_eq!(value["agent"]["user_about_chars"], 16);
         assert_eq!(value["compaction"]["at_percent"], 80);
         assert_eq!(value["compaction"]["max_resets"], 4);
         assert_eq!(value["compaction"]["notes_bytes"], 8_192);
@@ -369,6 +374,7 @@ mod tests {
         assert_eq!(value["compaction"], Value::Null, "no [compaction] section");
         assert_eq!(value["research"], Value::Null, "no [research] section");
         assert_eq!(value["agent"]["max_request_bytes"], Value::Null);
+        assert_eq!(value["agent"]["user_about_chars"], Value::Null);
         assert_eq!(value["skills"]["off_without_refine"], true);
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
         assert_eq!(summary(&off, &boot())["tools"]["files"], false);

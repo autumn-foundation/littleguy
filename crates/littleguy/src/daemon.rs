@@ -182,7 +182,8 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `held` holds may only read (ADR 0054).
 /// With `[compaction]`, the assistant saves progress notes near the request
-/// cap, and the engine resets its window (ADR 0043).
+/// cap, and the engine resets its window (ADR 0043). With `[user] about`,
+/// each model call starts with the profile of the owner (ADR 0066).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -210,6 +211,9 @@ pub fn harness(
     if let Some(section) = &config.compaction {
         profile = keep_tick_notes(profile.context_reset(section.context_reset()));
     }
+    // The profile stays out of the system prompt, so a refine overlay
+    // cannot drop it (ADR 0066).
+    let model = crate::owner_profile::wrap(model, &config.user);
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
     let harness = AgentHarness::new(model).tool_output_limit(usize::MAX);

@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod container;
 mod features;
+mod profile;
 mod roadmap;
 mod verus;
 
@@ -56,6 +57,19 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Profile under valgrind: the benches, or a running daemon. Needs
+    /// valgrind. CI does not run it.
+    #[command(subcommand)]
+    Profile(Profile),
+}
+
+/// The runs of `cargo xtask profile`.
+#[derive(Debug, Subcommand)]
+enum Profile {
+    /// Run the gungraun benches under callgrind, and other tools on request.
+    Bench(profile::BenchArgs),
+    /// Run `lg serve` under one valgrind tool, send it messages, and stop it.
+    Daemon(profile::DaemonArgs),
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -228,6 +242,8 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
+        Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Ci => {
             fmt()?;
@@ -294,6 +310,32 @@ mod tests {
             "roadmap",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
+        }
+        for words in [
+            &["xtask", "profile", "bench"][..],
+            &[
+                "xtask", "profile", "bench", "--tool", "dhat", "--tool", "memcheck", "pages",
+            ],
+            &[
+                "xtask",
+                "profile",
+                "bench",
+                "--baseline",
+                "main",
+                "--fail-over",
+                "2",
+            ],
+            &[
+                "xtask",
+                "profile",
+                "daemon",
+                "--tool",
+                "memcheck",
+                "--messages",
+                "3",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(words).is_ok(), "{words:?}");
         }
         let cli = Cli::try_parse_from(["xtask", "coverage", "--fail-under", "90"]).unwrap();
         assert!(matches!(

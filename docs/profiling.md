@@ -1,0 +1,90 @@
+# Profiling under valgrind
+
+`cargo xtask profile` runs littleguy under valgrind
+([ADR: profile under valgrind](adr/profile-under-valgrind.md)). Valgrind
+counts each instruction on a virtual CPU, so two runs of one build give
+the same count, in the cloud and in CI alike.
+
+## Set up
+
+```sh
+sudo apt install valgrind
+cargo install gungraun-runner --version 0.20.1 --locked
+```
+
+The runner must match the `gungraun` version in `Cargo.lock`. The
+command checks it and prints the install line when it does not.
+
+## The benches
+
+```sh
+cargo xtask profile bench                          # callgrind counts
+cargo xtask profile bench --tool dhat pages        # add DHAT, page benches only
+cargo xtask profile bench --save-baseline main     # on main
+cargo xtask profile bench --baseline main --fail-over 2
+```
+
+Each crate keeps its benches in `benches/`:
+
+| Bench | What it measures |
+|---|---|
+| `littleguy-tools/benches/pages.rs` | `html::to_text`, `thin::assess` and `thin::salvage` on an article, a page of many scripts and a client-rendered page. |
+| `littleguy-core/benches/kernels.rs` | The hashing embedder on a query and on an episode, `cosine`, and the parse of `lg.toml.example`. |
+
+A bench builds its input in a setup function, so only the call counts.
+Profiles land in `target/gungraun/`. Open a `callgrind.*.out` file with
+`callgrind_annotate` or kcachegrind, and a `dhat.*.out` file with
+`dh_view.html` from the valgrind install.
+
+## The daemon
+
+```sh
+cargo xtask profile daemon                         # callgrind, 5 messages
+cargo xtask profile daemon --tool dhat
+cargo xtask profile daemon --tool memcheck --messages 3
+```
+
+It builds `lg` in the `profiling` profile, starts `lg serve` under the
+tool with the offline model and no web tools, sends the messages through
+`lg chat`, and stops the daemon with SIGTERM. The results land in
+`target/profile/`: `daemon.callgrind.txt` lists the functions by
+inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
+count, and `daemon.memcheck.log` holds the memcheck report.
+
+## Read a profile with care
+
+- Valgrind hides CPU extensions such as SHA-NI. A hash costs far more
+  instructions under valgrind than cycles on the host.
+- Callgrind counts instructions, not waits. A path that waits on disk or
+  on a lock looks cheap.
+- The daemon run includes the start. Compare two runs with the same
+  number of messages.
+
+## Findings
+
+The first pass, 2026-12-06, on the `profiling` build.
+
+### Fixed here
+
+| Path | Before | After | Fix |
+|---|---|---|---|
+| `html::to_text`, 200 inline scripts | 2,662,425 | 650,736 (-76%) | `skip_to_end` copied the rest of the page in lower case for each skipped element. That made a page of many scripts quadratic: 50,000 scripts took minutes. It now compares each `</` in place. |
+| `html::to_text`, article of 200 parts | 6,768,159 | 3,708,062 (-45%) | No `String` for each tag name and each run of text, and no buffer for each line in the fold. |
+| `HashingEmbedder::vector`, an episode | 1,276,184 | 367,804 (-71%) | No lower-case copy of an ASCII word, and no joined string for a word pair: FNV-1a continues the hash of the first word. |
+| `HashingEmbedder::vector`, a query | 15,210 | 6,695 (-56%) | The same. |
+
+Each fix keeps the code before it as a test reference, and a property
+test holds the new output to the old one. The embedder test compares the
+bits of each float, so a stored vector keeps its meaning.
+
+### The daemon: start and five messages
+
+The run took 339 million instructions. Memcheck found 0 errors and 0
+bytes definitely lost. DHAT counted 135,811 blocks and 41 MB allocated.
+
+| Share | Where | Owner |
+|---|---|---|
+| 49% | `autumn_web::assets::plugin::PluginAssets::build_index`: SHA-256 and SHA-384 of the 2 MB of markstream assets at each start. Valgrind runs SHA-256 in software, so the host cost is far smaller. A build-time hash would remove it. | autumn-web |
+| 18% | `sqlite3Prepare`: the engine prepares its statements again on each call (`visibility::list`, `load_history_sized`, `current_run`, `claim_next_ready_task_tx`). `prepare_cached` fits. | autumn-harvest-sqlite, passed to the SQL thread |
+| 9% | `autumn_web::router::try_build_router_with_static_pages`, with `paths_conflict_under_matchit` at 3% and 12,000 blocks: the route conflict check at start. | autumn-web |
+| 7% | `serde_json::Value` decode of workflow events and entity snapshots on replay. | autumn-harvest |

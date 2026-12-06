@@ -74,7 +74,7 @@ pub fn assess(html: &str, text: &str) -> Option<Thin> {
         let lower = text.to_ascii_lowercase();
         // The text drops `<noscript>`, and a notice often sits there.
         let html = html.to_ascii_lowercase();
-        if has_notice(&lower) || noscripts(&html).any(has_notice) {
+        if has_notice(&lower) || noscripts(&html).into_iter().any(has_notice) {
             return Some(Thin::JsNotice);
         }
     }
@@ -93,15 +93,24 @@ fn has_notice(text: &str) -> bool {
 }
 
 /// The body of each `<noscript>` element of the lower-case `html`.
-fn noscripts(html: &str) -> impl Iterator<Item = &str> {
-    html.match_indices("<noscript").filter_map(|(at, _)| {
-        let rest = &html[at..];
-        let start = rest.find('>')? + 1;
-        let end = rest[start..]
+///
+/// Each search starts after the last body, so the bodies never overlap
+/// and the whole pass reads `html` once. A page can hold many open tags
+/// with no close.
+fn noscripts(html: &str) -> Vec<&str> {
+    let mut bodies = Vec::new();
+    let mut from = 0;
+    while let Some(at) = html[from..].find("<noscript").map(|at| from + at) {
+        let Some(start) = html[at..].find('>').map(|end| at + end + 1) else {
+            break;
+        };
+        let end = html[start..]
             .find("</noscript")
-            .map_or(rest.len(), |end| start + end);
-        Some(&rest[start..end])
-    })
+            .map_or(html.len(), |end| start + end);
+        bodies.push(&html[start..end]);
+        from = end;
+    }
+    bodies
 }
 
 /// Whether the lower-case `html` holds an app root with nothing in it.
@@ -109,14 +118,24 @@ fn has_empty_root(html: &str) -> bool {
     APP_ROOTS.iter().any(|id| {
         [format!("id=\"{id}\""), format!("id='{id}'")]
             .iter()
-            .any(|needle| {
-                html.match_indices(needle.as_str()).any(|(at, _)| {
-                    html[at..]
-                        .find('>')
-                        .is_some_and(|end| html[at + end + 1..].trim_start().starts_with("</"))
-                })
-            })
+            .any(|needle| holds_empty(html, needle))
     })
+}
+
+/// Whether an element of `html` whose start tag holds `needle` is empty.
+/// Each search starts after the last tag, so `html` is read once.
+fn holds_empty(html: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = html[from..].find(needle).map(|at| from + at) {
+        let Some(after) = html[at..].find('>').map(|end| at + end + 1) else {
+            return false;
+        };
+        if html[after..].trim_start().starts_with("</") {
+            return true;
+        }
+        from = after;
+    }
+    false
 }
 
 /// The text that the server put in `html` for machines: description and
@@ -158,8 +177,10 @@ fn tags<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
     let lower = html.to_ascii_lowercase();
     let open = format!("<{name}");
     let mut found = Vec::new();
-    for (at, _) in lower.match_indices(&open) {
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(&open).map(|at| from + at) {
         let after = at + open.len();
+        from = after;
         let boundary = lower[after..]
             .chars()
             .next()
@@ -167,9 +188,12 @@ fn tags<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
         if !boundary {
             continue;
         }
-        if let Some(end) = html[after..].find('>') {
-            found.push(html[after..after + end].trim_end_matches('/'));
-        }
+        // With no `>` left, no later tag can close either.
+        let Some(end) = html[after..].find('>') else {
+            break;
+        };
+        found.push(html[after..after + end].trim_end_matches('/'));
+        from = after + end;
     }
     found
 }
@@ -336,6 +360,21 @@ mod tests {
             "an unquoted value is not read"
         );
         assert_eq!(attr(" name=\"open", "name"), None);
+    }
+
+    #[test]
+    fn many_open_tags_take_one_pass() {
+        let started = std::time::Instant::now();
+        for unit in ["<noscript>", "<div id=\"root\"", "<meta name=\"x\""] {
+            let page = unit.repeat(1024 * 1024 / unit.len());
+            let _ = assess_page(&page);
+            let _ = salvage(&page);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     proptest! {

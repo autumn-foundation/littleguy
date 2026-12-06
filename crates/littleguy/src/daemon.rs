@@ -1172,7 +1172,8 @@ impl Daemon {
             request @ (Request::Scripts
             | Request::AcceptScript { .. }
             | Request::DeclineScript { .. }
-            | Request::RetireScript { .. }) => self.scripts_request(request),
+            | Request::RetireScript { .. }
+            | Request::AddScript { .. }) => self.scripts_request(request),
             #[cfg(feature = "plans")]
             Request::Decide { decision, id } => self.decide_plan(decision, id),
             #[cfg(not(feature = "plans"))]

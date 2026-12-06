@@ -290,6 +290,30 @@ pub enum Request {
     RetireScript {
         /// The script.
         name: String,
+        /// The SHA-256 of the script that the owner means to retire. When
+        /// it is set, a script with another hash stays.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    /// Write a script that the owner wrote, or that the owner accepted
+    /// elsewhere, as an accepted script (ADR `the-owner-adds-a-script`).
+    /// It skips the draft: the owner already read the code. Only the owner
+    /// may.
+    AddScript {
+        /// The name that `run_script` takes.
+        name: String,
+        /// The sandbox runtime, such as `python3`.
+        runtime: String,
+        /// What it does, and what its arguments and stdin are.
+        description: String,
+        /// The program. The daemon writes these exact bytes.
+        code: String,
+        /// The SHA-256 of the accepted script that this one replaces. When
+        /// it is absent, the daemon refuses a name that a script has. When
+        /// it is set, the daemon refuses unless the script of the name has
+        /// this hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace: Option<String>,
     },
     /// Accept a proposed goal, or decline it, drop an active goal, drop an
     /// open or answered idea, or reopen an answered idea. Only the owner
@@ -1423,6 +1447,7 @@ mod tests {
             Request::DeclineScript { id: 5 },
             Request::RetireScript {
                 name: String::from("walk-repo"),
+                sha256: None,
             },
         ] {
             let line = serde_json::to_string(&request).unwrap();
@@ -1430,5 +1455,38 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    #[test]
+    fn the_owner_script_requests_round_trip_and_keep_old_wire() {
+        let add = |replace: Option<&str>| Request::AddScript {
+            name: String::from("walk-repo"),
+            runtime: String::from("sh"),
+            description: String::from("Walk."),
+            code: String::from("echo hi\n"),
+            replace: replace.map(String::from),
+        };
+        let retire = |sha256: Option<&str>| Request::RetireScript {
+            name: String::from("walk-repo"),
+            sha256: sha256.map(String::from),
+        };
+        for request in [
+            add(None),
+            add(Some("ef56")),
+            retire(None),
+            retire(Some("ef56")),
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        // An older caller sends no hash, and its line stays the same.
+        assert_eq!(
+            serde_json::to_value(retire(None)).unwrap(),
+            serde_json::json!({"kind": "retire_script", "name": "walk-repo"})
+        );
+        assert_eq!(
+            serde_json::to_value(add(None)).unwrap()["replace"],
+            serde_json::Value::Null
+        );
     }
 }

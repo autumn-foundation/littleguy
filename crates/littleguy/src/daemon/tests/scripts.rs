@@ -115,6 +115,7 @@ async fn the_owner_accepts_and_the_assistant_runs_a_script() {
     // The owner retires it, and it no longer runs.
     let retire = Request::RetireScript {
         name: String::from("walk-repo"),
+        sha256: None,
     };
     let Response::Scripts { scripts, .. } = daemon.handle_request(UID, retire).await else {
         panic!("not retired");
@@ -311,4 +312,56 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
             .collect::<Vec<_>>(),
         ["declined", "accepted"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_adds_and_retires_a_script_through_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let config = scripts_config(dir.path());
+    let mut daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::new(MemoryModel::default()),
+    );
+    let add = Request::AddScript {
+        name: String::from("walk-repo"),
+        runtime: String::from("sh"),
+        description: String::from("Print each argument."),
+        code: String::from("printf '%s\\n' \"$@\"\n"),
+        replace: None,
+    };
+    assert!(
+        matches!(
+            daemon.handle_request(UID + 1, add.clone()).await,
+            Response::Error { .. }
+        ),
+        "only the owner adds"
+    );
+    let Response::Scripts { scripts, .. } = daemon.handle_request(UID, add.clone()).await else {
+        panic!("not added");
+    };
+    assert_eq!(scripts[0].name, "walk-repo");
+    let pinned = scripts[0].sha256.clone();
+    // A second add of the name is refused, as the name is taken.
+    assert!(matches!(
+        daemon.handle_request(UID, add).await,
+        Response::Error { .. }
+    ));
+    daemon
+        .handle_request(
+            UID,
+            request("r-1", r#"use run_script {"name": "walk-repo"}"#),
+        )
+        .await;
+    assert_eq!(backend.runs(), 1, "an added script runs at once");
+    let retire = Request::RetireScript {
+        name: String::from("walk-repo"),
+        sha256: Some(pinned),
+    };
+    let Response::Scripts { scripts, .. } = daemon.handle_request(UID, retire).await else {
+        panic!("not retired");
+    };
+    assert_eq!(scripts, []);
 }

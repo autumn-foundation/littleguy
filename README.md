@@ -704,6 +704,29 @@ lg serve --model openrouter --model-name <vendor>/<model> --reviewer-model-name 
 `LG_REVIEWER_MODEL_NAME` sets it too.
 [ADR 0037](docs/adr/0037-a-reviewer-decides-first.md) explains the design.
 
+To let code with no network run unasked, give each call a private root and
+choose `"local"`:
+
+```toml
+[sandbox]
+backend = "process"
+files = "private"           # each call sees only the system folders
+read_only = ["/opt/tools"]  # optional, more folders the code may read
+approve = "local"
+```
+
+With `files = "private"`, each call gets a new root. It holds `/usr`, `/bin`,
+`/lib` and the other system folders read-only, the `read_only` folders, a
+work folder and a private `/tmp`, and nothing else. So the code cannot read
+the databases, the config, the socket or the home folder of `lg`. With no
+network as well, the code can change nothing outside its own run. So with
+`approve = "local"`, a call never waits, even after outside text. With
+`network = true`, `"local"` acts as `"auto"`. The process backend refuses
+`"local"` without `files = "private"`. A heartbeat tick stays read-only and
+still cannot call `run_code`.
+[ADR 0064](docs/adr/0064-code-with-no-network-runs-unasked.md) explains the
+design.
+
 ## Saved scripts
 
 A heartbeat tick is read-only, so it cannot call `run_code`. With

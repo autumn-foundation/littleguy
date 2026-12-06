@@ -213,8 +213,8 @@ pub fn check(config: &Config) -> Result<()> {
             config
                 .sandbox
                 .as_ref()
-                .is_some_and(|sandbox| sandbox.approve == littleguy_core::SandboxApprove::Auto),
-            "approve = \"auto\"",
+                .is_some_and(littleguy_core::SandboxConfig::reviews),
+            "approve = \"auto\", or \"local\" with the network",
             "auto-approve",
         ),
         (config.refine.is_some(), "[refine]", "refine"),

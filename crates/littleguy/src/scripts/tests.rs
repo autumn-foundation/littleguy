@@ -20,6 +20,7 @@ impl Bench {
             backend: BackendKind::Process,
             network,
             approve: SandboxApprove::Always,
+            files: littleguy_core::SandboxFiles::Shared,
         };
         let runtime =
             crate::sandbox::runtime_on(Arc::clone(&backend) as Arc<dyn SandboxBackend>, &config)

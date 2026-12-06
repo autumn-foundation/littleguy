@@ -270,6 +270,9 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
         );
         names.extend(section.remote.iter().map(|r| r.bearer_env.clone()));
     }
+    if let Some(relay) = &config.chat_relay {
+        names.push(relay.bearer_env.clone());
+    }
     if let Some(name) = config
         .memory
         .embeddings

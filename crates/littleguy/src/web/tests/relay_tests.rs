@@ -23,10 +23,7 @@ pub(super) fn relay_links(
     let Some(relay) = &config.chat_relay else {
         return (links, None);
     };
-    let links = Links {
-        relay: Some(RelayApi::new(relay.url.clone(), RELAY_TOKEN)),
-        ..links
-    };
+    let links = links.with_relay(RelayApi::new(relay.url.clone(), RELAY_TOKEN));
     let hook = RelayHook::new(config.owner.as_str(), daemon.relay_inbox(handle));
     (links, Some(hook))
 }
@@ -100,6 +97,29 @@ async fn a_relayed_message_runs_and_its_reply_goes_back_through_the_relay() {
     .await
     .assert_status(200);
     assert_eq!(fake.sent().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_did_not_go_out_fails_the_hook_and_a_retry_sends_it() {
+    let (rig, fake) = relay_rig().await;
+    let hi = message("mark", "slack", "1700.3", "U1", "hi");
+    fake.set_down(true);
+    let failed = post(&rig, MESSAGE, OWNER_TOKEN, &hi).await;
+    failed.assert_status(503);
+    assert!(
+        failed.text().contains("did not go out"),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(fake.sent().len(), 0);
+    // zerg tries again. The op ran once, so the retry sends its answer.
+    fake.set_down(false);
+    post(&rig, MESSAGE, OWNER_TOKEN, &hi)
+        .await
+        .assert_status(200);
+    let sent = fake.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].text, "littleguy (offline): you said 'hi'");
 }
 
 #[tokio::test(flavor = "multi_thread")]

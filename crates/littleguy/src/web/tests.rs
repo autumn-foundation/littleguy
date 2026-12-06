@@ -1031,9 +1031,9 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
     assert!(handle.tick().await.is_err());
 }
 
-#[cfg(feature = "slack")]
 #[cfg(feature = "chat-relay")]
 mod relay_tests;
+#[cfg(feature = "slack")]
 mod slack_tests;
 mod unread_tests;
 

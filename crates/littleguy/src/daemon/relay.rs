@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use littleguy_channels::{DmMessage, RelayApi, Service};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use super::{Daemon, Handle, Job, Press, decide_press, deliver, gate};
+use super::{Daemon, Handle, Job, Press, decide_press, gate, try_deliver};
 use crate::chats::Chats;
 
 /// Gives the chat clients of `daemon` the relay `api`.
@@ -40,9 +40,13 @@ pub struct RelayInbox {
 impl RelayInbox {
     /// Runs one message on `service`, and sends its reply through the
     /// relay. Its message id is the key of its op, so a retry from zerg
-    /// runs nothing new.
-    pub async fn message(&self, service: Service, message: DmMessage) {
-        deliver(&self.chats, &self.jobs, service, message).await;
+    /// runs nothing new and sends the last answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the run or the send failed, so zerg tries again.
+    pub async fn message(&self, service: Service, message: DmMessage) -> Result<(), String> {
+        try_deliver(&self.chats, &self.jobs, service, message).await
     }
 
     /// Decides one button press on `service`. `None` means the daemon
@@ -60,12 +64,18 @@ impl RelayInbox {
             custom_id,
             channel_id,
         };
-        decide_press(&self.jobs, press)
-            .await
-            .map(|answer| match answer {
-                gate::PressAnswer::Update(text) => RelayAnswer::Update(text),
-                gate::PressAnswer::Private(text) => RelayAnswer::Private(text),
-            })
+        let answer = decide_press(&self.jobs, press).await?;
+        // The job loop runs one job at a time. So the answer to the next
+        // job comes after the press job resumed the approved run and sent
+        // its replies. The hook stays open until then, which keeps the
+        // Sprite awake for the resumed work.
+        let (reply, settled) = oneshot::channel();
+        self.jobs.send(Job::Cursors { service, reply }).await.ok()?;
+        settled.await.ok()?;
+        Some(match answer {
+            gate::PressAnswer::Update(text) => RelayAnswer::Update(text),
+            gate::PressAnswer::Private(text) => RelayAnswer::Private(text),
+        })
     }
 }
 

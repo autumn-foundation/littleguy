@@ -31,6 +31,7 @@ pub struct Relayed {
 struct State {
     sent: Vec<Relayed>,
     refused: usize,
+    down: bool,
 }
 
 /// A running fake relay.
@@ -91,6 +92,11 @@ impl FakeRelay {
         lock(&self.state).refused
     }
 
+    /// Makes each send fail with 503, or work again.
+    pub fn set_down(&self, down: bool) {
+        lock(&self.state).down = down;
+    }
+
     /// Waits until at least `count` messages went out.
     pub async fn wait_for_sent(&self, count: usize) -> Vec<Relayed> {
         loop {
@@ -119,6 +125,9 @@ impl FakeRelay {
         if !authorized {
             lock(&self.state).refused += 1;
             return write_json(&mut socket, 401, &json!({"error": "unauthorized"}), "").await;
+        }
+        if lock(&self.state).down {
+            return write_json(&mut socket, 503, &json!({"error": "down"}), "").await;
         }
         let service = body["service"].as_str().unwrap_or_default().to_owned();
         let (status, reply) = if target.ends_with("/send") {

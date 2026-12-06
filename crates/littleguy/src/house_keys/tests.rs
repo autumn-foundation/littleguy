@@ -416,6 +416,24 @@ provider = "github"
     assert_eq!(config_names(&config), ["ZERG_MCP_TOKEN"]);
 }
 
+#[test]
+fn config_names_holds_the_bearer_of_the_chat_relay() {
+    let config = littleguy_core::Config::parse(
+        r#"
+owner = "mark"
+
+[hooks]
+owner_token_env = "LG_OWNER_TOKEN"
+
+[chat_relay]
+url = "https://zerg.example.com/chat/v1"
+bearer_env = "ZERG_RELAY_TOKEN"
+"#,
+    )
+    .unwrap();
+    assert!(config_names(&config).contains(&String::from("ZERG_RELAY_TOKEN")));
+}
+
 #[cfg(feature = "fleet")]
 #[test]
 fn a_limited_lookup_reads_only_the_named_variables() {

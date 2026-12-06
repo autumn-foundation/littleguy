@@ -149,8 +149,11 @@ async fn message(State(state): State<AppState>, headers: HeaderMap, body: String
         author_id,
         content,
     };
-    inbox.message(service, message).await;
-    Json(json!({})).into_response()
+    // A failure answers 503, so zerg keeps the message and tries again.
+    match inbox.message(service, message).await {
+        Ok(()) => Json(json!({})).into_response(),
+        Err(error) => (StatusCode::SERVICE_UNAVAILABLE, format!("{error}\n")).into_response(),
+    }
 }
 
 /// Decides one relayed button press, and answers what zerg shows.

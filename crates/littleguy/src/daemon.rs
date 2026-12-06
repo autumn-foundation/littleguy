@@ -2286,7 +2286,7 @@ fn set_private(path: &Path) -> Result<()> {
 
 /// One piece of work for the runtime task.
 #[cfg_attr(
-    not(any(feature = "discord", feature = "slack")),
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
@@ -2303,7 +2303,7 @@ enum Job {
     Chat {
         service: Service,
         message: DmMessage,
-        reply: oneshot::Sender<Option<Outgoing>>,
+        reply: oneshot::Sender<Result<Option<Outgoing>, String>>,
     },
     /// A chat reply went out.
     Delivered {
@@ -2384,6 +2384,17 @@ pub struct Links {
     /// `chat-through-zerg`).
     #[cfg(feature = "chat-relay")]
     pub relay: Option<littleguy_channels::RelayApi>,
+}
+
+impl Links {
+    /// These links with the chat relay `api`, which carries both
+    /// services.
+    #[cfg(feature = "chat-relay")]
+    #[must_use]
+    pub fn with_relay(mut self, api: littleguy_channels::RelayApi) -> Self {
+        self.relay = Some(api);
+        self
+    }
 }
 
 /// How Slack reaches the daemon.
@@ -2622,9 +2633,10 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             message,
             reply,
         } => {
-            let outgoing = daemon.chat(service, &message).await.unwrap_or_else(|error| {
-                tracing::error!(error = %format!("{error:#}"), %service, "a chat message failed");
-                None
+            let outgoing = daemon.chat(service, &message).await.map_err(|error| {
+                let error = format!("{error:#}");
+                tracing::error!(%error, %service, "a chat message failed");
+                error
             });
             let _ = reply.send(outgoing);
         }
@@ -2716,6 +2728,39 @@ pub fn run(
     Box::pin(serve(daemon, listener, links, camel, jobs, stop))
 }
 
+/// Starts the chat services of `links`: the native bots, and the relay.
+#[cfg_attr(
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "a build without a chat service starts nothing here"
+    )
+)]
+fn start_chats(
+    daemon: &Daemon,
+    links: Links,
+    tx: &mpsc::Sender<Job>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    #[cfg(feature = "discord")]
+    if let Some(link) = links.discord {
+        discord::start(daemon, link, tx, tasks);
+    }
+    #[cfg(feature = "slack")]
+    if let Some(link) = links.slack {
+        slack::start(daemon, link, tx, tasks);
+    }
+    #[cfg(feature = "chat-relay")]
+    if let Some(api) = links.relay {
+        relay::start(daemon, api);
+    }
+    // A build with no chat service starts no task here.
+    #[cfg(not(any(feature = "discord", feature = "slack", feature = "chat-relay")))]
+    let _ = (daemon, links);
+    #[cfg(not(any(feature = "discord", feature = "slack")))]
+    let _ = (tx, tasks);
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -2733,31 +2778,7 @@ async fn serve(
         daemon.live(),
         daemon.reads(),
     ))];
-    #[cfg(feature = "discord")]
-    if let Some(link) = links.discord {
-        discord::start(&daemon, link, &tx, &mut tasks);
-    }
-    #[cfg(feature = "slack")]
-    if let Some(link) = links.slack {
-        slack::start(&daemon, link, &tx, &mut tasks);
-    }
-    #[cfg(feature = "chat-relay")]
-    if let Some(api) = links.relay {
-        relay::start(&daemon, api);
-    }
-    // A build with no chat service and no camel starts no task here.
-    #[cfg(not(any(
-        feature = "discord",
-        feature = "slack",
-        feature = "camel",
-        feature = "chat-relay"
-    )))]
-    let _ = (&links, &mut tasks);
-    #[cfg(all(
-        any(feature = "camel", feature = "chat-relay"),
-        not(any(feature = "discord", feature = "slack"))
-    ))]
-    let _ = &mut tasks;
+    start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
@@ -2845,31 +2866,51 @@ async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Curso
 /// Runs one message and sends its reply. A failed send moves no cursor, so
 /// the history read after the next reconnect tries it again.
 #[cfg_attr(
+    not(any(feature = "discord", feature = "slack")),
+    expect(
+        dead_code,
+        reason = "only a native bot feeds it; the relay calls try_deliver"
+    )
+)]
+async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, message: DmMessage) {
+    // A native chat logs a failure and reads the history again later.
+    let _ = try_deliver(chats, jobs, service, message).await;
+}
+
+/// Runs one message and sends its reply, and says why when either step
+/// failed. The relay hook answers that error, so zerg tries the message
+/// again. The message id keys the op, so the retry runs nothing new and
+/// sends the last answer.
+#[cfg_attr(
     not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
     )
 )]
-async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, message: DmMessage) {
+async fn try_deliver(
+    chats: &Chats,
+    jobs: &mpsc::Sender<Job>,
+    service: Service,
+    message: DmMessage,
+) -> Result<(), String> {
+    let stopped = || String::from("the daemon stopped");
     let (reply, answer) = oneshot::channel();
     let job = Job::Chat {
         service,
         message,
         reply,
     };
-    if jobs.send(job).await.is_err() {
-        return;
-    }
-    let Ok(Some(outgoing)) = answer.await else {
-        return;
+    jobs.send(job).await.map_err(|_| stopped())?;
+    let Some(outgoing) = answer.await.map_err(|_| stopped())?? else {
+        return Ok(());
     };
     if let Err(error) = chats
         .send(service, &outgoing.channel_id, &outgoing.text)
         .await
     {
         tracing::warn!(%error, %service, "a chat reply did not go out");
-        return;
+        return Err(format!("the reply did not go out: {error}"));
     }
     if let Some(sender) = outgoing.track {
         let _ = jobs
@@ -2880,6 +2921,7 @@ async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, mess
             })
             .await;
     }
+    Ok(())
 }
 
 /// Hands one press to the daemon, and returns its answer.

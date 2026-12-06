@@ -860,13 +860,6 @@ fn slack_link(
 /// # Errors
 ///
 /// Returns an error when the Slack variables ask for two modes at once.
-#[cfg_attr(
-    not(feature = "slack"),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "only the Slack variables can fail, and this build has no Slack"
-    )
-)]
 fn links(
     args: &ServeArgs,
     key: impl Fn(&str) -> Option<String>,
@@ -933,13 +926,14 @@ fn relay_links(
             relay.bearer_env
         )
     })?;
+    #[cfg(feature = "chat-relay")]
+    return Ok(daemon::Links::default()
+        .with_relay(littleguy_channels::RelayApi::new(relay.url.clone(), bearer)));
     #[cfg(not(feature = "chat-relay"))]
-    let _ = bearer;
-    Ok(daemon::Links {
-        #[cfg(feature = "chat-relay")]
-        relay: Some(littleguy_channels::RelayApi::new(relay.url.clone(), bearer)),
-        ..daemon::Links::default()
-    })
+    {
+        let _ = bearer;
+        Ok(daemon::Links::default())
+    }
 }
 
 /// The API link on every San Mateo integration of `config`. The `[api]`
@@ -2298,6 +2292,7 @@ mod tests {
         let _ = links;
     }
 
+    #[cfg(feature = "chat-relay")]
     #[test]
     fn a_relay_runs_both_services_and_refuses_a_native_bot() {
         let args = serve_args(&["lg", "serve"]);
@@ -2325,6 +2320,7 @@ mod tests {
     }
 
     /// The error of a relay when `native` is set beside its bearer.
+    #[cfg(feature = "chat-relay")]
     fn links_error(
         args: &ServeArgs,
         relay: &littleguy_core::ChatRelayConfig,

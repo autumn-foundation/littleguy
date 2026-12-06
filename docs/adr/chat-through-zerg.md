@@ -43,9 +43,12 @@ which wakes it. zerg also already proxies the provider calls of an agent
      (`id`, `channel_id`, `author_id`, `content`). It runs the message as
      a Discord or Slack message runs today, and answers once the reply
      went out. The request holds the Sprite awake while the model works.
+     A run or a send that failed answers 503, so zerg tries again.
    - `POST /hooks/relay/press` takes `owner`, `service`, `user_id`,
      `custom_id` and `channel_id`. It answers `{"update": text}`,
-     `{"private": text}` or `{}`, and zerg shows it.
+     `{"private": text}` or `{}`, and zerg shows it. It answers after an
+     approved run resumed and sent its replies, so the request holds the
+     Sprite awake for that work too.
 4. **Every check stays in lg.** The sender is `slack:<user>` or
    `discord:<user>`, as before. Pairing, `allowed`, the approver and the
    message id as the op key all work as they do for a native bot. zerg
@@ -57,7 +60,11 @@ which wakes it. zerg also already proxies the provider calls of an agent
    which bot the owner wants.
 6. **No catch-up read.** A native channel reads the history it missed
    after a connect. In relay mode zerg holds each message until a hook
-   answers it, and the message id makes a retry run nothing new.
+   answers it, and the message id makes a retry run nothing new. A retry
+   of a run whose reply did not go out sends the last answer again.
+7. **`[chat_relay]` waits for a restart.** The relay client and its hooks
+   start with `lg serve`, so a reload keeps the running section. Its
+   `bearer_env` is a house key, so a patch never carries the token.
 
 ```mermaid
 sequenceDiagram

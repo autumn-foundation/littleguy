@@ -880,6 +880,17 @@ async fn connections(
     let Some(section) = &config.san_mateo else {
         return Ok(None);
     };
+    if section.remote.is_some() {
+        // The remote keeps the tokens, so lg needs no sealing key.
+        let started = oauth::Connections::start_remote(
+            section,
+            config.owner.as_str(),
+            |var| keys.get(var),
+            oauth::Hooks::default(),
+        )
+        .await?;
+        return Ok(Some(started));
+    }
     let ring = house_keys::ring(house_keys::process_env().as_ref())?.with_context(|| {
         format!(
             "set {}, 32 random bytes in base64, to keep OAuth connections",

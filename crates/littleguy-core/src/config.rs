@@ -468,6 +468,15 @@ pub enum SanMateoError {
     /// A variable name is not an environment variable name.
     #[error("`{0}` is not an environment variable name")]
     Variable(String),
+    /// The remote URL is not a plain https URL.
+    #[error("san_mateo.remote.url `{0}` is not an https URL")]
+    RemoteUrl(String),
+    /// A key of the local mode is set with `remote`.
+    #[error(
+        "san_mateo.{0} is set with san_mateo.remote: the remote keeps the connections, \
+         so remove it"
+    )]
+    RemoteLocalKey(String),
 }
 
 /// The address of the web pages when the config names none.
@@ -2677,6 +2686,9 @@ struct Raw {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSanMateo {
+    /// A San Mateo proxy elsewhere, such as zerg, that keeps the
+    /// connections. Each call then goes there, and lg keeps no token.
+    remote: Option<RawRemote>,
     /// The loopback address of the connect pages and the OAuth callback.
     bind: Option<String>,
     /// A `providers.yaml` whose providers join the built-in catalog.
@@ -2684,6 +2696,17 @@ struct RawSanMateo {
     /// The OAuth integrations that San Mateo keeps tokens for.
     #[serde(default)]
     integration: Vec<RawIntegration>,
+}
+
+/// A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawRemote {
+    /// The base URL of the proxy. A call goes to
+    /// `<url>/<integration>/proxy/<path>`.
+    url: String,
+    /// The variable that holds the bearer token of the proxy.
+    bearer_env: String,
 }
 
 /// One OAuth integration that San Mateo keeps tokens for.
@@ -2718,9 +2741,20 @@ pub struct Integration {
     pub scopes: Vec<String>,
 }
 
+/// A San Mateo proxy elsewhere that keeps the connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSanMateo {
+    /// The base URL of the proxy, with no trailing slash.
+    pub url: String,
+    /// The variable that holds the bearer token of the proxy.
+    pub bearer_env: String,
+}
+
 /// The San Mateo settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanMateoConfig {
+    /// The proxy that keeps the connections, in the remote mode.
+    pub remote: Option<RemoteSanMateo>,
     /// The loopback address of the connect pages and the OAuth callback.
     pub bind: std::net::SocketAddr,
     /// The integrations.
@@ -2740,6 +2774,25 @@ fn is_variable(name: &str) -> bool {
 
 /// Checks the San Mateo section of a config.
 fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
+    let remote = raw.remote.map(remote_san_mateo).transpose()?;
+    if remote.is_some() {
+        if raw.bind.is_some() {
+            return Err(SanMateoError::RemoteLocalKey(String::from("bind")));
+        }
+        if raw.catalog.is_some() {
+            return Err(SanMateoError::RemoteLocalKey(String::from("catalog")));
+        }
+        if let Some(i) = raw
+            .integration
+            .iter()
+            .find(|i| i.client_id.is_some() || i.client_secret_env.is_some())
+        {
+            return Err(SanMateoError::RemoteLocalKey(format!(
+                "integration `{}` client_id or client_secret_env",
+                i.key
+            )));
+        }
+    }
     let text = raw
         .bind
         .unwrap_or_else(|| String::from(DEFAULT_SAN_MATEO_BIND));
@@ -2778,9 +2831,32 @@ fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
         })
         .collect::<Result<_, _>>()?;
     Ok(SanMateoConfig {
+        remote,
         bind,
         integrations,
         catalog: raw.catalog.map(PathBuf::from),
+    })
+}
+
+/// Checks the remote of a San Mateo section.
+fn remote_san_mateo(raw: RawRemote) -> Result<RemoteSanMateo, SanMateoError> {
+    // San Mateo sends only to an https host that is not internal.
+    let rest = raw.url.strip_prefix("https://");
+    let plain = rest.is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.starts_with('/')
+            && !rest.contains(['@', '?', '#', '"', '\'', '\\'])
+            && !rest.chars().any(char::is_whitespace)
+    });
+    if !plain {
+        return Err(SanMateoError::RemoteUrl(raw.url));
+    }
+    if !is_variable(&raw.bearer_env) {
+        return Err(SanMateoError::Variable(raw.bearer_env));
+    }
+    Ok(RemoteSanMateo {
+        url: raw.url.trim_end_matches('/').to_owned(),
+        bearer_env: raw.bearer_env,
     })
 }
 
@@ -4931,6 +5007,62 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_san_mateo_keeps_no_local_key() {
+        let parse =
+            |section: &str| Config::parse(&format!("owner = \"m\"\n[san_mateo]\n{section}"));
+        let remote =
+            "remote = { url = \"https://zerg.fly.dev/sm/\", bearer_env = \"ZERG_MCP_TOKEN\" }\n";
+        let config = parse(&format!(
+            "{remote}[[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n"
+        ))
+        .unwrap();
+        let section = config.san_mateo.unwrap();
+        assert_eq!(
+            section.remote,
+            Some(RemoteSanMateo {
+                url: String::from("https://zerg.fly.dev/sm"),
+                bearer_env: String::from("ZERG_MCP_TOKEN"),
+            })
+        );
+        assert_eq!(section.integrations.len(), 1);
+        let error = |section: &str| match parse(section) {
+            Err(ConfigError::SanMateo(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            error(&format!("{remote}bind = \"127.0.0.1:3003\"\n")),
+            SanMateoError::RemoteLocalKey(_)
+        ));
+        assert!(matches!(
+            error(&format!("{remote}catalog = \"p.yaml\"\n")),
+            SanMateoError::RemoteLocalKey(_)
+        ));
+        assert!(matches!(
+            error(&format!(
+                "{remote}[[san_mateo.integration]]\nkey = \"g\"\nprovider = \"g\"\nclient_id = \"x\"\n"
+            )),
+            SanMateoError::RemoteLocalKey(_)
+        ));
+        for url in [
+            "http://zerg.fly.dev/sm",
+            "https://",
+            "https://a@b/sm",
+            "ftp://x",
+        ] {
+            let text = format!("remote = {{ url = \"{url}\", bearer_env = \"T\" }}\n");
+            assert!(matches!(error(&text), SanMateoError::RemoteUrl(_)), "{url}");
+        }
+        assert!(matches!(
+            error("remote = { url = \"https://z/sm\", bearer_env = \"lower\" }\n"),
+            SanMateoError::Variable(_)
+        ));
+        assert!(matches!(
+            error("remote = { url = \"http://127.0.0.1:9/sm\", bearer_env = \"T\" }\n"),
+            SanMateoError::RemoteUrl(_)
+        ));
     }
 
     #[test]

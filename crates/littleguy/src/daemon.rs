@@ -6934,6 +6934,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "self-debug")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_the_spend_of_each_model_and_no_one_else() {
         let dir = tempfile::tempdir().unwrap();

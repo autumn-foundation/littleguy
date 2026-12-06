@@ -150,7 +150,13 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
+            #[cfg(feature = "self-debug")]
             Request::Spend { since_ms } => self.spend(*since_ms).await,
+            // A build without the run log reads no ledger.
+            #[cfg(not(feature = "self-debug"))]
+            Request::Spend { .. } => Ok(Response::Off {
+                message: crate::features::missing("the spend read", "self-debug"),
+            }),
             Request::Recall { .. } => Ok(self.recall(request).await),
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
@@ -262,6 +268,7 @@ impl View {
 
     /// What the assistant spent since `since_ms`. The ledger read blocks,
     /// so it runs on a blocking thread.
+    #[cfg(feature = "self-debug")]
     async fn spend(&self, since_ms: i64) -> Result<Response> {
         let log = littleguy_stores::runlog::RunLog::new(&self.runtime);
         let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))

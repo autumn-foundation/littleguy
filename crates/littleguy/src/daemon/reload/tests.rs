@@ -373,9 +373,22 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
     assert!(second.contains("I like long answers."), "{second}");
     assert!(!second.contains("short answers"), "{second}");
 
+    // The instructions of the owner reload too, and go first (ADR
+    // `the-agents-md-of-the-owner`).
+    write(
+        &file,
+        "[user]\nabout = \"I am Mark.\"\nagents_md = \"Cite each source.\"",
+    );
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.handle_request(UID, chat("m2b")).await;
+    let third = model.last_system();
+    let rules = third.find("Cite each source.").unwrap();
+    assert!(rules < third.find("I am Mark.").unwrap(), "{third}");
+
     // A config with no profile sends none.
     write(&file, "");
     daemon.handle_request(UID, Request::Reload).await;
     daemon.handle_request(UID, chat("m3")).await;
     assert!(!model.last_system().contains("<owner_profile>"));
+    assert!(!model.last_system().contains("<owner_agents_md>"));
 }

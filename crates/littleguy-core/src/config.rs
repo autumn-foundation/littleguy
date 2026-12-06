@@ -9,6 +9,7 @@
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
+//! agents_md = "Cite each source. Never push to main."
 //!
 //! [compaction]
 //! at_percent = 80
@@ -270,7 +271,7 @@ mod user;
 
 pub use chat_relay::ChatRelayConfig;
 pub use schema::{SCHEMA_FILE, config_schema};
-pub use user::{MAX_ABOUT_CHARS, UserConfig};
+pub use user::{MAX_ABOUT_CHARS, MAX_AGENTS_MD_CHARS, UserConfig};
 
 /// The system prompt when the config names none.
 pub const DEFAULT_SYSTEM: &str = "You are littleguy, a small and helpful personal assistant.";
@@ -310,6 +311,10 @@ pub enum ConfigError {
     /// The profile of the owner is too long (ADR 0066).
     #[error("user.about holds {0} characters, over the cap of {MAX_ABOUT_CHARS}")]
     UserAbout(usize),
+    /// The instructions of the owner for every agent are too long (ADR
+    /// `the-agents-md-of-the-owner`).
+    #[error("user.agents_md holds {0} characters, over the cap of {MAX_AGENTS_MD_CHARS}")]
+    UserAgentsMd(usize),
     /// The compaction percent is not from 1 to 100.
     #[error("compaction.at_percent must be from 1 to 100, not {0}")]
     CompactionPercent(u8),

@@ -1643,15 +1643,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     }
     #[cfg(feature = "fleet")]
     check_not_handed_off(&config, &db)?;
+    // The app serves before the daemons start, so a long start, as a move
+    // of the memory to new embeddings, answers each hook with its state.
+    // A second daemon on one database still fails before it binds. The check
+    // runs before the fleet takes its home locks, so it never meets its own.
+    check_free(&owners)?;
     // The tenant databases open before the daemons, which keep their stores
     // there.
     let fleet = open_fleet(&config, &db, &owners).await?;
     let fence = watch_fence(fleet.as_ref());
     let plan = web::Plan::of(&config);
-    // The app serves before the daemons start, so a long start, as a move
-    // of the memory to new embeddings, answers each hook with its state.
-    // A second daemon on one database still fails before it binds.
-    check_free(&owners)?;
     let memory_dirs = memory_dirs(&owners);
     let starting = web::Starting::new(memory_dirs);
     // The handoff serves only beside the owner hook, which the start makes.

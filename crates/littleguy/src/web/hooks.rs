@@ -104,7 +104,7 @@ impl HookToken {
     /// A private Sprite URL takes the org token in `Authorization`, so a
     /// caller through it, such as zerg, cannot put the hook token there.
     /// It sends the hook token in [`TOKEN_HEADER`] instead.
-    fn admits(&self, headers: &HeaderMap) -> bool {
+    pub(super) fn admits(&self, headers: &HeaderMap) -> bool {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())

@@ -861,18 +861,15 @@ fn slack_link(
 /// # Errors
 ///
 /// Returns an error when the Slack variables ask for two modes at once.
-#[cfg_attr(
-    not(feature = "slack"),
-    expect(
-        clippy::unnecessary_wraps,
-        reason = "only the Slack variables can fail, and this build has no Slack"
-    )
-)]
 fn links(
     args: &ServeArgs,
     key: impl Fn(&str) -> Option<String>,
     hooks: bool,
+    relay: Option<&littleguy_core::ChatRelayConfig>,
 ) -> Result<daemon::Links> {
+    if let Some(relay) = relay {
+        return relay_links(relay, key);
+    }
     let unbuilt = [
         (DISCORD_TOKEN_VAR, "discord"),
         (SLACK_BOT_VAR, "slack"),
@@ -893,7 +890,51 @@ fn links(
         discord: discord_link(args, &key),
         #[cfg(feature = "slack")]
         slack: slack_link(args, &key, hooks)?,
+        #[cfg(feature = "chat-relay")]
+        relay: None,
     })
+}
+
+/// The variables of a native Discord or Slack bot.
+const NATIVE_CHAT_VARS: [&str; 4] = [
+    DISCORD_TOKEN_VAR,
+    SLACK_BOT_VAR,
+    SLACK_APP_VAR,
+    SLACK_SECRET_VAR,
+];
+
+/// The links of `[chat_relay]`: both services through zerg, and no native
+/// bot (ADR `chat-through-zerg`).
+///
+/// # Errors
+///
+/// Returns an error when a native bot variable is set too, since lg cannot
+/// tell which bot the owner wants, or when the bearer variable is unset.
+fn relay_links(
+    relay: &littleguy_core::ChatRelayConfig,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<daemon::Links> {
+    let set = |var: &str| key(var).filter(|value| !value.trim().is_empty());
+    if let Some(var) = NATIVE_CHAT_VARS.into_iter().find(|var| set(var).is_some()) {
+        anyhow::bail!(
+            "[chat_relay] runs Discord and Slack through zerg, and {var} asks for a native bot: \
+             unset {var}, or remove [chat_relay]"
+        );
+    }
+    let bearer = set(&relay.bearer_env).with_context(|| {
+        format!(
+            "[chat_relay] needs its bearer token: set {}",
+            relay.bearer_env
+        )
+    })?;
+    #[cfg(feature = "chat-relay")]
+    return Ok(daemon::Links::default()
+        .with_relay(littleguy_channels::RelayApi::new(relay.url.clone(), bearer)));
+    #[cfg(not(feature = "chat-relay"))]
+    {
+        let _ = bearer;
+        Ok(daemon::Links::default())
+    }
 }
 
 /// The API link on every San Mateo integration of `config`. The `[api]`
@@ -1024,6 +1065,18 @@ fn with_config_file(
     daemon
 }
 
+/// Whether `links` run both chat services through the relay of zerg.
+const fn relayed(links: &daemon::Links) -> bool {
+    #[cfg(feature = "chat-relay")]
+    let relayed = links.relay.is_some();
+    #[cfg(not(feature = "chat-relay"))]
+    let relayed = {
+        let _ = links;
+        false
+    };
+    relayed
+}
+
 /// The Slack hook of the Events API, when `links` holds that mode.
 #[cfg(feature = "slack")]
 fn slack_hook(
@@ -1118,6 +1171,8 @@ struct HostParts {
     owner_hook: Option<web::HookToken>,
     #[cfg(feature = "slack")]
     slack: Option<web::SlackHook>,
+    #[cfg(feature = "chat-relay")]
+    relay: Option<web::RelayHook>,
 }
 
 /// The fleet of the host, and the home lock of each owner on it.
@@ -1426,7 +1481,12 @@ async fn start_owner(
     let secret = |var: &str| keys.get(var);
     let model = build_model(args, &db, secret)?;
     let links = if host {
-        links(args, secret, config.hooks.is_some())?
+        links(
+            args,
+            secret,
+            config.hooks.is_some(),
+            config.chat_relay.as_ref(),
+        )?
     } else {
         daemon::Links::default()
     };
@@ -1461,9 +1521,9 @@ async fn start_owner(
             #[cfg(all(feature = "camel", not(feature = "camel-san-mateo")))]
             camel: camel::Links::default(),
             #[cfg(feature = "slack")]
-            slack: links.slack.is_some(),
+            slack: links.slack.is_some() || relayed(&links),
             #[cfg(not(feature = "slack"))]
-            slack: false,
+            slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
             #[cfg(feature = "auto-approve")]
@@ -1475,9 +1535,9 @@ async fn start_owner(
             aletheia,
         };
         #[cfg(feature = "discord")]
-        let discord = links.discord.is_some();
+        let discord = links.discord.is_some() || relayed(&links);
         #[cfg(not(feature = "discord"))]
-        let discord = false;
+        let discord = relayed(&links);
         // The hook token is read first, so a missing one fails before the
         // daemon opens its database.
         let tokens = if host {
@@ -1548,6 +1608,9 @@ async fn start_owner(
         owner_hook: tokens.owner,
         #[cfg(feature = "slack")]
         slack: host.then(|| slack_hook(&links, &daemon, &handle)).flatten(),
+        #[cfg(feature = "chat-relay")]
+        relay: (host && links.relay.is_some())
+            .then(|| web::RelayHook::new(config.owner.as_str(), daemon.relay_inbox(&handle))),
     };
     let pages = web::Owner::new(config.owner.as_str(), handle, logins);
     let started = Started {
@@ -1698,6 +1761,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                 owner_hook: host.owner_hook,
                 #[cfg(feature = "slack")]
                 slack: host.slack,
+                #[cfg(feature = "chat-relay")]
+                relay: host.relay,
             });
             drop(task_fleet);
             run_all(started, stop).await
@@ -2293,6 +2358,7 @@ mod tests {
             &args,
             |var| (var != SLACK_SECRET_VAR).then(|| String::from("t")),
             false,
+            None,
         )
         .unwrap();
         #[cfg(feature = "discord")]
@@ -2300,6 +2366,44 @@ mod tests {
         #[cfg(feature = "slack")]
         assert!(links.slack.is_some());
         let _ = links;
+    }
+
+    #[cfg(feature = "chat-relay")]
+    #[test]
+    fn a_relay_runs_both_services_and_refuses_a_native_bot() {
+        let args = serve_args(&["lg", "serve"]);
+        let relay = littleguy_core::ChatRelayConfig {
+            url: String::from("https://zerg.example/chat/v1"),
+            bearer_env: String::from("ZERG_MCP_TOKEN"),
+        };
+        let only_bearer = |var: &str| (var == "ZERG_MCP_TOKEN").then(|| String::from("t"));
+        let on = links(&args, only_bearer, true, Some(&relay)).unwrap();
+        assert!(relayed(&on), "{on:?}");
+        #[cfg(feature = "discord")]
+        assert!(on.discord.is_none());
+        #[cfg(feature = "slack")]
+        assert!(on.slack.is_none());
+        for var in NATIVE_CHAT_VARS {
+            let error = links_error(&args, &relay, var);
+            assert!(error.contains(var), "{error}");
+        }
+        let missing = links(&args, |_| None, true, Some(&relay))
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("set ZERG_MCP_TOKEN"), "{missing}");
+        let plain = links(&args, |_| None, true, None).unwrap();
+        assert!(!relayed(&plain));
+    }
+
+    /// The error of a relay when `native` is set beside its bearer.
+    #[cfg(feature = "chat-relay")]
+    fn links_error(
+        args: &ServeArgs,
+        relay: &littleguy_core::ChatRelayConfig,
+        native: &str,
+    ) -> String {
+        let key = |var: &str| (var == native || var == "ZERG_MCP_TOKEN").then(|| String::from("t"));
+        links(args, key, true, Some(relay)).unwrap_err().to_string()
     }
 
     #[test]

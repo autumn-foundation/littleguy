@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 34] = [
+pub const ALL: [Feature; 35] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -31,6 +31,10 @@ pub const ALL: [Feature; 34] = [
     Feature {
         name: "slack",
         on: cfg!(feature = "slack"),
+    },
+    Feature {
+        name: "chat-relay",
+        on: cfg!(feature = "chat-relay"),
     },
     Feature {
         name: "claude",
@@ -203,6 +207,7 @@ pub fn check(config: &Config) -> Result<()> {
             "camel-san-mateo",
         ),
         (config.san_mateo.is_some(), "[san_mateo]", "oauth"),
+        (config.chat_relay.is_some(), "[chat_relay]", "chat-relay"),
         (config.google.is_some(), "[google]", "google"),
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),

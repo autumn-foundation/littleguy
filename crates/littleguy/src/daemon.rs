@@ -740,6 +740,10 @@ pub struct Daemon {
     op_words: Option<String>,
     /// The chat messages that arrived while a request waited.
     held: VecDeque<(Service, DmMessage)>,
+    /// Whether the relay brought a message while a request waited. zerg
+    /// keeps such a message, and lg tells it when the wait ends.
+    #[cfg(feature = "chat-relay")]
+    relay_held: bool,
     /// The sign-in links of the web pages, once they serve.
     logins: Option<crate::web::Logins>,
     /// The overlay store and the proposer, with a `[refine]` section.
@@ -884,11 +888,7 @@ impl Daemon {
         // The runtime lock is held now, so this daemon is the store's one
         // writer. On a fleet, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
-        // A request that waited before a restart still waits.
-        let waiting = match &built.approvals {
-            Some(stores) => stores.open_approvals()?.first().map(|record| record.id),
-            None => None,
-        };
+        let waiting = first_open(built.approvals.as_deref())?;
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -913,6 +913,8 @@ impl Daemon {
             waiting,
             op_words: None,
             held: VecDeque::new(),
+            #[cfg(feature = "chat-relay")]
+            relay_held: false,
             logins: None,
             #[cfg(feature = "refine")]
             refine: built.refine,
@@ -2288,7 +2290,7 @@ fn set_private(path: &Path) -> Result<()> {
 
 /// One piece of work for the runtime task.
 #[cfg_attr(
-    not(any(feature = "discord", feature = "slack")),
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
@@ -2301,11 +2303,13 @@ enum Job {
         request: Request,
         reply: oneshot::Sender<Response>,
     },
-    /// A direct message on a chat service.
+    /// A direct message on a chat service. `relayed` says that zerg
+    /// brought it and keeps it until lg answers.
     Chat {
         service: Service,
         message: DmMessage,
-        reply: oneshot::Sender<Option<Outgoing>>,
+        relayed: bool,
+        reply: oneshot::Sender<Result<Option<Outgoing>, ChatFailure>>,
     },
     /// A chat reply went out.
     Delivered {
@@ -2382,6 +2386,21 @@ pub struct Links {
     /// Slack, when it is on.
     #[cfg(feature = "slack")]
     pub slack: Option<SlackLink>,
+    /// The chat relay of zerg, which carries both services (ADR
+    /// `chat-through-zerg`).
+    #[cfg(feature = "chat-relay")]
+    pub relay: Option<littleguy_channels::RelayApi>,
+}
+
+impl Links {
+    /// These links with the chat relay `api`, which carries both
+    /// services.
+    #[cfg(feature = "chat-relay")]
+    #[must_use]
+    pub fn with_relay(mut self, api: littleguy_channels::RelayApi) -> Self {
+        self.relay = Some(api);
+        self
+    }
 }
 
 /// How Slack reaches the daemon.
@@ -2411,6 +2430,8 @@ impl Links {
             discord: Some(link),
             #[cfg(feature = "slack")]
             slack: None,
+            #[cfg(feature = "chat-relay")]
+            relay: None,
         }
     }
 
@@ -2421,6 +2442,8 @@ impl Links {
             #[cfg(feature = "discord")]
             discord: None,
             slack: Some(link),
+            #[cfg(feature = "chat-relay")]
+            relay: None,
         }
     }
 }
@@ -2594,6 +2617,38 @@ pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
     )
 }
 
+/// The request that waits in `stores`. A request that waited before a
+/// restart still waits.
+fn first_open(stores: Option<&SqliteStores>) -> Result<Option<i64>> {
+    Ok(match stores {
+        Some(stores) => stores.open_approvals()?.first().map(|record| record.id),
+        None => None,
+    })
+}
+
+/// Runs one chat message. A relayed message that comes while a request
+/// waits is [`ChatFailure::Held`]: zerg keeps it, so nothing holds it in
+/// memory, where a restart would lose it.
+async fn chat_job(
+    daemon: &mut Daemon,
+    service: Service,
+    message: &DmMessage,
+    relayed: bool,
+) -> Result<Option<Outgoing>, ChatFailure> {
+    if relayed && daemon.waiting.is_some() {
+        #[cfg(feature = "chat-relay")]
+        {
+            daemon.relay_held = true;
+        }
+        return Err(ChatFailure::Held);
+    }
+    daemon.chat(service, message).await.map_err(|error| {
+        let error = format!("{error:#}");
+        tracing::error!(%error, %service, "a chat message failed");
+        ChatFailure::Failed(error)
+    })
+}
+
 /// Runs one job on the runtime.
 async fn run_job(daemon: &mut Daemon, job: Job) {
     // Each job may drive a run, so the colleague mark is known first.
@@ -2614,13 +2669,10 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
         Job::Chat {
             service,
             message,
+            relayed,
             reply,
         } => {
-            let outgoing = daemon.chat(service, &message).await.unwrap_or_else(|error| {
-                tracing::error!(error = %format!("{error:#}"), %service, "a chat message failed");
-                None
-            });
-            let _ = reply.send(outgoing);
+            let _ = reply.send(chat_job(daemon, service, &message, relayed).await);
         }
         Job::Delivered {
             sender,
@@ -2710,6 +2762,39 @@ pub fn run(
     Box::pin(serve(daemon, listener, links, camel, jobs, stop))
 }
 
+/// Starts the chat services of `links`: the native bots, and the relay.
+#[cfg_attr(
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "a build without a chat service starts nothing here"
+    )
+)]
+fn start_chats(
+    daemon: &Daemon,
+    links: Links,
+    tx: &mpsc::Sender<Job>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    #[cfg(feature = "discord")]
+    if let Some(link) = links.discord {
+        discord::start(daemon, link, tx, tasks);
+    }
+    #[cfg(feature = "slack")]
+    if let Some(link) = links.slack {
+        slack::start(daemon, link, tx, tasks);
+    }
+    #[cfg(feature = "chat-relay")]
+    if let Some(api) = links.relay {
+        relay::start(daemon, api);
+    }
+    // A build with no chat service starts no task here.
+    #[cfg(not(any(feature = "discord", feature = "slack", feature = "chat-relay")))]
+    let _ = (daemon, links);
+    #[cfg(not(any(feature = "discord", feature = "slack")))]
+    let _ = (tx, tasks);
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -2727,19 +2812,7 @@ async fn serve(
         daemon.live(),
         daemon.reads(),
     ))];
-    #[cfg(feature = "discord")]
-    if let Some(link) = links.discord {
-        discord::start(&daemon, link, &tx, &mut tasks);
-    }
-    #[cfg(feature = "slack")]
-    if let Some(link) = links.slack {
-        slack::start(&daemon, link, &tx, &mut tasks);
-    }
-    // A build with no chat service and no camel starts no task here.
-    #[cfg(not(any(feature = "discord", feature = "slack", feature = "camel")))]
-    let _ = (&links, &mut tasks);
-    #[cfg(all(feature = "camel", not(any(feature = "discord", feature = "slack"))))]
-    let _ = &links;
+    start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
@@ -2830,28 +2903,64 @@ async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Curso
     not(any(feature = "discord", feature = "slack")),
     expect(
         dead_code,
-        reason = "a build without a chat service has no chat to feed it"
+        reason = "only a native bot feeds it; the relay calls try_deliver"
     )
 )]
 async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, message: DmMessage) {
+    // A native chat logs a failure and reads the history again later.
+    let _ = try_deliver(chats, jobs, service, message, false).await;
+}
+
+/// Why a chat message got no reply.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChatFailure {
+    /// A request waits for a decision. The sender keeps the message and
+    /// brings it again after the decision.
+    #[error("a request waits for a decision, so the message waits too")]
+    Held,
+    /// The run or the send failed.
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// Runs one message and sends its reply, and says why when either step
+/// failed. The relay hook answers that error, so zerg tries the message
+/// again. The message id keys the op, so the retry runs nothing new and
+/// sends the last answer.
+#[cfg_attr(
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
+    expect(
+        dead_code,
+        reason = "a build without a chat service has no chat to feed it"
+    )
+)]
+async fn try_deliver(
+    chats: &Chats,
+    jobs: &mpsc::Sender<Job>,
+    service: Service,
+    message: DmMessage,
+    relayed: bool,
+) -> Result<(), ChatFailure> {
+    let stopped = || ChatFailure::Failed(String::from("the daemon stopped"));
     let (reply, answer) = oneshot::channel();
     let job = Job::Chat {
         service,
         message,
+        relayed,
         reply,
     };
-    if jobs.send(job).await.is_err() {
-        return;
-    }
-    let Ok(Some(outgoing)) = answer.await else {
-        return;
+    jobs.send(job).await.map_err(|_| stopped())?;
+    let Some(outgoing) = answer.await.map_err(|_| stopped())?? else {
+        return Ok(());
     };
     if let Err(error) = chats
         .send(service, &outgoing.channel_id, &outgoing.text)
         .await
     {
         tracing::warn!(%error, %service, "a chat reply did not go out");
-        return;
+        return Err(ChatFailure::Failed(format!(
+            "the reply did not go out: {error}"
+        )));
     }
     if let Some(sender) = outgoing.track {
         let _ = jobs
@@ -2862,11 +2971,12 @@ async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, mess
             })
             .await;
     }
+    Ok(())
 }
 
 /// Hands one press to the daemon, and returns its answer.
 #[cfg_attr(
-    not(any(feature = "discord", feature = "slack")),
+    not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
         dead_code,
         reason = "a build without a chat service has no chat to feed it"
@@ -3115,6 +3225,10 @@ mod skills;
 mod usage;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
+#[cfg(feature = "chat-relay")]
+mod relay;
+#[cfg(feature = "chat-relay")]
+pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
 mod slack;
 #[cfg(feature = "slack")]
@@ -3208,6 +3322,75 @@ mod tests {
 
     fn open(db: &Path, model: Arc<OfflineModel>) -> Daemon {
         Daemon::open(db, &config(), model, UID, false).unwrap()
+    }
+
+    /// zerg keeps a relayed message while a request waits, and lg tells
+    /// it once when the wait ends.
+    #[cfg(feature = "chat-relay")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relayed_message_waits_in_zerg_while_a_request_waits() {
+        use littleguy_channels::RelayApi;
+        use littleguy_channels::testing::relay::{FakeRelay, RELAY_TOKEN};
+
+        let fake = FakeRelay::start().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.slack.allowed = vec![SenderId::new("slack:U1").unwrap()];
+        // A relayed daemon runs both chat services, as `lg serve` does.
+        let extras = Extras {
+            slack: true,
+            ..Extras::default()
+        };
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(OfflineModel::new()),
+            UID,
+            true,
+            extras,
+        )
+        .unwrap();
+        relay::start(&daemon, RelayApi::new(fake.url.clone(), RELAY_TOKEN));
+        let message = DmMessage {
+            id: String::from("1700.2"),
+            channel_id: String::from("C7"),
+            author_id: String::from("U1"),
+            content: String::from("hi"),
+        };
+        let chat = |relayed: bool| {
+            let (reply, answer) = oneshot::channel();
+            let job = Job::Chat {
+                service: Service::Slack,
+                message: message.clone(),
+                relayed,
+                reply,
+            };
+            (job, answer)
+        };
+        daemon.waiting = Some(1);
+        let (job, answer) = chat(true);
+        run_job(&mut daemon, job).await;
+        assert_eq!(answer.await.unwrap(), Err(ChatFailure::Held));
+        assert!(daemon.held.is_empty(), "nothing waits in memory");
+        // The wait goes on, so lg says nothing yet.
+        daemon.release_held().await;
+        assert_eq!(fake.released(), 0);
+
+        daemon.waiting = None;
+        daemon.release_held().await;
+        tokio::time::timeout(Duration::from_secs(10), fake.wait_for_released(1))
+            .await
+            .unwrap();
+        // One wait gets one release.
+        daemon.release_held().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.released(), 1);
+
+        // zerg brings the message again, and it runs.
+        let (job, answer) = chat(true);
+        run_job(&mut daemon, job).await;
+        let outgoing = answer.await.unwrap().unwrap().unwrap();
+        assert_eq!(outgoing.text, "littleguy (offline): you said 'hi'");
     }
 
     #[tokio::test(flavor = "multi_thread")]

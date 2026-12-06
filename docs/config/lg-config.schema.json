@@ -373,6 +373,25 @@
       ],
       "type": "object"
     },
+    "RawChatRelay": {
+      "additionalProperties": false,
+      "description": "The `[chat_relay]` section as the file holds it.",
+      "properties": {
+        "bearer_env": {
+          "description": "The variable that holds the bearer token of the relay.",
+          "type": "string"
+        },
+        "url": {
+          "description": "The base URL of the chat relay, such as\n`https://zerg.example/chat/v1`. A reply goes to `<url>/send`. It is\nhttps, or http on a loopback host.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "bearer_env"
+      ],
+      "type": "object"
+    },
     "RawCompaction": {
       "additionalProperties": false,
       "description": "The settings of compaction (ADR 0043). autumn-harvest runs it as a\ncontext reset (issue #2453).",
@@ -1630,6 +1649,17 @@
     "camel": {
       "$ref": "#/$defs/RawCamel",
       "description": "The camel routes that feed the assistant."
+    },
+    "chat_relay": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawChatRelay"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Discord and Slack through the chat relay of zerg, when the config\nhas the section (ADR `chat-through-zerg`)."
     },
     "clock": {
       "description": "Put the current time at the head of each message and wake, and offer\nthe `now` tool (ADR 0065). When unset, it is on. Turn it off for an\nagent that lives in another time, such as a character of a story.",

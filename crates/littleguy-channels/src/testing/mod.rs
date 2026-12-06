@@ -16,8 +16,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
+pub mod relay;
 pub mod slack;
 
+pub use relay::FakeRelay;
 pub use slack::FakeSlack;
 
 /// One message that the bot sent.

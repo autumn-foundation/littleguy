@@ -91,7 +91,13 @@ async fn rig_extras(
     let db = dir.path().join("lg.db");
     let plan = Plan::of(config);
     let logins = Logins::new(base_url(plan.bind));
-    let daemon = Daemon::open_with(&db, config, model, UID, false, extras)
+    // A relayed config runs both chat services, as `lg serve` does.
+    let relayed = config.chat_relay.is_some();
+    let extras = daemon::Extras {
+        slack: extras.slack || relayed,
+        ..extras
+    };
+    let daemon = Daemon::open_with(&db, config, model, UID, relayed, extras)
         .unwrap()
         .with_logins(logins.clone());
     #[cfg(feature = "skills")]
@@ -107,6 +113,8 @@ async fn rig_extras(
         assert!(slack.is_none(), "this build has no Slack");
         Links::default()
     };
+    #[cfg(feature = "chat-relay")]
+    let (links, relay) = relay_tests::relay_links(config, &daemon, &handle, links);
     let stop = Arc::new(Notify::new());
     let stopped = Arc::clone(&stop);
     tokio::spawn(async move {
@@ -145,6 +153,8 @@ async fn rig_extras(
         handoff,
         #[cfg(feature = "slack")]
         slack,
+        #[cfg(feature = "chat-relay")]
+        relay,
     };
     let mut app = TestApp::new().config(settings(&plan)).routes(routes(&plan));
     if plan.pages {
@@ -177,6 +187,8 @@ fn slack_links(daemon: &Daemon, handle: &Handle, base: Option<&str>) -> (Links, 
         #[cfg(feature = "discord")]
         discord: None,
         slack: Some(daemon::SlackLink::Events { api, secret }),
+        #[cfg(feature = "chat-relay")]
+        relay: None,
     };
     (links, Some(hook))
 }
@@ -1019,6 +1031,8 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
     assert!(handle.tick().await.is_err());
 }
 
+#[cfg(feature = "chat-relay")]
+mod relay_tests;
 #[cfg(feature = "slack")]
 mod slack_tests;
 mod unread_tests;
@@ -2237,6 +2251,8 @@ async fn pair() -> Pair {
         handoff: None,
         #[cfg(feature = "slack")]
         slack: None,
+        #[cfg(feature = "chat-relay")]
+        relay: None,
     };
     let client = TestApp::new()
         .config(settings(&plan))

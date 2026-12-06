@@ -101,12 +101,31 @@
   // While the older turns settle, the turn at the top of the view stays
   // where it is. Text that grows below it never moves the reader.
   let anchor = null;
+  // A held pointer or finger is a reader gesture until its release, so a
+  // long drag of the scrollbar still decides the follow.
+  let held = false;
   const touch = () => {
     touched = Date.now();
     anchor = null;
   };
-  for (const kind of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+  const hold = () => {
+    held = true;
+    touch();
+  };
+  const release = () => {
+    if (held) {
+      held = false;
+      touch();
+    }
+  };
+  for (const kind of ["wheel", "keydown", "touchmove"]) {
     scroller.addEventListener(kind, touch, { passive: true });
+  }
+  for (const kind of ["touchstart", "pointerdown"]) {
+    scroller.addEventListener(kind, hold, { passive: true });
+  }
+  for (const kind of ["touchend", "touchcancel", "pointerup", "pointercancel"]) {
+    window.addEventListener(kind, release, { passive: true });
   }
   const older = () => thread.querySelector(":scope > .older:not([disabled])");
   const toBottom = () => {
@@ -122,7 +141,7 @@
     }
   };
   scroller.addEventListener("scroll", () => {
-    if (Date.now() - touched < 1500) {
+    if (held || Date.now() - touched < 1500) {
       const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
       follow = gap < 48;
       more();

@@ -77,6 +77,7 @@ mod sandbox;
 mod scripts;
 #[cfg(feature = "skills")]
 mod skills;
+mod sprite_task;
 mod stamp;
 mod tenants;
 mod ticks;
@@ -1127,6 +1128,39 @@ struct HostFleet {
     _homes: Vec<fleet::HomeLock>,
 }
 
+/// Fails when another daemon holds the database of one of `owners`. The
+/// daemon takes the lock for good at its start, after the app binds. So
+/// this check runs first, and a second `lg serve` fails at once, with the
+/// lock in its message, rather than on its address.
+fn check_free(owners: &[tenants::Owner]) -> Result<()> {
+    for owner in owners {
+        if owner.db.exists() {
+            drop(
+                autumn_harvest_sqlite::FileWriterLock::acquire(&owner.db).with_context(|| {
+                    format!("another lg serve holds the lock of {}", owner.db.display())
+                })?,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The memory directory of each of `owners`, whose move to new embeddings
+/// the hooks report while lg starts.
+#[cfg(feature = "aletheia")]
+fn memory_dirs(owners: &[tenants::Owner]) -> Vec<PathBuf> {
+    owners
+        .iter()
+        .map(|owner| littleguy_stores::aletheia::path_for(&owner.db))
+        .collect()
+}
+
+/// A build without `aletheia` has no memory directory.
+#[cfg(not(feature = "aletheia"))]
+const fn memory_dirs(_owners: &[tenants::Owner]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// The fleet of the host. A build without `fleet` has none.
 #[cfg(not(feature = "fleet"))]
 type HostFleet = std::convert::Infallible;
@@ -1187,7 +1221,6 @@ async fn open_fleet(
 
 /// Stops `lg serve` as `SIGTERM` does: the pages and the daemons stop, and
 /// the fleet ships and closes.
-#[cfg(feature = "fleet")]
 fn stop_self() {
     if let Err(error) =
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
@@ -1615,33 +1648,75 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let fleet = open_fleet(&config, &db, &owners).await?;
     let fence = watch_fence(fleet.as_ref());
     let plan = web::Plan::of(&config);
-    let (started, pages, host) = match start_all(owners, &args, &plan, fleet.as_ref()).await {
-        Ok(started) => started,
-        Err(error) => {
-            // No daemon ran, so the fleet closes with nothing more to ship.
-            close_fleet(fleet).await;
-            return Err(error);
-        }
-    };
-    let sockets: Vec<PathBuf> = started.iter().map(|one| one.socket.clone()).collect();
-    let routes = web::Web {
-        owners: pages,
-        hooks: host.hooks,
-        handoff: handoff_of(&config, &db, host.owner_hook.is_some()),
-        owner_hook: host.owner_hook,
-        #[cfg(feature = "slack")]
-        slack: host.slack,
-    };
-    let served = web::serve(routes, &plan, move |stop| {
-        tokio::spawn(run_all(started, stop))
+    // The app serves before the daemons start, so a long start, as a move
+    // of the memory to new embeddings, answers each hook with its state.
+    // A second daemon on one database still fails before it binds.
+    check_free(&owners)?;
+    let memory_dirs = memory_dirs(&owners);
+    let starting = web::Starting::new(memory_dirs);
+    // The handoff serves only beside the owner hook, which the start makes.
+    let claims_handoff = handoff_of(&config, &db, true);
+    let fleet = Arc::new(fleet);
+    let task_fleet = Arc::clone(&fleet);
+    let sockets: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let task_sockets = Arc::clone(&sockets);
+    let served = web::serve(starting, &plan, move |stop, ready| {
+        tokio::spawn(async move {
+            // A Sprite pauses when no request comes, and a long start
+            // answers none. The task keeps it running until the start ends.
+            let hold = sprite_task::Hold::start("lg-start").await;
+            let started = start_all(owners, &args, &plan, task_fleet.as_ref().as_ref()).await;
+            drop(hold);
+            let (started, pages, host) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "lg serve did not start");
+                    ready.fail(format!("{error:#}"));
+                    // No daemon ran, so the fleet closes with nothing more
+                    // to ship.
+                    drop(task_fleet);
+                    // lg stops at once, as before it served first: a
+                    // second daemon on one database must fail fast, and
+                    // the service starts lg again.
+                    stop_self();
+                    return Err(error);
+                }
+            };
+            task_sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(started.iter().map(|one| one.socket.clone()));
+            ready.serve(web::Web {
+                owners: pages,
+                hooks: host.hooks,
+                handoff: if host.owner_hook.is_some() {
+                    claims_handoff
+                } else {
+                    None
+                },
+                owner_hook: host.owner_hook,
+                #[cfg(feature = "slack")]
+                slack: host.slack,
+            });
+            drop(task_fleet);
+            run_all(started, stop).await
+        })
     })
     .await;
     // The daemons have stopped, so the fleet ships the last writes.
-    close_fleet(fleet).await;
+    if let Ok(fleet) = Arc::try_unwrap(fleet) {
+        close_fleet(fleet).await;
+    } else {
+        tracing::warn!("the fleet is still in use, so it does not close here");
+    }
     // The socket files go with the daemons. A crash leaves them, and the
     // next start replaces them.
-    for socket in sockets {
-        let _ = std::fs::remove_file(&socket);
+    for socket in sockets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        let _ = std::fs::remove_file(socket);
     }
     // A fenced fleet ends with an error, so the service starts it again,
     // and the start claims again.

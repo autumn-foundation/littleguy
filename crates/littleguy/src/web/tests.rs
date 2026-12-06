@@ -2438,3 +2438,94 @@ async fn a_long_chat_opens_at_its_end_and_loads_older_turns() {
     assert_eq!(older.selector_count(".msg"), 2);
     assert_eq!(older.selector_count("button.older"), 0);
 }
+
+/// A client of the hooks before the daemons serve, with `starting`.
+fn starting_client(starting: Starting) -> TestClient {
+    let plan = Plan {
+        bind: "0.0.0.0:8080".parse().unwrap(),
+        pages: false,
+        hooks: true,
+    };
+    TestApp::new()
+        .config(settings(&plan))
+        .routes(routes(&plan))
+        .state_initializer(move |state| state.insert_extension(starting))
+        .build()
+}
+
+#[tokio::test]
+async fn a_hook_before_the_daemons_serve_says_lg_starts() {
+    let client = starting_client(Starting::default());
+    for path in [
+        "/hooks/tick",
+        "/hooks/owner",
+        "/hooks/wake",
+        "/hooks/handoff",
+    ] {
+        let answer = client.post(path).send().await;
+        answer.assert_status(503);
+        assert_eq!(answer.header("retry-after"), Some("15"), "{path}");
+        answer.assert_body_contains("lg is starting");
+    }
+}
+
+#[cfg(feature = "aletheia")]
+#[tokio::test]
+async fn a_hook_during_a_memory_move_reports_its_progress() {
+    use littleguy_core::reembed::Phase;
+    use littleguy_stores::aletheia::reembed::{self, Journal, Model};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("memory.aletheia");
+    let journal = Journal {
+        phase: Phase::Embedding,
+        from: Model {
+            name: String::from("hashing"),
+            dimensions: 256,
+        },
+        to: Model {
+            name: String::from("openai/text-embedding-3-small"),
+            dimensions: 1536,
+        },
+        started_ms: 1,
+        updated_ms: 2,
+        total: 9,
+        done: 3,
+        backup: String::from("memory.aletheia.backup-256-1"),
+        source: Vec::new(),
+        rolled_back: false,
+        error: None,
+    };
+    std::fs::write(
+        reembed::journal_path(&dir),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let client = starting_client(Starting::new(vec![dir.clone()]));
+    let answer = client.post("/hooks/tick").send().await;
+    answer.assert_status(503);
+    answer.assert_body_contains("the memory moves to new embeddings");
+    answer.assert_body_contains("embedded 3 of 9");
+
+    // A finished move is no news.
+    let done = Journal {
+        phase: Phase::Done,
+        ..journal
+    };
+    std::fs::write(
+        reembed::journal_path(&dir),
+        serde_json::to_vec(&done).unwrap(),
+    )
+    .unwrap();
+    let text = Starting::new(vec![dir]).text();
+    assert_eq!(text, "lg is starting\n");
+}
+
+#[tokio::test]
+async fn a_hook_after_a_failed_start_says_why() {
+    let starting = Starting::default();
+    starting.fail("memory.embeddings.key_env names KEY, and neither ...");
+    let client = starting_client(starting);
+    let answer = client.post("/hooks/tick").send().await;
+    answer.assert_status(503);
+    answer.assert_body_contains("lg did not start: memory.embeddings.key_env names KEY");
+}

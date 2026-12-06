@@ -140,7 +140,7 @@ pub struct OwnerCall {
 #[post("/hooks/owner")]
 async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let Some(web) = state.extension::<Web>() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return super::starting(&state);
     };
     let Some(token) = web.owner_hook.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -296,7 +296,7 @@ fn is_wake_id(id: &str) -> bool {
 #[post("/hooks/wake")]
 async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let Some(web) = state.extension::<Web>() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return super::starting(&state);
     };
     let Some(token) = web.owner_hook.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -342,7 +342,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
 #[post("/hooks/handoff")]
 async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let Some(web) = state.extension::<Web>() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return super::starting(&state);
     };
     let (Some(token), Some(handoff)) = (web.owner_hook.as_ref(), web.handoff.as_ref()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -438,7 +438,7 @@ fn json(answer: &Answer) -> Response {
 #[post("/hooks/tick")]
 async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(web) = state.extension::<Web>() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return super::starting(&state);
     };
     let Some(token) = web.hooks.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();

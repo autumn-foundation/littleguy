@@ -127,3 +127,11 @@ fn the_unread_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/unread.rs",
     )
 }
+
+#[test]
+fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/reembed.rs",
+        "formal/verus/src/reembed.rs",
+    )
+}

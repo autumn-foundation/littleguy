@@ -101,6 +101,8 @@ pass_episodes = 8
 # key_env = "OPENAI_API_KEY"
 ## Ollama on this machine needs no key: url = "http://localhost:11434/v1",
 ## model = "nomic-embed-text", dimensions = 768, and no key_env.
+## A change of dimensions moves the memory at the next start, and keeps the
+## old directory as a backup. `lg embeddings` shows the move.
 
 ## ----------------------------------------------------------------- tools
 

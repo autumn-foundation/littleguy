@@ -356,6 +356,34 @@ async fn a_write_does_not_wait_for_the_fill() {
 }
 
 #[tokio::test]
+async fn a_clear_during_the_fill_does_not_stop_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, facts) = seeded(root.path()).await;
+    moved(&path).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut slow = Scripted::new();
+    slow.gate = Some(Arc::clone(&gate));
+    let slow = Arc::new(slow);
+    let store = Arc::new(AletheiaStores::open(&path, slow.clone(), 0).await.unwrap());
+    // One batch holds every node, so the clear lands inside it.
+    let filling = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.fill(&quick(64)).await }
+    });
+    while slow.calls() == 0 {
+        tokio::task::yield_now().await;
+    }
+    EpisodeStore::clear(&*store, &log_scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    gate.notify_one();
+    let filled = filling.await.unwrap().unwrap();
+    assert!((10..=12).contains(&filled), "{filled}");
+    assert_eq!(entries(&store).await, facts);
+    assert_eq!(store.fill(&quick(64)).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn a_crash_in_the_switch_finishes_at_the_next_start() {
     for retired in [false, true] {
         let root = tempfile::tempdir().unwrap();

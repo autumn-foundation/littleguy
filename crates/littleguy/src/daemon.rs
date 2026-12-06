@@ -3642,7 +3642,10 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(reply, Response::Reply { .. }), "{reply:?}");
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
         let Response::MemoryHealth { health } =
             daemon.handle_request(UID, Request::MemoryHealth).await
         else {
@@ -3653,7 +3656,7 @@ mod tests {
             .iter()
             .find(|label| label.label == "Episode")
             .map_or(0, |label| label.nodes);
-        assert_eq!(episodes, 1, "a chat keeps one episode: {health:?}");
+        assert_eq!(episodes, 1, "a chat keeps one episode");
         assert!(health.nodes > before.nodes);
         // The reads answer the same beside the loop.
         daemon.publish();
@@ -3662,7 +3665,10 @@ mod tests {
             Some(Response::MemoryHealth { .. })
         ));
         let stranger = daemon.handle_request(UID + 1, Request::MemoryHealth).await;
-        assert!(matches!(stranger, Response::Error { .. }), "{stranger:?}");
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger reads no memory"
+        );
     }
 
     #[cfg(feature = "aletheia")]

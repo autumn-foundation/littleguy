@@ -108,13 +108,11 @@ impl View {
     }
 
     /// The answer to a read of the memory store, in a build without it.
+    /// It answers at once, and the build with the store awaits.
     #[cfg(not(feature = "aletheia"))]
-    #[expect(
-        clippy::unused_async,
-        reason = "the build with the store awaits, and both share one call"
-    )]
-    async fn memory_answer(&self, request: &Request) -> Response {
-        crate::memory_health::answer(request)
+    fn memory_answer(&self, request: &Request) -> std::future::Ready<Response> {
+        let _ = self;
+        std::future::ready(crate::memory_health::answer(request))
     }
 
     /// The answer to `request`, when it is a read. `None` for any other

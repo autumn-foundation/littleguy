@@ -22,12 +22,15 @@ use littleguy_stores::SqliteStores;
 use crate::protocol::{Request, Response};
 
 /// The time between two samples of the counts.
+#[cfg(feature = "aletheia")]
 pub const SAMPLE_EVERY: Duration = Duration::from_hours(1);
 
 /// The samples that the health shows: 30 days of one an hour.
+#[cfg(feature = "aletheia")]
 pub const SHOWN_SAMPLES: u32 = 720;
 
 /// The nodes of a browse when the request names no limit.
+#[cfg(feature = "aletheia")]
 pub const DEFAULT_BROWSE: u64 = 50;
 
 /// `micros` as a short duration.

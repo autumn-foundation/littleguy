@@ -9,13 +9,13 @@
 //! The fill never holds the write lock across a call to the embedder. It
 //! reads the nodes that wait, embeds one batch with no lock, and then takes
 //! the lock for one short write. That write reads each node again and skips
-//! a node that a write changed or embedded since the read. So a memory
+//! a node that a write changed, embedded or removed since the read. So a memory
 //! write waits at most for one batch write, never for the model.
 
 use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use autumn_plugin_aletheiadb::NodeView;
+use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView};
 use serde_json::Value;
 
 use super::graph::{EMBEDDING, find_all, patch, vector};
@@ -160,7 +160,8 @@ impl AletheiaStores {
     }
 
     /// Writes one batch of vectors under the write lock. It skips a node
-    /// whose text changed, or that has its vector, since the read.
+    /// whose text changed, that has its vector, or that went, since the
+    /// read.
     async fn store_batch(
         &self,
         batch: Vec<(Waiting, Vec<f32>)>,
@@ -171,7 +172,12 @@ impl AletheiaStores {
             .write(move |tx| {
                 let mut stored = 0;
                 for ((id, label, text), values) in &batch {
-                    let node = tx.get_node(*id)?;
+                    // A clear can retract a node while its batch embeds. It
+                    // has nothing left to fill, so the batch goes on.
+                    let node = match tx.get_node(*id) {
+                        Err(AletheiaDbError::NotFound(_)) => continue,
+                        found => found?,
+                    };
                     if waits(&node, dims) && input(label, &node).as_ref() == Some(text) {
                         tx.update_node(*id, &patch(vec![(EMBEDDING, vector(values))]))?;
                         stored += 1;

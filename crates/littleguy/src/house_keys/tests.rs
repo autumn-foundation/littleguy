@@ -398,6 +398,24 @@ env = ["NOTES_KEY", "LG_NOTES_TOKEN"]
     );
 }
 
+#[test]
+fn config_names_holds_the_bearer_of_a_remote_san_mateo() {
+    let config = littleguy_core::Config::parse(
+        r#"
+owner = "mark"
+
+[san_mateo]
+remote = { url = "https://zerg.example.com/sm", bearer_env = "ZERG_MCP_TOKEN" }
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+"#,
+    )
+    .unwrap();
+    assert_eq!(config_names(&config), ["ZERG_MCP_TOKEN"]);
+}
+
 #[cfg(feature = "fleet")]
 #[test]
 fn a_limited_lookup_reads_only_the_named_variables() {

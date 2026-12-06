@@ -183,16 +183,29 @@ fn off() -> Response {
     }
 }
 
-/// The answer to a memory read. `memory` is the AletheiaDB store, and
-/// `samples` the SQLite store that keeps the hourly samples.
+/// The answer while the memory store does not open: why, and what lg does.
+#[cfg(feature = "aletheia")]
+fn down_answer(why: &str) -> Response {
+    Response::Error {
+        message: format!(
+            "the memory does not open: {why}. lg serves with the memory off and leaves the \
+             directory untouched. A restart tries again."
+        ),
+    }
+}
+
+/// The answer to a memory read. `memory` is the AletheiaDB store, `down`
+/// why it did not open, and `samples` the SQLite store that keeps the
+/// hourly samples.
 #[cfg(feature = "aletheia")]
 pub async fn answer(
     memory: Option<&littleguy_stores::aletheia::AletheiaStores>,
+    down: Option<&str>,
     samples: Option<&SqliteStores>,
     request: &Request,
 ) -> Response {
     let Some(memory) = memory else {
-        return off();
+        return down.map_or_else(off, down_answer);
     };
     let failed = |error: autumn_harvest_agent::AgentError| Response::Error {
         message: error.to_string(),
@@ -321,7 +334,7 @@ mod tests {
         let stores = SqliteStores::open_in_memory().unwrap();
         assert!(sample_if_due(&memory, &stores, 1_000).await.unwrap());
         let Response::MemoryHealth { health } =
-            answer(Some(&memory), Some(&stores), &Request::MemoryHealth).await
+            answer(Some(&memory), None, Some(&stores), &Request::MemoryHealth).await
         else {
             panic!("not a health");
         };
@@ -351,6 +364,7 @@ mod tests {
         let Response::MemoryNodes { label, nodes } = answer(
             Some(&memory),
             None,
+            None,
             &Request::MemoryNodes {
                 label: String::from("Fact"),
                 limit: None,
@@ -365,6 +379,7 @@ mod tests {
         let Response::MemoryNode { node: Some(node) } = answer(
             Some(&memory),
             None,
+            None,
             &Request::MemoryNode { id: nodes[0].id },
         )
         .await
@@ -372,7 +387,13 @@ mod tests {
             panic!("not a node");
         };
         assert_eq!(node.node.id, nodes[0].id);
-        let missing = answer(Some(&memory), None, &Request::MemoryNode { id: 1 << 40 }).await;
+        let missing = answer(
+            Some(&memory),
+            None,
+            None,
+            &Request::MemoryNode { id: 1 << 40 },
+        )
+        .await;
         assert_eq!(missing, Response::MemoryNode { node: None });
     }
 
@@ -382,6 +403,7 @@ mod tests {
         let bad = answer(
             Some(&memory),
             None,
+            None,
             &Request::MemoryNodes {
                 label: String::from("Nope"),
                 limit: Some(3),
@@ -389,7 +411,7 @@ mod tests {
         )
         .await;
         assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
-        let off = answer(None, None, &Request::MemoryHealth).await;
+        let off = answer(None, None, None, &Request::MemoryHealth).await;
         assert!(matches!(off, Response::Off { .. }), "{off:?}");
     }
 
@@ -415,5 +437,28 @@ mod tests {
             fill_line(&fill),
             "vector fill: done, 900 nodes in the last pass"
         );
+    }
+
+    #[tokio::test]
+    async fn a_memory_that_does_not_open_says_why() {
+        let Response::Error { message } = answer(
+            None,
+            Some("a temporal rule was violated"),
+            None,
+            &Request::MemoryHealth,
+        )
+        .await
+        else {
+            panic!("not an error");
+        };
+        assert!(
+            message.contains("a temporal rule was violated"),
+            "{message}"
+        );
+        assert!(message.contains("memory off"), "{message}");
+        assert!(matches!(
+            answer(None, None, None, &Request::MemoryHealth).await,
+            Response::Off { .. }
+        ));
     }
 }

@@ -56,6 +56,9 @@ pub struct View {
     /// The AletheiaDB store, for the memory health (ADR `memory-health`).
     #[cfg(feature = "aletheia")]
     pub(super) memory: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open at start.
+    #[cfg(feature = "aletheia")]
+    pub(super) memory_down: Option<String>,
 }
 
 impl std::fmt::Debug for View {
@@ -104,7 +107,13 @@ impl View {
     /// The answer to a read of the memory store (ADR memory-health).
     #[cfg(feature = "aletheia")]
     async fn memory_answer(&self, request: &Request) -> Response {
-        crate::memory_health::answer(self.memory.as_deref(), self.stores.as_deref(), request).await
+        crate::memory_health::answer(
+            self.memory.as_deref(),
+            self.memory_down.as_deref(),
+            self.stores.as_deref(),
+            request,
+        )
+        .await
     }
 
     /// The answer to a read of the memory store, in a build without it.

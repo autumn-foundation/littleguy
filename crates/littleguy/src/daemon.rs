@@ -687,6 +687,11 @@ pub struct Extras {
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
     pub aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open, when it did not. The daemon
+    /// then serves with the memory off, and leaves the directory as it is
+    /// (ADR `a-memory-that-does-not-open`).
+    #[cfg(feature = "aletheia")]
+    pub memory_down: Option<String>,
 }
 
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
@@ -836,6 +841,10 @@ impl Daemon {
     /// # Errors
     ///
     /// As [`Self::open`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the kit takes one field a line, most behind its own feature"
+    )]
     pub fn open_with(
         db: &Path,
         config: &Config,
@@ -880,6 +889,8 @@ impl Daemon {
             keys: extras.keys,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
+            #[cfg(feature = "aletheia")]
+            memory_down: extras.memory_down,
             services,
             stores: None,
             config: config.clone(),
@@ -1025,6 +1036,8 @@ impl Daemon {
             recaller: self.kit.recaller(),
             #[cfg(feature = "aletheia")]
             memory: self.kit.aletheia.clone(),
+            #[cfg(feature = "aletheia")]
+            memory_down: self.kit.memory_down.clone(),
         }
     }
 
@@ -3696,6 +3709,54 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_that_does_not_open_leaves_the_daemon_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                memory_down: Some(String::from("a temporal rule was violated")),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
+        let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        // No write went to memory.db in place of the store.
+        let fallback = crate::memory::path_for(&dir.path().join("lg.db"));
+        if fallback.exists() {
+            let episodes = littleguy_stores::SqliteStores::open(&fallback)
+                .unwrap()
+                .memory_rows()
+                .unwrap()
+                .logs;
+            assert_eq!(episodes.iter().map(|(_, log)| log.len()).sum::<usize>(), 0);
+        }
     }
 
     #[cfg(feature = "aletheia")]

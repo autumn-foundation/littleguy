@@ -1209,22 +1209,40 @@ fn google_api(
 /// The AletheiaDB store of the memory, when `config` keeps its memory
 /// there. It opens before the daemon, so the first start moves `memory.db`
 /// into it before any op runs (ADR 0047).
+///
+/// A store that does not open does not stop lg. The second value says
+/// why, and the daemon serves with the memory off: chats, tools and pages
+/// work, the directory stays as it is, and a restart tries again (ADR
+/// `a-memory-that-does-not-open`).
 #[cfg(feature = "aletheia")]
 async fn open_memory(
     config: &littleguy_core::Config,
     db: &Path,
     keys: &house_keys::HouseKeys,
-) -> Result<Option<Arc<littleguy_stores::aletheia::AletheiaStores>>> {
+) -> (
+    Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    Option<String>,
+) {
     if !config.memory.enabled || memory::backend(config) != littleguy_core::MemoryBackend::Aletheia
     {
-        return Ok(None);
+        return (None, None);
     }
-    let stores = memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await?;
+    let stores = match memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await {
+        Ok(stores) => stores,
+        Err(error) => {
+            let why = format!("{error:#}");
+            tracing::error!(
+                error = %why,
+                "the memory does not open: lg serves with the memory off, and the directory stays as it is"
+            );
+            return (None, Some(why));
+        }
+    };
     #[cfg(feature = "notes")]
     if config.tools.files {
         reconcile_notes(&stores, config, db).await;
     }
-    Ok(Some(stores))
+    (Some(stores), None)
 }
 
 /// Brings the note mirror level with `memory.db` (ADR 0050). It runs before
@@ -1601,7 +1619,7 @@ async fn start_owner(
         let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
         let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
         #[cfg(feature = "aletheia")]
-        let aletheia = open_memory(&config, &db, &keys).await?;
+        let (aletheia, memory_down) = open_memory(&config, &db, &keys).await;
         let extras = daemon::Extras {
             sandbox,
             #[cfg(feature = "scripts")]
@@ -1635,6 +1653,8 @@ async fn start_owner(
             keys: Arc::clone(&keys),
             #[cfg(feature = "aletheia")]
             aletheia,
+            #[cfg(feature = "aletheia")]
+            memory_down,
         };
         #[cfg(feature = "discord")]
         let discord = links.discord.is_some() || relayed(&links);

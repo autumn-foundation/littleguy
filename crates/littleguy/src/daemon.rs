@@ -192,7 +192,7 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 #[must_use]
 pub fn harness(
     config: &Config,
-    model: Arc<dyn AgentModel>,
+    models: &crate::batch::Models,
     memory: Option<(crate::memory::Stores, &Path)>,
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
@@ -229,10 +229,20 @@ pub fn harness(
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
-    let model = crate::owner_profile::wrap(model, &config.user);
+    let model = crate::owner_profile::wrap(Arc::clone(&models.main), &config.user);
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
-    let harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
+    let mut harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
+    // The unattended calls run on the batch model, when the owner turned
+    // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
+    // the owner too.
+    if let Some(batch) = &models.batch {
+        harness = harness.model_named(
+            crate::batch::BATCH_MODEL,
+            crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+        );
+    }
+    let unattended = models.unattended();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -276,7 +286,7 @@ pub fn harness(
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
-        profile = crate::memory::profile(profile, &config.memory);
+        profile = crate::memory::profile(profile, &config.memory, unattended);
     }
     if let Some(delivery) = brief {
         harness = harness.delivery(delivery);
@@ -659,6 +669,9 @@ pub struct Extras {
     /// (ADR 0057).
     #[cfg(feature = "council")]
     pub council: Option<Arc<dyn AgentModel>>,
+    /// The plan of the batch model of the unattended calls, when `[model]
+    /// batch` turns it on (ADR `unhurried-turns-go-by-batch`).
+    pub batch: Option<crate::batch::Plan>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -836,6 +849,7 @@ impl Daemon {
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
             model,
+            batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
@@ -1232,6 +1246,12 @@ impl Daemon {
     /// Returns an error when the runtime cannot record, run or read the op.
     pub async fn handle(&mut self, inbound: &Inbound, reply_to: &str) -> Result<Response> {
         self.handle_op(inbound, reply_to, false).await
+    }
+
+    /// The harness model of the unattended calls: the batch model when the
+    /// owner turned it on, else `None` (ADR `unhurried-turns-go-by-batch`).
+    fn unattended_model(&self) -> Option<&'static str> {
+        self.kit.batching.unattended()
     }
 
     /// The run that the next op takes, to name as attended when a tick may
@@ -1824,6 +1844,9 @@ impl Daemon {
         let id = self.routing.assistant().clone();
         #[cfg(feature = "followups")]
         self.read_wakes(now)?;
+        // A heartbeat and a reflection go by batch when the owner turned it
+        // on (ADR `unhurried-turns-go-by-batch`).
+        let unattended = self.unattended_model();
         let Some(wake) = self.wake.as_mut() else {
             if !std::mem::take(&mut self.disarm) {
                 return Ok(None);
@@ -1915,6 +1938,7 @@ impl Daemon {
         // A tick may change its workspace when the owner lets it (ADR
         // `a-tick-writes-its-workspace`).
         wake.set_actions(self.kit.config.tools.tick_writes.workspace());
+        wake.set_unattended(unattended);
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
         };
@@ -2795,6 +2819,54 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// One job on its way to the loop. The job of a person holds the pace
+/// of the agent raised until the job ends (ADR
+/// `unhurried-turns-go-by-batch`).
+struct Queued {
+    job: Job,
+    #[cfg(feature = "batch")]
+    _held: Option<littleguy_models::batch::Held>,
+}
+
+/// Whether a person waits for `job`: a request of the socket or the pages,
+/// a chat message, a message of a camel reply route, or a press of a
+/// button. A wake, a tick and a read of the cursors wait for no one.
+const fn job_of_person(job: &Job) -> bool {
+    match job {
+        Job::Socket { .. } | Job::Chat { .. } | Job::Press { .. } => true,
+        #[cfg(feature = "camel")]
+        Job::Ask(_) => true,
+        _ => false,
+    }
+}
+
+/// The queue between the senders of jobs and the loop. It raises `pace` as
+/// soon as the job of a person comes, while the loop may still run a tick.
+/// It ends when every sender is gone, or the loop stops.
+fn queue(
+    mut from: mpsc::Receiver<Job>,
+    #[cfg(feature = "batch")] pace: Arc<littleguy_models::Pace>,
+) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
+    let (tx, rx) = mpsc::channel::<Queued>(64);
+    let task = tokio::spawn(async move {
+        while let Some(job) = from.recv().await {
+            #[cfg(feature = "batch")]
+            let held = job_of_person(&job).then(|| pace.hold());
+            #[cfg(not(feature = "batch"))]
+            let _ = job_of_person(&job);
+            let queued = Queued {
+                job,
+                #[cfg(feature = "batch")]
+                _held: held,
+            };
+            if tx.send(queued).await.is_err() {
+                break;
+            }
+        }
+    });
+    (task, rx)
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -2804,14 +2876,23 @@ async fn serve(
     jobs: Jobs,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    let Jobs { tx, mut rx } = jobs;
+    let Jobs { tx, rx } = jobs;
+    // Each job passes a queue that marks the jobs of a person, so a tick
+    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
+    #[cfg(feature = "batch")]
+    let (queue, mut rx) = queue(rx, Arc::clone(&daemon.kit.batching.pace));
+    #[cfg(not(feature = "batch"))]
+    let (queue, mut rx) = queue(rx);
     daemon.publish();
-    let mut tasks = vec![tokio::spawn(accept_loop(
-        listener,
-        tx.clone(),
-        daemon.live(),
-        daemon.reads(),
-    ))];
+    let mut tasks = vec![
+        queue,
+        tokio::spawn(accept_loop(
+            listener,
+            tx.clone(),
+            daemon.live(),
+            daemon.reads(),
+        )),
+    ];
     start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
@@ -2837,8 +2918,10 @@ async fn serve(
     tracing::info!(assistant = %daemon.assistant(), "littleguy is listening");
     loop {
         tokio::select! {
-            job = rx.recv() => {
-                let Some(job) = job else { break };
+            queued = rx.recv() => {
+                let Some(queued) = queued else { break };
+                // A held pace stays raised while the job of a person runs.
+                let Queued { job, .. } = queued;
                 match job {
                     Job::Socket { uid, request: Request::Reload, reply } => {
                         // Boxed, so the loop future stays small.
@@ -7946,6 +8029,12 @@ mod tests {
 
     #[cfg(feature = "api")]
     mod api;
+    #[cfg(all(
+        feature = "batch",
+        feature = "heartbeat",
+        any(feature = "discord", feature = "sandbox", feature = "clock")
+    ))]
+    mod batch;
     #[cfg(feature = "clock")]
     mod clock;
     mod colleague;

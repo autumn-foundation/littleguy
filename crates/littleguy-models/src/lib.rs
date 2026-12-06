@@ -11,6 +11,8 @@
 //! - `OpenAiEmbedder` embeds texts over the embeddings API of the same
 //!   servers, for the memory search (ADR 0047). Feature `openai`.
 
+#[cfg(feature = "batch")]
+pub mod batch;
 #[cfg(feature = "claude")]
 pub mod claude;
 #[cfg(feature = "openai")]
@@ -23,6 +25,8 @@ pub mod openai;
 #[cfg(feature = "claude")]
 mod turn_store;
 
+#[cfg(feature = "batch")]
+pub use batch::{BatchModel, Pace};
 #[cfg(feature = "claude")]
 pub use claude::ClaudeModel;
 #[cfg(feature = "openai")]

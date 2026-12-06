@@ -191,6 +191,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "reasoning": config.model.reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
             "council_name": config.model.council_name,
             "reviewer_name": config.model.reviewer_name,
+            "batch": config.model.batches(),
+            "batch_wait_minutes": config.model.batch_wait_minutes,
         },
         "council": config.council.as_ref().map(|council| json!({
             "accept": council.accept.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),

@@ -13,8 +13,9 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A client with the connect timeout.
 pub fn client() -> reqwest::Client {
-    // Reqwest panics without a provider. An `Err` means that one is installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Reqwest panics without a provider. This one offers a post-quantum
+    // key exchange first (issue #158).
+    littleguy_core::tls::install_default();
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
@@ -159,5 +160,15 @@ mod tests {
         // A bare `\r` ends a line, and a blank one ends the event.
         assert_eq!(frames.push(b"data: 3\rdata: 4\r\r"), ["3\n4"]);
         assert_eq!(frames.end(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod pq_tls {
+    /// A model client offers a post-quantum key exchange first (issue #158).
+    #[test]
+    fn the_client_installs_the_post_quantum_provider() {
+        let _client = super::client();
+        assert!(littleguy_core::tls::default_prefers_post_quantum());
     }
 }

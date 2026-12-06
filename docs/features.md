@@ -50,10 +50,10 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
-| `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2` |
+| `claude` | yes | `--model claude`: Claude over the Messages API. | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `tracing` |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide proposals of goals, skills and scripts for the owner (ADR 0027, ADR 0057). | none |
-| `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `reqwest`, `rustls` |
+| `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `fleet` | no | `[fleet]`: a tenant per owner on the database fleet of autumn-web. The tenant holds the memory, the episodes, the approvals, the refine overlays and the OAuth connections. The fleet ships each tenant to a directory or an S3-compatible store. One `lg serve` serves each owner of `tenants` (ADR 0048). The runtime ships beside each tenant. With `[fleet.ownership]`, the fleet claims its slots in zerg and ships under the epoch (ADR 0053). The fleet needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-web/http-client`, `autumn-web/sqlite` |
 | `followups` | yes | `wake_me` and `cancel_wake`: the assistant books a wake to look at something again later. | none |
 | `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-core`, `regex`, `reqwest`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite` |
@@ -61,10 +61,10 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
-| `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls` |
+| `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing` |
 | `notes` | yes | `write_note` and the other note tools: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On a fleet, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `littleguy-core`, `reqwest`, `rustls` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
@@ -77,23 +77,29 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `self-debug` | yes | `recent_runs`, `failed_attempts`, `model_usage` and `recent_wakes`: the assistant reads its own run log and tick log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `tracing`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, `read_skill_draft`, and the Skills tab. | none |
-| `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `reqwest`, `rustls`, `tokio-tungstenite` |
-| `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `url` |
+| `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
+| `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
 
 ### `littleguy-channels`
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `discord` | yes | Discord over the gateway, with its REST client. | `autumn-plugin-discord`, `reqwest`, `rustls` |
-| `slack` | yes | Slack over Socket Mode, with its Web API client. | `futures-util`, `reqwest`, `rustls`, `tokio-tungstenite` |
+| `discord` | yes | Discord over the gateway, with its REST client. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
+| `slack` | yes | Slack over Socket Mode, with its Web API client. | `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
 | `testing` | no | The fake Discord and the fake Slack that the tests run against. | `futures-util`, `tokio-tungstenite` |
+
+### `littleguy-core`
+
+| Feature | Default | What it builds | Crates it adds |
+|---|---|---|---|
+| `pq-tls` | no | The post-quantum TLS provider that every outbound client of littleguy installs (issue #158). Each crate with a TLS client turns it on. | `rustls`, `tracing` |
 
 ### `littleguy-models`
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `littleguy-core`, `reqwest`, `rustls` |
+| `claude` | yes | Claude over the Messages API, with its turn store. | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `tracing` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 
 ### `littleguy-stores`
 
@@ -120,10 +126,10 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `api` | no | `api_get` and `api_send`: the API of any connected provider, through a token proxy. | `url` |
 | `google` | yes | Gmail and Google Calendar, through a token proxy. | `base64` |
 | `grep-files` | yes | `grep_files`: find the lines of the workspace that match a pattern. | `regex` |
-| `mcp` | yes | The tools of each MCP server in the config. | `rmcp`, `rustls` |
+| `mcp` | yes | The tools of each MCP server in the config. | `rmcp`, `rustls`, `tracing` |
 | `search-notes` | yes | `search_notes`: find the files of the workspace that hold some words. | none |
-| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
-| `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `url` |
+| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
+| `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url` |
 
 <!-- features:end -->
 

@@ -439,6 +439,27 @@ impl Kit {
         }
     }
 
+    /// The approval gate of `config`, which records in `stores`.
+    fn guard(
+        &self,
+        config: &Config,
+        stores: Arc<SqliteStores>,
+        flow: autumn_harvest_agent::flow::FlowRules,
+        sandbox: Option<crate::sandbox::Runtime>,
+        always: crate::guard::Always,
+    ) -> crate::guard::Guard {
+        crate::guard::Guard {
+            stores,
+            timeout: Duration::from_secs(config.approvals.timeout_secs),
+            flow,
+            sandbox,
+            untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
+                .then(|| Arc::clone(&self.untrusted)),
+            always,
+            colleague: Arc::clone(self.untrusted.colleague()),
+        }
+    }
+
     /// Builds the assistant and the parts around it from `config`.
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(
@@ -486,15 +507,9 @@ impl Kit {
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
-        let guard = approvals.clone().map(|stores| crate::guard::Guard {
-            stores,
-            timeout: Duration::from_secs(config.approvals.timeout_secs),
-            flow,
-            sandbox: runtime,
-            untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
-                .then(|| Arc::clone(&self.untrusted)),
-            always,
-        });
+        let guard = approvals
+            .clone()
+            .map(|stores| self.guard(config, stores, flow, runtime, always));
         let approver = config.approvals.approver.clone();
         warn_unreachable(approver.as_ref(), &self.services);
         refuse_left_out(config)?;
@@ -532,7 +547,10 @@ impl Kit {
             delivery,
             tools,
             guard,
-            Arc::clone(&self.held),
+            crate::guard::Holds {
+                runs: Arc::clone(&self.held),
+                colleague: Arc::clone(self.untrusted.colleague()),
+            },
         );
         #[cfg(feature = "refine")]
         let (assistant, refine) =

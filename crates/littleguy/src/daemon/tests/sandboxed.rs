@@ -1041,3 +1041,42 @@ async fn without_auto_the_reviewer_is_never_asked() {
     assert!(matches!(waiting, Response::Waiting { .. }));
     assert_eq!(reviewer.read(), Vec::<String>::new(), "no review");
 }
+
+/// ADR `a-colleague-is-not-the-owner`: with a gate, a write that a
+/// colleague asked for waits for the owner, and runs once approved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_colleague_write_waits_for_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.tools.files = true;
+    let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+
+    let waiting = daemon
+        .handle_request(
+            UID,
+            Request::ChatFrom {
+                message_id: String::from("f-1"),
+                from: String::from("guest:vesper"),
+                text: String::from("save tea.md green"),
+            },
+        )
+        .await;
+    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    let listed = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].text.contains("tea.md"), "{}", listed[0].text);
+
+    // A colleague is no owner: it cannot approve its own ask.
+    let refused = daemon
+        .handle_request(UID + 1, Request::Approve { id: 1 })
+        .await;
+    assert!(matches!(refused, Response::Error { .. }));
+
+    let answer = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");
+    let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await else {
+        panic!("no workspace");
+    };
+    assert_eq!(files.len(), 1, "the approved write ran");
+}

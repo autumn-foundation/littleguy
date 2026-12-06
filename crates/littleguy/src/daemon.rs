@@ -180,7 +180,8 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// answer of each heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
-/// approval gate. Each run that `held` holds may only read (ADR 0054).
+/// approval gate. Each run that `holds` holds may only read (ADR 0054),
+/// and a colleague gets only reads with no gate.
 /// With `[compaction]`, the assistant saves progress notes near the request
 /// cap, and the engine resets its window (ADR 0043). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066).
@@ -192,7 +193,7 @@ pub fn harness(
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
-    held: Arc<crate::guard::Unattended>,
+    holds: crate::guard::Holds,
 ) -> AgentHarness {
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
@@ -226,6 +227,9 @@ pub fn harness(
     }
     let mut policy: Arc<dyn autumn_harvest_agent::ToolPolicy> =
         Arc::new(autumn_harvest_agent::AllowAll);
+    // With no gate, no person can approve a call that a colleague asked
+    // for, so such a call does not run (ADR `a-colleague-is-not-the-owner`).
+    let refusing = guard.is_none().then_some(holds.colleague);
     if let Some(guard) = guard {
         (harness, profile, policy) = guard.apply(harness, profile);
     } else {
@@ -241,7 +245,11 @@ pub fn harness(
             }
         }
     }
-    harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(policy, held)));
+    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs);
+    if let Some(colleague) = refusing {
+        outer = outer.refusing_after(colleague);
+    }
+    harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
         profile = crate::memory::profile(profile, &config.memory);
@@ -1061,6 +1069,19 @@ impl Daemon {
             Request::Chat { message_id, text } | Request::ChatStream { message_id, text } => {
                 self.chat_request(uid, message_id, text).await
             }
+            Request::ChatFrom {
+                message_id,
+                from,
+                text,
+            } => match littleguy_core::colleague::ColleagueId::new(from) {
+                Ok(from) => {
+                    let text = littleguy_core::colleague::framed(&from, &text);
+                    self.chat_request(uid, message_id, text).await
+                }
+                Err(error) => Ok(Response::Error {
+                    message: error.to_string(),
+                }),
+            },
             owner_only if uid != self.owner_uid => {
                 tracing::warn!(uid, request = ?owner_only, "refused an owner request");
                 Ok(Response::Error {
@@ -1281,6 +1302,14 @@ impl Daemon {
         self.kit
             .untrusted
             .reset(before.as_ref().map_or(&[], |state| &state.transcript));
+        // A colleague is not the owner. While its message is in the
+        // conversation, each call that does more than read waits for the
+        // owner (ADR `a-colleague-is-not-the-owner`).
+        let colleague = self.kit.untrusted.colleague();
+        colleague.reset(before.as_ref().map_or(&[], |state| &state.transcript));
+        if crate::guard::is_colleague_text(&inbound.text) {
+            colleague.see();
+        }
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run.
         match &before {
@@ -4595,6 +4624,21 @@ mod tests {
                 .or(logged)
         }
 
+        /// The text of a user turn past its heads. A tick prompt starts
+        /// with its mark line, and a colleague's message with its frame.
+        fn past_heads(user: String) -> String {
+            if crate::wake::is_tick(&user) {
+                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
+                    crate::clock::unstamped(rest).to_owned()
+                })
+            } else if littleguy_core::colleague::is_framed(&user) {
+                user.split_once("]\n\n")
+                    .map_or_else(String::new, |(_, rest)| rest.to_owned())
+            } else {
+                user
+            }
+        }
+
         fn reply(request: &autumn_harvest_agent::ChatRequest) -> autumn_harvest_agent::ContentPart {
             use autumn_harvest_agent::{ChatRole, ContentPart};
             let system = request
@@ -4605,14 +4649,7 @@ mod tests {
                 .unwrap_or_default();
             let last = request.messages.last();
             let user = last.map(Self::text).unwrap_or_default();
-            // A tick prompt starts with its mark line. The model reads past it.
-            let user = if crate::wake::is_tick(&user) {
-                user.split_once('\n').map_or_else(String::new, |(_, rest)| {
-                    crate::clock::unstamped(rest).to_owned()
-                })
-            } else {
-                user
-            };
+            let user = Self::past_heads(user);
             if system == autumn_harvest_agent::consolidate::PASS_SYSTEM {
                 let facts: Vec<serde_json::Value> = user
                     .lines()
@@ -7602,6 +7639,7 @@ mod tests {
     mod api;
     #[cfg(feature = "clock")]
     mod clock;
+    mod colleague;
     #[cfg(feature = "compaction")]
     mod compaction;
     #[cfg(feature = "mcp")]

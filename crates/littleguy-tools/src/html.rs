@@ -43,12 +43,19 @@ const BLOCKS: [&str; 28] = [
 const ROWS: [&str; 5] = ["table", "tr", "ul", "td", "th"];
 
 /// The readable text of `html`.
+///
+/// The pass reads `html` once and allocates two buffers: the raw text and
+/// the folded text. Callgrind found three costs in the older pass (ADR
+/// `profile-under-valgrind`): a `String` for each tag name, a `String`
+/// for each run of text, and a lower-case copy of the whole rest of the
+/// page for each skipped element. The last one made a page of many
+/// scripts quadratic.
 #[must_use]
 pub fn to_text(html: &str) -> String {
     let mut raw = String::with_capacity(html.len() / 2);
     let mut rest = html;
     while let Some(open) = rest.find('<') {
-        raw.push_str(&decode(&rest[..open]));
+        decode_into(&mut raw, &rest[..open]);
         rest = &rest[open..];
         if let Some(body) = rest.strip_prefix("<!--") {
             rest = body.find("-->").map_or("", |end| &body[end + 3..]);
@@ -56,7 +63,7 @@ pub fn to_text(html: &str) -> String {
         }
         let Some(close) = rest.find('>') else {
             // A lone `<` is text.
-            raw.push_str(&decode(rest));
+            decode_into(&mut raw, rest);
             rest = "";
             break;
         };
@@ -64,49 +71,84 @@ pub fn to_text(html: &str) -> String {
         rest = &rest[close + 1..];
         let name = tag_name(tag);
         let closing = tag.starts_with('/');
-        if !closing && SKIPPED.contains(&name.as_str()) && !tag.ends_with('/') {
-            rest = skip_to_end(rest, &name);
-        } else if BLOCKS.contains(&name.as_str()) || ROWS.contains(&name.as_str()) {
+        if !closing && is_one_of(name, &SKIPPED) && !tag.ends_with('/') {
+            rest = skip_to_end(rest, name);
+        } else if is_one_of(name, &BLOCKS) || is_one_of(name, &ROWS) {
             raw.push('\n');
         }
         // An inline tag adds nothing, so it never splits a word.
     }
-    raw.push_str(&decode(rest));
+    decode_into(&mut raw, rest);
     fold(&raw)
 }
 
-/// The lower-case name of a tag body such as `/div class="x"`.
-fn tag_name(tag: &str) -> String {
-    tag.trim_start_matches('/')
-        .chars()
-        .take_while(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+/// The name of a tag body such as `/div class="x"`, in its own case. The
+/// callers compare it with [`str::eq_ignore_ascii_case`], so it needs no
+/// lower-case copy.
+fn tag_name(tag: &str) -> &str {
+    let tag = tag.trim_start_matches('/');
+    let end = tag
+        .bytes()
+        .position(|b| !b.is_ascii_alphanumeric())
+        .unwrap_or(tag.len());
+    &tag[..end]
+}
+
+/// Whether `name` is one of the lower-case `names`, in any case.
+fn is_one_of(name: &str, names: &[&str]) -> bool {
+    names.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
 /// The text after the closing tag of `name`, or nothing when it is missing.
+///
+/// The search compares each `</` with `name` in any case. It reads the
+/// text once and copies nothing.
 fn skip_to_end<'a>(rest: &'a str, name: &str) -> &'a str {
-    let lower = rest.to_ascii_lowercase();
-    let needle = format!("</{name}");
-    lower.find(&needle).map_or("", |start| {
-        let after = &rest[start..];
-        after.find('>').map_or("", |end| &after[end + 1..])
-    })
+    let bytes = rest.as_bytes();
+    rest.match_indices("</")
+        .map(|(start, _)| start)
+        .find(|start| {
+            bytes
+                .get(start + 2..start + 2 + name.len())
+                .is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+        })
+        .map_or("", |start| {
+            let after = &rest[start..];
+            after.find('>').map_or("", |end| &after[end + 1..])
+        })
 }
 
-/// Folds each line to single spaces, and drops the empty lines.
+/// Folds each line to single spaces, and drops the empty lines. It writes
+/// each word straight into the result, with no buffer for each line.
 fn fold(raw: &str) -> String {
-    raw.lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(first);
+        for word in words {
+            out.push(' ');
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// Decodes the named entities that pages use most, and numeric ones.
 #[must_use]
 pub fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    decode_into(&mut out, text);
+    out
+}
+
+/// Decodes `text` as [`decode`] does, onto the end of `out`.
+fn decode_into(out: &mut String, text: &str) {
     let mut rest = text;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
@@ -128,7 +170,6 @@ pub fn decode(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
 }
 
 /// The character of the entity `name`, without its `&` and `;`.
@@ -215,7 +256,113 @@ mod tests {
         );
     }
 
+    #[test]
+    fn many_scripts_skip_in_one_pass() {
+        // Each skip lower-cased the rest of the page before the profile, so
+        // this page took minutes.
+        let started = std::time::Instant::now();
+        let page = "<script>x()</script><p>a</p>".repeat(50_000);
+        assert_eq!(to_text(&page), vec!["a"; 50_000].join("\n"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The pass before the profile (ADR `profile-under-valgrind`). The
+    /// property below holds the new pass to its output.
+    mod before {
+        use super::super::{BLOCKS, ROWS, SKIPPED, decode};
+
+        pub fn to_text(html: &str) -> String {
+            let mut raw = String::new();
+            let mut rest = html;
+            while let Some(open) = rest.find('<') {
+                raw.push_str(&decode(&rest[..open]));
+                rest = &rest[open..];
+                if let Some(body) = rest.strip_prefix("<!--") {
+                    rest = body.find("-->").map_or("", |end| &body[end + 3..]);
+                    continue;
+                }
+                let Some(close) = rest.find('>') else {
+                    raw.push_str(&decode(rest));
+                    rest = "";
+                    break;
+                };
+                let tag = &rest[1..close];
+                rest = &rest[close + 1..];
+                let name: String = tag
+                    .trim_start_matches('/')
+                    .chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if !tag.starts_with('/') && SKIPPED.contains(&name.as_str()) && !tag.ends_with('/')
+                {
+                    let lower = rest.to_ascii_lowercase();
+                    let needle = format!("</{name}");
+                    rest = lower.find(&needle).map_or("", |start| {
+                        let after = &rest[start..];
+                        after.find('>').map_or("", |end| &after[end + 1..])
+                    });
+                } else if BLOCKS.contains(&name.as_str()) || ROWS.contains(&name.as_str()) {
+                    raw.push('\n');
+                }
+            }
+            raw.push_str(&decode(rest));
+            raw.lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    /// The pieces of the pages that the property builds: tags in mixed
+    /// case, broken tags, comments, entities, and white space of each kind.
+    const PIECES: [&str; 30] = [
+        "<script>",
+        "</SCRIPT>",
+        "<Script type=x>",
+        "</scrip",
+        "<style>",
+        "</style >",
+        "<svg/>",
+        "<p>",
+        "</P>",
+        "<br/>",
+        "<div class=\"a\">",
+        "<td>",
+        "<b>",
+        "</b>",
+        "<!--",
+        "-->",
+        "<",
+        ">",
+        "</",
+        "&amp;",
+        "&#x1F375;",
+        "&nbsp;",
+        "&",
+        ";",
+        "word",
+        "é",
+        " ",
+        "\n",
+        "\r\n",
+        "\u{a0}\u{2028}\t",
+    ];
+
     proptest! {
+        #[test]
+        fn the_pass_matches_the_pass_before_the_profile(
+            pieces in proptest::collection::vec(0..PIECES.len(), 0..60)
+        ) {
+            let page: String = pieces.into_iter().map(|n| PIECES[n]).collect();
+            prop_assert_eq!(to_text(&page), before::to_text(&page));
+        }
+
         #[test]
         fn any_input_converts_without_a_panic(page in ".{0,200}") {
             let _ = to_text(&page);

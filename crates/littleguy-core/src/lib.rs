@@ -17,6 +17,8 @@ pub mod reload;
 pub mod route;
 pub mod script_name;
 pub mod tenant_name;
+#[cfg(feature = "pq-tls")]
+pub mod tls;
 pub mod unread;
 
 pub use config::{

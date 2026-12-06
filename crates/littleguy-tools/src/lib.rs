@@ -130,11 +130,11 @@ fn offset_schema() -> serde_json::Value {
     })
 }
 
-/// Installs the TLS provider. Reqwest panics without one, and an `Err`
-/// means that one is installed already.
+/// Installs the post-quantum TLS provider (issue #158). Reqwest panics
+/// without a provider.
 #[cfg(any(feature = "web", feature = "mcp"))]
 fn tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    littleguy_core::tls::install_default();
 }
 
 #[cfg(test)]
@@ -184,5 +184,16 @@ mod unit {
         let error = text_field(&serde_json::json!({}), "url").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Tool);
         assert!(error.to_string().contains("`url`"));
+    }
+}
+
+#[cfg(all(test, any(feature = "web", feature = "mcp")))]
+mod pq_tls {
+    /// A web or MCP tool offers a post-quantum key exchange first
+    /// (issue #158).
+    #[test]
+    fn the_tools_install_the_post_quantum_provider() {
+        super::tls();
+        assert!(littleguy_core::tls::default_prefers_post_quantum());
     }
 }

@@ -49,7 +49,9 @@ the run id of an op: `<incarnation>:s<segment>`.
 - **The daemon names the runs of a person.** Before it sends the op of a
   message, the daemon names the run that the op takes:
   `<incarnation>:s<segments>` of the state after the drive that ran each
-  due tick. The live view uses the same guess. With no state yet, the
+  due tick. The live view uses the same guess. The daemon names the run
+  only after the engine takes the op: a duplicate runs no op, so it names
+  no run, or the next tick would take that name. With no state yet, the
   first run that asks the rule is the run of the op. A child run
   `<run>:<name>` belongs to its parent. Each run that the daemon did not
   name gets the tick rule.

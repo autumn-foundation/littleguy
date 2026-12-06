@@ -27,8 +27,12 @@ const ADRS: &str = "docs/adr";
 /// The highest ADR number. A new ADR takes a name instead. This includes the
 /// numbers that open PRs took before the names began.
 const LAST_NUMBERED_ADR: u32 = 66;
-/// ADR numbers that two files share from before the names began.
-const LEGACY_DUPLICATE_ADRS: &[u32] = &[52];
+/// ADR files that share a number from before the names began. Only these
+/// files are exempt, so a third file with that number still fails.
+const LEGACY_DUPLICATE_ADRS: &[&str] = &[
+    "0052-an-unread-marker-for-news.md",
+    "0052-san-mateo-in-the-tenant-database.md",
+];
 
 /// The state of a roadmap entry. The order is the order of the printed
 /// table: open work first.
@@ -285,8 +289,18 @@ fn check_adr_names(names: &[String]) -> Vec<String> {
         }
     }
     for (number, files) in numbers {
-        if files.len() > 1 && !LEGACY_DUPLICATE_ADRS.contains(&number) {
-            problems.push(format!("ADR {number:04} names {}", files.join(" and ")));
+        let shared: Vec<_> = files
+            .into_iter()
+            .filter(|name| !LEGACY_DUPLICATE_ADRS.contains(name))
+            .collect();
+        let legacy = LEGACY_DUPLICATE_ADRS
+            .iter()
+            .any(|name| name.starts_with(&format!("{number:04}-")));
+        if shared.len() > 1 || (legacy && !shared.is_empty()) {
+            problems.push(format!(
+                "ADR {number:04} names {}. Name a new ADR without a number",
+                shared.join(" and ")
+            ));
         }
     }
     problems
@@ -482,6 +496,19 @@ mod tests {
     fn two_adrs_with_one_number_are_a_problem() {
         let problems = check_adr_names(&["0002-a.md".to_owned(), "0002-b.md".to_owned()]);
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn a_new_file_on_a_legacy_shared_number_is_a_problem() {
+        let mut names: Vec<String> = LEGACY_DUPLICATE_ADRS
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        assert_eq!(check_adr_names(&names), Vec::<String>::new());
+        if let Some(first) = LEGACY_DUPLICATE_ADRS.first() {
+            names.push(format!("{}-a-third-one.md", &first[..4]));
+            assert_eq!(check_adr_names(&names).len(), 1);
+        }
     }
 
     #[test]

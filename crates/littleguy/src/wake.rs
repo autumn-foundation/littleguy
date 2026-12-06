@@ -170,6 +170,16 @@ pub fn tick(prompt: &str, every: Duration, actions: bool) -> AgentHeartbeat {
     beat
 }
 
+/// `beat` on the harness model `model`, when one is set. The model is in
+/// the setting, so it is in the digest of the key of the arm too.
+#[cfg(any(feature = "heartbeat", feature = "reflection"))]
+fn unhurried(mut beat: AgentHeartbeat, model: Option<&str>) -> AgentHeartbeat {
+    if let Some(model) = model {
+        beat.model = Some(model.to_owned());
+    }
+    beat
+}
+
 /// One arm of the engine timer: the op and its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arm {
@@ -446,6 +456,9 @@ pub struct Wake {
     /// Whether a tick may change its workspace (ADR
     /// `a-tick-writes-its-workspace`).
     actions: bool,
+    /// The harness model of a heartbeat and a reflection, such as the batch
+    /// model (ADR `unhurried-turns-go-by-batch`). `None` is the live model.
+    unattended: Option<&'static str>,
 }
 
 impl Wake {
@@ -529,6 +542,7 @@ impl Wake {
             #[cfg(feature = "clock")]
             rezone: false,
             actions: false,
+            unattended: None,
         }))
     }
 
@@ -552,6 +566,7 @@ impl Wake {
             #[cfg(feature = "clock")]
             rezone: false,
             actions: false,
+            unattended: None,
         }
     }
 
@@ -562,6 +577,14 @@ impl Wake {
     /// flag. With the flag off in the profile, the engine drops it there.
     pub const fn set_actions(&mut self, on: bool) {
         self.actions = on;
+    }
+
+    /// Runs each heartbeat and each reflection that this plan arms from
+    /// now on on the harness model `model`, such as the batch model (ADR
+    /// `unhurried-turns-go-by-batch`). The brief and a booked wake keep
+    /// the live model: the owner set their time.
+    pub const fn set_unattended(&mut self, model: Option<&'static str>) {
+        self.unattended = model;
     }
 
     /// Sets the time zone of the clock line of each tick, or `None` for no
@@ -750,7 +773,10 @@ impl Wake {
                 let prompt = self.beat.as_ref().map_or("", |beat| beat.prompt.as_str());
                 (
                     String::from(HEARTBEAT_KEY),
-                    tick(prompt, every, self.actions).precheck(),
+                    unhurried(
+                        tick(prompt, every, self.actions).precheck(),
+                        self.unattended,
+                    ),
                 )
             }
             #[cfg(feature = "followups")]
@@ -764,7 +790,10 @@ impl Wake {
                 // The precheck runs it only while its pass is pending.
                 (
                     format!("{REFLECT_KEY}{pass}@"),
-                    tick(&marked(REFLECT_MARK, &prompt), every, self.actions).precheck(),
+                    unhurried(
+                        tick(&marked(REFLECT_MARK, &prompt), every, self.actions).precheck(),
+                        self.unattended,
+                    ),
                 )
             }
         };
@@ -1060,6 +1089,27 @@ mod tests {
 
     #[cfg(feature = "heartbeat")]
     #[test]
+    fn the_heartbeat_goes_by_batch_and_the_brief_stays_live() {
+        let now = at("2026-11-02T07:00:00Z");
+        let mut wake = plan(
+            Some(&brief("30 7 * * *", "UTC")),
+            Some(&beat(60, None)),
+            now,
+        );
+        wake.set_unattended(Some(crate::batch::BATCH_MODEL));
+        let arm = wake.arm(now, 0).unwrap();
+        assert_eq!(base(&arm.key), "brief:2026-11-02T07:30:00+00:00");
+        assert_eq!(set(&arm).model, None, "the owner set the time of the brief");
+        let arm = wake.arm(at("2026-11-02T07:30:05Z"), 1).unwrap();
+        assert_eq!(base(&arm.key), "heartbeat:2026-11-02T08:30:05+00:00");
+        assert_eq!(set(&arm).model.as_deref(), Some(crate::batch::BATCH_MODEL));
+        // Without batches, the heartbeat runs on the live model.
+        let mut live = plan(None, Some(&beat(60, None)), now);
+        assert_eq!(set(&live.arm(now, 0).unwrap()).model, None);
+    }
+
+    #[cfg(feature = "heartbeat")]
+    #[test]
     fn quiet_hours_push_a_beat_to_their_end() {
         let quiet = beat(60, Some((22 * 60, 8 * 60)));
         let mut wake = plan(None, Some(&quiet), at("2026-11-14T21:30:00Z"));
@@ -1109,6 +1159,18 @@ mod tests {
         martian.timezone = String::from("Mars/Olympus");
         let error = Wake::new(None, Some(&martian), flag(), now).unwrap_err();
         assert!(error.to_string().contains("heartbeat.timezone"));
+    }
+
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn a_reflection_goes_by_batch() {
+        let now = at("2026-11-14T03:05:00Z");
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.set_unattended(Some(crate::batch::BATCH_MODEL));
+        wake.reflect("pass-7", "Two facts.", &PendingPass::default());
+        let arm = wake.arm(now, 0).unwrap();
+        assert!(arm.key.starts_with("reflect:pass-7@"));
+        assert_eq!(set(&arm).model.as_deref(), Some(crate::batch::BATCH_MODEL));
     }
 
     #[cfg(feature = "reflection")]

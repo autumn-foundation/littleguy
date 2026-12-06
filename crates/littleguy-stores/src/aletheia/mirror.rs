@@ -99,7 +99,7 @@ impl AletheiaStores {
     /// # Errors
     ///
     /// Returns an error when the store cannot write. A failed embedding
-    /// leaves the node without one, and the index pass embeds it later.
+    /// leaves the node without one, and the background fill embeds it later.
     pub async fn put_notes(
         &self,
         scope: &MemoryScope,

@@ -42,6 +42,7 @@ use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::brief::BriefDelivery;
@@ -192,7 +193,7 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 #[must_use]
 pub fn harness(
     config: &Config,
-    model: Arc<dyn AgentModel>,
+    models: &crate::batch::Models,
     memory: Option<(crate::memory::Stores, &Path)>,
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
@@ -229,10 +230,20 @@ pub fn harness(
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
-    let model = crate::owner_profile::wrap(model, &config.user);
+    let model = crate::owner_profile::wrap(Arc::clone(&models.main), &config.user);
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
-    let harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
+    let mut harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
+    // The unattended calls run on the batch model, when the owner turned
+    // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
+    // the owner too.
+    if let Some(batch) = &models.batch {
+        harness = harness.model_named(
+            crate::batch::BATCH_MODEL,
+            crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+        );
+    }
+    let unattended = models.unattended();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -276,7 +287,7 @@ pub fn harness(
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db);
-        profile = crate::memory::profile(profile, &config.memory);
+        profile = crate::memory::profile(profile, &config.memory, unattended);
     }
     if let Some(delivery) = brief {
         harness = harness.delivery(delivery);
@@ -667,6 +678,9 @@ pub struct Extras {
     /// (ADR 0057).
     #[cfg(feature = "council")]
     pub council: Option<Arc<dyn AgentModel>>,
+    /// The plan of the batch model of the unattended calls, when `[model]
+    /// batch` turns it on (ADR `unhurried-turns-go-by-batch`).
+    pub batch: Option<crate::batch::Plan>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -674,6 +688,11 @@ pub struct Extras {
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
     pub aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open, when it did not. The daemon
+    /// then serves with the memory off, and leaves the directory as it is
+    /// (ADR `a-memory-that-does-not-open`).
+    #[cfg(feature = "aletheia")]
+    pub memory_down: Option<String>,
 }
 
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
@@ -823,6 +842,10 @@ impl Daemon {
     /// # Errors
     ///
     /// As [`Self::open`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the kit takes one field a line, most behind its own feature"
+    )]
     pub fn open_with(
         db: &Path,
         config: &Config,
@@ -844,6 +867,7 @@ impl Daemon {
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
             model,
+            batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
@@ -866,6 +890,8 @@ impl Daemon {
             keys: extras.keys,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
+            #[cfg(feature = "aletheia")]
+            memory_down: extras.memory_down,
             services,
             stores: None,
             config: config.clone(),
@@ -1009,6 +1035,10 @@ impl Daemon {
             scripts: self.kit.scripts.clone(),
             #[cfg(feature = "aletheia")]
             recaller: self.kit.recaller(),
+            #[cfg(feature = "aletheia")]
+            memory: self.kit.aletheia.clone(),
+            #[cfg(feature = "aletheia")]
+            memory_down: self.kit.memory_down.clone(),
         }
     }
 
@@ -1159,6 +1189,9 @@ impl Daemon {
             | Request::SqlProfile
             | Request::Spend { .. }
             | Request::Recall { .. }
+            | Request::MemoryHealth
+            | Request::MemoryNodes { .. }
+            | Request::MemoryNode { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -1243,6 +1276,12 @@ impl Daemon {
     /// Returns an error when the runtime cannot record, run or read the op.
     pub async fn handle(&mut self, inbound: &Inbound, reply_to: &str) -> Result<Response> {
         self.handle_op(inbound, reply_to, false).await
+    }
+
+    /// The harness model of the unattended calls: the batch model when the
+    /// owner turned it on, else `None` (ADR `unhurried-turns-go-by-batch`).
+    fn unattended_model(&self) -> Option<&'static str> {
+        self.kit.batching.unattended()
     }
 
     /// The run that the next op takes, to name as attended when a tick may
@@ -1835,6 +1874,9 @@ impl Daemon {
         let id = self.routing.assistant().clone();
         #[cfg(feature = "followups")]
         self.read_wakes(now)?;
+        // A heartbeat and a reflection go by batch when the owner turned it
+        // on (ADR `unhurried-turns-go-by-batch`).
+        let unattended = self.unattended_model();
         let Some(wake) = self.wake.as_mut() else {
             if !std::mem::take(&mut self.disarm) {
                 return Ok(None);
@@ -1926,6 +1968,7 @@ impl Daemon {
         // A tick may change its workspace when the owner lets it (ADR
         // `a-tick-writes-its-workspace`).
         wake.set_actions(self.kit.config.tools.tick_writes.workspace());
+        wake.set_unattended(unattended);
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
         };
@@ -2359,6 +2402,43 @@ enum Job {
     },
 }
 
+impl Job {
+    /// The kind of the job, as its span names it.
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Socket { .. } => "socket",
+            Self::Chat { .. } => "chat",
+            Self::Delivered { .. } => "delivered",
+            Self::Cursors { .. } => "cursors",
+            #[cfg(feature = "camel")]
+            Self::Camel(_) => "camel",
+            #[cfg(feature = "camel")]
+            Self::Ask(_) => "camel_ask",
+            Self::Press { .. } => "press",
+            Self::Tick { .. } => "tick",
+            Self::Status { .. } => "status",
+            Self::FleetWake { .. } => "fleet_wake",
+        }
+    }
+}
+
+/// A job with the span that sent it. The loop runs the job in a child of
+/// that span, so the trace of a hook goes on through the runtime (ADR
+/// `opentelemetry`).
+struct Sent {
+    job: Job,
+    from: tracing::Span,
+}
+
+impl From<Job> for Sent {
+    fn from(job: Job) -> Self {
+        Self {
+            job,
+            from: tracing::Span::current(),
+        }
+    }
+}
+
 /// What a tick from outside did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticked {
@@ -2462,8 +2542,8 @@ impl Links {
 /// The queue of the job loop, before [`run`] takes it.
 #[derive(Debug)]
 pub struct Jobs {
-    tx: mpsc::Sender<Job>,
-    rx: mpsc::Receiver<Job>,
+    tx: mpsc::Sender<Sent>,
+    rx: mpsc::Receiver<Sent>,
 }
 
 /// A client of the job loop inside this process, such as the web pages.
@@ -2472,7 +2552,7 @@ pub struct Jobs {
 /// pages can do what `lg` can do, and no more.
 #[derive(Debug, Clone)]
 pub struct Handle {
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     uid: u32,
     /// The readers of live answers, when the daemon streams them.
     live: Option<Arc<live::Live>>,
@@ -2495,11 +2575,11 @@ impl Handle {
         }
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Socket {
+            .send(Sent::from(Job::Socket {
                 uid: self.uid,
                 request,
                 reply,
-            })
+            }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the request")
@@ -2538,22 +2618,26 @@ impl Handle {
             live.watch(&message_id, pieces.clone());
         }
         let handle = self.clone();
-        tokio::spawn(async move {
-            let request = Request::Chat {
-                message_id: message_id.clone(),
-                text,
-            };
-            let answer = handle
-                .ask(request)
-                .await
-                .unwrap_or_else(|error| Response::Error {
-                    message: format!("{error:#}"),
-                });
-            if let Some(live) = &handle.live {
-                live.forget(&message_id);
+        tokio::spawn(
+            async move {
+                let request = Request::Chat {
+                    message_id: message_id.clone(),
+                    text,
+                };
+                let answer = handle
+                    .ask(request)
+                    .await
+                    .unwrap_or_else(|error| Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                if let Some(live) = &handle.live {
+                    live.forget(&message_id);
+                }
+                let _ = pieces.send(live::Piece::Answer(answer)).await;
             }
-            let _ = pieces.send(live::Piece::Answer(answer)).await;
-        });
+            // The chat goes on in the trace of the hook that asked for it.
+            .in_current_span(),
+        );
         receiver
     }
 
@@ -2565,7 +2649,7 @@ impl Handle {
     pub async fn status(&self) -> Result<HookStatus> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Status { reply })
+            .send(Sent::from(Job::Status { reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the request")
@@ -2581,7 +2665,7 @@ impl Handle {
     pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::FleetWake { key, note, reply })
+            .send(Sent::from(Job::FleetWake { key, note, reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the wake")
@@ -2596,7 +2680,7 @@ impl Handle {
     pub async fn tick(&self) -> Result<Ticked> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Tick { reply })
+            .send(Sent::from(Job::Tick { reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the tick")
@@ -2616,7 +2700,7 @@ impl Jobs {
 /// A job queue, and a handle on it that speaks as `owner_uid`.
 #[must_use]
 pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
-    let (tx, rx) = mpsc::channel::<Job>(64);
+    let (tx, rx) = mpsc::channel::<Sent>(64);
     (
         Handle {
             tx: tx.clone(),
@@ -2784,7 +2868,7 @@ pub fn run(
 fn start_chats(
     daemon: &Daemon,
     links: Links,
-    tx: &mpsc::Sender<Job>,
+    tx: &mpsc::Sender<Sent>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     #[cfg(feature = "discord")]
@@ -2806,6 +2890,79 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// Starts the upkeep of the memory beside the loop, when the memory lives
+/// in AletheiaDB: the hourly samples of its health (ADR `memory-health`)
+/// and the fill of the vectors that wait (ADR
+/// `embeddings-fill-in-the-background`). A SQLite store that does not
+/// open only logs: the daemon serves without the samples.
+#[cfg(feature = "aletheia")]
+fn start_memory_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    let Some(memory) = daemon.kit.aletheia.clone() else {
+        return;
+    };
+    // The vectors that wait fill beside the loop, so no read or write of
+    // the memory waits for the embedder.
+    tasks.push(tokio::spawn(crate::memory::fill_forever(Arc::clone(
+        &memory,
+    ))));
+    match daemon.kit.stores() {
+        Ok(stores) => tasks.push(tokio::spawn(crate::memory_health::sample_forever(
+            memory, stores,
+        ))),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the memory health keeps no samples");
+        }
+    }
+}
+
+/// One job on its way to the loop. The job of a person holds the pace
+/// of the agent raised until the job ends (ADR
+/// `unhurried-turns-go-by-batch`).
+struct Queued {
+    sent: Sent,
+    #[cfg(feature = "batch")]
+    _held: Option<littleguy_models::batch::Held>,
+}
+
+/// Whether a person waits for `job`: a request of the socket or the pages,
+/// a chat message, a message of a camel reply route, or a press of a
+/// button. A wake, a tick and a read of the cursors wait for no one.
+const fn job_of_person(job: &Job) -> bool {
+    match job {
+        Job::Socket { .. } | Job::Chat { .. } | Job::Press { .. } => true,
+        #[cfg(feature = "camel")]
+        Job::Ask(_) => true,
+        _ => false,
+    }
+}
+
+/// The queue between the senders of jobs and the loop. It raises `pace` as
+/// soon as the job of a person comes, while the loop may still run a tick.
+/// It ends when every sender is gone, or the loop stops.
+fn queue(
+    mut from: mpsc::Receiver<Sent>,
+    #[cfg(feature = "batch")] pace: Arc<littleguy_models::Pace>,
+) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
+    let (tx, rx) = mpsc::channel::<Queued>(64);
+    let task = tokio::spawn(async move {
+        while let Some(sent) = from.recv().await {
+            #[cfg(feature = "batch")]
+            let held = job_of_person(&sent.job).then(|| pace.hold());
+            #[cfg(not(feature = "batch"))]
+            let _ = job_of_person(&sent.job);
+            let queued = Queued {
+                sent,
+                #[cfg(feature = "batch")]
+                _held: held,
+            };
+            if tx.send(queued).await.is_err() {
+                break;
+            }
+        }
+    });
+    (task, rx)
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -2815,18 +2972,31 @@ async fn serve(
     jobs: Jobs,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
-    let Jobs { tx, mut rx } = jobs;
+    let Jobs { tx, rx } = jobs;
+    // Each job passes a queue that marks the jobs of a person, so a tick
+    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
+    #[cfg(feature = "batch")]
+    let (queue, mut rx) = queue(rx, Arc::clone(&daemon.kit.batching.pace));
+    #[cfg(not(feature = "batch"))]
+    let (queue, mut rx) = queue(rx);
     daemon.publish();
-    let mut tasks = vec![tokio::spawn(accept_loop(
-        listener,
-        tx.clone(),
-        daemon.live(),
-        daemon.reads(),
-    ))];
+    let mut tasks = vec![
+        queue,
+        tokio::spawn(accept_loop(
+            listener,
+            tx.clone(),
+            daemon.live(),
+            daemon.reads(),
+        )),
+    ];
     start_chats(&daemon, links, &tx, &mut tasks);
+    #[cfg(feature = "aletheia")]
+    start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
-        let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
+        let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
+            Sent::from(Job::Camel(apply))
+        });
         tasks.push(tokio::spawn(pump));
     }
     // A reload can start camel later. A weak sender lets the loop end when
@@ -2848,8 +3018,15 @@ async fn serve(
     tracing::info!(assistant = %daemon.assistant(), "littleguy is listening");
     loop {
         tokio::select! {
-            job = rx.recv() => {
-                let Some(job) = job else { break };
+            queued = rx.recv() => {
+                let Some(queued) = queued else { break };
+                // A held pace stays raised while the job of a person runs.
+                let Queued { sent: Sent { job, from }, .. } = queued;
+                // The job runs in a child of the span that sent it, so a
+                // hook and its runs are one trace (ADR `opentelemetry`).
+                let kind = job.kind();
+                let span = crate::telemetry::job_span(&from, kind);
+                let started = std::time::Instant::now();
                 match job {
                     Job::Socket { uid, request: Request::Reload, reply } => {
                         // Boxed, so the loop future stays small.
@@ -2860,11 +3037,13 @@ async fn serve(
                             &weak,
                             uid,
                         ))
+                        .instrument(span)
                         .await;
                         let _ = reply.send(answer);
                     }
-                    job => run_job(&mut daemon, job).await,
+                    job => run_job(&mut daemon, job).instrument(span).await,
                 }
+                crate::telemetry::metrics::job(kind, started);
             }
             _ = ticker.tick() => {
                 if let Err(error) = daemon.tick().await {
@@ -2902,9 +3081,11 @@ async fn serve(
         reason = "a build without a chat service has no chat to feed it"
     )
 )]
-async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Cursor>> {
+async fn cursors(jobs: &mpsc::Sender<Sent>, service: Service) -> Option<Vec<Cursor>> {
     let (reply, cursors) = oneshot::channel();
-    jobs.send(Job::Cursors { service, reply }).await.ok()?;
+    jobs.send(Sent::from(Job::Cursors { service, reply }))
+        .await
+        .ok()?;
     Some(cursors.await.unwrap_or_default())
 }
 
@@ -2917,7 +3098,7 @@ async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Curso
         reason = "only a native bot feeds it; the relay calls try_deliver"
     )
 )]
-async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, message: DmMessage) {
+async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Sent>, service: Service, message: DmMessage) {
     // A native chat logs a failure and reads the history again later.
     let _ = try_deliver(chats, jobs, service, message, false).await;
 }
@@ -2947,7 +3128,7 @@ pub enum ChatFailure {
 )]
 async fn try_deliver(
     chats: &Chats,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Sent>,
     service: Service,
     message: DmMessage,
     relayed: bool,
@@ -2960,7 +3141,7 @@ async fn try_deliver(
         relayed,
         reply,
     };
-    jobs.send(job).await.map_err(|_| stopped())?;
+    jobs.send(Sent::from(job)).await.map_err(|_| stopped())?;
     let Some(outgoing) = answer.await.map_err(|_| stopped())?? else {
         return Ok(());
     };
@@ -2975,11 +3156,11 @@ async fn try_deliver(
     }
     if let Some(sender) = outgoing.track {
         let _ = jobs
-            .send(Job::Delivered {
+            .send(Sent::from(Job::Delivered {
                 sender,
                 reply_to: outgoing.channel_id,
                 message_id: outgoing.message_id,
-            })
+            }))
             .await;
     }
     Ok(())
@@ -2993,15 +3174,17 @@ async fn try_deliver(
         reason = "a build without a chat service has no chat to feed it"
     )
 )]
-async fn decide_press(jobs: &mpsc::Sender<Job>, press: Press) -> Option<gate::PressAnswer> {
+async fn decide_press(jobs: &mpsc::Sender<Sent>, press: Press) -> Option<gate::PressAnswer> {
     let (reply, answer) = oneshot::channel();
-    jobs.send(Job::Press { press, reply }).await.ok()?;
+    jobs.send(Sent::from(Job::Press { press, reply }))
+        .await
+        .ok()?;
     answer.await.ok()
 }
 
 async fn accept_loop(
     listener: UnixListener,
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     live: Arc<live::Live>,
     reads: Arc<Reads>,
 ) {
@@ -3044,7 +3227,7 @@ async fn stream_chat(
     uid: u32,
     message_id: String,
     text: String,
-    tx: &mpsc::Sender<Job>,
+    tx: &mpsc::Sender<Sent>,
     taps: &live::Live,
     write: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<Response> {
@@ -3060,7 +3243,7 @@ async fn stream_chat(
         request,
         reply,
     };
-    let result = if tx.send(job).await.is_ok() {
+    let result = if tx.send(Sent::from(job)).await.is_ok() {
         relay(answer, taken, write).await
     } else {
         Err(anyhow::anyhow!("the daemon is stopping"))
@@ -3139,7 +3322,7 @@ pub const fn in_our_user_namespace(_pid: Option<i32>) -> bool {
 
 async fn serve_connection(
     stream: UnixStream,
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     taps: &live::Live,
     reads: &Reads,
 ) -> Result<()> {
@@ -3177,11 +3360,11 @@ async fn serve_connection(
                     return write_line(&mut write, &answer).await;
                 }
                 let (reply, answer) = oneshot::channel();
-                tx.send(Job::Socket {
+                tx.send(Sent::from(Job::Socket {
                     uid,
                     request,
                     reply,
-                })
+                }))
                 .await
                 .context("the daemon is stopping")?;
                 answer.await.context("the daemon dropped the request")?
@@ -3581,6 +3764,120 @@ mod tests {
         assert!(
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
+        );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_memory_that_does_not_open_leaves_the_daemon_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                memory_down: Some(String::from("a temporal rule was violated")),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
+        let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        // No write went to memory.db in place of the store.
+        let fallback = crate::memory::path_for(&dir.path().join("lg.db"));
+        if fallback.exists() {
+            let episodes = littleguy_stores::SqliteStores::open(&fallback)
+                .unwrap()
+                .memory_rows()
+                .unwrap()
+                .logs;
+            assert_eq!(episodes.iter().map(|(_, log)| log.len()).sum::<usize>(), 0);
+        }
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_keeps_an_episode_that_the_memory_health_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(
+            littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+                Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+                0,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let model = Arc::new(OfflineModel::new());
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                aletheia: Some(Arc::clone(&stores)),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let before = stores.health().await.unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Response::Reply { .. }),
+            "the chat has a reply"
+        );
+        let Response::MemoryHealth { health } =
+            daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("a health");
+        };
+        let episodes = health
+            .labels
+            .iter()
+            .find(|label| label.label == "Episode")
+            .map_or(0, |label| label.nodes);
+        assert_eq!(episodes, 1, "a chat keeps one episode");
+        assert!(health.nodes > before.nodes);
+        // The reads answer the same beside the loop.
+        daemon.publish();
+        assert!(matches!(
+            daemon.reads().answer(UID, &Request::MemoryHealth).await,
+            Some(Response::MemoryHealth { .. })
+        ));
+        let stranger = daemon.handle_request(UID + 1, Request::MemoryHealth).await;
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger reads no memory"
         );
     }
 
@@ -8000,6 +8297,12 @@ mod tests {
 
     #[cfg(feature = "api")]
     mod api;
+    #[cfg(all(
+        feature = "batch",
+        feature = "heartbeat",
+        any(feature = "discord", feature = "sandbox", feature = "clock")
+    ))]
+    mod batch;
     #[cfg(feature = "clock")]
     mod clock;
     mod colleague;

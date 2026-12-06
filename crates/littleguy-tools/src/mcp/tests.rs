@@ -371,3 +371,25 @@ fn the_client_prefers_the_newest_revision_and_keeps_a_fallback() {
         Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
     );
 }
+
+#[test]
+fn a_call_carries_the_trace_context_in_its_meta() {
+    const PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let plain = with_trace(CallToolRequestParams::new("echo"), Vec::new());
+    assert!(plain.meta.is_none());
+    let traced = with_trace(
+        CallToolRequestParams::new("echo"),
+        vec![
+            (String::from("traceparent"), String::from(PARENT)),
+            (String::from("tracestate"), String::from("lg=1")),
+        ],
+    );
+    let meta = traced.meta.unwrap();
+    assert_eq!(meta.get_traceparent(), Some(PARENT));
+    assert_eq!(meta.get_tracestate(), Some("lg=1"));
+    let wire = serde_json::to_value(
+        CallToolRequestParams::new("echo").with_arguments(serde_json::Map::new()),
+    )
+    .unwrap();
+    assert!(wire.get("_meta").is_none(), "{wire}");
+}

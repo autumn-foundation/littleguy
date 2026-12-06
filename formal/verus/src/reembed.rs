@@ -19,7 +19,8 @@ verus! {
 pub enum Phase {
     /// The copy is being made.
     Copying,
-    /// The copy is whole, and its nodes are being embedded again.
+    /// The copy is whole, and its old vectors are coming off. The name
+    /// stays, because journals on disk carry it.
     Embedding,
     /// The copy passed its check.
     Ready,
@@ -83,7 +84,7 @@ pub open spec fn table(s: Seen) -> Step {
     }
 }
 
-/// The disk after step `r` ran on `s`. A copy, an embedding pass and a
+/// The disk after step `r` ran on `s`. A copy, a pass over the vectors and a
 /// check never touch the memory directory. A discard removes the copy
 /// only. A retire and a promote are renames.
 pub open spec fn after(s: Seen, r: Step) -> Seen {

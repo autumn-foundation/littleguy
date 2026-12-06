@@ -42,6 +42,9 @@ pub(super) struct Kit {
     pub(super) runtime: PathBuf,
     /// The model of the assistant.
     pub(super) model: Arc<dyn AgentModel>,
+    /// The batch parts of the unattended calls (ADR
+    /// `unhurried-turns-go-by-batch`).
+    pub(super) batching: crate::batch::Batching,
     /// The model of the reviewer of `approve = "auto"` (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub(super) reviewer: Arc<dyn AgentModel>,
@@ -89,6 +92,11 @@ pub(super) struct Kit {
     /// opened at start (ADR 0047). It replaces `stores` for those two.
     #[cfg(feature = "aletheia")]
     pub(super) aletheia: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    /// Why the AletheiaDB store did not open at start. The memory then
+    /// stays off until a restart opens it, so no write goes to `memory.db`
+    /// in its place (ADR `a-memory-that-does-not-open`).
+    #[cfg(feature = "aletheia")]
+    pub(super) memory_down: Option<String>,
     /// The config that runs.
     pub(super) config: Config,
     /// The config file that a reload reads. `None` refuses a reload.
@@ -462,6 +470,26 @@ impl Kit {
         }
     }
 
+    /// Sets the configured block sizes, for new scopes and the stored ones.
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
+    )]
+    fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
+        let limits = [
+            ("memory", config.memory.memory_chars),
+            ("user", config.memory.user_chars),
+        ];
+        if let Some(stores) = stores {
+            stores.set_limits(&limits)?;
+        }
+        #[cfg(feature = "aletheia")]
+        if let Some(aletheia) = &self.aletheia {
+            aletheia.set_limits_soon(&limits);
+        }
+        Ok(())
+    }
+
     /// Builds the assistant and the parts around it from `config`.
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(
@@ -475,23 +503,13 @@ impl Kit {
         let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
         let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
-        let stores = if needs_stores(config, asks) {
-            Some(self.stores()?)
-        } else {
-            None
-        };
-        // The configured block sizes, for new scopes and the stored ones.
-        let limits = [
-            ("memory", config.memory.memory_chars),
-            ("user", config.memory.user_chars),
-        ];
-        if let Some(stores) = &stores {
-            stores.set_limits(&limits)?;
-        }
-        #[cfg(feature = "aletheia")]
-        if let Some(aletheia) = &self.aletheia {
-            aletheia.set_limits_soon(&limits);
-        }
+        let stores = needs_stores(config, asks)
+            .then(|| self.stores())
+            .transpose()?;
+        let models = self
+            .batching
+            .models(Arc::clone(&self.model), stores.as_ref())?;
+        self.set_limits(config, stores.as_ref())?;
         let delivery = config
             .brief
             .as_ref()
@@ -518,21 +536,27 @@ impl Kit {
         let precheck = self.precheck(config, stores.as_ref());
         #[cfg(feature = "aletheia")]
         let aletheia = self.aletheia.clone();
-        let memory = stores.filter(|_| config.memory.enabled).map(|stores| {
-            // AletheiaDB holds the blocks and the log when it opened at
-            // start (ADR 0047).
-            #[cfg(feature = "aletheia")]
-            if let Some(aletheia) = aletheia {
-                return (
-                    crate::memory::Stores::Aletheia(aletheia),
+        #[cfg(feature = "aletheia")]
+        let memory_up = self.memory_down.is_none();
+        #[cfg(not(feature = "aletheia"))]
+        let memory_up = true;
+        let memory = stores
+            .filter(|_| config.memory.enabled && memory_up)
+            .map(|stores| {
+                // AletheiaDB holds the blocks and the log when it opened at
+                // start (ADR 0047).
+                #[cfg(feature = "aletheia")]
+                if let Some(aletheia) = aletheia {
+                    return (
+                        crate::memory::Stores::Aletheia(aletheia),
+                        self.runtime.as_path(),
+                    );
+                }
+                (
+                    crate::memory::Stores::Sqlite(stores),
                     self.runtime.as_path(),
-                );
-            }
-            (
-                crate::memory::Stores::Sqlite(stores),
-                self.runtime.as_path(),
-            )
-        });
+                )
+            });
         let model = Arc::clone(&self.model);
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
@@ -543,10 +567,11 @@ impl Kit {
         let tools = tools.traced(self.live.traces());
         let assistant = harness(
             config,
-            Arc::clone(&model),
+            &models,
             memory,
             delivery,
-            tools,
+            // Each tool call gets a span (ADR `opentelemetry`).
+            tools.spanned(),
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
@@ -583,6 +608,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         || asks
         || config.tools.plans
         || !config.tools.tick_calls.is_empty()
+        || config.model.batches()
 }
 
 /// Refuses a section that this build leaves out, so a reload fails as the
@@ -772,7 +798,7 @@ fn stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
 pub(super) async fn watch(
     file: PathBuf,
     every: Duration,
-    jobs: tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: tokio::sync::mpsc::WeakSender<super::Sent>,
     uid: u32,
 ) {
     let mut seen = stamp(&file);
@@ -796,7 +822,7 @@ pub(super) async fn watch(
             request: crate::protocol::Request::Reload,
             reply,
         };
-        if tx.send(job).await.is_err() {
+        if tx.send(super::Sent::from(job)).await.is_err() {
             return;
         }
         drop(tx);
@@ -820,7 +846,7 @@ pub(super) async fn reload_job(
     daemon: &mut Daemon,
     camel: &mut Option<crate::camel::Camel>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-    jobs: &tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: &tokio::sync::mpsc::WeakSender<super::Sent>,
     uid: u32,
 ) -> Response {
     if uid != daemon.owner_uid {
@@ -893,7 +919,7 @@ async fn reload_camel(
     db: PathBuf,
     camel: &mut Option<crate::camel::Camel>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-    jobs: &tokio::sync::mpsc::WeakSender<super::Job>,
+    jobs: &tokio::sync::mpsc::WeakSender<super::Sent>,
 ) -> Result<()> {
     if let Some(running) = camel {
         return running.reload(mapper).await;
@@ -904,7 +930,9 @@ async fn reload_camel(
     let asker = super::replies::asker(jobs.clone());
     let started = crate::camel::Camel::start(mapper, &db, asker).await?;
     if let Some(tx) = jobs.upgrade() {
-        let pump = crate::camel::pump(started.inbound(), tx, super::Job::Camel);
+        let pump = crate::camel::pump(started.inbound(), tx, |apply| {
+            super::Sent::from(super::Job::Camel(apply))
+        });
         tasks.push(tokio::spawn(pump));
     }
     *camel = Some(started);

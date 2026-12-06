@@ -229,6 +229,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_of: Option<String>,
     },
+    /// The health of the memory store: counts, sizes, call latency,
+    /// errors and the hourly samples (ADR `memory-health`). Only the owner
+    /// may.
+    MemoryHealth,
+    /// The newest nodes of one label of the memory graph, read only (ADR
+    /// `memory-health`). Only the owner may.
+    MemoryNodes {
+        /// The label, such as `Fact` or `Episode`.
+        label: String,
+        /// The most nodes. `None` takes 50.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+    },
+    /// One node of the memory graph, with its versions and its edges, read
+    /// only (ADR `memory-health`). Only the owner may.
+    MemoryNode {
+        /// The node id.
+        id: u64,
+    },
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
@@ -1020,6 +1039,23 @@ pub enum Response {
         /// Each hit.
         hits: Vec<RecallHit>,
     },
+    /// The health of the memory store.
+    MemoryHealth {
+        /// The counts, sizes and timings.
+        health: Box<littleguy_stores::memory_health::Health>,
+    },
+    /// The newest nodes of one label.
+    MemoryNodes {
+        /// The label.
+        label: String,
+        /// The nodes, newest first.
+        nodes: Vec<littleguy_stores::memory_health::MemoryNode>,
+    },
+    /// One node of the memory graph.
+    MemoryNode {
+        /// The node, or `None` when no current node has the id.
+        node: Option<Box<littleguy_stores::memory_health::NodeDetail>>,
+    },
     /// The goals and the ideas of the assistant.
     Plans {
         /// The active goals, then the proposed ones.
@@ -1519,6 +1555,29 @@ mod tests {
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_memory_requests_round_trip() {
+        for request in [
+            Request::MemoryHealth,
+            Request::MemoryNodes {
+                label: String::from("Fact"),
+                limit: Some(5),
+            },
+            Request::MemoryNodes {
+                label: String::from("Fact"),
+                limit: None,
+            },
+            Request::MemoryNode { id: 12 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        assert_eq!(
+            serde_json::to_value(Request::MemoryHealth).unwrap(),
+            serde_json::json!({"kind": "memory_health"})
+        );
     }
 
     #[test]

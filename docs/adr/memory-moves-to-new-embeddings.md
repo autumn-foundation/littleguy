@@ -2,7 +2,11 @@
 
 ## Status
 
-Accepted, 2026-12-06. Roadmap entry
+Accepted, 2026-12-06. Amended the same day by
+[ADR: embeddings fill in the background](embeddings-fill-in-the-background.md):
+the move no longer calls the embedder. Its embed step takes the old vectors
+off the copy, and the background fill embeds the nodes after the switch.
+Roadmap entry
 [memory-moves-to-new-embeddings](../roadmap/memory-moves-to-new-embeddings.md).
 Mark asked on 2026-12-06 to switch his agents from the hashing embedder
 (256 dimensions) to `openai/text-embedding-3-small` over OpenRouter (1536
@@ -103,7 +107,7 @@ works while `lg serve` is still starting. The daemon logs each batch.
   2026-12-06, after an agent on a Sprite went silent during its move).
   Until the daemons serve, each hook answers 503 with `Retry-After: 15`
   and a body that says `lg is starting`, with the progress of each move
-  in flight, such as `embedded 120 of 900`. zerg shows that body. A start
+  in flight. zerg shows that body. A start
   that fails stops lg, and its service starts it again. On a Sprite, a restart during the move
   resumes it.
 - A Sprite pauses about a minute after its last inbound request, and a

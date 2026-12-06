@@ -26,6 +26,7 @@
 //! a feature that this build leaves out fails at start.
 
 mod approvals;
+mod batch;
 mod brief;
 #[cfg(feature = "camel")]
 mod camel;
@@ -49,6 +50,7 @@ mod guard;
 mod harvest;
 mod house_keys;
 mod memory;
+mod memory_health;
 #[cfg(feature = "aletheia")]
 mod mirror;
 #[cfg(feature = "notes")]
@@ -79,6 +81,7 @@ mod scripts;
 mod skills;
 mod sprite_task;
 mod stamp;
+mod telemetry;
 mod tenants;
 mod ticks;
 mod tools;
@@ -201,6 +204,21 @@ enum Command {
         #[arg(long)]
         as_of: Option<String>,
     },
+    /// Show the health of the memory store: counts, size on disk, call
+    /// latency and errors. With `--label`, list the newest nodes of that
+    /// label. With `--node`, show one node with its versions and edges. It
+    /// reads only (ADR `memory-health`).
+    Memory {
+        /// List the newest nodes of this label, such as Fact or Episode.
+        #[arg(long, conflicts_with = "node")]
+        label: Option<String>,
+        /// Show the node with this id.
+        #[arg(long)]
+        node: Option<u64>,
+        /// The most nodes of a list.
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
     /// Show, open or decline one patch of the assistant.
@@ -219,7 +237,7 @@ enum Command {
     #[cfg(feature = "sealed-keys")]
     Keys(KeysArgs),
     /// Show the move of the memory to new embeddings: its phase, how many
-    /// nodes it embedded, and the backup. It reads the journal beside the
+    /// old vectors it took off, and the backup. It reads the journal beside the
     /// memory, so it works while `lg serve` starts.
     #[cfg(feature = "aletheia")]
     Embeddings(EmbeddingsArgs),
@@ -664,6 +682,22 @@ fn build_model(
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn AgentModel>> {
+    let provider = match args.model {
+        ModelChoice::Offline => "offline",
+        ModelChoice::Claude => "anthropic",
+        ModelChoice::OpenAi => "openai",
+        ModelChoice::OpenRouter => "openrouter",
+    };
+    // Each model call gets a span and its metrics (ADR `opentelemetry`).
+    build_bare_model(args, db, key).map(|model| telemetry::SpannedModel::wrap(model, provider))
+}
+
+/// The model that `args` names, with no span.
+fn build_bare_model(
+    args: &ServeArgs,
+    db: &Path,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn AgentModel>> {
     #[cfg(any(feature = "claude", feature = "openai"))]
     let key_of = |var: &str, model: &str| {
         key(var)
@@ -718,6 +752,17 @@ fn build_model(
                 .model_name
                 .as_deref()
                 .with_context(|| format!("--model {flag} needs --model-name"))?;
+            // The `:batch` name answers 404 on the live endpoint, so the
+            // model calls the base name (ADR `unhurried-turns-go-by-batch`).
+            if provider == Provider::OpenRouter
+                && name.ends_with(littleguy_models::openai::BATCH_SUFFIX)
+            {
+                tracing::warn!(
+                    model = name,
+                    "a `:batch` model name answers 404 live, so lg calls the base model. \
+                     Set [model] batch = \"unattended\" for the batch price"
+                );
+            }
             let mut model = OpenAiModel::new(provider, api_key, name);
             if let Some(base_url) = &args.base_url {
                 model = model.base_url(base_url);
@@ -783,6 +828,69 @@ fn build_council(
         db,
         key,
     )
+}
+
+/// The plan of the batch model, when `[model] batch = "unattended"` (ADR
+/// `unhurried-turns-go-by-batch`). Only OpenRouter has the batch API that
+/// lg speaks, so another provider fails the start.
+#[cfg(feature = "batch")]
+fn build_batch(
+    args: &ServeArgs,
+    config: &littleguy_core::Config,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Option<batch::Plan>> {
+    if !config.model.batches() {
+        return Ok(None);
+    }
+    if args.model != ModelChoice::OpenRouter {
+        anyhow::bail!(
+            "[model] batch = \"unattended\" needs provider = \"openrouter\": only OpenRouter has the batch API that lg speaks"
+        );
+    }
+    let provider = Provider::OpenRouter;
+    let api_key = live_key(&key);
+    if api_key.is_empty() {
+        anyhow::bail!("set {} to batch with OpenRouter", provider.key_var());
+    }
+    let name = args
+        .model_name
+        .as_deref()
+        .context("[model] batch needs a model name")?;
+    let mut live = OpenAiModel::new(provider, api_key, name);
+    if let Some(base_url) = &args.base_url {
+        live = live.base_url(base_url);
+    }
+    if let Some(effort) = args.reasoning {
+        live = live.reasoning(effort.into());
+    }
+    #[cfg(feature = "council")]
+    let council = args.council_model_name.as_deref().map(|name| {
+        let mut council = OpenAiModel::new(provider, live_key(&key), name);
+        if let Some(base_url) = &args.base_url {
+            council = council.base_url(base_url);
+        }
+        council
+    });
+    #[cfg(not(feature = "council"))]
+    let council = None;
+    let minutes = littleguy_core::batch_wait::wait_minutes(
+        config.model.batch_wait_minutes,
+        config.heartbeat.as_ref().map(|beat| beat.every_minutes),
+    );
+    tracing::info!(model = name, minutes, "unattended calls go by batch");
+    Ok(Some(batch::Plan {
+        live,
+        council,
+        minutes,
+    }))
+}
+
+/// The OpenRouter key that `key` reads, or an empty one.
+#[cfg(feature = "batch")]
+fn live_key(key: &impl Fn(&str) -> Option<String>) -> String {
+    key(Provider::OpenRouter.key_var())
+        .filter(|key| !key.trim().is_empty())
+        .unwrap_or_default()
 }
 
 /// The Discord link, when `key` holds a bot token.
@@ -1118,22 +1226,40 @@ fn google_api(
 /// The AletheiaDB store of the memory, when `config` keeps its memory
 /// there. It opens before the daemon, so the first start moves `memory.db`
 /// into it before any op runs (ADR 0047).
+///
+/// A store that does not open does not stop lg. The second value says
+/// why, and the daemon serves with the memory off: chats, tools and pages
+/// work, the directory stays as it is, and a restart tries again (ADR
+/// `a-memory-that-does-not-open`).
 #[cfg(feature = "aletheia")]
 async fn open_memory(
     config: &littleguy_core::Config,
     db: &Path,
     keys: &house_keys::HouseKeys,
-) -> Result<Option<Arc<littleguy_stores::aletheia::AletheiaStores>>> {
+) -> (
+    Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
+    Option<String>,
+) {
     if !config.memory.enabled || memory::backend(config) != littleguy_core::MemoryBackend::Aletheia
     {
-        return Ok(None);
+        return (None, None);
     }
-    let stores = memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await?;
+    let stores = match memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await {
+        Ok(stores) => stores,
+        Err(error) => {
+            let why = format!("{error:#}");
+            tracing::error!(
+                error = %why,
+                "the memory does not open: lg serves with the memory off, and the directory stays as it is"
+            );
+            return (None, Some(why));
+        }
+    };
     #[cfg(feature = "notes")]
     if config.tools.files {
         reconcile_notes(&stores, config, db).await;
     }
-    Ok(Some(stores))
+    (Some(stores), None)
 }
 
 /// Brings the note mirror level with `memory.db` (ADR 0050). It runs before
@@ -1510,7 +1636,7 @@ async fn start_owner(
         let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
         let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
         #[cfg(feature = "aletheia")]
-        let aletheia = open_memory(&config, &db, &keys).await?;
+        let (aletheia, memory_down) = open_memory(&config, &db, &keys).await;
         let extras = daemon::Extras {
             sandbox,
             #[cfg(feature = "scripts")]
@@ -1537,9 +1663,15 @@ async fn start_owner(
             reviewer: build_reviewer(args, &db, secret)?,
             #[cfg(feature = "council")]
             council: build_council(args, &db, secret)?,
+            #[cfg(feature = "batch")]
+            batch: build_batch(args, &config, secret)?,
+            #[cfg(not(feature = "batch"))]
+            batch: None,
             keys: Arc::clone(&keys),
             #[cfg(feature = "aletheia")]
             aletheia,
+            #[cfg(feature = "aletheia")]
+            memory_down,
         };
         #[cfg(feature = "discord")]
         let discord = links.discord.is_some() || relayed(&links);
@@ -1701,6 +1833,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
     let config = load_config(explicit.as_deref(), env)?;
     features::check(&config)?;
+    // The exporters send what waits when `serve` returns.
+    let _telemetry = start_telemetry(&config)?;
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -1898,6 +2032,14 @@ async fn run(cli: Cli) -> Result<bool> {
             };
             ask(&socket, &request).await
         }
+        Command::Memory { label, node, limit } => {
+            let request = match (label, node) {
+                (_, Some(id)) => Request::MemoryNode { id },
+                (Some(label), None) => Request::MemoryNodes { label, limit },
+                (None, None) => Request::MemoryHealth,
+            };
+            ask(&socket, &request).await
+        }
         Command::Patches => ask(&socket, &Request::Patches).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
@@ -1922,13 +2064,56 @@ async fn run(cli: Cli) -> Result<bool> {
     }
 }
 
+/// The late exporters of the process, which `lg serve` starts.
+#[cfg(feature = "otel")]
+static LATE: std::sync::OnceLock<std::sync::Arc<telemetry::Late>> = std::sync::OnceLock::new();
+
+/// Starts the exporters of `[telemetry]`, when the config has the section.
+///
+/// # Errors
+///
+/// Returns an error when the token of the section is not set, or an
+/// exporter does not build.
+#[cfg(feature = "otel")]
+fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
+    let Some(section) = &config.telemetry else {
+        return Ok(None);
+    };
+    let Some(late) = LATE.get() else {
+        tracing::warn!("no OpenTelemetry layer is installed, so [telemetry] sends nothing");
+        return Ok(None);
+    };
+    telemetry::start(late, section, config.owner.as_str(), |name| {
+        std::env::var(name).ok()
+    })
+    .map(Some)
+}
+
+/// A build without `otel` refuses `[telemetry]` in `features::check`, so
+/// it starts nothing.
+#[cfg(not(feature = "otel"))]
+#[expect(clippy::unnecessary_wraps, reason = "the build with otel can fail")]
+const fn start_telemetry(_: &Config) -> Result<Option<telemetry::Guard>> {
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LG_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // The OpenTelemetry layers go in now. Their exporters start when
+    // `lg serve` reads `[telemetry]` (ADR `opentelemetry`).
+    #[cfg(feature = "otel")]
+    let late = match telemetry::install(filter) {
+        Ok(late) => Some(late),
+        Err(error) => {
+            eprintln!("warning: {error:#}");
+            None
+        }
+    };
+    #[cfg(not(feature = "otel"))]
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("LG_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
     // The first install of a process wins. Install the post-quantum
@@ -1939,9 +2124,14 @@ async fn main() -> ExitCode {
         feature = "discord",
         feature = "slack",
         feature = "web",
-        feature = "mcp"
+        feature = "mcp",
+        feature = "otel"
     ))]
     littleguy_core::tls::install_default();
+    #[cfg(feature = "otel")]
+    if let Some(late) = late {
+        let _ = LATE.set(late);
+    }
     match Box::pin(run(Cli::parse())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -2165,6 +2355,42 @@ mod tests {
             with_model(&args, &offline.model).model,
             ModelChoice::Offline
         );
+    }
+
+    #[cfg(feature = "batch")]
+    #[test]
+    fn batches_need_openrouter_and_a_key_and_take_the_heartbeat_budget() {
+        let config = |text: &str| {
+            littleguy_core::Config::parse(&format!(
+                "owner = \"mark\"\n[model]\nbatch = \"unattended\"\n{text}"
+            ))
+            .unwrap()
+        };
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let none = |_: &str| None;
+        let router = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "a/b",
+        ]);
+        let on = config("[heartbeat]\nevery_minutes = 10");
+        let plan = build_batch(&router, &on, key).unwrap().unwrap();
+        assert_eq!(plan.minutes, 5, "half the heartbeat interval");
+        let set = config("batch_wait_minutes = 12");
+        assert_eq!(
+            build_batch(&router, &set, key).unwrap().unwrap().minutes,
+            12
+        );
+        let error = build_batch(&router, &on, none).unwrap_err();
+        assert!(error.to_string().contains("OPENROUTER_API_KEY"), "{error}");
+        let claude = serve_args(&["lg", "serve", "--model", "claude"]);
+        let error = build_batch(&claude, &on, key).unwrap_err();
+        assert!(error.to_string().contains("openrouter"), "{error}");
+        let off = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
+        assert!(build_batch(&claude, &off, key).unwrap().is_none());
     }
 
     fn serve_args(words: &[&str]) -> ServeArgs {

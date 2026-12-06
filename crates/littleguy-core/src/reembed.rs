@@ -1,8 +1,8 @@
 //! The recovery kernel of a move of the memory to new embeddings (ADR
 //! memory-moves-to-new-embeddings).
 //!
-//! A move builds a copy of the memory directory beside it (`next`),
-//! embeds every node of the copy with the new model, checks the copy, then
+//! A move builds a copy of the memory directory beside it (`next`), takes
+//! the old vector off every node of the copy, checks the copy, then
 //! switches: the old directory becomes the backup and the copy takes its
 //! name. A journal file records the phase. A crash can stop the move at
 //! any point, so each start reads the journal and the three directories,
@@ -23,7 +23,8 @@
 pub enum Phase {
     /// The copy is being made. A copy in this phase can be partial.
     Copying,
-    /// The copy is whole, and its nodes are being embedded again.
+    /// The copy is whole, and its old vectors are coming off. The name
+    /// stays, because journals on disk carry it.
     Embedding,
     /// The copy passed its check. The switch can start.
     Ready,

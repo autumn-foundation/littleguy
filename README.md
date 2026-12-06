@@ -189,6 +189,29 @@ Pairing, `allowed` and the approver work as with a native bot. A native
 bot variable beside `[chat_relay]` stops `lg serve` at start.
 [ADR: chat through zerg](docs/adr/chat-through-zerg.md) explains the design.
 
+### Telemetry
+
+Feature `otel`, on by default.
+
+`[telemetry]` sends traces, metrics and logs over OTLP (HTTP with
+protobuf) to any collector. On a zerg fleet, zerg writes it, and relays
+what it gets to the backend of the fleet:
+
+```toml
+[telemetry]
+endpoint = "https://<zerg>/otlp"
+bearer_env = "ZERG_MCP_TOKEN"
+# service_name = "littleguy"
+# sample_percent = 100
+# metrics_secs = 60
+# traces, metrics and logs each default to true
+```
+
+A hook that carries a `traceparent` continues its trace through the
+daemon, each run, each model call and each tool call. An MCP call sends
+the context on in its `_meta`.
+[ADR: opentelemetry](docs/adr/opentelemetry.md) explains the design.
+
 ## Camel routes
 
 Feature `camel`, off by default.
@@ -352,6 +375,19 @@ socket or the owner hook ([ADR 0061](docs/adr/0061-the-owner-reads-a-recall.md))
 ```text
 lg recall "Kestrel" --what facts --limit 5
 {"kind": "recall", "query": "Kestrel", "what": "facts", "limit": 5}
+```
+
+`lg memory` shows the health of the store: its nodes, edges and vectors,
+the size on disk, the latency and the errors of its calls, and an hourly
+sample of the counts for 30 days. `--label` lists the newest nodes of a
+label, and `--node` shows one node with its versions and edges. Each one
+only reads, and zerg shows the same on the Memory page of an agent
+([ADR: the health of the memory store](docs/adr/memory-health.md)):
+
+```text
+lg memory
+lg memory --label Episode --limit 10
+{"kind": "memory_health"}
 ```
 
 The research of each op stays too. After each op the daemon reads the

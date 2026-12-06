@@ -65,10 +65,46 @@
         }
       ]
     },
+    "ModelBatch": {
+      "description": "Which model calls go through the batch API, in `[model]` (ADR\n`unhurried-turns-go-by-batch`).",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Every call is live.",
+          "type": "string"
+        },
+        {
+          "const": "unattended",
+          "description": "The heartbeat, each reflection, each memory pass and the council go\nby batch.",
+          "type": "string"
+        }
+      ]
+    },
     "ModelConfig": {
       "additionalProperties": false,
       "description": "The models of the agent, from `[model]` (ADR 0060).\n\nEach key that is set wins over its flag and its variable. So a control\nplane that writes the config picks the model of each agent. The API\nkeys stay in the environment.",
       "properties": {
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelBatch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which calls go through the batch API of OpenRouter, at about half\nthe price (ADR `unhurried-turns-go-by-batch`). `unattended` batches\nthe heartbeat, each reflection, each memory pass and the council.\nA chat, the brief and a booked wake stay live. A person who writes\nsends a waiting call live at once. Provider `openrouter` only."
+        },
+        "batch_wait_minutes": {
+          "description": "The most minutes that one tick waits for its batches, across every\nstep of its tool loop. A step after that goes live. Empty is half\nthe heartbeat interval, 20 at most. 25 at most.",
+          "format": "uint32",
+          "maximum": 25,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "council_name": {
           "description": "The model of the council, as `--council-model-name`.",
           "type": [
@@ -77,7 +113,7 @@
           ]
         },
         "name": {
-          "description": "The model name, as `--model-name`.",
+          "description": "The model name, as `--model-name`. It wins over `LG_MODEL_NAME`.\nName the base model: a `:batch` name answers 404 for a chat, so\nlg calls the base model. Set `batch` for the batch price.",
           "type": [
             "string",
             "null"
@@ -1448,6 +1484,74 @@
       },
       "type": "object"
     },
+    "RawTelemetry": {
+      "additionalProperties": false,
+      "description": "The `[telemetry]` section as the file holds it.",
+      "properties": {
+        "bearer_env": {
+          "description": "The variable that holds the bearer token of the collector. Without\nit, the exports send no `Authorization` header.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "The base URL of the OTLP collector, such as\n`https://zerg.example/otlp`. Traces go to `<endpoint>/v1/traces`,\nmetrics to `/v1/metrics` and logs to `/v1/logs`. It is https, or\nhttp on a loopback host.",
+          "type": "string"
+        },
+        "logs": {
+          "description": "Whether log lines go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metrics": {
+          "description": "Whether metrics go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metrics_secs": {
+          "description": "The seconds between two metric exports, at least 5. The default\nis 60.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sample_percent": {
+          "description": "The percent of new traces to keep, from 0 to 100. A span with a\nparent follows the choice of its parent. The default is 100.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "service_name": {
+          "description": "The `service.name` of each signal. The default is `littleguy`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "traces": {
+          "description": "Whether spans go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
     "RawTools": {
       "additionalProperties": false,
       "description": "The built-in tools of the assistant.",
@@ -1869,6 +1973,17 @@
         "string",
         "null"
       ]
+    },
+    "telemetry": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawTelemetry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Traces, metrics and logs over OTLP, when the config has the section\n(ADR `opentelemetry`)."
     },
     "tools": {
       "$ref": "#/$defs/RawTools",

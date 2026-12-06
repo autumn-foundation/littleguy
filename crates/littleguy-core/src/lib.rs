@@ -5,6 +5,7 @@
 
 pub mod addr;
 pub mod argv;
+pub mod batch_wait;
 pub mod clock;
 pub mod colleague;
 pub mod compaction;
@@ -12,6 +13,7 @@ pub mod config;
 pub mod embed;
 pub mod house_keys;
 pub mod ids;
+pub mod latency;
 pub mod pairing;
 pub mod patch_path;
 pub mod reembed;
@@ -22,6 +24,7 @@ pub mod tenant_name;
 pub mod tick_calls;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
+pub mod trace_context;
 pub mod unread;
 
 pub use config::{
@@ -29,12 +32,12 @@ pub use config::{
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
     CouncilSplit, DiscordConfig, EmbeddingsConfig, FirecrackerConfig, FleetConfig, FleetOwnership,
     FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig,
-    Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelConfig, ModelProvider,
-    ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
-    Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
-    SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig, SlackConfig,
-    TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender,
-    san_mateo_integration, slack_sender,
+    Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelBatch, ModelConfig,
+    ModelProvider, ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension,
+    RemoteSanMateo, Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
+    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig,
+    SlackConfig, TelemetryConfig, TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user,
+    discord_sender, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
 pub use pairing::{PairingCode, Pending, PendingPairings};

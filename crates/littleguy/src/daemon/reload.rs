@@ -201,6 +201,13 @@ impl Kit {
         )
         .with(self.mcp.clone())
         .with(outside);
+        // A fresh reading of the time inside a long run (ADR 0065).
+        #[cfg(feature = "clock")]
+        let tools = tools.with(
+            config
+                .clock_on()
+                .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
+        );
         let tools = self.own_tools(config, tools)?;
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());

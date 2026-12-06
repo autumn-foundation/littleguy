@@ -61,6 +61,8 @@ impl OfflineModel {
                 })
             })
             .unwrap_or_default();
+        // The daemon writes the clock line, not the person.
+        let last = littleguy_core::clock::unstamped(last);
         format!("littleguy (offline): you said '{last}'")
     }
 

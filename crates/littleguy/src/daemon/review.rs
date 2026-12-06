@@ -57,7 +57,8 @@ pub(super) fn owner_words(transcript: &[ChatMessage], current: Option<&str>) -> 
                 .content
                 .iter()
                 .filter_map(|part| match part {
-                    ContentPart::Text(text) => Some(text.as_str()),
+                    // The owner wrote the text, not the clock line (ADR 0065).
+                    ContentPart::Text(text) => Some(crate::clock::unstamped(text)),
                     _ => None,
                 })
                 .collect();

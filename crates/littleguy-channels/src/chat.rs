@@ -154,10 +154,11 @@ pub fn is_after(a: &str, b: &str) -> bool {
 }
 
 #[cfg(any(feature = "discord", feature = "slack"))]
-/// A reqwest client with a 30 second bound, on the ring provider.
+/// A reqwest client with a 30 second bound, on the post-quantum provider.
 pub(crate) fn http_client() -> reqwest::Client {
-    // Reqwest panics without a provider. An `Err` means that one is installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Reqwest panics without a provider. This one offers a post-quantum
+    // key exchange first (issue #158).
+    littleguy_core::tls::install_default();
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -201,5 +202,15 @@ mod tests {
             ChannelError::Off(Service::Slack).to_string(),
             "slack is off in this daemon"
         );
+    }
+}
+
+#[cfg(all(test, any(feature = "discord", feature = "slack")))]
+mod pq_tls {
+    /// A chat client offers a post-quantum key exchange first (issue #158).
+    #[test]
+    fn the_client_installs_the_post_quantum_provider() {
+        let _client = super::http_client();
+        assert!(littleguy_core::tls::default_prefers_post_quantum());
     }
 }

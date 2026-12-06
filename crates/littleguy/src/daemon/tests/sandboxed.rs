@@ -53,6 +53,7 @@ fn sandbox_config(approver: Option<&str>, timeout: u64) -> Config {
         backend: BackendKind::Process,
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
     });
     config.approvals = ApprovalsConfig {
         approver: approver.map(|id| discord_sender(id).unwrap()),
@@ -295,6 +296,7 @@ fn a_firecracker_backend_with_missing_files_does_not_open() {
         }),
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
     });
     let error = Daemon::open(
         &dir.path().join("lg.db"),
@@ -1079,4 +1081,33 @@ async fn a_colleague_write_waits_for_the_owner() {
         panic!("no workspace");
     };
     assert_eq!(files.len(), 1, "the approved write ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_approve_local_code_with_no_network_never_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.flow.rule_of_two = true;
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Local;
+        sandbox.files = littleguy_core::SandboxFiles::Private {
+            read_only: Vec::new(),
+        };
+    }
+    let mut daemon = open_trusting_with(&dir.path().join("lg.db"), &backend, &config);
+    let ran = daemon
+        .handle_request(UID, request("l-1", "run echo hi"))
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi");
+    daemon.handle_request(UID, request("l-2", "use page")).await;
+    let after = daemon
+        .handle_request(UID, request("l-3", "run echo hi"))
+        .await;
+    assert_eq!(
+        reply_text(&after),
+        "ran: hi",
+        "outside text does not hold it"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }

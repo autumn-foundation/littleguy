@@ -18,6 +18,8 @@ pub mod reload;
 pub mod route;
 pub mod script_name;
 pub mod tenant_name;
+#[cfg(feature = "pq-tls")]
+pub mod tls;
 pub mod unread;
 
 pub use config::{
@@ -28,8 +30,9 @@ pub use config::{
     McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelConfig, ModelProvider,
     ModelReasoning, PatchesConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
     Replica, ResearchConfig, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
-    SandboxBackend, SandboxConfig, ScriptsConfig, SkillsConfig, SlackConfig, ToolsConfig, UiConfig,
-    UserConfig, chat_user, discord_sender, san_mateo_integration, slack_sender,
+    SandboxBackend, SandboxConfig, SandboxFiles, ScriptsConfig, SkillsConfig, SlackConfig,
+    ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, san_mateo_integration,
+    slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
 pub use pairing::{PairingCode, Pending, PendingPairings};

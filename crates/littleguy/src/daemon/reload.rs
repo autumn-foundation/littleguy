@@ -439,7 +439,7 @@ impl Kit {
         }
     }
 
-    /// The approval gate of `config`, which records in `stores`.
+    /// The guard of `config`: the calls that wait, kept in `stores`.
     fn guard(
         &self,
         config: &Config,
@@ -455,6 +455,7 @@ impl Kit {
             sandbox,
             untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
                 .then(|| Arc::clone(&self.untrusted)),
+            code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
         }

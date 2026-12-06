@@ -11,7 +11,7 @@ repository.workspace = true
 autumn-plugin-discord = { version = "0.3", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "form", "rustls-no-provider"] }
-rustls = { version = "0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+littleguy-core = { workspace = true, optional = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -21,9 +21,9 @@ tracing = { workspace = true }
 [features]
 default = ["discord", "slack"]
 # Discord over the gateway, with its REST client.
-discord = ["dep:autumn-plugin-discord", "dep:reqwest", "dep:rustls"]
+discord = ["dep:autumn-plugin-discord", "dep:reqwest", "dep:littleguy-core", "littleguy-core?/pq-tls"]
 # Slack over Socket Mode, with its Web API client.
-slack = ["dep:tokio-tungstenite", "dep:futures-util", "dep:reqwest", "dep:rustls"]
+slack = ["dep:tokio-tungstenite", "dep:futures-util", "dep:reqwest", "dep:littleguy-core", "littleguy-core?/pq-tls"]
 # The fake Discord and the fake Slack that the tests run against.
 testing = ["dep:tokio-tungstenite", "dep:futures-util"]
 

@@ -13,7 +13,6 @@
 
 use anyhow::Result;
 use autumn_harvest_agent::{AgentModel, ChatMessage, ChatRequest, ChatRole, ContentPart, sqlite};
-use littleguy_core::SandboxApprove;
 use littleguy_stores::ApprovalRecord;
 use serde_json::{Value, json};
 
@@ -158,7 +157,7 @@ impl Daemon {
             .config
             .sandbox
             .as_ref()
-            .is_some_and(|sandbox| sandbox.approve == SandboxApprove::Auto);
+            .is_some_and(littleguy_core::SandboxConfig::reviews);
         let Some(stores) = self.approvals.clone().filter(|_| auto) else {
             return Ok(None);
         };

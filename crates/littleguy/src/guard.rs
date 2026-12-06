@@ -192,6 +192,9 @@ pub enum Code {
     /// A call waits once the conversation holds untrusted input. The gate
     /// and the daemon share the mark.
     Untrusted(Arc<Untrusted>),
+    /// No call waits: the code has no network, and the backend hides the
+    /// daemon from it (ADR 0064).
+    Never,
 }
 
 /// The reason of a call that a flow rule may hold, for the approver.
@@ -213,6 +216,9 @@ pub struct Guard {
     /// With `approve = "untrusted"`, the mark of untrusted input. `None`
     /// makes each `run_code` call wait (ADR 0033).
     pub untrusted: Option<Arc<Untrusted>>,
+    /// With `approve = "local"` and no network, no `run_code` call waits
+    /// (ADR 0064).
+    pub code_unasked: bool,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
     /// The mark of a message from a colleague. While it holds, each call
@@ -275,6 +281,7 @@ impl Guard {
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
+            (true, _) if self.code_unasked => Code::Never,
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
@@ -494,7 +501,7 @@ impl ApprovalGate {
     fn ask_reason(&self, call: &ToolCall) -> Option<&'static str> {
         if call.name == TOOL {
             match &self.code {
-                Code::Off => {}
+                Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
                 Code::Untrusted(seen) => {
                     if seen.seen() {
@@ -851,6 +858,44 @@ mod tests {
         let all = [web, mail, send];
         assert!(Guard::asks(&two, &all, false));
         assert!(!Guard::asks(&FlowRules::new(), &all, false));
+    }
+
+    #[test]
+    fn local_code_runs_unasked_even_after_outside_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
+        let web = tool("web", ToolEffect::ReadOnly, &[UNTRUSTED_INPUT]);
+        let read = ToolCall {
+            id: String::from("c-1"),
+            name: String::from("web"),
+            arguments: json!({"url": "https://example.com"}),
+        };
+        let code = ToolCall {
+            id: String::from("c-2"),
+            name: String::from(TOOL),
+            arguments: json!({"runtime": "sh", "code": "echo hi"}),
+        };
+        let seen = Arc::new(Untrusted::default());
+        let untrusted = ApprovalGate::new(
+            Arc::clone(&stores),
+            Code::Untrusted(Arc::clone(&seen)),
+            Always::default(),
+            &FlowRules::new(),
+        );
+        assert_eq!(
+            untrusted.decide_call(&read, Some(web.as_ref())),
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            untrusted.decide_call(&code, None),
+            ToolDecision::RequireApproval { .. }
+        ));
+        let local = ApprovalGate::new(stores, Code::Never, Always::default(), &FlowRules::new());
+        assert_eq!(
+            local.decide_call(&read, Some(web.as_ref())),
+            ToolDecision::Allow
+        );
+        assert_eq!(local.decide_call(&code, None), ToolDecision::Allow);
     }
 
     #[test]

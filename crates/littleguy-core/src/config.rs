@@ -2158,6 +2158,25 @@ pub struct SandboxConfig {
     pub network: bool,
     /// When a call waits for a person.
     pub approve: SandboxApprove,
+    /// What files the code of the `process` backend sees (ADR 0064).
+    pub files: SandboxFiles,
+}
+
+/// What files the code of the `process` backend sees (ADR 0064).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SandboxFiles {
+    /// The files of the daemon. The code can read its databases and reach
+    /// its socket, so this is for development only.
+    #[default]
+    Shared,
+    /// A new root for each call. It holds the system folders, these
+    /// folders read-only, the work folder and a private `/tmp`, and nothing
+    /// else. The databases, the config and the socket of the daemon stay
+    /// out of reach.
+    Private {
+        /// More absolute host paths that the code can read.
+        read_only: Vec<PathBuf>,
+    },
 }
 
 /// When a `run_code` call waits for a person (ADR 0033).
@@ -2173,6 +2192,31 @@ pub enum SandboxApprove {
     /// As `Untrusted`, and a reviewer model decides each call that waits
     /// first. It asks the owner only when it is unsure (ADR 0037).
     Auto,
+    /// The code stays on this machine. With `network = false`, a call
+    /// never waits, even after untrusted input. With the network, it acts
+    /// as `Auto`. It needs a backend that hides the daemon: Firecracker,
+    /// or the process backend with `files = "private"` (ADR 0064).
+    Local,
+}
+
+impl SandboxConfig {
+    /// Whether a `run_code` call never waits: `approve = "local"` with no
+    /// network (ADR 0064).
+    #[must_use]
+    pub fn runs_unasked(&self) -> bool {
+        self.approve == SandboxApprove::Local && !self.network
+    }
+
+    /// Whether a reviewer model decides a call that waits: `approve =
+    /// "auto"`, or `"local"` with the network (ADR 0037, ADR 0064).
+    #[must_use]
+    pub const fn reviews(&self) -> bool {
+        match self.approve {
+            SandboxApprove::Auto => true,
+            SandboxApprove::Local => self.network,
+            SandboxApprove::Always | SandboxApprove::Untrusted => false,
+        }
+    }
 }
 
 /// The `run_code` tool. Each call waits for a person.
@@ -2188,6 +2232,11 @@ struct RawSandbox {
     approve: SandboxApprove,
     /// The paths and ids of the Firecracker backend.
     firecracker: Option<RawFirecracker>,
+    /// What files the code of the `process` backend sees: `shared` (the
+    /// default) or `private`.
+    files: Option<String>,
+    /// More absolute paths that the code reads with `files = "private"`.
+    read_only: Option<Vec<PathBuf>>,
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2239,11 +2288,56 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             )));
         }
     };
+    let files = sandbox_files(&backend, raw.files.as_deref(), raw.read_only)?;
+    if raw.approve == SandboxApprove::Local
+        && matches!(backend, SandboxBackend::Process)
+        && files == SandboxFiles::Shared
+    {
+        return Err(ConfigError::Sandbox(String::from(
+            "approve = \"local\" needs files = \"private\" on the process backend, so the code cannot reach the daemon",
+        )));
+    }
     Ok(SandboxConfig {
         backend,
         network: raw.network.unwrap_or(false),
         approve: raw.approve,
+        files,
     })
+}
+
+/// Checks `files` and `read_only` of `[sandbox]` against `backend`.
+fn sandbox_files(
+    backend: &SandboxBackend,
+    files: Option<&str>,
+    read_only: Option<Vec<PathBuf>>,
+) -> Result<SandboxFiles, ConfigError> {
+    let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
+    if matches!(backend, SandboxBackend::Firecracker(_)) && (files.is_some() || read_only.is_some())
+    {
+        return refuse("files and read_only are keys of the process backend");
+    }
+    match (files.unwrap_or("shared"), read_only) {
+        ("shared", None) => Ok(SandboxFiles::Shared),
+        ("shared", Some(_)) => refuse("read_only needs files = \"private\""),
+        ("private", read_only) => {
+            let read_only = read_only.unwrap_or_default();
+            if let Some(bad) = read_only.iter().find(|path| {
+                !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+            }) {
+                return Err(ConfigError::Sandbox(format!(
+                    "read_only path `{}` is not absolute, or holds `..`",
+                    bad.display()
+                )));
+            }
+            Ok(SandboxFiles::Private { read_only })
+        }
+        (other, _) => Err(ConfigError::Sandbox(format!(
+            "files `{other}` is not one of shared, private"
+        ))),
+    }
 }
 
 /// The saved scripts of the assistant (ADR 0046). The scripts run on the
@@ -3822,6 +3916,57 @@ mod tests {
     }
 
     #[test]
+    fn private_files_hide_the_daemon_from_the_code() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\n{rest}"
+            ))
+        };
+        let private = parse("files = \"private\"\nread_only = [\"/opt/tools\"]").unwrap();
+        assert_eq!(
+            private.sandbox.map(|s| s.files),
+            Some(SandboxFiles::Private {
+                read_only: vec![PathBuf::from("/opt/tools")]
+            })
+        );
+        let bare = parse("files = \"private\"").unwrap();
+        assert_eq!(
+            bare.sandbox.map(|s| s.files),
+            Some(SandboxFiles::Private {
+                read_only: Vec::new()
+            })
+        );
+        for bad in [
+            "files = \"secret\"",
+            "read_only = [\"/opt\"]",
+            "files = \"private\"\nread_only = [\"opt\"]",
+            "files = \"private\"\nread_only = [\"/opt/../etc\"]",
+        ] {
+            assert!(matches!(parse(bad), Err(ConfigError::Sandbox(_))), "{bad}");
+        }
+        let local = parse("files = \"private\"\napprove = \"local\"")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert!(local.runs_unasked());
+        assert!(!local.reviews());
+        let online = parse("files = \"private\"\napprove = \"local\"\nnetwork = true")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert!(!online.runs_unasked());
+        assert!(online.reviews());
+        assert!(matches!(
+            parse("approve = \"local\""),
+            Err(ConfigError::Sandbox(_))
+        ));
+        let firecracker = Config::parse(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"firecracker\"\nfiles = \"private\"\n[sandbox.firecracker]\nfirecracker = \"/f\"\njailer = \"/j\"\nkernel = \"/k\"\nrootfs = \"/r\"\nuid = 1\ngid = 1\n",
+        );
+        assert!(matches!(firecracker, Err(ConfigError::Sandbox(_))));
+    }
+
+    #[test]
     fn the_sandbox_section_is_read() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(plain.sandbox, None);
@@ -3832,6 +3977,7 @@ mod tests {
                 backend: SandboxBackend::Process,
                 network: false,
                 approve: SandboxApprove::Always,
+                files: SandboxFiles::Shared,
             })
         );
         let trusting = Config::parse(

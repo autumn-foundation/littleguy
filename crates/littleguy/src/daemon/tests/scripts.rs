@@ -16,6 +16,7 @@ fn scripts_config(dir: &Path) -> Config {
         backend: BackendKind::Process,
         network: false,
         approve: SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
     };
     config.scripts = Some(ScriptsConfig {
         dir: Some(dir.join("scripts")),

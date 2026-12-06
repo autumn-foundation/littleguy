@@ -9,6 +9,11 @@
 //! A child process gets only `PATH`, `HOME` and the variables that its
 //! config names. So a server never sees the Discord token or a model key.
 //!
+//! The client speaks both protocol eras (ADR `mcp-protocol-eras`). It
+//! probes each server with a modern `server/discover` at the newest
+//! revision, and falls back to the legacy `initialize` when the server
+//! does not speak it or stays silent for ten seconds.
+//!
 //! A call that fails on a closed connection is not sent again. The server
 //! may have run it, and a second send could repeat a side effect. The next
 //! call opens a new connection.
@@ -20,8 +25,10 @@ use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::{McpServer, McpTransport};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
-use rmcp::service::{RoleClient, RunningService, ServiceError, ServiceExt};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion};
+use rmcp::service::{
+    ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService, ServiceError,
+};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::Value;
@@ -114,6 +121,16 @@ fn connector(server: &McpServer, vars: &Vars) -> Connector {
     })
 }
 
+/// How a client opens: a modern probe at the newest revision first, then
+/// the legacy handshake at the newest legacy revision.
+#[must_use]
+pub fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::LATEST],
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+    }
+}
+
 /// Opens one client on `transport`.
 async fn open(transport: &McpTransport, vars: &Vars) -> Result<Client, McpError> {
     let handshake = |e: rmcp::service::ClientInitializeError| McpError::Handshake(e.to_string());
@@ -134,7 +151,9 @@ async fn open(transport: &McpTransport, vars: &Vars) -> Result<Client, McpError>
                 .stderr(std::process::Stdio::inherit())
                 .spawn()
                 .map_err(|e| McpError::Spawn(e.to_string()))?;
-            ().serve(child).await.map_err(handshake)
+            ().serve_with_lifecycle(child, lifecycle())
+                .await
+                .map_err(handshake)
         }
         McpTransport::Http { url, bearer_env } => {
             tls();
@@ -144,7 +163,9 @@ async fn open(transport: &McpTransport, vars: &Vars) -> Result<Client, McpError>
                 config = config.auth_header(token);
             }
             let transport = StreamableHttpClientTransport::from_config(config);
-            ().serve(transport).await.map_err(handshake)
+            ().serve_with_lifecycle(transport, lifecycle())
+                .await
+                .map_err(handshake)
         }
     }
 }

@@ -16,9 +16,17 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 url = "2"
+rustls = { version = "0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tracing = { workspace = true, optional = true }
+
+[features]
+# The post-quantum TLS provider that every outbound client of littleguy
+# installs (issue #158). Each crate with a TLS client turns it on.
+pq-tls = ["dep:rustls", "dep:tracing"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 
 [lints]
 workspace = true

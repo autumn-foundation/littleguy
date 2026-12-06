@@ -113,7 +113,7 @@ impl OpenAiModel {
             provider,
             api_key: api_key.into(),
             base_url: provider.base_url().into(),
-            id: format!("{}:{model}", provider.label()),
+            id: ledger_id(provider, &model),
             model,
             reasoning: None,
             client: client(),
@@ -224,6 +224,22 @@ impl AgentModel for OpenAiModel {
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+}
+
+/// The id of `model` of `provider`, in the characters that the engine cost
+/// ledger accepts.
+///
+/// OpenRouter names a moving alias with a leading `~`, such as
+/// `~google/gemini-neon-latest`. The engine ledger of autumn-harvest 0.11
+/// refuses `~`, so it records each such turn as "unknown". The id spells the
+/// alias as `alias:` instead. The engine accepts `~` from its next release
+/// on. Drop this mapping when littleguy adopts that release.
+fn ledger_id(provider: Provider, model: &str) -> String {
+    let label = provider.label();
+    model.strip_prefix('~').map_or_else(
+        || format!("{label}:{model}"),
+        |alias| format!("{label}:alias:{alias}"),
+    )
 }
 
 /// The text parts of `parts`, joined.
@@ -893,6 +909,16 @@ mod tests {
         assert_eq!(
             model.model_id(),
             Some("openrouter:anthropic/claude-opus-5.5")
+        );
+        let alias = OpenAiModel::new(Provider::OpenRouter, "k", "~google/gemini-neon-latest");
+        assert_eq!(
+            alias.model_id(),
+            Some("openrouter:alias:google/gemini-neon-latest"),
+            "the engine ledger of 0.11 refuses `~`"
+        );
+        assert_eq!(
+            alias.model, "~google/gemini-neon-latest",
+            "the request keeps the alias"
         );
         let local = OpenAiModel::new(Provider::OpenAi, "k", "m").base_url("http://h:1/v1/");
         assert_eq!(local.endpoint(), "http://h:1/v1/chat/completions");

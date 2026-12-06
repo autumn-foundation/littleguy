@@ -58,7 +58,7 @@ pub(super) fn hold_again(kit: &mut Kit, config: &Config) -> Result<()> {
         .stores()?
         .held_camel_runs(u32::try_from(crate::guard::MAX_HELD_RUNS)?)?;
     for run_id in newest.iter().rev() {
-        kit.held.hold(run_id);
+        kit.presence.held.hold(run_id);
     }
     Ok(())
 }
@@ -109,9 +109,9 @@ impl Daemon {
         }
         let response = self.handle_op(inbound, "", !actions).await;
         // The learn mode ends with the op, also when the op failed.
-        self.kit.held.learn(false);
+        self.kit.presence.held.learn(false);
         let now = (self.clock)().as_millisecond();
-        for run in self.kit.held.take_learned() {
+        for run in self.kit.presence.held.take_learned() {
             stores.record_camel_run(key, &run, true, now)?;
         }
         let kept = match response? {
@@ -166,7 +166,7 @@ impl Daemon {
         if held {
             // A tick that falls due before the op takes the next run. The
             // learn mode holds the run of the op also then.
-            self.kit.held.learn(true);
+            self.kit.presence.held.learn(true);
         }
         let Some(state) = before else {
             return Ok(None);
@@ -178,7 +178,7 @@ impl Daemon {
             .stores()?
             .record_camel_run(inbound.message_id.as_str(), &run, held, now)?;
         if held {
-            self.kit.held.hold(&run);
+            self.kit.presence.held.hold(&run);
         }
         Ok(Some(run))
     }
@@ -189,7 +189,7 @@ impl Daemon {
     ///
     /// Returns an error when the store fails.
     pub(super) fn release_run(&mut self, run: &str) -> Result<()> {
-        self.kit.held.release(run);
+        self.kit.presence.held.release(run);
         self.kit.stores()?.release_camel_run(run)?;
         Ok(())
     }

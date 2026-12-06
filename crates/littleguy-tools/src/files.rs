@@ -108,12 +108,16 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
             "write_file",
             "Write a text file in your workspace. It replaces a file at the same path. \
              The workspace keeps it across conversations. A run with no one present, such \
-             as a heartbeat, cannot change the workspace, so there it is refused.",
+             as a heartbeat, changes the workspace only when the owner allows it. Otherwise \
+             it is refused there.",
             path_schema(Some(("text", "The whole content of the file."))),
             |input, ctx| async move { write(&input, &ctx) },
         )
         // A read-only run never saves the workspace, so a write there would
-        // answer success and vanish. As a Write, the engine refuses it.
+        // answer success and vanish. As a Write, the engine refuses it. A
+        // tick that the owner lets write the workspace is not read-only, and
+        // littleguy's tick rule allows this tool there because it uses the
+        // workspace.
         .effect(ToolEffect::Write)
         .uses_workspace()
         .shared(),
@@ -129,7 +133,8 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         FnTool::with_context(
             "delete_file",
             "Delete a file of your workspace. A run with no one present, such as a \
-             heartbeat, cannot change the workspace, so there it is refused.",
+             heartbeat, changes the workspace only when the owner allows it. Otherwise it \
+             is refused there.",
             path_schema(None),
             |input, ctx| async move { delete(&input, &ctx) },
         )

@@ -432,6 +432,7 @@ files = true                    # read_file, write_file, list_files, delete_file
 runs = true                     # recent_runs, failed_attempts, model_usage, web_fetch_stats
 plans = true                    # goals and ideas; see below
 fetch_max_chars = 20000         # one page of text; `offset` reads on
+tick_writes = "none"            # "workspace": a heartbeat may change its files
 ```
 
 - `web_fetch` resolves the host first and refuses a private, loopback,
@@ -600,11 +601,16 @@ deliver = "web"                 # where news goes: the web chat, for now
 ```
 
 A tick runs with no one present. Its own bookkeeping persists: it can
-file ideas, add notes to them, conclude them, propose goals and book wakes. The
-workspace is read-only on a tick: `write_file` and `delete_file` are
+file ideas, add notes to them, conclude them, propose goals and book wakes. By
+default the workspace is read-only on a tick: `write_file` and `delete_file` are
 refused there with "this run may only read data", rather than answering
-success for a change that the engine would not keep. It cannot act
-outside or write anything that people see. When it has news, the answer waits in the web chat, labelled
+success for a change that the engine would not keep. With
+`[tools] tick_writes = "workspace"`, a tick may change the files of its
+workspace too, so a heartbeat can keep a file of findings or a draft
+([ADR](docs/adr/a-tick-writes-its-workspace.md)). Either way, a tick cannot act
+outside or write anything that people see: a mail draft, a calendar
+event, an API send, an MCP tool that writes and code with the network stay
+refused. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the

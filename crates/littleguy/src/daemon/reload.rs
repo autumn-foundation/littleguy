@@ -118,9 +118,10 @@ pub(super) struct Kit {
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
-    /// The runs that may only read: the ops of camel reply routes. They
-    /// live across reloads (ADR 0054).
-    pub(super) held: Arc<crate::guard::Unattended>,
+    /// Who watches each run: the camel runs that may only read (ADR 0054),
+    /// and the runs of the ops of a person (ADR
+    /// `a-tick-writes-its-workspace`). It lives across reloads.
+    pub(super) presence: crate::ticks::Presence,
     /// The boot of this process. The daemon captures it once at its start,
     /// so a reload keeps it.
     #[cfg(feature = "self-debug")]
@@ -547,7 +548,7 @@ impl Kit {
             delivery,
             tools,
             guard,
-            Arc::clone(&self.held),
+            &self.presence,
         );
         #[cfg(feature = "refine")]
         let (assistant, refine) =

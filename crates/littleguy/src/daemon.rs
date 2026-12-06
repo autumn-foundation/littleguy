@@ -1099,6 +1099,7 @@ impl Daemon {
             request @ (Request::Skills
             | Request::AcceptSkill { .. }
             | Request::DeclineSkill { .. }
+            | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
@@ -7399,6 +7400,78 @@ mod tests {
                 .await,
             Response::Error { .. }
         ));
+    }
+
+    /// ADR 0066: the owner adds a skill through the socket. It is live at
+    /// once, a name that a skill has needs `replace`, and only the owner
+    /// may.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_adds_a_skill_that_reaches_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        let add = |body: &str, replace: bool| Request::AddSkill {
+            name: String::from("deploy"),
+            description: String::from("Ship the site."),
+            body: body.to_owned(),
+            replace,
+        };
+
+        assert!(matches!(
+            daemon.handle_request(UID + 1, add("1. Build.", false)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+        let Response::Skills { skills, .. } =
+            daemon.handle_request(UID, add("1. Build.", false)).await
+        else {
+            panic!("the add failed");
+        };
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].author.as_deref(), Some("owner"));
+        assert_eq!(skills[0].body, "1. Build.");
+        // The add syncs the overlay, so no tick is needed.
+        let recall = daemon.handle_request(UID, request("a-1", "recall")).await;
+        assert!(reply_text(&recall).contains("`deploy`: Ship the site."));
+
+        // The same name again is refused, and changes nothing.
+        assert!(matches!(
+            daemon.handle_request(UID, add("2. Push.", false)).await,
+            Response::Error { message } if message.contains("send replace")
+        ));
+        assert!(!shelf.join(crate::skills::RETIRED).exists());
+
+        // With replace, the old file goes to the retired folder.
+        let Response::Skills { skills, .. } =
+            daemon.handle_request(UID, add("2. Push.", true)).await
+        else {
+            panic!("the replace failed");
+        };
+        assert_eq!(skills[0].body, "2. Push.");
+        assert!(shelf.join(crate::skills::RETIRED).is_dir());
+
+        // A name that the engine refuses never reaches the folder.
+        let bad = Request::AddSkill {
+            name: String::from("../escape"),
+            description: String::from("No."),
+            body: String::new(),
+            replace: false,
+        };
+        assert!(matches!(
+            daemon.handle_request(UID, bad).await,
+            Response::Error { message } if message.contains("the name must hold")
+        ));
+        assert!(!dir.path().join("escape").exists());
     }
 
     #[cfg(not(feature = "skills"))]

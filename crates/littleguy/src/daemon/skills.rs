@@ -20,6 +20,28 @@ use crate::skills;
 /// The author of a skill that the assistant drafted.
 const ASSISTANT_AUTHOR: &str = "littleguy";
 
+/// The author of a skill that the owner wrote (ADR 0066).
+const OWNER_AUTHOR: &str = "owner";
+
+/// Why the owner may not add the skill `name` to `shelf`, or `None`.
+/// A name that a skill has needs `replace`. A new name needs room under
+/// the engine's limit, so that the add never pushes a skill out.
+fn add_refusal(shelf: &skills::Shelf, name: &str, replace: bool) -> Option<String> {
+    let exists = shelf.skills.iter().any(|skill| skill.name == name);
+    let limit = autumn_harvest_agent::skill::MAX_SKILLS;
+    if exists && !replace {
+        Some(format!(
+            "a skill is named {name}: send replace to write over it"
+        ))
+    } else if !exists && shelf.skills.len() >= limit {
+        Some(format!(
+            "the engine takes at most {limit} skills: retire one first"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Why skills are off in this daemon, or `None` when they work.
 fn off_reason(daemon: &Daemon) -> Option<String> {
     off_for(daemon.skills_dir().is_some(), daemon.refine.is_some())
@@ -166,6 +188,28 @@ impl Daemon {
                     return refused(format!("{draft} is not a draft that waits"));
                 }
             }
+            Request::AddSkill {
+                name,
+                description,
+                body,
+                replace,
+            } => {
+                let candidate = skills::Skill {
+                    name: name.clone(),
+                    description: description.clone(),
+                    body: body.clone(),
+                    author: Some(String::from(OWNER_AUTHOR)),
+                    path: dir.join(&name).join(skills::SKILL_FILE),
+                };
+                if let Err(reason) = skills::check(&candidate) {
+                    return refused(reason);
+                }
+                if let Some(reason) = add_refusal(&skills::load(&dir)?, &name, replace) {
+                    return refused(reason);
+                }
+                skills::write(&dir, &name, &description, &body, OWNER_AUTHOR)?;
+                tracing::info!(skill = %name, replace, "the owner added a skill");
+            }
             Request::RetireSkill { name } => {
                 if !skills::retire(&dir, &name)? {
                     return refused(format!("no skill is named {name}"));
@@ -227,4 +271,42 @@ fn listing(
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A shelf of `count` skills named `s0`, `s1`, and so on.
+    fn shelf(count: usize) -> skills::Shelf {
+        skills::Shelf {
+            skills: (0..count)
+                .map(|index| skills::Skill {
+                    name: format!("s{index}"),
+                    description: String::from("d"),
+                    body: String::new(),
+                    author: None,
+                    path: PathBuf::from(format!("s{index}/SKILL.md")),
+                })
+                .collect(),
+            invalid: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_add_needs_replace_for_a_name_that_a_skill_has() {
+        assert_eq!(add_refusal(&shelf(1), "new", false), None);
+        assert!(add_refusal(&shelf(1), "s0", false).is_some_and(|why| why.contains("replace")));
+        assert_eq!(add_refusal(&shelf(1), "s0", true), None);
+    }
+
+    #[test]
+    fn an_add_never_pushes_a_skill_past_the_limit() {
+        let full = shelf(autumn_harvest_agent::skill::MAX_SKILLS);
+        assert!(add_refusal(&full, "new", false).is_some_and(|why| why.contains("retire")));
+        // A replace keeps the count, so it goes through.
+        assert_eq!(add_refusal(&full, "s0", true), None);
+    }
 }

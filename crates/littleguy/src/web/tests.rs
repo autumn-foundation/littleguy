@@ -1524,6 +1524,79 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .assert_status(401);
 }
 
+/// ADR 0066: the owner adds a skill from a form on the skills tab, edits
+/// it, and keeps what they typed when the add is refused.
+#[cfg(feature = "skills")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_adds_and_edits_a_skill_on_the_skills_tab() {
+    let rig = rig_on(&config(true), None, Arc::new(Saver)).await;
+    let token = sign_in(&rig).await;
+    let skills = rig.client.get("/workspace?tab=skills").send().await;
+    skills.assert_selector_count("#plan-view a.new[href='/workspace?tab=skills&new=1']", 1);
+    let form = rig.client.get("/workspace?tab=skills&new=1").send().await;
+    form.assert_selector_count("#file form[hx-post='/skills/add'] input[name='name']", 1);
+    form.assert_selector_count("#file input[name='replace']", 1);
+    form.assert_selector_count("#file input[name='replace'][checked]", 0);
+
+    let body = "name=deploy&description=Ship+the+site.&body=1.+Build+%3Cb%3Eit%3C%2Fb%3E.";
+    rig.client
+        .post("/skills/add")
+        .form(body)
+        .send()
+        .await
+        .assert_status(403);
+    let added = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form(body)
+        .send()
+        .await;
+    added.assert_status(200);
+    added.assert_text_contains("#plan-view #file .doc h2", "deploy");
+    added.assert_text_contains("#plan-view .meta", "by owner");
+    added.assert_selector_count("#file b", 0);
+    added.assert_selector_count("#tabs[hx-swap-oob='true']", 1);
+
+    // The same name without replace is refused, and the form keeps the text.
+    let refused = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form("name=deploy&description=Again.&body=2.")
+        .send()
+        .await;
+    refused.assert_text_contains("#plan-view .error", "send replace");
+    refused.assert_selector_count("#file input[name='description'][value='Again.']", 1);
+
+    // Edit opens the form filled, with replace checked, and the save
+    // replaces the skill.
+    let edit = rig
+        .client
+        .get("/workspace?tab=skills&name=deploy&new=1")
+        .send()
+        .await;
+    edit.assert_text_contains("#file .doc h2", "Edit skill");
+    edit.assert_selector_count("#file input[name='replace'][checked]", 1);
+    edit.assert_selector_count("#file input[name='name'][value='deploy']", 1);
+    let replaced = rig
+        .client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form("name=deploy&description=Ship+it.&body=2.+Push.&replace=on")
+        .send()
+        .await;
+    replaced.assert_text_contains("#plan-view #file .doc", "Ship it.");
+    rig.client.log_out();
+    rig.client
+        .post("/skills/add")
+        .header("X-CSRF-Token", &token)
+        .form(body)
+        .send()
+        .await
+        .assert_status(401);
+}
+
 /// A rig with `[scripts]` on a backend that runs nothing, and the folder of
 /// the scripts.
 #[cfg(feature = "scripts")]

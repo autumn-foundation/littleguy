@@ -233,6 +233,14 @@ impl Drop for Daemon {
     }
 }
 
+/// The search path of the shell, the one variable that the profiled
+/// processes keep.
+fn path_env() -> Vec<(&'static str, String)> {
+    std::env::var("PATH")
+        .map(|path| vec![("PATH", path)])
+        .unwrap_or_default()
+}
+
 /// Waits until `socket` exists, or fails when the daemon exits first.
 fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
@@ -275,10 +283,15 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         .arg("--socket")
         .arg(&socket)
         .arg("serve")
+        .args(["--model", "offline"])
         .arg("--config")
         .arg(&config)
         .arg("--db")
         .arg(home.join("lg.db"))
+        // A clean environment: an `LG_*` variable of the shell, such as
+        // `LG_MODEL` or `LG_REASONING`, would change the workload.
+        .env_clear()
+        .envs(path_env())
         .env("HOME", &home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -296,13 +309,23 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
 
     for n in 0..args.messages {
         let text = format!("Message {n}: remember that the Lisbon trip is in May.");
-        sh::cmd(&lg)
+        // A clean environment here too: `LG_TENANT` would send the
+        // message to another socket.
+        let sent = Process::new(&lg)
             .arg("--socket")
             .arg(&socket)
             .args(["chat", &text, "--message-id", &format!("profile-{n}")])
+            .env_clear()
+            .envs(path_env())
             .env("HOME", &home)
             .output()
             .with_context(|| format!("message {n}"))?;
+        if !sent.status.success() {
+            bail!(
+                "message {n} failed: {}",
+                String::from_utf8_lossy(&sent.stderr).trim()
+            );
+        }
     }
     println!(
         "{} messages after {:.1}s",

@@ -185,8 +185,9 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// cap, and the engine resets its window (ADR 0043). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `runs` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`).
+/// each run that `ticks` does not name as attended gets the tick rule (ADR
+/// `a-tick-writes-its-workspace`). A tick may also call each tool of
+/// `ticks.calls` up to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -195,8 +196,9 @@ pub fn harness(
     brief: Option<Arc<BriefDelivery>>,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
-    runs: &crate::ticks::Presence,
+    ticks: crate::ticks::Ticks<'_>,
 ) -> AgentHarness {
+    let runs = ticks.presence;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -261,6 +263,7 @@ pub fn harness(
         policy = Arc::new(crate::ticks::TickRuns::new(
             policy,
             Arc::clone(&runs.attended),
+            ticks.calls,
         ));
     }
     harness = harness.policy(Arc::new(crate::guard::ReadOnlyRuns::new(

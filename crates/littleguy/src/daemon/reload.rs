@@ -477,12 +477,17 @@ impl Kit {
         // The brief keeps its sent reports in the memory store, and the
         // guard keeps its calls that wait. So each opens the store even
         // when memory is off.
-        let stores =
-            if config.memory.enabled || config.brief.is_some() || asks || config.tools.plans {
-                Some(self.stores()?)
-            } else {
-                None
-            };
+        // The tick rule counts the calls of named tools there too.
+        let stores = if config.memory.enabled
+            || config.brief.is_some()
+            || asks
+            || config.tools.plans
+            || !config.tools.tick_calls.is_empty()
+        {
+            Some(self.stores()?)
+        } else {
+            None
+        };
         // The configured block sizes, for new scopes and the stored ones.
         let limits = [
             ("memory", config.memory.memory_chars),
@@ -508,6 +513,9 @@ impl Kit {
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
+        let calls = stores
+            .clone()
+            .and_then(|log| crate::ticks::TickCalls::new(&config.tools.tick_calls, log));
         let guard = approvals
             .clone()
             .map(|stores| self.guard(config, stores, flow, runtime, always));
@@ -548,7 +556,10 @@ impl Kit {
             delivery,
             tools,
             guard,
-            &self.presence,
+            crate::ticks::Ticks {
+                presence: &self.presence,
+                calls,
+            },
         );
         #[cfg(feature = "refine")]
         let (assistant, refine) =

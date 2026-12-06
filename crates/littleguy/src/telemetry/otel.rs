@@ -1,0 +1,490 @@
+//! The OpenTelemetry pipeline: the layers, the late exporters and the
+//! meters (ADR `opentelemetry`).
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result};
+use littleguy_core::TelemetryConfig;
+use opentelemetry::logs::Severity;
+use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _};
+use opentelemetry::propagation::{Injector, TextMapPropagator as _};
+use opentelemetry::trace::{Link, SpanKind, TraceContextExt as _, TraceId, TracerProvider as _};
+use opentelemetry::{Context, InstrumentationScope, KeyValue};
+use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::logs::{
+    BatchLogProcessor, LogExporter as _, LogProcessor, SdkLogRecord, SdkLoggerProvider,
+};
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{
+    BatchSpanProcessor, Sampler, SamplingDecision, SamplingResult, SdkTracerProvider, ShouldSample,
+    Span, SpanData, SpanExporter as _, SpanProcessor,
+};
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use tracing_subscriber::Layer;
+
+/// How long one export may take.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The scope name of each span, log line and meter.
+const SCOPE: &str = "littleguy";
+
+/// The targets whose log lines never go out. The exporters log through
+/// them, so a line of theirs could feed itself.
+const QUIET_TARGETS: [&str; 6] = ["opentelemetry", "reqwest", "hyper", "h2", "rustls", "tonic"];
+
+/// The exporters of a process, set once by [`start`]. Until then, the
+/// sampler drops each new trace and the processors drop each record.
+#[derive(Debug, Default)]
+pub struct Late {
+    sampler: OnceLock<Sampler>,
+    spans: OnceLock<Box<dyn SpanProcessor>>,
+    logs: OnceLock<BatchLogProcessor>,
+}
+
+/// The span processor that hands each span to the late exporter.
+#[derive(Debug, Clone)]
+struct LateSpans(Arc<Late>);
+
+impl SpanProcessor for LateSpans {
+    fn on_start(&self, span: &mut Span, cx: &Context) {
+        if let Some(spans) = self.0.spans.get() {
+            spans.on_start(span, cx);
+        }
+    }
+
+    fn on_end(&self, span: SpanData) {
+        if let Some(spans) = self.0.spans.get() {
+            spans.on_end(span);
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0
+            .spans
+            .get()
+            .map_or(Ok(()), |spans| spans.force_flush())
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0
+            .spans
+            .get()
+            .map_or(Ok(()), |spans| spans.shutdown_with_timeout(timeout))
+    }
+}
+
+/// The sampler that drops each new trace until [`start`] sets one.
+#[derive(Debug, Clone)]
+struct LateSampler(Arc<Late>);
+
+impl ShouldSample for LateSampler {
+    fn should_sample(
+        &self,
+        parent_context: Option<&Context>,
+        trace_id: TraceId,
+        name: &str,
+        span_kind: &SpanKind,
+        attributes: &[KeyValue],
+        links: &[Link],
+    ) -> SamplingResult {
+        self.0.sampler.get().map_or_else(
+            || SamplingResult {
+                decision: SamplingDecision::Drop,
+                attributes: Vec::new(),
+                trace_state: parent_context
+                    .map(|cx| cx.span().span_context().trace_state().clone())
+                    .unwrap_or_default(),
+            },
+            |sampler| {
+                sampler.should_sample(parent_context, trace_id, name, span_kind, attributes, links)
+            },
+        )
+    }
+}
+
+/// The log processor that hands each line to the late exporter.
+#[derive(Debug, Clone)]
+struct LateLogs(Arc<Late>);
+
+impl LogProcessor for LateLogs {
+    fn emit(&self, data: &mut SdkLogRecord, instrumentation: &InstrumentationScope) {
+        let Some(logs) = self.0.logs.get() else {
+            return;
+        };
+        let target = data.target().map_or("", |target| target.as_ref());
+        if quiet(target) {
+            return;
+        }
+        logs.emit(data, instrumentation);
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.0.logs.get().map_or(Ok(()), LogProcessor::force_flush)
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.0
+            .logs
+            .get()
+            .map_or(Ok(()), |logs| logs.shutdown_with_timeout(timeout))
+    }
+
+    fn event_enabled(&self, _level: Severity, target: &str, _name: Option<&str>) -> bool {
+        self.0.logs.get().is_some() && !quiet(target)
+    }
+}
+
+/// Whether the lines of `target` stay home: a quiet crate, or a crate
+/// whose name goes on from it with `_`, as `opentelemetry_sdk` does.
+pub(super) fn quiet(target: &str) -> bool {
+    QUIET_TARGETS.iter().any(|quiet| {
+        target
+            .strip_prefix(quiet)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('_'))
+    })
+}
+
+/// Installs the global subscriber: `filter`, the log lines on stderr, and
+/// the OpenTelemetry layers with late exporters. It sets the W3C trace
+/// context propagator, and the reader of `littleguy_core::trace_context`.
+///
+/// # Errors
+///
+/// Returns an error when a subscriber is already installed.
+pub fn install(filter: tracing_subscriber::EnvFilter) -> Result<Arc<Late>> {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    let late = Arc::new(Late::default());
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(layers(&late))
+        .try_init()
+        .context("installing the subscriber")?;
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    littleguy_core::trace_context::install(read_context);
+    Ok(late)
+}
+
+/// The span layer and the log layer that feed `late`.
+fn layers<S>(late: &Arc<Late>) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    let tracer = SdkTracerProvider::builder()
+        .with_sampler(LateSampler(Arc::clone(late)))
+        .with_span_processor(LateSpans(Arc::clone(late)))
+        .build()
+        .tracer(SCOPE);
+    let logger = SdkLoggerProvider::builder()
+        .with_log_processor(LateLogs(Arc::clone(late)))
+        .build();
+    tracing_opentelemetry::layer()
+        .with_tracer(tracer)
+        .and_then(opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&logger))
+}
+
+/// The trace context of the current span, as `traceparent` and
+/// `tracestate`.
+pub(super) fn read_context() -> Vec<(String, String)> {
+    struct Fields(Vec<(String, String)>);
+    impl Injector for Fields {
+        fn set(&mut self, key: &str, value: String) {
+            self.0.push((key.to_owned(), value));
+        }
+    }
+    let cx = tracing::Span::current().context();
+    let mut fields = Fields(Vec::new());
+    TraceContextPropagator::new().inject_context(&cx, &mut fields);
+    fields.0
+}
+
+/// The exporters of one `lg serve`. Dropping it sends what waits.
+#[derive(Debug)]
+pub struct Guard {
+    late: Arc<Late>,
+    meters: Option<SdkMeterProvider>,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = SpanProcessor::force_flush(&LateSpans(Arc::clone(&self.late)));
+        let _ = LogProcessor::force_flush(&LateLogs(Arc::clone(&self.late)));
+        if let Some(meters) = self.meters.take() {
+            let _ = meters.shutdown();
+        }
+    }
+}
+
+/// What [`start`] sends, and where: the plan of one `[telemetry]`
+/// section with the token read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The headers of each export.
+    pub headers: HashMap<String, String>,
+    /// The attributes of the resource.
+    pub resource: Vec<(&'static str, String)>,
+}
+
+/// The plan of `config` for the agent of `owner`. `var` reads one
+/// environment variable.
+///
+/// # Errors
+///
+/// Returns an error when `bearer_env` names an unset variable.
+pub fn plan(
+    config: &TelemetryConfig,
+    owner: &str,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Plan> {
+    let mut headers = HashMap::new();
+    if let Some(name) = &config.bearer_env {
+        let token = var(name)
+            .filter(|token| !token.trim().is_empty())
+            .with_context(|| format!("[telemetry] bearer_env names {name}, which is not set"))?;
+        headers.insert(String::from("authorization"), format!("Bearer {token}"));
+    }
+    Ok(Plan {
+        headers,
+        resource: vec![
+            ("service.name", config.service_name.clone()),
+            ("service.version", String::from(env!("CARGO_PKG_VERSION"))),
+            ("lg.owner", owner.to_owned()),
+        ],
+    })
+}
+
+/// Starts the exporters of `config` into `late`, for the agent of `owner`.
+/// A second start of a process changes nothing.
+///
+/// # Errors
+///
+/// Returns an error when the token is not set, or an exporter does not
+/// build.
+pub fn start(
+    late: &Arc<Late>,
+    config: &TelemetryConfig,
+    owner: &str,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Guard> {
+    let plan = plan(config, owner, var)?;
+    let resource = Resource::builder()
+        .with_attributes(
+            plan.resource
+                .iter()
+                .map(|(key, value)| KeyValue::new(*key, value.clone())),
+        )
+        .build();
+    let client = blocking_client()?;
+    if config.traces {
+        let mut exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_http_client(client.clone())
+            .with_endpoint(config.signal_url("traces"))
+            .with_headers(plan.headers.clone())
+            .with_timeout(EXPORT_TIMEOUT)
+            .build()
+            .context("building the span exporter")?;
+        exporter.set_resource(&resource);
+        let _ = late
+            .spans
+            .set(Box::new(BatchSpanProcessor::builder(exporter).build()));
+        let ratio = f64::from(config.sample_percent) / 100.0;
+        let _ = late
+            .sampler
+            .set(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+                ratio,
+            ))));
+    }
+    if config.logs {
+        let mut exporter = opentelemetry_otlp::LogExporter::builder()
+            .with_http()
+            .with_http_client(client.clone())
+            .with_endpoint(config.signal_url("logs"))
+            .with_headers(plan.headers.clone())
+            .with_timeout(EXPORT_TIMEOUT)
+            .build()
+            .context("building the log exporter")?;
+        exporter.set_resource(&resource);
+        let _ = late.logs.set(BatchLogProcessor::builder(exporter).build());
+    }
+    let meters = if config.metrics {
+        let exporter = opentelemetry_otlp::MetricExporter::builder()
+            .with_http()
+            .with_http_client(client)
+            .with_endpoint(config.signal_url("metrics"))
+            .with_headers(plan.headers)
+            .with_timeout(EXPORT_TIMEOUT)
+            .build()
+            .context("building the metric exporter")?;
+        let reader = PeriodicReader::builder(exporter)
+            .with_interval(Duration::from_secs(config.metrics_secs))
+            .build();
+        let meters = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(reader)
+            .build();
+        let _ = METERS.set(Meters::new(&meters.meter(SCOPE)));
+        Some(meters)
+    } else {
+        None
+    };
+    tracing::info!(endpoint = %config.endpoint, "telemetry goes out over OTLP");
+    Ok(Guard {
+        late: Arc::clone(late),
+        meters,
+    })
+}
+
+/// A blocking HTTP client for the exporters. They export from threads of
+/// their own, with no Tokio runtime. A blocking client must not build on a
+/// runtime thread, so it builds on a thread of its own.
+fn blocking_client() -> Result<reqwest_otlp::blocking::Client> {
+    std::thread::spawn(|| {
+        reqwest_otlp::blocking::Client::builder()
+            .timeout(EXPORT_TIMEOUT)
+            .build()
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("the thread that builds the OTLP client panicked"))?
+    .context("building the OTLP client")
+}
+
+/// The instruments of `lg serve`, made once the meter provider is set.
+#[derive(Debug)]
+struct Meters {
+    model_duration: Histogram<f64>,
+    model_tokens: Histogram<u64>,
+    tool_duration: Histogram<f64>,
+    tool_errors: Counter<u64>,
+    job_duration: Histogram<f64>,
+}
+
+impl Meters {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            model_duration: meter
+                .f64_histogram("gen_ai.client.operation.duration")
+                .with_unit("s")
+                .with_description("The time of one model call")
+                .build(),
+            model_tokens: meter
+                .u64_histogram("gen_ai.client.token.usage")
+                .with_unit("{token}")
+                .with_description("The tokens of one model call")
+                .build(),
+            tool_duration: meter
+                .f64_histogram("lg.tool.duration")
+                .with_unit("s")
+                .with_description("The time of one tool call")
+                .build(),
+            tool_errors: meter
+                .u64_counter("lg.tool.errors")
+                .with_description("The tool calls that failed")
+                .build(),
+            job_duration: meter
+                .f64_histogram("lg.job.duration")
+                .with_unit("s")
+                .with_description("The time of one job of the loop")
+                .build(),
+        }
+    }
+}
+
+static METERS: OnceLock<Meters> = OnceLock::new();
+
+/// Records one model call of `provider` and `model` that started at
+/// `started`: its time, and its tokens when it answered. `error` names the
+/// kind of a failure.
+pub fn model_call(
+    provider: &'static str,
+    model: &str,
+    started: Instant,
+    usage: Option<&autumn_harvest_agent::TokenUsage>,
+    error: Option<&str>,
+) {
+    let Some(meters) = METERS.get() else {
+        return;
+    };
+    let mut attributes = vec![
+        KeyValue::new("gen_ai.operation.name", "chat"),
+        KeyValue::new("gen_ai.provider.name", provider),
+        KeyValue::new("gen_ai.request.model", model.to_owned()),
+    ];
+    if let Some(error) = error {
+        attributes.push(KeyValue::new("error.type", error.to_owned()));
+    }
+    meters
+        .model_duration
+        .record(started.elapsed().as_secs_f64(), &attributes);
+    if let Some(usage) = usage {
+        for (kind, tokens) in [
+            ("input", usage.input_tokens),
+            ("output", usage.output_tokens),
+        ] {
+            let mut attributes = attributes.clone();
+            attributes.push(KeyValue::new("gen_ai.token.type", kind));
+            meters.model_tokens.record(u64::from(tokens), &attributes);
+        }
+    }
+}
+
+/// Records one call of the tool `name` that started at `started`. `error`
+/// names the kind of a failure.
+pub fn tool_call(name: &str, started: Instant, error: Option<&str>) {
+    let Some(meters) = METERS.get() else {
+        return;
+    };
+    let tool = KeyValue::new("gen_ai.tool.name", Cow::Owned(name.to_owned()));
+    meters
+        .tool_duration
+        .record(started.elapsed().as_secs_f64(), std::slice::from_ref(&tool));
+    if let Some(error) = error {
+        meters
+            .tool_errors
+            .add(1, &[tool, KeyValue::new("error.type", error.to_owned())]);
+    }
+}
+
+/// Records one job of the loop, of `kind`, that started at `started`.
+pub fn job(kind: &'static str, started: Instant) {
+    if let Some(meters) = METERS.get() {
+        meters.job_duration.record(
+            started.elapsed().as_secs_f64(),
+            &[KeyValue::new("lg.job", kind)],
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) mod testing {
+    //! A subscriber whose spans go to memory.
+
+    use super::{Arc, Late, layers};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SimpleSpanProcessor, SpanData};
+
+    /// Runs `f` under a subscriber whose spans go to memory, sampled, and
+    /// returns them.
+    pub fn spans_of(f: impl FnOnce()) -> Vec<SpanData> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let late = Arc::new(Late::default());
+        let exporter = InMemorySpanExporter::default();
+        let _ = late.sampler.set(Sampler::AlwaysOn);
+        let _ = late
+            .spans
+            .set(Box::new(SimpleSpanProcessor::new(exporter.clone())));
+        let subscriber = tracing_subscriber::registry().with(layers(&late));
+        // A shut down exporter forgets its spans, so they are read while
+        // the subscriber lives.
+        tracing::subscriber::with_default(subscriber, || {
+            f();
+            exporter.get_finished_spans().unwrap_or_default()
+        })
+    }
+}

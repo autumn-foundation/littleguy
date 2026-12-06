@@ -1448,6 +1448,74 @@
       },
       "type": "object"
     },
+    "RawTelemetry": {
+      "additionalProperties": false,
+      "description": "The `[telemetry]` section as the file holds it.",
+      "properties": {
+        "bearer_env": {
+          "description": "The variable that holds the bearer token of the collector. Without\nit, the exports send no `Authorization` header.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "The base URL of the OTLP collector, such as\n`https://zerg.example/otlp`. Traces go to `<endpoint>/v1/traces`,\nmetrics to `/v1/metrics` and logs to `/v1/logs`. It is https, or\nhttp on a loopback host.",
+          "type": "string"
+        },
+        "logs": {
+          "description": "Whether log lines go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metrics": {
+          "description": "Whether metrics go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metrics_secs": {
+          "description": "The seconds between two metric exports, at least 5. The default\nis 60.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sample_percent": {
+          "description": "The percent of new traces to keep, from 0 to 100. A span with a\nparent follows the choice of its parent. The default is 100.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "service_name": {
+          "description": "The `service.name` of each signal. The default is `littleguy`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "traces": {
+          "description": "Whether spans go out. The default is true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
     "RawTools": {
       "additionalProperties": false,
       "description": "The built-in tools of the assistant.",
@@ -1869,6 +1937,17 @@
         "string",
         "null"
       ]
+    },
+    "telemetry": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawTelemetry"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Traces, metrics and logs over OTLP, when the config has the section\n(ADR `opentelemetry`)."
     },
     "tools": {
       "$ref": "#/$defs/RawTools",

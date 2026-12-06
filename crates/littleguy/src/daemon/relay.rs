@@ -10,7 +10,7 @@ use std::sync::Arc;
 use littleguy_channels::{DmMessage, RelayApi, Service};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ChatFailure, Daemon, Handle, Job, Press, decide_press, gate, try_deliver};
+use super::{ChatFailure, Daemon, Handle, Job, Press, Sent, decide_press, gate, try_deliver};
 use crate::chats::Chats;
 
 /// Gives the chat clients of `daemon` the relay `api`.
@@ -34,7 +34,7 @@ pub enum RelayAnswer {
 #[derive(Debug, Clone)]
 pub struct RelayInbox {
     chats: Arc<Chats>,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Sent>,
 }
 
 impl RelayInbox {
@@ -73,7 +73,10 @@ impl RelayInbox {
         // its replies. The hook stays open until then, which keeps the
         // Sprite awake for the resumed work.
         let (reply, settled) = oneshot::channel();
-        self.jobs.send(Job::Cursors { service, reply }).await.ok()?;
+        self.jobs
+            .send(Sent::from(Job::Cursors { service, reply }))
+            .await
+            .ok()?;
         settled.await.ok()?;
         Some(match answer {
             gate::PressAnswer::Update(text) => RelayAnswer::Update(text),

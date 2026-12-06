@@ -79,6 +79,7 @@ mod scripts;
 mod skills;
 mod sprite_task;
 mod stamp;
+mod telemetry;
 mod tenants;
 mod ticks;
 mod tools;
@@ -660,6 +661,22 @@ fn config_file(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
 /// The raw Claude turns live next to `db`, so a restart replays each
 /// thinking block.
 fn build_model(
+    args: &ServeArgs,
+    db: &Path,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn AgentModel>> {
+    let provider = match args.model {
+        ModelChoice::Offline => "offline",
+        ModelChoice::Claude => "anthropic",
+        ModelChoice::OpenAi => "openai",
+        ModelChoice::OpenRouter => "openrouter",
+    };
+    // Each model call gets a span and its metrics (ADR `opentelemetry`).
+    build_bare_model(args, db, key).map(|model| telemetry::SpannedModel::wrap(model, provider))
+}
+
+/// The model that `args` names, with no span.
+fn build_bare_model(
     args: &ServeArgs,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
@@ -1701,6 +1718,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
     let config = load_config(explicit.as_deref(), env)?;
     features::check(&config)?;
+    // The exporters send what waits when `serve` returns.
+    let _telemetry = start_telemetry(&config)?;
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -1922,13 +1941,56 @@ async fn run(cli: Cli) -> Result<bool> {
     }
 }
 
+/// The late exporters of the process, which `lg serve` starts.
+#[cfg(feature = "otel")]
+static LATE: std::sync::OnceLock<std::sync::Arc<telemetry::Late>> = std::sync::OnceLock::new();
+
+/// Starts the exporters of `[telemetry]`, when the config has the section.
+///
+/// # Errors
+///
+/// Returns an error when the token of the section is not set, or an
+/// exporter does not build.
+#[cfg(feature = "otel")]
+fn start_telemetry(config: &Config) -> Result<Option<telemetry::Guard>> {
+    let Some(section) = &config.telemetry else {
+        return Ok(None);
+    };
+    let Some(late) = LATE.get() else {
+        tracing::warn!("no OpenTelemetry layer is installed, so [telemetry] sends nothing");
+        return Ok(None);
+    };
+    telemetry::start(late, section, config.owner.as_str(), |name| {
+        std::env::var(name).ok()
+    })
+    .map(Some)
+}
+
+/// A build without `otel` refuses `[telemetry]` in `features::check`, so
+/// it starts nothing.
+#[cfg(not(feature = "otel"))]
+#[expect(clippy::unnecessary_wraps, reason = "the build with otel can fail")]
+const fn start_telemetry(_: &Config) -> Result<Option<telemetry::Guard>> {
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_env("LG_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // The OpenTelemetry layers go in now. Their exporters start when
+    // `lg serve` reads `[telemetry]` (ADR `opentelemetry`).
+    #[cfg(feature = "otel")]
+    let late = match telemetry::install(filter) {
+        Ok(late) => Some(late),
+        Err(error) => {
+            eprintln!("warning: {error:#}");
+            None
+        }
+    };
+    #[cfg(not(feature = "otel"))]
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("LG_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
     // The first install of a process wins. Install the post-quantum
@@ -1939,9 +2001,14 @@ async fn main() -> ExitCode {
         feature = "discord",
         feature = "slack",
         feature = "web",
-        feature = "mcp"
+        feature = "mcp",
+        feature = "otel"
     ))]
     littleguy_core::tls::install_default();
+    #[cfg(feature = "otel")]
+    if let Some(late) = late {
+        let _ = LATE.set(late);
+    }
     match Box::pin(run(Cli::parse())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

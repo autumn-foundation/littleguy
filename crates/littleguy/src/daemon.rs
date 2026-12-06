@@ -42,6 +42,7 @@ use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
+use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::brief::BriefDelivery;
@@ -2358,6 +2359,43 @@ enum Job {
     },
 }
 
+impl Job {
+    /// The kind of the job, as its span names it.
+    const fn kind(&self) -> &'static str {
+        match self {
+            Self::Socket { .. } => "socket",
+            Self::Chat { .. } => "chat",
+            Self::Delivered { .. } => "delivered",
+            Self::Cursors { .. } => "cursors",
+            #[cfg(feature = "camel")]
+            Self::Camel(_) => "camel",
+            #[cfg(feature = "camel")]
+            Self::Ask(_) => "camel_ask",
+            Self::Press { .. } => "press",
+            Self::Tick { .. } => "tick",
+            Self::Status { .. } => "status",
+            Self::FleetWake { .. } => "fleet_wake",
+        }
+    }
+}
+
+/// A job with the span that sent it. The loop runs the job in a child of
+/// that span, so the trace of a hook goes on through the runtime (ADR
+/// `opentelemetry`).
+struct Sent {
+    job: Job,
+    from: tracing::Span,
+}
+
+impl From<Job> for Sent {
+    fn from(job: Job) -> Self {
+        Self {
+            job,
+            from: tracing::Span::current(),
+        }
+    }
+}
+
 /// What a tick from outside did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticked {
@@ -2461,8 +2499,8 @@ impl Links {
 /// The queue of the job loop, before [`run`] takes it.
 #[derive(Debug)]
 pub struct Jobs {
-    tx: mpsc::Sender<Job>,
-    rx: mpsc::Receiver<Job>,
+    tx: mpsc::Sender<Sent>,
+    rx: mpsc::Receiver<Sent>,
 }
 
 /// A client of the job loop inside this process, such as the web pages.
@@ -2471,7 +2509,7 @@ pub struct Jobs {
 /// pages can do what `lg` can do, and no more.
 #[derive(Debug, Clone)]
 pub struct Handle {
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     uid: u32,
     /// The readers of live answers, when the daemon streams them.
     live: Option<Arc<live::Live>>,
@@ -2494,11 +2532,11 @@ impl Handle {
         }
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Socket {
+            .send(Sent::from(Job::Socket {
                 uid: self.uid,
                 request,
                 reply,
-            })
+            }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the request")
@@ -2537,22 +2575,26 @@ impl Handle {
             live.watch(&message_id, pieces.clone());
         }
         let handle = self.clone();
-        tokio::spawn(async move {
-            let request = Request::Chat {
-                message_id: message_id.clone(),
-                text,
-            };
-            let answer = handle
-                .ask(request)
-                .await
-                .unwrap_or_else(|error| Response::Error {
-                    message: format!("{error:#}"),
-                });
-            if let Some(live) = &handle.live {
-                live.forget(&message_id);
+        tokio::spawn(
+            async move {
+                let request = Request::Chat {
+                    message_id: message_id.clone(),
+                    text,
+                };
+                let answer = handle
+                    .ask(request)
+                    .await
+                    .unwrap_or_else(|error| Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                if let Some(live) = &handle.live {
+                    live.forget(&message_id);
+                }
+                let _ = pieces.send(live::Piece::Answer(answer)).await;
             }
-            let _ = pieces.send(live::Piece::Answer(answer)).await;
-        });
+            // The chat goes on in the trace of the hook that asked for it.
+            .in_current_span(),
+        );
         receiver
     }
 
@@ -2564,7 +2606,7 @@ impl Handle {
     pub async fn status(&self) -> Result<HookStatus> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Status { reply })
+            .send(Sent::from(Job::Status { reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the request")
@@ -2580,7 +2622,7 @@ impl Handle {
     pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<Ticked, String>> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::FleetWake { key, note, reply })
+            .send(Sent::from(Job::FleetWake { key, note, reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the wake")
@@ -2595,7 +2637,7 @@ impl Handle {
     pub async fn tick(&self) -> Result<Ticked> {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Job::Tick { reply })
+            .send(Sent::from(Job::Tick { reply }))
             .await
             .context("the daemon is stopping")?;
         answer.await.context("the daemon dropped the tick")
@@ -2615,7 +2657,7 @@ impl Jobs {
 /// A job queue, and a handle on it that speaks as `owner_uid`.
 #[must_use]
 pub fn jobs(owner_uid: u32) -> (Handle, Jobs) {
-    let (tx, rx) = mpsc::channel::<Job>(64);
+    let (tx, rx) = mpsc::channel::<Sent>(64);
     (
         Handle {
             tx: tx.clone(),
@@ -2783,7 +2825,7 @@ pub fn run(
 fn start_chats(
     daemon: &Daemon,
     links: Links,
-    tx: &mpsc::Sender<Job>,
+    tx: &mpsc::Sender<Sent>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) {
     #[cfg(feature = "discord")]
@@ -2825,7 +2867,9 @@ async fn serve(
     start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
-        let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
+        let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
+            Sent::from(Job::Camel(apply))
+        });
         tasks.push(tokio::spawn(pump));
     }
     // A reload can start camel later. A weak sender lets the loop end when
@@ -2847,8 +2891,13 @@ async fn serve(
     tracing::info!(assistant = %daemon.assistant(), "littleguy is listening");
     loop {
         tokio::select! {
-            job = rx.recv() => {
-                let Some(job) = job else { break };
+            sent = rx.recv() => {
+                let Some(Sent { job, from }) = sent else { break };
+                // The job runs in a child of the span that sent it, so a
+                // hook and its runs are one trace (ADR `opentelemetry`).
+                let kind = job.kind();
+                let span = crate::telemetry::job_span(&from, kind);
+                let started = std::time::Instant::now();
                 match job {
                     Job::Socket { uid, request: Request::Reload, reply } => {
                         // Boxed, so the loop future stays small.
@@ -2859,11 +2908,13 @@ async fn serve(
                             &weak,
                             uid,
                         ))
+                        .instrument(span)
                         .await;
                         let _ = reply.send(answer);
                     }
-                    job => run_job(&mut daemon, job).await,
+                    job => run_job(&mut daemon, job).instrument(span).await,
                 }
+                crate::telemetry::metrics::job(kind, started);
             }
             _ = ticker.tick() => {
                 if let Err(error) = daemon.tick().await {
@@ -2901,9 +2952,11 @@ async fn serve(
         reason = "a build without a chat service has no chat to feed it"
     )
 )]
-async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Cursor>> {
+async fn cursors(jobs: &mpsc::Sender<Sent>, service: Service) -> Option<Vec<Cursor>> {
     let (reply, cursors) = oneshot::channel();
-    jobs.send(Job::Cursors { service, reply }).await.ok()?;
+    jobs.send(Sent::from(Job::Cursors { service, reply }))
+        .await
+        .ok()?;
     Some(cursors.await.unwrap_or_default())
 }
 
@@ -2916,7 +2969,7 @@ async fn cursors(jobs: &mpsc::Sender<Job>, service: Service) -> Option<Vec<Curso
         reason = "only a native bot feeds it; the relay calls try_deliver"
     )
 )]
-async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Job>, service: Service, message: DmMessage) {
+async fn deliver(chats: &Chats, jobs: &mpsc::Sender<Sent>, service: Service, message: DmMessage) {
     // A native chat logs a failure and reads the history again later.
     let _ = try_deliver(chats, jobs, service, message, false).await;
 }
@@ -2946,7 +2999,7 @@ pub enum ChatFailure {
 )]
 async fn try_deliver(
     chats: &Chats,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Sent>,
     service: Service,
     message: DmMessage,
     relayed: bool,
@@ -2959,7 +3012,7 @@ async fn try_deliver(
         relayed,
         reply,
     };
-    jobs.send(job).await.map_err(|_| stopped())?;
+    jobs.send(Sent::from(job)).await.map_err(|_| stopped())?;
     let Some(outgoing) = answer.await.map_err(|_| stopped())?? else {
         return Ok(());
     };
@@ -2974,11 +3027,11 @@ async fn try_deliver(
     }
     if let Some(sender) = outgoing.track {
         let _ = jobs
-            .send(Job::Delivered {
+            .send(Sent::from(Job::Delivered {
                 sender,
                 reply_to: outgoing.channel_id,
                 message_id: outgoing.message_id,
-            })
+            }))
             .await;
     }
     Ok(())
@@ -2992,15 +3045,17 @@ async fn try_deliver(
         reason = "a build without a chat service has no chat to feed it"
     )
 )]
-async fn decide_press(jobs: &mpsc::Sender<Job>, press: Press) -> Option<gate::PressAnswer> {
+async fn decide_press(jobs: &mpsc::Sender<Sent>, press: Press) -> Option<gate::PressAnswer> {
     let (reply, answer) = oneshot::channel();
-    jobs.send(Job::Press { press, reply }).await.ok()?;
+    jobs.send(Sent::from(Job::Press { press, reply }))
+        .await
+        .ok()?;
     answer.await.ok()
 }
 
 async fn accept_loop(
     listener: UnixListener,
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     live: Arc<live::Live>,
     reads: Arc<Reads>,
 ) {
@@ -3043,7 +3098,7 @@ async fn stream_chat(
     uid: u32,
     message_id: String,
     text: String,
-    tx: &mpsc::Sender<Job>,
+    tx: &mpsc::Sender<Sent>,
     taps: &live::Live,
     write: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<Response> {
@@ -3059,7 +3114,7 @@ async fn stream_chat(
         request,
         reply,
     };
-    let result = if tx.send(job).await.is_ok() {
+    let result = if tx.send(Sent::from(job)).await.is_ok() {
         relay(answer, taken, write).await
     } else {
         Err(anyhow::anyhow!("the daemon is stopping"))
@@ -3138,7 +3193,7 @@ pub const fn in_our_user_namespace(_pid: Option<i32>) -> bool {
 
 async fn serve_connection(
     stream: UnixStream,
-    tx: mpsc::Sender<Job>,
+    tx: mpsc::Sender<Sent>,
     taps: &live::Live,
     reads: &Reads,
 ) -> Result<()> {
@@ -3176,11 +3231,11 @@ async fn serve_connection(
                     return write_line(&mut write, &answer).await;
                 }
                 let (reply, answer) = oneshot::channel();
-                tx.send(Job::Socket {
+                tx.send(Sent::from(Job::Socket {
                     uid,
                     request,
                     reply,
-                })
+                }))
                 .await
                 .context("the daemon is stopping")?;
                 answer.await.context("the daemon dropped the request")?

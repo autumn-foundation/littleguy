@@ -18,7 +18,7 @@ use littleguy_stores::camel_replies::KeptReply;
 use tokio::sync::mpsc;
 
 use super::reload::Kit;
-use super::{Daemon, Job, answer_in, message_text, run_id};
+use super::{Daemon, Job, Sent, answer_in, message_text, run_id};
 use crate::camel::{Ask, Asker, CAMEL_CHANNEL};
 use crate::protocol::Response;
 
@@ -28,12 +28,12 @@ const FAILED: &str = "the assistant failed: see the daemon log";
 
 /// An asker that sends each [`Ask`] to the job loop of `jobs`. It holds no
 /// sender, so the loop can end.
-pub(super) fn asker(jobs: mpsc::WeakSender<Job>) -> Asker {
+pub(super) fn asker(jobs: mpsc::WeakSender<Sent>) -> Asker {
     Asker::new(move |ask| {
         let jobs = jobs.clone();
         Box::pin(async move {
             match jobs.upgrade() {
-                Some(tx) => tx.send(Job::Ask(ask)).await.is_ok(),
+                Some(tx) => tx.send(Sent::from(Job::Ask(ask))).await.is_ok(),
                 None => false,
             }
         })

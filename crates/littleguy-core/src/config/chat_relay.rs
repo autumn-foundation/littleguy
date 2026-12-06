@@ -33,7 +33,7 @@ pub struct ChatRelayConfig {
 
 /// Whether `url` is an https URL, or an http URL on a loopback host. Each
 /// has a host, and no user, query or fragment.
-fn relay_url(url: &str) -> bool {
+pub(super) fn service_url(url: &str) -> bool {
     let (rest, plain_http) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
         (Some(rest), _) => (rest, false),
         (None, Some(rest)) => (rest, true),
@@ -78,7 +78,7 @@ pub(super) fn chat_relay(
     raw: RawChatRelay,
     hooks: Option<&HooksConfig>,
 ) -> Result<ChatRelayConfig, ConfigError> {
-    if !relay_url(&raw.url) {
+    if !service_url(&raw.url) {
         return Err(ConfigError::ChatRelay(format!(
             "url `{}` is not an https URL, or an http URL on a loopback host",
             raw.url
@@ -139,7 +139,7 @@ mod tests {
             "http://[::1]:80/x",
             "https://zerg.fly.dev",
         ] {
-            assert!(relay_url(good), "{good}");
+            assert!(service_url(good), "{good}");
         }
         for bad in [
             "http://zerg.example/chat",
@@ -150,7 +150,7 @@ mod tests {
             "ftp://zerg.example",
             "zerg.example",
         ] {
-            assert!(!relay_url(bad), "{bad}");
+            assert!(!service_url(bad), "{bad}");
         }
     }
 

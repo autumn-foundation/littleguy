@@ -8,7 +8,7 @@ use littleguy_channels::discord::{ButtonPress, DiscordRest, GatewayEvent, run_ga
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{Daemon, Job, Press, cursors, decide_press, deliver, gate};
+use super::{Daemon, Press, Sent, cursors, decide_press, deliver, gate};
 use crate::chats::Chats;
 
 /// What the daemon needs to run the Discord channel. Its `Debug` form
@@ -36,7 +36,7 @@ impl std::fmt::Debug for DiscordLink {
 pub(super) fn start(
     daemon: &Daemon,
     link: DiscordLink,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Sent>,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
     daemon.chats.set_discord(link.rest.clone());
@@ -60,7 +60,7 @@ async fn discord_loop(
     rest: DiscordRest,
     chats: Arc<Chats>,
     mut events: mpsc::UnboundedReceiver<GatewayEvent>,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Sent>,
 ) {
     let service = Service::Discord;
     while let Some(event) = events.recv().await {
@@ -87,7 +87,7 @@ async fn discord_loop(
 }
 
 /// Hands one Discord button press to the daemon, and sends its answer.
-async fn answer_discord_press(rest: &DiscordRest, jobs: &mpsc::Sender<Job>, press: ButtonPress) {
+async fn answer_discord_press(rest: &DiscordRest, jobs: &mpsc::Sender<Sent>, press: ButtonPress) {
     let job = Press {
         service: Service::Discord,
         user_id: press.user_id.clone(),

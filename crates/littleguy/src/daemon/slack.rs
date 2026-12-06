@@ -11,7 +11,7 @@ use littleguy_channels::{ChannelError, DmMessage, Service, SlackApi};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{Daemon, Handle, Job, Press, SlackLink, cursors, decide_press, deliver, gate};
+use super::{Daemon, Handle, Press, Sent, SlackLink, cursors, decide_press, deliver, gate};
 use crate::chats::Chats;
 
 /// Starts `link` in `tasks`. Socket Mode starts the socket and the loop
@@ -20,7 +20,7 @@ use crate::chats::Chats;
 pub(super) fn start(
     daemon: &Daemon,
     link: SlackLink,
-    jobs: &mpsc::Sender<Job>,
+    jobs: &mpsc::Sender<Sent>,
     tasks: &mut Vec<JoinHandle<()>>,
 ) {
     let chats = Arc::clone(&daemon.chats);
@@ -43,7 +43,7 @@ async fn slack_loop(
     api: SlackApi,
     chats: Arc<Chats>,
     mut events: mpsc::UnboundedReceiver<SlackEvent>,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Sent>,
 ) {
     while let Some(event) = events.recv().await {
         match event {
@@ -59,13 +59,13 @@ async fn slack_loop(
 }
 
 /// Reads the messages that came while the daemon was away, once.
-async fn catch_up(api: SlackApi, chats: Arc<Chats>, jobs: mpsc::Sender<Job>) {
+async fn catch_up(api: SlackApi, chats: Arc<Chats>, jobs: mpsc::Sender<Sent>) {
     read_missed(&api, &chats, &jobs).await;
 }
 
 /// Runs each message after the cursors of Slack. Returns false when the
 /// daemon stops.
-async fn read_missed(api: &SlackApi, chats: &Chats, jobs: &mpsc::Sender<Job>) -> bool {
+async fn read_missed(api: &SlackApi, chats: &Chats, jobs: &mpsc::Sender<Sent>) -> bool {
     let service = Service::Slack;
     let Some(cursors) = cursors(jobs, service).await else {
         return false;
@@ -85,7 +85,7 @@ async fn read_missed(api: &SlackApi, chats: &Chats, jobs: &mpsc::Sender<Job>) ->
 
 /// Hands one Slack button press to the daemon, and sends its answer. Slack
 /// has the acknowledgement already, so this answer has no deadline.
-async fn answer_slack_press(api: &SlackApi, jobs: &mpsc::Sender<Job>, press: SlackPress) {
+async fn answer_slack_press(api: &SlackApi, jobs: &mpsc::Sender<Sent>, press: SlackPress) {
     let job = Press {
         service: Service::Slack,
         user_id: press.user_id.clone(),
@@ -111,7 +111,7 @@ async fn answer_slack_press(api: &SlackApi, jobs: &mpsc::Sender<Job>, press: Sla
 pub struct SlackInbox {
     api: SlackApi,
     chats: Arc<Chats>,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Sent>,
 }
 
 impl SlackInbox {

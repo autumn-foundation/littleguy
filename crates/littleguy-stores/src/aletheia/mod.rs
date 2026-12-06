@@ -19,20 +19,19 @@
 //! cost memory and time, so the owner sets how many the store keeps:
 //! `[memory] history`. Zero turns the index off.
 //!
-//! The temporal vector index of AletheiaDB keeps the vectors as they were
-//! at each write (ADR 0047, amended). A recall as of a past time reads it,
-//! so it also finds a node that a clear retracted since. Its snapshots
-//! cost memory and time, so the owner sets how many the store keeps:
-//! `[memory] history`. Zero turns the index off.
-//!
 //! One lock runs the writes one at a time. A write transaction of
 //! AletheiaDB does not refuse two writers that each create a key that the
 //! other one looks for. The embedding calls run before each write, while
 //! the lock waits.
+//!
+//! Each call to AletheiaDB goes through `health::Db`, which counts it,
+//! so [`AletheiaStores::health`] reports latency and errors (ADR
+//! `memory-health`).
 
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod graph;
+pub mod health;
 mod log;
 mod mirror;
 mod recall;
@@ -125,7 +124,15 @@ pub enum OpenError {
 
 /// The memory and the episode log of littleguy in AletheiaDB.
 pub struct AletheiaStores {
-    db: AletheiaDb,
+    db: health::Db,
+    /// The directory, or `None` for a store in memory.
+    dir: Option<PathBuf>,
+    /// The most snapshots of the temporal vector index, or 0 when it is off.
+    history: usize,
+    /// When the store opened, in epoch milliseconds.
+    opened_ms: i64,
+    /// How long the open of the engine took, in milliseconds.
+    open_millis: u64,
     embedder: Arc<dyn Embedder>,
     writer: tokio::sync::Mutex<()>,
     template: Mutex<Vec<MemoryBlock>>,
@@ -333,6 +340,7 @@ impl AletheiaStores {
             forget_history(&path)?;
         }
         let config = db_config(path.clone(), embedder.dimensions(), history);
+        let started = std::time::Instant::now();
         let db = match AletheiaDb::open(config.clone()).await {
             // The directory records other settings. The index is derived
             // data: the engine fills it again from the history.
@@ -343,8 +351,14 @@ impl AletheiaStores {
             }
             opened => opened?,
         };
+        let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(open_millis, "the memory store opened");
         let store = Self {
-            db,
+            db: health::Db::new(db),
+            dir: health::dir_of(&path, on_disk),
+            history,
+            opened_ms: now_ms(),
+            open_millis,
             embedder,
             writer: tokio::sync::Mutex::new(()),
             template: Mutex::new(MemoryBlock::defaults()),
@@ -1363,6 +1377,8 @@ impl AletheiaStores {
     }
 }
 
+#[cfg(test)]
+mod health_tests;
 #[cfg(test)]
 mod history_tests;
 /// The snapshots that the tests keep.

@@ -354,6 +354,19 @@ lg recall "Kestrel" --what facts --limit 5
 {"kind": "recall", "query": "Kestrel", "what": "facts", "limit": 5}
 ```
 
+`lg memory` shows the health of the store: its nodes, edges and vectors,
+the size on disk, the latency and the errors of its calls, and an hourly
+sample of the counts for 30 days. `--label` lists the newest nodes of a
+label, and `--node` shows one node with its versions and edges. Each one
+only reads, and zerg shows the same on the Memory page of an agent
+([ADR: the health of the memory store](docs/adr/memory-health.md)):
+
+```text
+lg memory
+lg memory --label Episode --limit 10
+{"kind": "memory_health"}
+```
+
 The research of each op stays too. After each op the daemon reads the
 transcript: each answered row of a `sweep` becomes a finding, and the first
 window of each `web_fetch` becomes a page, cut to 8 000 characters. A

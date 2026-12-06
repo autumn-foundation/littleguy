@@ -49,6 +49,7 @@ mod guard;
 mod harvest;
 mod house_keys;
 mod memory;
+mod memory_health;
 #[cfg(feature = "aletheia")]
 mod mirror;
 #[cfg(feature = "notes")]
@@ -200,6 +201,21 @@ enum Command {
         /// Search the memory as it was then: an RFC 3339 time or a date.
         #[arg(long)]
         as_of: Option<String>,
+    },
+    /// Show the health of the memory store: counts, size on disk, call
+    /// latency and errors. With `--label`, list the newest nodes of that
+    /// label. With `--node`, show one node with its versions and edges. It
+    /// reads only (ADR `memory-health`).
+    Memory {
+        /// List the newest nodes of this label, such as Fact or Episode.
+        #[arg(long, conflicts_with = "node")]
+        label: Option<String>,
+        /// Show the node with this id.
+        #[arg(long)]
+        node: Option<u64>,
+        /// The most nodes of a list.
+        #[arg(long)]
+        limit: Option<u64>,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -1881,6 +1897,14 @@ async fn run(cli: Cli) -> Result<bool> {
                 what,
                 limit,
                 as_of,
+            };
+            ask(&socket, &request).await
+        }
+        Command::Memory { label, node, limit } => {
+            let request = match (label, node) {
+                (_, Some(id)) => Request::MemoryNode { id },
+                (Some(label), None) => Request::MemoryNodes { label, limit },
+                (None, None) => Request::MemoryHealth,
             };
             ask(&socket, &request).await
         }

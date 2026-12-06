@@ -53,6 +53,9 @@ pub struct View {
     pub(super) scripts: Option<Arc<crate::scripts::Scripts>>,
     #[cfg(feature = "aletheia")]
     pub(super) recaller: Option<crate::recall::Recaller>,
+    /// The AletheiaDB store, for the memory health (ADR `memory-health`).
+    #[cfg(feature = "aletheia")]
+    pub(super) memory: Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
 }
 
 impl std::fmt::Debug for View {
@@ -98,6 +101,22 @@ impl Reads {
 }
 
 impl View {
+    /// The answer to a read of the memory store (ADR memory-health).
+    #[cfg(feature = "aletheia")]
+    async fn memory_answer(&self, request: &Request) -> Response {
+        crate::memory_health::answer(self.memory.as_deref(), self.stores.as_deref(), request).await
+    }
+
+    /// The answer to a read of the memory store, in a build without it.
+    #[cfg(not(feature = "aletheia"))]
+    #[expect(
+        clippy::unused_async,
+        reason = "the build with the store awaits, and both share one call"
+    )]
+    async fn memory_answer(&self, request: &Request) -> Response {
+        crate::memory_health::answer(request)
+    }
+
     /// The answer to `request`, when it is a read. `None` for any other
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
@@ -150,6 +169,9 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::Recall { .. } => Ok(self.recall(request).await),
+            Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
+                Ok(self.memory_answer(request).await)
+            }
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
             #[cfg(feature = "skills")]

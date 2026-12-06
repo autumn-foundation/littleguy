@@ -1001,6 +1001,8 @@ impl Daemon {
             scripts: self.kit.scripts.clone(),
             #[cfg(feature = "aletheia")]
             recaller: self.kit.recaller(),
+            #[cfg(feature = "aletheia")]
+            memory: self.kit.aletheia.clone(),
         }
     }
 
@@ -1149,6 +1151,9 @@ impl Daemon {
             request @ (Request::Approvals
             | Request::Notes
             | Request::Recall { .. }
+            | Request::MemoryHealth
+            | Request::MemoryNodes { .. }
+            | Request::MemoryNode { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -2795,6 +2800,24 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// Starts the hourly samples of the memory health (ADR `memory-health`),
+/// when the memory lives in AletheiaDB. A memory store that does not open
+/// only logs: the daemon serves without the samples.
+#[cfg(feature = "aletheia")]
+fn start_samples(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    let Some(memory) = daemon.kit.aletheia.clone() else {
+        return;
+    };
+    match daemon.kit.stores() {
+        Ok(stores) => tasks.push(tokio::spawn(crate::memory_health::sample_forever(
+            memory, stores,
+        ))),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "the memory health keeps no samples");
+        }
+    }
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -2813,6 +2836,8 @@ async fn serve(
         daemon.reads(),
     ))];
     start_chats(&daemon, links, &tx, &mut tasks);
+    #[cfg(feature = "aletheia")]
+    start_samples(&mut daemon, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), Job::Camel);
@@ -3571,6 +3596,66 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chat_keeps_an_episode_that_the_memory_health_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(
+            littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+                Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+                0,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let model = Arc::new(OfflineModel::new());
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                aletheia: Some(Arc::clone(&stores)),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let before = stores.health().await.unwrap();
+        let reply = daemon
+            .handle_request(
+                UID,
+                Request::Chat {
+                    message_id: String::from("m1"),
+                    text: String::from("hello"),
+                },
+            )
+            .await;
+        assert!(matches!(reply, Response::Reply { .. }), "{reply:?}");
+        let Response::MemoryHealth { health } =
+            daemon.handle_request(UID, Request::MemoryHealth).await
+        else {
+            panic!("a health");
+        };
+        let episodes = health
+            .labels
+            .iter()
+            .find(|label| label.label == "Episode")
+            .map_or(0, |label| label.nodes);
+        assert_eq!(episodes, 1, "a chat keeps one episode: {health:?}");
+        assert!(health.nodes > before.nodes);
+        // The reads answer the same beside the loop.
+        daemon.publish();
+        assert!(matches!(
+            daemon.reads().answer(UID, &Request::MemoryHealth).await,
+            Some(Response::MemoryHealth { .. })
+        ));
+        let stranger = daemon.handle_request(UID + 1, Request::MemoryHealth).await;
+        assert!(matches!(stranger, Response::Error { .. }), "{stranger:?}");
     }
 
     #[cfg(feature = "aletheia")]

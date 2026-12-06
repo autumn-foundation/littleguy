@@ -53,6 +53,7 @@ pub mod conversations;
 pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
+pub mod memory_health;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -275,6 +276,15 @@ CREATE TABLE IF NOT EXISTS camel_replies (
     ok         INTEGER NOT NULL,
     text       TEXT NOT NULL,
     at_ms      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS memory_samples (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms    INTEGER NOT NULL,
+    nodes    INTEGER NOT NULL,
+    edges    INTEGER NOT NULL,
+    vectors  INTEGER NOT NULL,
+    versions INTEGER NOT NULL,
+    bytes    INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS camel_runs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

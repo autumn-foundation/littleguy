@@ -224,6 +224,15 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::Recalled { hits } => (render_recalled(hits), true),
+        Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
+        Response::MemoryNodes { label, nodes } => {
+            (crate::memory_health::render_nodes(label, nodes), true)
+        }
+        Response::MemoryNode { node: Some(node) } => (
+            serde_json::to_string_pretty(node).unwrap_or_else(|error| error.to_string()),
+            true,
+        ),
+        Response::MemoryNode { node: None } => (String::from("no current node has this id"), false),
         Response::Skills {
             skills,
             invalid,

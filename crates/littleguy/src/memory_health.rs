@@ -1,0 +1,375 @@
+//! The owner's view of the memory store (ADR `memory-health`).
+//!
+//! Three owner requests read the AletheiaDB store of the memory: its
+//! health, the newest nodes of a label, and one node with its versions and
+//! edges. Each one only reads. A page of zerg asks through the owner hook,
+//! so the owner never needs a shell on the Sprite.
+//!
+//! [`sample_forever`] writes the counts to the SQLite store once at the
+//! start and then each [`SAMPLE_EVERY`], so the health shows how the
+//! memory grew. A paused Sprite runs no task. The first tick after a
+//! resume takes the sample that is due. Each sample also saves the
+//! indexes of AletheiaDB, so a start after a stop with no clean close
+//! replays at most an hour of its log.
+
+#[cfg(feature = "aletheia")]
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(feature = "aletheia")]
+use littleguy_stores::SqliteStores;
+
+use crate::protocol::{Request, Response};
+
+/// The time between two samples of the counts.
+pub const SAMPLE_EVERY: Duration = Duration::from_hours(1);
+
+/// The samples that the health shows: 30 days of one an hour.
+pub const SHOWN_SAMPLES: u32 = 720;
+
+/// The nodes of a browse when the request names no limit.
+pub const DEFAULT_BROWSE: u64 = 50;
+
+/// `micros` as a short duration.
+fn took(micros: u64) -> String {
+    match micros {
+        u64::MAX => String::from("longer"),
+        0..1_000 => format!("{micros} µs"),
+        1_000..1_000_000 => format!("{} ms", micros / 1_000),
+        _ => format!("{:.1} s", Duration::from_micros(micros).as_secs_f64()),
+    }
+}
+
+/// `bytes` in a unit that reads well.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1_024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1_024 * 1_024 && unit + 1 < UNITS.len() {
+        value /= 1_024;
+        unit += 1;
+    }
+    // Tenths in integers: the value is below 2^35 here, so ten times it fits.
+    let tenths = value * 10 / 1_024;
+    format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
+}
+
+/// The health as text, for `lg memory`.
+#[must_use]
+pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} nodes, {} edges, {} vectors of {} dimensions ({})",
+        health.nodes, health.edges, health.vectors, health.dimensions, health.embedder
+    );
+    for label in &health.labels {
+        let _ = writeln!(out, "  {}: {}", label.label, label.nodes);
+    }
+    let versions = &health.versions;
+    let _ = writeln!(
+        out,
+        "history: {} node versions, {} edge versions ({} whole, {} deltas)",
+        versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
+    );
+    match &health.history {
+        Some(history) => {
+            let _ = writeln!(
+                out,
+                "temporal vector index: {} of {} snapshots",
+                history.snapshots, history.max_snapshots
+            );
+        }
+        None => out.push_str("temporal vector index: off\n"),
+    }
+    let _ = writeln!(
+        out,
+        "disk: {}{}",
+        size(health.disk.bytes),
+        if health.disk.backups.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", backups {}",
+                size(health.disk.backups.iter().map(|b| b.bytes).sum())
+            )
+        }
+    );
+    let _ = writeln!(
+        out,
+        "wal: {}, {} appends since the open{}",
+        health.wal.durability,
+        health.wal.appends,
+        if health.wal.healthy {
+            ""
+        } else {
+            ", UNHEALTHY"
+        }
+    );
+    let _ = writeln!(out, "open: {} ms", health.open_millis);
+    for calls in &health.calls {
+        let _ = writeln!(
+            out,
+            "{}: {} calls, {} errors, p50 {}, p95 {}, p99 {}",
+            calls.kind,
+            calls.calls,
+            calls.errors,
+            took(calls.p50_micros),
+            took(calls.p95_micros),
+            took(calls.p99_micros)
+        );
+    }
+    if let Some(error) = &health.last_error {
+        let _ = writeln!(out, "last error ({}): {}", error.kind, error.message);
+    }
+    out.trim_end().to_owned()
+}
+
+/// A browse as text, one node a line.
+#[must_use]
+pub fn render_nodes(label: &str, nodes: &[littleguy_stores::memory_health::MemoryNode]) -> String {
+    if nodes.is_empty() {
+        return format!("no current {label} node");
+    }
+    nodes
+        .iter()
+        .map(|node| {
+            let text = node
+                .properties
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let short: String = text.chars().take(100).collect();
+            format!("{} {} {short}", node.id, node.label)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The answer when the memory does not live in AletheiaDB.
+#[cfg(feature = "aletheia")]
+fn off() -> Response {
+    Response::Off {
+        message: String::from(
+            "the memory is not in AletheiaDB: set [memory] enabled = true and backend = \"aletheia\"",
+        ),
+    }
+}
+
+/// The answer to a memory read. `memory` is the AletheiaDB store, and
+/// `samples` the SQLite store that keeps the hourly samples.
+#[cfg(feature = "aletheia")]
+pub async fn answer(
+    memory: Option<&littleguy_stores::aletheia::AletheiaStores>,
+    samples: Option<&SqliteStores>,
+    request: &Request,
+) -> Response {
+    let Some(memory) = memory else {
+        return off();
+    };
+    let failed = |error: autumn_harvest_agent::AgentError| Response::Error {
+        message: error.to_string(),
+    };
+    match request {
+        Request::MemoryHealth => match memory.health().await {
+            Ok(mut health) => {
+                if let Some(stores) = samples {
+                    match stores.memory_samples(SHOWN_SAMPLES) {
+                        Ok(kept) => health.samples = kept,
+                        Err(error) => {
+                            tracing::warn!(%error, "the memory samples do not read");
+                        }
+                    }
+                }
+                Response::MemoryHealth {
+                    health: Box::new(health),
+                }
+            }
+            Err(error) => failed(error),
+        },
+        Request::MemoryNodes { label, limit } => {
+            let limit = usize::try_from(limit.unwrap_or(DEFAULT_BROWSE)).unwrap_or(usize::MAX);
+            match memory.browse(label, limit).await {
+                Ok(nodes) => Response::MemoryNodes {
+                    label: label.clone(),
+                    nodes,
+                },
+                Err(error) => failed(error),
+            }
+        }
+        Request::MemoryNode { id } => match memory.node_detail(*id).await {
+            Ok(node) => Response::MemoryNode {
+                node: node.map(Box::new),
+            },
+            Err(error) => failed(error),
+        },
+        _ => Response::Error {
+            message: String::from("not a read of the memory"),
+        },
+    }
+}
+
+/// The answer to a memory read in a build without AletheiaDB.
+#[cfg(not(feature = "aletheia"))]
+pub fn answer(request: &Request) -> Response {
+    let _ = request;
+    Response::Off {
+        message: crate::features::missing("the memory health", "aletheia"),
+    }
+}
+
+/// Takes one sample of `memory` into `stores` when the last one is older
+/// than [`SAMPLE_EVERY`]. Returns whether it took one.
+///
+/// # Errors
+///
+/// Returns an error when a store fails.
+#[cfg(feature = "aletheia")]
+pub async fn sample_if_due(
+    memory: &littleguy_stores::aletheia::AletheiaStores,
+    stores: &SqliteStores,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let every = i64::try_from(SAMPLE_EVERY.as_millis()).unwrap_or(i64::MAX);
+    if let Some(last) = stores.last_memory_sample_ms()?
+        && now_ms.saturating_sub(last) < every
+        && now_ms >= last
+    {
+        return Ok(false);
+    }
+    let health = memory.health().await?;
+    stores.record_memory_sample(&health.sample(now_ms))?;
+    // The hourly save of the indexes keeps the replay at each start short.
+    memory.checkpoint().await?;
+    Ok(true)
+}
+
+/// Takes a sample at the start, then each hour, for as long as the daemon
+/// runs. A failed sample only logs.
+#[cfg(feature = "aletheia")]
+pub async fn sample_forever(
+    memory: Arc<littleguy_stores::aletheia::AletheiaStores>,
+    stores: Arc<SqliteStores>,
+) {
+    // A check every few minutes finds the due sample soon after a resume.
+    let mut ticker = tokio::time::interval(Duration::from_mins(5));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        if let Err(error) = sample_if_due(&memory, &stores, now_ms).await {
+            tracing::warn!(error = %format!("{error:#}"), "the memory sample waits for the next tick");
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "aletheia")]
+mod tests {
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+    use littleguy_core::embed::HashingEmbedder;
+    use littleguy_stores::aletheia::AletheiaStores;
+
+    use super::*;
+
+    async fn memory() -> AletheiaStores {
+        let memory = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        memory
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                MemoryOp::Add {
+                    block: String::from("memory"),
+                    text: String::from("Mark likes tea"),
+                },
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        memory
+    }
+
+    #[tokio::test]
+    async fn the_health_carries_the_samples() {
+        let memory = memory().await;
+        let stores = SqliteStores::open_in_memory().unwrap();
+        assert!(sample_if_due(&memory, &stores, 1_000).await.unwrap());
+        let Response::MemoryHealth { health } =
+            answer(Some(&memory), Some(&stores), &Request::MemoryHealth).await
+        else {
+            panic!("not a health");
+        };
+        assert!(health.nodes >= 1);
+        assert_eq!(health.samples.len(), 1);
+        assert_eq!(health.samples[0].at_ms, 1_000);
+        assert_eq!(health.samples[0].nodes, health.nodes);
+    }
+
+    #[tokio::test]
+    async fn a_sample_waits_an_hour() {
+        let memory = memory().await;
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let hour = i64::try_from(SAMPLE_EVERY.as_millis()).unwrap();
+        assert!(sample_if_due(&memory, &stores, 0).await.unwrap());
+        assert!(!sample_if_due(&memory, &stores, hour - 1).await.unwrap());
+        assert!(sample_if_due(&memory, &stores, hour).await.unwrap());
+        // A clock that went back takes a sample, so a wrong clock never
+        // stops the samples for good.
+        assert!(sample_if_due(&memory, &stores, 5).await.unwrap());
+        assert_eq!(stores.memory_samples(10).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_browse_and_a_node_read_the_graph() {
+        let memory = memory().await;
+        let Response::MemoryNodes { label, nodes } = answer(
+            Some(&memory),
+            None,
+            &Request::MemoryNodes {
+                label: String::from("Fact"),
+                limit: None,
+            },
+        )
+        .await
+        else {
+            panic!("not a browse");
+        };
+        assert_eq!(label, "Fact");
+        assert_eq!(nodes.len(), 1);
+        let Response::MemoryNode { node: Some(node) } = answer(
+            Some(&memory),
+            None,
+            &Request::MemoryNode { id: nodes[0].id },
+        )
+        .await
+        else {
+            panic!("not a node");
+        };
+        assert_eq!(node.node.id, nodes[0].id);
+        let missing = answer(Some(&memory), None, &Request::MemoryNode { id: 1 << 40 }).await;
+        assert_eq!(missing, Response::MemoryNode { node: None });
+    }
+
+    #[tokio::test]
+    async fn a_bad_label_is_an_error_and_no_store_is_off() {
+        let memory = memory().await;
+        let bad = answer(
+            Some(&memory),
+            None,
+            &Request::MemoryNodes {
+                label: String::from("Nope"),
+                limit: Some(3),
+            },
+        )
+        .await;
+        assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
+        let off = answer(None, None, &Request::MemoryHealth).await;
+        assert!(matches!(off, Response::Off { .. }), "{off:?}");
+    }
+}

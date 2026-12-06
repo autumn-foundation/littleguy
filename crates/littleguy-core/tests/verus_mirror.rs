@@ -151,3 +151,11 @@ fn the_tick_calls_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/tick_calls.rs",
     )
 }
+
+#[test]
+fn the_latency_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/latency.rs",
+        "formal/verus/src/latency.rs",
+    )
+}

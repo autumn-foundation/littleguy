@@ -399,6 +399,11 @@ impl Daemon {
     /// Runs the held chat messages, one at a time, until a request waits
     /// again.
     pub(super) async fn release_held(&mut self) {
+        // zerg holds the relayed messages, and brings them once it hears.
+        #[cfg(feature = "chat-relay")]
+        if self.waiting.is_none() && std::mem::take(&mut self.relay_held) {
+            self.chats.release_relay();
+        }
         while self.waiting.is_none() {
             let Some((service, message)) = self.held.pop_front() else {
                 return;

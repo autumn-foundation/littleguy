@@ -44,6 +44,7 @@ impl Merge {
 ///
 /// The restart sections start something at start. The owner names the
 /// agent and its rows. `model` builds the model clients. `san_mateo`, `ui` and `hooks` bind a server.
+/// `chat_relay` builds the relay client and its hooks.
 /// `google` needs the San Mateo connections. `sandbox` and `scripts` start a backend,
 /// `mcp` starts the servers, and `fleet` opens the tenant database.
 #[must_use]
@@ -91,7 +92,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(approvals, flow);
     keep!(mcp);
     live!(refine, council, runs);
-    keep!(ui, hooks, fleet);
+    keep!(ui, hooks, chat_relay, fleet);
     Merge {
         config: next,
         applied,
@@ -140,6 +141,18 @@ mod tests {
         // The restart sections keep the running values.
         assert_eq!(merge.config.ui, current.ui);
         assert_eq!(merge.config.hooks, current.hooks);
+    }
+
+    #[test]
+    fn a_chat_relay_change_waits_for_a_restart() {
+        let hooks = "[hooks]\nowner_token_env = \"OWNER\"\n";
+        let current = parse(hooks);
+        let next = parse(&format!(
+            "{hooks}[chat_relay]\nurl = \"https://zerg.example/chat/v1\"\nbearer_env = \"ZERG_MCP_TOKEN\"\n"
+        ));
+        let merge = merge(&current, next);
+        assert_eq!(merge.restart, ["chat_relay"]);
+        assert_eq!(merge.config.chat_relay, None);
     }
 
     #[test]

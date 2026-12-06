@@ -19,11 +19,13 @@ tokio-tungstenite = { version = "0.29", optional = true, default-features = fals
 tracing = { workspace = true }
 
 [features]
-default = ["discord", "slack"]
+default = ["discord", "slack", "relay"]
 # Discord over the gateway, with its REST client.
 discord = ["dep:autumn-plugin-discord", "dep:reqwest", "dep:littleguy-core", "littleguy-core?/pq-tls"]
 # Slack over Socket Mode, with its Web API client.
 slack = ["dep:tokio-tungstenite", "dep:futures-util", "dep:reqwest", "dep:littleguy-core", "littleguy-core?/pq-tls"]
+# Discord and Slack through the chat relay of zerg (ADR `chat-through-zerg`).
+relay = ["dep:reqwest", "dep:littleguy-core", "littleguy-core?/pq-tls"]
 # The fake Discord and the fake Slack that the tests run against.
 testing = ["dep:tokio-tungstenite", "dep:futures-util"]
 

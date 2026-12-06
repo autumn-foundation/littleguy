@@ -50,6 +50,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
+| `chat-relay` | yes | `[chat_relay]`: Discord and Slack through the chat relay of zerg, which holds the one bot of a fleet and calls the relay hooks (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2`, `tracing` |
 | `clock` | yes | The current time: a clock line at the head of each message and wake, in the `[memory] timezone` of the owner, `clock = false` to turn it off, and the `now` tool (ADR 0065). | none |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
@@ -86,6 +87,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `discord` | yes | Discord over the gateway, with its REST client. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
+| `relay` | yes | Discord and Slack through the chat relay of zerg (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `slack` | yes | Slack over Socket Mode, with its Web API client. | `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
 | `testing` | no | The fake Discord and the fake Slack that the tests run against. | `futures-util`, `tokio-tungstenite` |
 

@@ -153,7 +153,7 @@ pub fn is_after(a: &str, b: &str) -> bool {
     }
 }
 
-#[cfg(any(feature = "discord", feature = "slack"))]
+#[cfg(any(feature = "discord", feature = "slack", feature = "relay"))]
 /// A reqwest client with a 30 second bound, on the post-quantum provider.
 pub(crate) fn http_client() -> reqwest::Client {
     // Reqwest panics without a provider. This one offers a post-quantum
@@ -205,7 +205,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(feature = "discord", feature = "slack")))]
+#[cfg(all(test, any(feature = "discord", feature = "slack", feature = "relay")))]
 mod pq_tls {
     /// A chat client offers a post-quantum key exchange first (issue #158).
     #[test]

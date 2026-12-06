@@ -1535,6 +1535,7 @@ async fn scripts_rig() -> (Rig, tempfile::TempDir) {
         backend: littleguy_core::SandboxBackend::Process,
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
     };
     let scripts = littleguy_core::ScriptsConfig {
         dir: Some(folder.path().to_path_buf()),
@@ -1878,6 +1879,7 @@ async fn a_call_that_waits_is_decided_in_the_chat() {
         backend: littleguy_core::SandboxBackend::Process,
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
     });
     let runtime = crate::sandbox::runtime_on(
         Arc::new(Echo) as Arc<dyn autumn_harvest::sandbox::SandboxBackend>,

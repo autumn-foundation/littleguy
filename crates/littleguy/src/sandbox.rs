@@ -31,7 +31,7 @@ use autumn_harvest_agent::AgentHarness;
 #[cfg(feature = "sandbox")]
 use autumn_harvest_agent::sandbox::SandboxTool;
 #[cfg(feature = "sandbox")]
-use littleguy_core::{FirecrackerConfig, SandboxBackend};
+use littleguy_core::{FirecrackerConfig, SandboxBackend, SandboxFiles};
 use littleguy_core::{SandboxApprove, SandboxConfig};
 
 /// The name of the tool. The engine names it the same way, and a test
@@ -74,6 +74,13 @@ pub fn always_asks(config: Option<&SandboxConfig>) -> bool {
     config.is_some_and(|config| config.approve == SandboxApprove::Always)
 }
 
+/// Whether each `run_code` call of `config` runs with no wait: `approve =
+/// "local"` with no network (ADR 0063).
+#[must_use]
+pub fn never_asks(config: Option<&SandboxConfig>) -> bool {
+    config.is_some_and(SandboxConfig::runs_unasked)
+}
+
 /// Gives `harness` the `run_code` tool on `runtime`, if any.
 #[cfg(feature = "sandbox")]
 #[must_use]
@@ -114,7 +121,7 @@ pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
 /// Firecracker binary or image, or when the backend cannot meet the policy.
 pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
     let backend: Arc<dyn Backend> = match &config.backend {
-        SandboxBackend::Process => process()?,
+        SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
     };
     runtime_on(backend, config)
@@ -147,21 +154,42 @@ pub fn runtime_on(
 }
 
 #[cfg(all(feature = "sandbox", target_os = "linux"))]
-/// A backend that runs code as a host process, for development.
+/// A backend that runs code as a host process. With `files = "private"`,
+/// each call gets a new root that holds only the system folders and the
+/// `read_only` folders (ADR 0063).
 #[expect(
     clippy::unnecessary_wraps,
     reason = "off Linux the same function refuses, so both share one signature"
 )]
-fn process() -> Result<Arc<dyn Backend>> {
-    tracing::warn!("the sandbox runs code as a host process; this is for development only");
+fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
+    use autumn_harvest::sandbox::exec::ExecOptions;
+    use autumn_harvest::sandbox::fs_isolation::{FsIsolation, PIVOT_READ_ONLY};
+    let fs = match files {
+        SandboxFiles::Shared => {
+            tracing::warn!(
+                "the sandbox runs code as a host process that sees the files of the daemon; this is for development only"
+            );
+            FsIsolation::Shared
+        }
+        SandboxFiles::Private { read_only } => FsIsolation::Pivot {
+            read_only: PIVOT_READ_ONLY
+                .iter()
+                .map(std::path::PathBuf::from)
+                .chain(read_only.iter().cloned())
+                .collect(),
+        },
+    };
     Ok(Arc::new(
-        autumn_harvest::sandbox::process::ProcessBackend::default(),
+        autumn_harvest::sandbox::process::ProcessBackend::new(ExecOptions {
+            fs,
+            ..ExecOptions::default()
+        }),
     ))
 }
 
 #[cfg(all(feature = "sandbox", not(target_os = "linux")))]
 /// Refuses the process backend, because the engine builds it only on Linux.
-fn process() -> Result<Arc<dyn Backend>> {
+fn process(_files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
     anyhow::bail!(only_on_linux("process"))
 }
 
@@ -208,6 +236,82 @@ fn firecracker(config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 
 #[cfg(all(test, feature = "sandbox"))]
 mod tests {
+    #[cfg(test)]
+    #[cfg(target_os = "linux")]
+    mod files {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use autumn_harvest::sandbox::{RunStatus, SandboxRequest};
+        use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles};
+        use tokio_util::sync::CancellationToken;
+
+        /// A folder of the daemon that holds a file anyone may read, as a
+        /// database of the daemon would, and the path of that file.
+        fn daemon_file() -> (tempfile::TempDir, String) {
+            let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let file = dir.path().join("memory.db");
+            std::fs::write(&file, "the memory of the owner").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let path = file.display().to_string();
+            (dir, path)
+        }
+
+        async fn cat(files: SandboxFiles, path: &str) -> (RunStatus, String) {
+            let runtime = super::super::runtime(&SandboxConfig {
+                backend: SandboxBackend::Process,
+                network: false,
+                approve: SandboxApprove::Always,
+                files,
+            })
+            .unwrap();
+            let out = runtime
+                .run(
+                    &SandboxRequest::new("sh", format!("cat '{path}'; ls /")),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            (out.status, out.stdout)
+        }
+
+        #[tokio::test]
+        async fn shared_files_show_the_daemon_to_the_code() {
+            let (_dir, path) = daemon_file();
+            let (_, stdout) = cat(SandboxFiles::Shared, &path).await;
+            assert!(stdout.contains("the memory of the owner"), "{stdout}");
+        }
+
+        #[tokio::test]
+        async fn private_files_hide_the_daemon_from_the_code() {
+            let (_dir, path) = daemon_file();
+            let (status, stdout) = cat(
+                SandboxFiles::Private {
+                    read_only: Vec::new(),
+                },
+                &path,
+            )
+            .await;
+            assert!(!stdout.contains("the memory of the owner"), "{stdout}");
+            assert!(stdout.contains("usr"), "{stdout}");
+            assert!(!stdout.contains("home"), "{stdout}");
+            assert_eq!(status, RunStatus::Exited { code: 0 }, "{stdout}");
+        }
+
+        #[tokio::test]
+        async fn a_read_only_folder_reaches_the_code() {
+            let (dir, path) = daemon_file();
+            let (_, stdout) = cat(
+                SandboxFiles::Private {
+                    read_only: vec![dir.path().to_path_buf()],
+                },
+                &path,
+            )
+            .await;
+            assert!(stdout.contains("the memory of the owner"), "{stdout}");
+        }
+    }
+
     #[test]
     fn the_tool_name_is_the_engine_name() {
         assert_eq!(

@@ -51,6 +51,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
 | `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2` |
+| `clock` | yes | The current time: a clock line at the head of each message and wake, in the `[memory] timezone` of the owner, `clock = false` to turn it off, and the `now` tool (ADR 0065). | none |
 | `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide proposals of goals, skills and scripts for the owner (ADR 0027, ADR 0057). | none |
 | `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `reqwest`, `rustls` |
@@ -64,7 +65,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls` |
 | `notes` | yes | `write_note` and the other note tools: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On a fleet, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `littleguy-core`, `reqwest`, `rustls` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
@@ -93,7 +94,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `littleguy-core`, `reqwest`, `rustls` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls` |
 
 ### `littleguy-stores`
 

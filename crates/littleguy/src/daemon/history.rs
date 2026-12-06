@@ -49,7 +49,8 @@ pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result
                 started_ms: found.started_ms,
                 last_ms: found.last_ms,
                 turns: found.turns,
-                first_text: found.first_text,
+                // The person wrote the text, not the clock line (ADR 0065).
+                first_text: crate::clock::unstamped(&found.first_text).to_owned(),
                 live: found.live,
             })
             .collect(),
@@ -81,9 +82,11 @@ pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Re
 /// The turns of one op. `failures` is the failure count of the state
 /// before it, when known.
 fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
+    // The person wrote the text, not the clock line (ADR 0065).
+    let said = crate::clock::unstamped(&op.text).trim();
     let mut turns = vec![PastTurn {
         from: Speaker::Person,
-        text: op.text.clone(),
+        text: said.to_owned(),
         calls: Vec::new(),
         failed: false,
     }];
@@ -93,7 +96,7 @@ fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
     let state: AgentState = serde_json::from_str(after).context("decoding a state snapshot")?;
     let before = failures.replace(state.failures);
     let start = state.transcript.iter().rposition(|message| {
-        message.role == ChatRole::User && super::message_text(message) == op.text.trim()
+        message.role == ChatRole::User && super::message_text(message) == said
     });
     match start {
         Some(start) => turns.extend(answer_turns(&state.transcript[start + 1..])),

@@ -5,6 +5,7 @@
 
 pub mod addr;
 pub mod argv;
+pub mod clock;
 pub mod compaction;
 pub mod config;
 pub mod embed;

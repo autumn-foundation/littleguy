@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod container;
 mod features;
+mod roadmap;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -46,9 +47,12 @@ enum Command {
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
-    /// Run fmt, the feature docs check, clippy and test, in that order.
-    /// The pre-push gate.
+    /// Run fmt, the feature docs check, the roadmap check, clippy and
+    /// test, in that order. The pre-push gate.
     Ci,
+    /// Check the roadmap entries and the ADR names, then print the roadmap
+    /// table from `docs/roadmap/`.
+    Roadmap,
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
@@ -224,9 +228,11 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::Roadmap => roadmap::print(&repo_root()),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
+            roadmap::check(&repo_root())?;
             clippy()?;
             test()
         }
@@ -285,6 +291,7 @@ mod tests {
             "feature-docs",
             "config-schema",
             "container",
+            "roadmap",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }

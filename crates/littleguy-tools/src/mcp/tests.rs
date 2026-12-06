@@ -271,33 +271,51 @@ async fn a_slow_server_times_out() {
     assert!(format!("{connection:?}").contains("web"));
 }
 
+/// The raw JSON token after `"key":` in `body`, up to the next `,` or
+/// `}`. The fake reads only two plain fields, so it parses no JSON.
+fn raw_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let start = body.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = body[start..].trim_start();
+    let end = rest.find([',', '}'])?;
+    Some(rest[..end].trim())
+}
+
 /// The answer of a legacy-only server, as zerg's board was before
 /// 2026-12-06: it answers `server/discover` with `200` and "no method".
 async fn legacy_answer(body: String) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let message: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    let id = message["id"].clone();
-    let result = match message["method"].as_str() {
-        None => return axum::http::StatusCode::ACCEPTED.into_response(),
-        Some(_) if id.is_null() => return axum::http::StatusCode::ACCEPTED.into_response(),
-        Some("initialize") => json!({
+    let (Some(id), Some(method)) = (raw_field(&body, "id"), raw_field(&body, "method")) else {
+        // A notification has no id.
+        return axum::http::StatusCode::ACCEPTED.into_response();
+    };
+    let result = match method.trim_matches('"') {
+        "initialize" => json!({
             "protocolVersion": "2025-03-26",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "old", "version": "1"}
         }),
-        Some("tools/list") => json!({"tools": [{
+        "tools/list" => json!({"tools": [{
             "name": "old_echo",
             "description": "An old tool.",
             "inputSchema": {"type": "object", "properties": {}}
         }]}),
-        Some(other) => {
-            let error = json!({"jsonrpc": "2.0", "id": id,
-                "error": {"code": -32_601, "message": format!("no method `{other}`")}});
-            return ([("content-type", "application/json")], error.to_string()).into_response();
-        }
+        _ => json!(null),
     };
-    let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
-    ([("content-type", "application/json")], answer.to_string()).into_response()
+    let tail = if result.is_null() {
+        String::from(r#""error":{"code":-32601,"message":"no method"}"#)
+    } else {
+        format!(r#""result":{result}"#)
+    };
+    let answer = format!(r#"{{"jsonrpc":"2.0","id":{id},{tail}}}"#);
+    ([("content-type", "application/json")], answer).into_response()
+}
+
+#[test]
+fn the_fake_reads_plain_fields() {
+    let body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+    assert_eq!(raw_field(body, "id"), Some("3"));
+    assert_eq!(raw_field(body, "method"), Some("\"tools/list\""));
+    assert_eq!(raw_field(body, "nope"), None);
 }
 
 #[tokio::test]

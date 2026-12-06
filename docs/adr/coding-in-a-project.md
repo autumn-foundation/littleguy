@@ -153,14 +153,23 @@ names as the work folder, and one cache folder read-write. That is an
 autumn-harvest issue. Until it ships, a project run can copy the
 checkout in and out, which is slow for a large repository.
 
-## Open questions for the owner
+## Owner decisions
 
-- Does a heartbeat code? Today a tick writes only its workspace. A
-  project folder is outside it, and the zerg rules say a new tick write
-  needs the owner.
-- Does a fetch command that the owner adds run unasked when zerg holds
-  the Sprite to an egress policy of package registries only (zerg ADR
-  `repos-through-zerg`)? The presets run unasked either way.
+Mark answered both questions on 2026-12-06.
+
+- **A heartbeat codes in a project with owner approval.** Each project
+  has `ticks = false` by default. The owner turns it on for a project,
+  on the zerg page or in the config. Then a tick may run `project_sync`,
+  `project_fetch`, `run_code` in that project and `propose_branch`.
+  Those are new tick writes, so the tick rule of ADR
+  `a-tick-writes-its-workspace` names them for that project only. The
+  branch still waits for the owner, as every patch does.
+- **A fetch skips the reviewer under an egress policy.** zerg writes
+  `[projects] egress = "registries"` only when it holds the Sprite to the
+  package registries policy of Sprites 2 (zerg ADR `repos-through-zerg`).
+  With that key, every fetch command runs unasked, the ones that an owner
+  adds included. Without it, a command that the owner adds goes through
+  the reviewer, and a preset runs unasked.
 
 ## Consequences
 

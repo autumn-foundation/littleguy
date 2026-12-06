@@ -129,6 +129,14 @@ fn the_unread_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_colleague_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/colleague.rs",
+        "formal/verus/src/colleague.rs",
+    )
+}
+
+#[test]
 fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/reembed.rs",

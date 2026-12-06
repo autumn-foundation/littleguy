@@ -8,6 +8,7 @@ use vstd::prelude::*;
 
 pub mod addr;
 pub mod argv;
+pub mod colleague;
 pub mod compaction;
 pub mod house_keys;
 pub mod pairing;

@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use autumn_harvest_agent::flow::{FlowRules, effect_label, labels};
 use autumn_harvest_agent::{
-    AgentHarness, AgentProfile, BoxFuture, ChatMessage, ContentPart, Rule, RunInfo, Tool, ToolCall,
-    ToolDecision, ToolEffect, ToolPolicy, ToolRules,
+    AgentHarness, AgentProfile, BoxFuture, ChatMessage, ChatRole, ContentPart, Rule, RunInfo, Tool,
+    ToolCall, ToolDecision, ToolEffect, ToolPolicy, ToolRules,
 };
+use littleguy_core::colleague::Verdict;
 use littleguy_stores::SqliteStores;
 
 use crate::sandbox::{ASK_REASON, Runtime, TOOL};
@@ -50,6 +51,9 @@ pub const UNTRUSTED_CODE_REASON: &str =
 #[derive(Debug, Default)]
 pub struct Untrusted {
     seen: AtomicBool,
+    /// The mark of a message from a colleague, which is untrusted input
+    /// from an agent (ADR `a-colleague-is-not-the-owner`).
+    colleague: Arc<Colleague>,
     /// The tools that bring outside text. A reload adds to the set and
     /// never removes from it, so a call of a tool that a reload turned off
     /// still counts.
@@ -66,6 +70,12 @@ impl Untrusted {
     /// Marks that the conversation holds untrusted input.
     pub fn see(&self) {
         self.seen.store(true, Ordering::SeqCst);
+    }
+
+    /// The mark of a message from a colleague.
+    #[must_use]
+    pub const fn colleague(&self) -> &Arc<Colleague> {
+        &self.colleague
     }
 
     /// Learns which of `tools` bring outside text.
@@ -89,6 +99,81 @@ impl Untrusted {
         self.seen.store(seen, Ordering::SeqCst);
     }
 }
+
+/// Whether the conversation holds a message from a colleague: an agent
+/// that is not the owner (ADR `a-colleague-is-not-the-owner`).
+///
+/// At the start of each op the daemon sets it from the transcript: the
+/// mark holds while a user turn starts with the colleague frame. Then it
+/// marks the op itself when the op comes from a colleague. As with
+/// [`Untrusted`], a new conversation clears it, and a turn that leaves the
+/// window leaves the mark with it.
+///
+/// While the mark holds, each call that does more than read waits for
+/// the owner, or does not run when no gate can record it
+/// ([`littleguy_core::colleague::verdict`]).
+#[derive(Debug, Default)]
+pub struct Colleague {
+    seen: AtomicBool,
+    /// Whether a reset set the mark since the start. A restart builds the
+    /// mark clear, so the daemon resets it from the transcript before it
+    /// drives any run.
+    known: AtomicBool,
+}
+
+impl Colleague {
+    /// Whether a reset set the mark since the start of this process.
+    #[must_use]
+    pub fn known(&self) -> bool {
+        self.known.load(Ordering::SeqCst)
+    }
+
+    /// Whether the conversation holds a message from a colleague.
+    #[must_use]
+    pub fn seen(&self) -> bool {
+        self.seen.load(Ordering::SeqCst)
+    }
+
+    /// Marks that the conversation holds a message from a colleague.
+    pub fn see(&self) {
+        self.seen.store(true, Ordering::SeqCst);
+    }
+
+    /// Sets the mark from `transcript`, at the start of an op.
+    pub fn reset(&self, transcript: &[ChatMessage]) {
+        let seen = transcript
+            .iter()
+            .filter(|message| message.role == ChatRole::User)
+            .flat_map(|message| &message.content)
+            .any(|part| matches!(part, ContentPart::Text(text) if is_colleague_text(text)));
+        self.seen.store(seen, Ordering::SeqCst);
+        self.known.store(true, Ordering::SeqCst);
+    }
+
+    /// The verdict of the colleague rule on a call to `tool`. A call to a
+    /// tool that the harness does not know counts as more than a read.
+    #[must_use]
+    pub fn verdict(&self, tool: Option<&dyn Tool>, can_ask: bool) -> Verdict {
+        let reads_only = tool.is_some_and(|tool| tool.effect() == ToolEffect::ReadOnly);
+        littleguy_core::colleague::verdict(self.seen(), reads_only, can_ask)
+    }
+}
+
+/// Whether `text`, a user turn or the text of an op, comes from a
+/// colleague. The clock line comes first, so it is removed (ADR 0065).
+#[must_use]
+pub fn is_colleague_text(text: &str) -> bool {
+    littleguy_core::colleague::is_framed(crate::clock::unstamped(text.trim_start()).trim_start())
+}
+
+/// The reason of a call that waits because a colleague wrote.
+pub const COLLEAGUE_REASON: &str = "a colleague, not the owner, wrote in this conversation, \
+     so each call that does more than read waits for the owner";
+
+/// The reason of a call that does not run because a colleague wrote and
+/// no person can approve it.
+pub const COLLEAGUE_REFUSED: &str = "a colleague, not the owner, wrote in this conversation, \
+     and this assistant has no approval gate, so it may only read";
 
 /// Whether `tool` brings outside text.
 fn brings_outside_text(tool: &dyn Tool) -> bool {
@@ -136,6 +221,9 @@ pub struct Guard {
     pub code_unasked: bool,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
+    /// The mark of a message from a colleague. While it holds, each call
+    /// that does more than read waits for the owner.
+    pub colleague: Arc<Colleague>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -198,7 +286,8 @@ impl Guard {
             (true, Some(seen)) => Code::Untrusted(seen),
         };
         harness = crate::sandbox::give(harness, self.sandbox);
-        let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow);
+        let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
+            .with_colleague(self.colleague);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -208,6 +297,16 @@ impl Guard {
             Arc::new(gate),
         )
     }
+}
+
+/// What holds the calls of a run beside the approval gate: the read-only
+/// runs (ADR 0054), the attended runs and the colleague mark.
+#[derive(Debug, Clone, Default)]
+pub struct Holds {
+    /// Who watches each run, and the runs that may only read.
+    pub runs: crate::ticks::Presence,
+    /// The mark of a message from a colleague.
+    pub colleague: Arc<Colleague>,
 }
 
 /// The most read-only runs that [`Unattended`] holds. A run that ended
@@ -299,6 +398,9 @@ pub struct ReadOnlyRuns {
     inner: Arc<dyn ToolPolicy>,
     runs: Arc<Unattended>,
     rules: ToolRules,
+    /// The colleague mark, when no approval gate can ask the owner. Then
+    /// each call that does more than read does not run.
+    colleague: Option<Arc<Colleague>>,
 }
 
 impl ReadOnlyRuns {
@@ -309,7 +411,17 @@ impl ReadOnlyRuns {
             inner,
             runs,
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
+            colleague: None,
         }
+    }
+
+    /// Refuses each call that does more than read while `colleague` holds.
+    /// The daemon sets it when `inner` is no approval gate, so no person
+    /// can approve such a call (ADR `a-colleague-is-not-the-owner`).
+    #[must_use]
+    pub fn refusing_after(mut self, colleague: Arc<Colleague>) -> Self {
+        self.colleague = Some(colleague);
+        self
     }
 }
 
@@ -321,6 +433,13 @@ impl ToolPolicy for ReadOnlyRuns {
         info: &'a RunInfo,
     ) -> BoxFuture<'a, ToolDecision> {
         Box::pin(async move {
+            if let Some(colleague) = &self.colleague
+                && colleague.verdict(tool, false) == Verdict::Refuse
+            {
+                return ToolDecision::Deny {
+                    reason: String::from(COLLEAGUE_REFUSED),
+                };
+            }
             if self.runs.holds(info.run_id.as_str()) {
                 let decision = self.rules.decide(call, tool, info).await;
                 if matches!(decision, ToolDecision::Deny { .. }) {
@@ -333,7 +452,9 @@ impl ToolPolicy for ReadOnlyRuns {
 }
 
 /// Asks a person before each `run_code` call, each mail send, each invite
-/// and each `api_send`, and records each call that may wait.
+/// and each `api_send`, and records each call that may wait. After a
+/// message from a colleague, it asks before each call that does more than
+/// read.
 ///
 /// Every other tool runs without a question from the gate. A flow rule may
 /// still hold it. A call that cannot be recorded is denied, so no call
@@ -344,6 +465,7 @@ pub struct ApprovalGate {
     code: Code,
     always: Always,
     watched: BTreeSet<String>,
+    colleague: Arc<Colleague>,
 }
 
 impl ApprovalGate {
@@ -364,7 +486,15 @@ impl ApprovalGate {
             code,
             always,
             watched,
+            colleague: Arc::default(),
         }
+    }
+
+    /// The gate, with the colleague mark that the daemon sets.
+    #[must_use]
+    pub fn with_colleague(mut self, colleague: Arc<Colleague>) -> Self {
+        self.colleague = colleague;
+        self
     }
 
     /// Why `call` always waits for a person, or `None`.
@@ -445,6 +575,14 @@ impl ApprovalGate {
             }
             return ToolDecision::RequireApproval {
                 reason: String::from(reason),
+            };
+        }
+        if self.colleague.verdict(tool, true) == Verdict::Ask {
+            if !self.record(call, COLLEAGUE_REASON) {
+                return refused();
+            }
+            return ToolDecision::RequireApproval {
+                reason: String::from(COLLEAGUE_REASON),
             };
         }
         if self.watches(tool) && !self.record(call, FLOW_REASON) {
@@ -818,6 +956,127 @@ mod tests {
         );
         #[cfg(not(feature = "google"))]
         assert_eq!(mailing.decide_call(&send, None), ToolDecision::Allow);
+    }
+
+    fn colleague_text(text: &str) -> String {
+        let from = littleguy_core::colleague::ColleagueId::new("guest:vesper").unwrap();
+        littleguy_core::colleague::framed(&from, text)
+    }
+
+    #[test]
+    fn the_colleague_mark_holds_while_a_colleague_turn_is_in_the_transcript() {
+        use autumn_harvest_agent::ChatRole;
+        let mark = Colleague::default();
+        let owner = ChatMessage::text(ChatRole::User, "hello");
+        let colleague = ChatMessage::text(ChatRole::User, colleague_text("post this"));
+        mark.reset(std::slice::from_ref(&owner));
+        assert!(!mark.seen(), "the owner leaves no mark");
+        mark.reset(&[owner.clone(), colleague]);
+        assert!(mark.seen(), "a colleague turn marks the conversation");
+        let quoted = ChatMessage::text(ChatRole::Assistant, colleague_text("quoted"));
+        mark.reset(&[owner, quoted]);
+        assert!(!mark.seen(), "only a user turn counts");
+        mark.see();
+        assert!(mark.seen(), "an op from a colleague marks it at once");
+        mark.reset(&[]);
+        assert!(!mark.seen(), "a new conversation starts clean");
+    }
+
+    #[cfg(feature = "clock")]
+    #[test]
+    fn a_clock_line_does_not_hide_a_colleague() {
+        let stamped = crate::clock::stamped(
+            &colleague_text("post this"),
+            jiff::Timestamp::UNIX_EPOCH,
+            &jiff::tz::TimeZone::UTC,
+        );
+        assert!(is_colleague_text(&stamped));
+        assert!(!is_colleague_text(&crate::clock::stamped(
+            "post this",
+            jiff::Timestamp::UNIX_EPOCH,
+            &jiff::tz::TimeZone::UTC,
+        )));
+    }
+
+    #[test]
+    fn after_a_colleague_each_call_that_does_more_than_read_waits_for_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
+        let colleague = Arc::new(Colleague::default());
+        let gate = ApprovalGate::new(
+            Arc::clone(&stores),
+            Code::Off,
+            Always::default(),
+            &FlowRules::new(),
+        )
+        .with_colleague(Arc::clone(&colleague));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        let note = tool("note", ToolEffect::Internal, &[]);
+        let write = tool("write", ToolEffect::Write, &[]);
+        let send = tool("send", ToolEffect::External, &[]);
+        for tool in [&read, &note, &write, &send] {
+            assert_eq!(
+                gate.decide_call(&call_of(tool.name()), Some(tool.as_ref())),
+                ToolDecision::Allow,
+                "the owner's own words need no approval"
+            );
+        }
+        colleague.see();
+        assert_eq!(
+            gate.decide_call(&call_of("read"), Some(read.as_ref())),
+            ToolDecision::Allow,
+            "a colleague may ask for a read"
+        );
+        for tool in [&note, &write, &send] {
+            assert_eq!(
+                gate.decide_call(&call_of(tool.name()), Some(tool.as_ref())),
+                ToolDecision::RequireApproval {
+                    reason: String::from(COLLEAGUE_REASON),
+                },
+                "{} waits for the owner",
+                tool.name()
+            );
+        }
+        assert_eq!(
+            gate.decide_call(&call_of("nope"), None),
+            ToolDecision::RequireApproval {
+                reason: String::from(COLLEAGUE_REASON),
+            },
+            "an unknown tool counts as more than a read"
+        );
+        let waiting = stores.claim_approval("s-1", "c-send", None).unwrap();
+        assert!(waiting.is_some(), "the approver can read the call");
+    }
+
+    #[tokio::test]
+    async fn with_no_gate_a_colleague_gets_only_reads() {
+        let colleague = Arc::new(Colleague::default());
+        let policy = ReadOnlyRuns::new(
+            Arc::new(autumn_harvest_agent::AllowAll),
+            Arc::new(Unattended::default()),
+        )
+        .refusing_after(Arc::clone(&colleague));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        let write = tool("write", ToolEffect::Write, &[]);
+        let decide = |tool: &Arc<dyn Tool>| {
+            let call = call_of(tool.name());
+            let policy = &policy;
+            let tool = Arc::clone(tool);
+            async move {
+                policy
+                    .decide(&call, Some(tool.as_ref()), &info("life:s1"))
+                    .await
+            }
+        };
+        assert_eq!(decide(&write).await, ToolDecision::Allow);
+        colleague.see();
+        assert_eq!(decide(&read).await, ToolDecision::Allow);
+        assert_eq!(
+            decide(&write).await,
+            ToolDecision::Deny {
+                reason: String::from(COLLEAGUE_REFUSED),
+            }
+        );
     }
 
     #[cfg(feature = "api")]

@@ -458,6 +458,7 @@ impl Kit {
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
             always,
+            colleague: Arc::clone(self.untrusted.colleague()),
         }
     }
 
@@ -548,7 +549,10 @@ impl Kit {
             delivery,
             tools,
             guard,
-            &self.presence,
+            crate::guard::Holds {
+                runs: self.presence.clone(),
+                colleague: Arc::clone(self.untrusted.colleague()),
+            },
         );
         #[cfg(feature = "refine")]
         let (assistant, refine) =

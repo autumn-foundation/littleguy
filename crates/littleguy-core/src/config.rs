@@ -534,6 +534,9 @@ pub enum SanMateoError {
          so remove it"
     )]
     RemoteLocalKey(String),
+    /// The link of a GitHub App is not `https://github.com/apps/<slug>`.
+    #[error("app_link `{0}` is not a GitHub App link such as https://github.com/apps/my-app")]
+    AppLink(String),
 }
 
 /// The address of the web pages when the config names none.
@@ -2996,11 +2999,16 @@ struct RawIntegration {
     provider: String,
     /// The OAuth client id.
     client_id: Option<String>,
-    /// The variable that holds the OAuth client secret.
+    /// The variable that holds the OAuth client secret. For a GitHub App,
+    /// the variable holds the PEM private key of the app.
     client_secret_env: Option<String>,
     /// The scopes to ask for.
     #[serde(default)]
     scopes: Vec<String>,
+    /// The public link of a GitHub App, such as
+    /// `https://github.com/apps/my-app`, for the provider `github-app`. A
+    /// connect goes to the install page of the app.
+    app_link: Option<String>,
 }
 
 /// One OAuth integration that San Mateo keeps tokens for.
@@ -3016,6 +3024,8 @@ pub struct Integration {
     pub client_secret_env: Option<String>,
     /// The scopes to ask for.
     pub scopes: Vec<String>,
+    /// The public link of a GitHub App, with no trailing slash.
+    pub app_link: Option<String>,
 }
 
 /// A San Mateo proxy elsewhere that keeps the connections.
@@ -3059,13 +3069,11 @@ fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
         if raw.catalog.is_some() {
             return Err(SanMateoError::RemoteLocalKey(String::from("catalog")));
         }
-        if let Some(i) = raw
-            .integration
-            .iter()
-            .find(|i| i.client_id.is_some() || i.client_secret_env.is_some())
-        {
+        if let Some(i) = raw.integration.iter().find(|i| {
+            i.client_id.is_some() || i.client_secret_env.is_some() || i.app_link.is_some()
+        }) {
             return Err(SanMateoError::RemoteLocalKey(format!(
-                "integration `{}` client_id or client_secret_env",
+                "integration `{}` client_id, client_secret_env or app_link",
                 i.key
             )));
         }
@@ -3098,12 +3106,14 @@ fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
             if let Some(var) = i.client_secret_env.as_deref().filter(|v| !is_variable(v)) {
                 return Err(SanMateoError::Variable(var.to_owned()));
             }
+            let app_link = i.app_link.map(app_link).transpose()?;
             Ok(Integration {
                 key: i.key,
                 provider: i.provider,
                 client_id: i.client_id.filter(|c| !c.is_empty()),
                 client_secret_env: i.client_secret_env,
                 scopes: i.scopes,
+                app_link,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -3113,6 +3123,24 @@ fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
         integrations,
         catalog: raw.catalog.map(PathBuf::from),
     })
+}
+
+/// Checks the public link of a GitHub App: `https://github.com/apps/` and
+/// a slug. Returns it with no trailing slash.
+fn app_link(link: String) -> Result<String, SanMateoError> {
+    let trimmed = link.trim_end_matches('/');
+    let slug = trimmed.strip_prefix("https://github.com/apps/");
+    let plain = slug.is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    });
+    if plain {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(SanMateoError::AppLink(link))
+    }
 }
 
 /// Checks the remote of a San Mateo section.
@@ -5447,6 +5475,7 @@ mod tests {
                     client_id: Some(String::from("c")),
                     client_secret_env: Some(String::from("LG_G_SECRET")),
                     scopes: vec![String::from("s1")],
+                    app_link: None,
                 },
                 Integration {
                     key: String::from("gh.work"),
@@ -5454,9 +5483,41 @@ mod tests {
                     client_id: None,
                     client_secret_env: None,
                     scopes: Vec::new(),
+                    app_link: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_github_app_integration_keeps_its_link() {
+        let parse = |link: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\n[[san_mateo.integration]]\nkey = \"pr\"\n\
+                 provider = \"github-app\"\nclient_id = \"123\"\n\
+                 client_secret_env = \"LG_APP_KEY\"\napp_link = \"{link}\"\n"
+            ))
+        };
+        let config = parse("https://github.com/apps/lg-patches/").unwrap();
+        let section = config.san_mateo.unwrap();
+        assert_eq!(
+            section.integrations[0].app_link.as_deref(),
+            Some("https://github.com/apps/lg-patches")
+        );
+        for bad in [
+            "http://github.com/apps/x",
+            "https://github.com/apps/",
+            "https://evil.example/apps/x",
+            "https://github.com/apps/x/../y",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let remote = Config::parse(
+            "owner = \"m\"\n[san_mateo]\nremote = { url = \"https://zerg.example\", \
+             bearer_env = \"ZERG_MCP_TOKEN\" }\n[[san_mateo.integration]]\nkey = \"pr\"\n\
+             provider = \"github-app\"\napp_link = \"https://github.com/apps/x\"\n",
+        );
+        assert!(remote.is_err(), "the remote keeps the app");
     }
 
     #[test]

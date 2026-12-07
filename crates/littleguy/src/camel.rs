@@ -611,6 +611,9 @@ impl Camel {
                     route_id: route_id.clone(),
                     command_id: command_id(),
                     causation_id: None,
+                    // A reload removes the route. `None` keeps the default
+                    // shutdown bound of the route registry, as camel 0.57 did.
+                    stop_budget: None,
                 },
                 RuntimeCommand::RemoveRoute {
                     route_id: route_id.clone(),

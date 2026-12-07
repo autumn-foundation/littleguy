@@ -1,64 +1,77 @@
 //! The San Mateo store of the OAuth connections, in SQLite. Feature
 //! `oauth`.
 //!
-//! The published `san-mateo-sqlite` 0.2.0 keeps one connection open for
-//! its whole life. A tenant database of a fleet cannot allow that, because
-//! the replicator is its one checkpointer (ADR 0017). So
-//! [`SanMateoStore::open_shared`] runs the same SQL on a connection per
-//! call, with the checkpoint off. The tables, the migrations and the sealed
-//! values do not change.
+//! A tenant database of a fleet has one checkpointer, the replicator (ADR
+//! 0017). So no store connection may checkpoint the file. The published
+//! `san-mateo-sqlite` store takes a connection factory since 0.3.0
+//! ([`SqliteStore::with_connector`]). This module gives it a factory that
+//! turns the checkpoint off and attaches the SQL profile. The store opens
+//! a connection per operation, and drops it at the end.
+//!
+//! A store connection never checkpoints on close, also in the file of one
+//! agent. There the automatic checkpoint of SQLite folds the WAL in, after
+//! a commit that passes its size. So the rows can be in the WAL file, and
+//! a copy of the store takes the `-wal` file too.
 //!
 //! [`SanMateoStore::import`] moves the rows of `san-mateo.db` into a tenant
 //! database once. Each secret stays sealed under `LG_SAN_MATEO_KEY`, so the
 //! tenant file and its replica hold no plain token or client secret.
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 use san_mateo::{Error, Result};
+use san_mateo_sqlite::SqliteStore;
 
-mod rows;
-mod sql;
 #[cfg(test)]
 mod tests;
 
 /// The tables that a move copies, parents first. The move leaves out the
 /// leases of the old process and the migration log, which the new store
 /// writes itself.
-pub const TABLES: [&str; 6] = [
+pub const TABLES: [&str; 10] = [
     "sm_integrations",
     "sm_connections",
     "sm_connect_sessions",
     "sm_oauth_sessions",
     "sm_records",
     "sm_sync_states",
+    "sm_api_keys",
+    "sm_environment_states",
+    "sm_grants",
+    "sm_grant_calls",
 ];
 
 /// The tables of the schema that a move does not copy.
 pub const NOT_MOVED: [&str; 2] = ["sm_leases", "sm_schema_migrations"];
 
-/// Where the connection of a call comes from.
-enum Source {
-    /// One connection for the life of the store.
-    Held(Connection),
-    /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns.
-    Shared(PathBuf),
-}
+/// Opens one connection to the store file.
+type Connect = dyn Fn() -> rusqlite::Result<Connection> + Send + Sync;
 
-/// A San Mateo store in SQLite.
+/// A San Mateo store in SQLite: the published [`SqliteStore`], and the
+/// move of an old file.
 ///
-/// A clone shares the source of the original. The calls of one store run
-/// one after the other.
+/// It dereferences to the [`SqliteStore`], so each `Store` operation is a
+/// call on it. A clone shares the store of the original.
 #[derive(Clone)]
 pub struct SanMateoStore {
-    source: Arc<Mutex<Source>>,
+    store: SqliteStore,
+    connect: Arc<Connect>,
 }
 
 impl std::fmt::Debug for SanMateoStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SanMateoStore").finish_non_exhaustive()
+    }
+}
+
+impl Deref for SanMateoStore {
+    type Target = SqliteStore;
+
+    fn deref(&self) -> &SqliteStore {
+        &self.store
     }
 }
 
@@ -69,127 +82,72 @@ fn db(e: impl std::fmt::Display) -> Error {
 }
 
 impl SanMateoStore {
-    /// Opens or makes the file at `path` in WAL mode, and holds one
-    /// connection to it. Call [`Self::migrate`] before the first use.
+    /// Opens or makes the file at `path`, the store of one agent, and puts
+    /// it in WAL mode. Call [`Self::migrate`] before the first use.
     ///
     /// # Errors
     ///
     /// [`Error::Store`] when SQLite cannot open the file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut conn = Connection::open(path).map_err(db)?;
-        crate::sql_profile::global()
-            .attach(&mut conn, crate::sql_profile::DbName::OAuth)
-            .map_err(db)?;
-        conn.busy_timeout(crate::BUSY_TIMEOUT).map_err(db)?;
-        conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path).map_err(db)?;
         let mode: String = conn
             .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .map_err(db)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(db(format!("the journal mode is {mode}, not wal")));
         }
-        Ok(Self::from_source(Source::Held(conn)))
+        drop(conn);
+        Ok(Self::with(move || profiled(Connection::open(&path)?)))
     }
 
     /// Opens the store in the shared file at `path`, the tenant database
-    /// of a fleet. Each call opens its own connection with the checkpoint
-    /// off ([`crate::connect_shared`]). Call [`Self::migrate`] before the
-    /// first use.
+    /// of a fleet. Each operation opens its own connection with the
+    /// checkpoint off ([`crate::connect_shared`]). Call [`Self::migrate`]
+    /// before the first use.
     ///
     /// # Errors
     ///
     /// [`Error::Store`] when the file does not exist or does not open.
     pub fn open_shared(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        drop(connect(&path).map_err(db)?);
-        Ok(Self::from_source(Source::Shared(path)))
+        drop(crate::connect_shared(&path).map_err(db)?);
+        Ok(Self::with(move || profiled(crate::connect_shared(&path)?)))
     }
 
-    fn from_source(source: Source) -> Self {
+    fn with(connect: impl Fn() -> rusqlite::Result<Connection> + Send + Sync + 'static) -> Self {
+        let connect: Arc<Connect> = Arc::new(connect);
+        let factory = Arc::clone(&connect);
         Self {
-            source: Arc::new(Mutex::new(source)),
+            store: SqliteStore::with_connector(move || factory()),
+            connect,
         }
     }
 
-    /// Runs `f` with a connection, on the blocking thread pool.
-    ///
-    /// The function is not `async`, so `#[track_caller]` sees the
-    /// operation that calls it. The profile records that call site.
-    #[track_caller]
-    pub(crate) fn run<T, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, F>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
-    {
-        self.call(f)
+    /// The store, for `SanMateo::builder().store(..)`.
+    #[must_use]
+    pub fn sqlite(&self) -> SqliteStore {
+        self.store.clone()
     }
 
-    /// [`Self::run`] for a step whose error is not a SQLite error.
-    #[track_caller]
-    fn call<T, E, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, E, F>
+    /// Runs `f` on a connection of its own, on the blocking thread pool.
+    /// The step runs beside the store, so `f` must not hold a write
+    /// transaction longer than one statement needs.
+    pub(crate) async fn run<T, E, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         E: std::fmt::Display,
         F: FnOnce(&mut Connection) -> std::result::Result<T, E> + Send + 'static,
     {
-        let source = Arc::clone(&self.source);
-        let site = std::panic::Location::caller();
-        async move {
-            tokio::task::spawn_blocking(move || {
-                // A panic in `f` drops its transaction, which rolls back. So the
-                // source stays usable after a poisoned lock.
-                let profiler = crate::sql_profile::global();
-                let name = crate::sql_profile::DbName::OAuth;
-                let asked = std::time::Instant::now();
-                let mut source = source.lock().unwrap_or_else(PoisonError::into_inner);
-                let waited = asked.elapsed();
-                match &mut *source {
-                    Source::Held(conn) => profiler.run(name, site, waited, conn, f).map_err(db),
-                    Source::Shared(path) => {
-                        let mut conn = connect(path).map_err(db)?;
-                        profiler.attach(&mut conn, name).map_err(db)?;
-                        profiler.run(name, site, waited, &mut conn, f).map_err(db)
-                    }
-                }
-            })
-            .await
-            .map_err(db)?
-        }
-    }
-
-    /// Applies the migrations of `san-mateo-sqlite` that are not applied
-    /// yet. Returns the versions that it applied.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Store`] when a migration fails.
-    pub async fn migrate(&self) -> Result<Vec<&'static str>> {
-        self.run(|c| {
-            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS sm_schema_migrations \
-                 (version TEXT PRIMARY KEY NOT NULL, applied_at INTEGER NOT NULL) STRICT",
-            )?;
-            let applied: Vec<String> = tx
-                .prepare("SELECT version FROM sm_schema_migrations")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut done = Vec::new();
-            for (version, sql) in san_mateo_sqlite::MIGRATIONS {
-                if applied.iter().any(|a| a == version) {
-                    continue;
-                }
-                tx.execute_batch(sql)?;
-                tx.execute(
-                    "INSERT INTO sm_schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                    rusqlite::params![version, chrono::Utc::now().timestamp_micros()],
-                )?;
-                done.push(*version);
-            }
-            tx.commit()?;
-            Ok(done)
+        let connect = Arc::clone(&self.connect);
+        tokio::task::spawn_blocking(move || {
+            let mut conn = connect().map_err(db)?;
+            conn.busy_timeout(crate::BUSY_TIMEOUT).map_err(db)?;
+            conn.pragma_update(None, "foreign_keys", true).map_err(db)?;
+            f(&mut conn).map_err(db)
         })
         .await
+        .map_err(db)?
     }
 
     /// Copies each row of [`TABLES`] in the file at `old` into this store,
@@ -203,12 +161,12 @@ impl SanMateoStore {
     /// [`Error::Store`] when `old` does not open, or the copy fails.
     pub async fn import(&self, old: &Path) -> Result<bool> {
         // A store with rows takes nothing, so it does not open `old`.
-        if !self.call(|c| crate::tables_empty(c, &TABLES)).await? {
+        if !self.run(|c| crate::tables_empty(c, &TABLES)).await? {
             return Ok(false);
         }
         migrate_old(old).await?;
-        let old = old.to_path_buf();
-        self.call(move |c| crate::import_tables(c, &old, &TABLES))
+        let old: PathBuf = old.to_path_buf();
+        self.run(move |c| crate::import_tables(c, &old, &TABLES))
             .await
     }
 
@@ -222,9 +180,15 @@ impl SanMateoStore {
     /// compare fails.
     pub async fn holds(&self, old: &Path) -> Result<bool> {
         let old = old.to_path_buf();
-        self.call(move |c| crate::holds_rows(c, &old, &TABLES))
-            .await
+        self.run(move |c| crate::holds_rows(c, &old, &TABLES)).await
     }
+}
+
+/// Attaches the SQL profile to a store connection, so `/sql` shows the
+/// statements of the OAuth store.
+fn profiled(mut conn: Connection) -> rusqlite::Result<Connection> {
+    crate::sql_profile::global().attach(&mut conn, crate::sql_profile::DbName::OAuth)?;
+    Ok(conn)
 }
 
 /// Brings the file at `old` up to the current schema, so that it has each
@@ -233,13 +197,4 @@ async fn migrate_old(old: &Path) -> Result<()> {
     let store = SanMateoStore::open(old)?;
     store.migrate().await?;
     Ok(())
-}
-
-/// A connection to the shared file at `path`: the checkpoint off, and the
-/// foreign keys on. SQLite checks the keys only when a connection turns
-/// them on, and the schema cascades a delete through them.
-fn connect(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = crate::connect_shared(path)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    Ok(conn)
 }

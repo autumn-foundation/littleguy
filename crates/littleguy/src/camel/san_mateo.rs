@@ -5,6 +5,12 @@
 //! the integrations of `[san_mateo]`. A step with no `connectionId` takes
 //! the newest connection of the owner at each call, so a connection that
 //! the owner makes after the start works at once.
+//!
+//! San Mateo 0.2 does not send a `POST` or `PATCH` again after a 5xx or a
+//! network error unless the call has an idempotency key. So each such step
+//! gets a key from the message id of the route and the step URI, when the
+//! exchange has none yet ([`idempotency_key`]). A file that is read again
+//! keeps its message id, so the provider sees the same key.
 
 use std::sync::Arc;
 
@@ -17,6 +23,8 @@ use camel_component_api::{
 use san_mateo::SanMateo;
 use san_mateo_camel::{SCHEME, SanMateoComponent};
 use tower::ServiceExt;
+
+use super::tools::IDEMPOTENCY_HEADER;
 
 /// What the `san-mateo:` steps need: the San Mateo of the daemon, its
 /// environment, the owner, and the integrations of `[san_mateo]`.
@@ -114,10 +122,12 @@ impl Component for OwnerSanMateo {
         _ctx: &dyn ComponentContext,
     ) -> Result<Box<dyn Endpoint>, CamelError> {
         let (integration, named) = self.check(uri)?;
+        let keyed = !san_mateo::proxy::is_idempotent(&self.inner.endpoint_options(uri)?.method);
         Ok(Box::new(StepEndpoint {
             uri: uri.to_owned(),
             integration,
             named,
+            keyed,
             inner: self.inner.clone(),
             steps: Arc::clone(&self.steps),
         }))
@@ -129,8 +139,43 @@ struct StepEndpoint {
     uri: String,
     integration: String,
     named: bool,
+    /// The method is not idempotent, so the step sends a key.
+    keyed: bool,
     inner: SanMateoComponent,
     steps: Arc<SanMateoSteps>,
+}
+
+/// The idempotency key of the step `uri` for `exchange`: the route, the
+/// message id and a hash of the URI. Two steps of one route get two keys.
+/// `None` when the exchange has no message id.
+#[must_use]
+pub fn idempotency_key(exchange: &Exchange, uri: &str) -> Option<String> {
+    let text = |name: &str| {
+        exchange
+            .input
+            .header(name)
+            .and_then(|value| value.as_str().map(ToOwned::to_owned))
+    };
+    let id = text(super::ID_HEADER)?;
+    let route = text(super::ROUTE_HEADER).unwrap_or_default();
+    Some(format!("lg:{route}:{id}:{:016x}", crate::fnv::fnv1a(uri)))
+}
+
+/// Sets the idempotency key of the step `uri`, unless the exchange has one.
+fn add_key(exchange: &mut Exchange, uri: &str) {
+    let has_key = exchange
+        .input
+        .header(IDEMPOTENCY_HEADER)
+        .and_then(|value| value.as_str())
+        .is_some_and(|key| !key.trim().is_empty());
+    if has_key {
+        return;
+    }
+    if let Some(key) = idempotency_key(exchange, uri) {
+        exchange
+            .input
+            .set_header(IDEMPOTENCY_HEADER, camel_api::Value::String(key));
+    }
 }
 
 /// The URI of a step with its connection: `uri` as it is when it names
@@ -193,14 +238,68 @@ impl Endpoint for StepEndpoint {
         _ctx: &ProducerContext,
     ) -> Result<BoxProcessor, CamelError> {
         let (uri, integration, named) = (self.uri.clone(), self.integration.clone(), self.named);
-        let (inner, steps) = (self.inner.clone(), Arc::clone(&self.steps));
+        let (keyed, inner, steps) = (self.keyed, self.inner.clone(), Arc::clone(&self.steps));
         Ok(BoxProcessor::from_fn(move |exchange| {
             let (uri, integration) = (uri.clone(), integration.clone());
             let (inner, steps) = (inner.clone(), Arc::clone(&steps));
             async move {
+                let mut exchange = exchange;
+                if keyed {
+                    add_key(&mut exchange, &uri);
+                }
                 let uri = connected(&uri, &integration, named, &steps).await?;
                 send(uri, inner, exchange).await
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camel_api::{Message, Value};
+
+    use super::*;
+
+    fn exchange(id: Option<&str>) -> Exchange {
+        let mut message = Message::new("body");
+        message.set_header(super::super::ROUTE_HEADER, Value::from("news"));
+        if let Some(id) = id {
+            message.set_header(super::super::ID_HEADER, Value::from(id));
+        }
+        Exchange::new(message)
+    }
+
+    #[test]
+    fn a_key_names_the_route_the_message_and_the_step() {
+        let ex = exchange(Some("timer:t@1"));
+        let a = idempotency_key(&ex, "san-mateo:acme?path=/a&method=POST").unwrap();
+        let b = idempotency_key(&ex, "san-mateo:acme?path=/b&method=POST").unwrap();
+        assert!(a.starts_with("lg:news:timer:t@1:"), "{a}");
+        assert_ne!(a, b, "two steps get two keys");
+        assert_eq!(
+            a,
+            idempotency_key(&ex, "san-mateo:acme?path=/a&method=POST").unwrap(),
+            "the same message gets the same key"
+        );
+    }
+
+    #[test]
+    fn an_exchange_with_no_message_id_gets_no_key() {
+        assert!(idempotency_key(&exchange(None), "san-mateo:acme").is_none());
+    }
+
+    #[test]
+    fn a_key_of_the_caller_stays() {
+        let mut ex = exchange(Some("timer:t@1"));
+        ex.input
+            .set_header(IDEMPOTENCY_HEADER, Value::from("run-1:call-1"));
+        add_key(&mut ex, "san-mateo:acme?method=POST");
+        assert_eq!(
+            ex.input.header(IDEMPOTENCY_HEADER).and_then(Value::as_str),
+            Some("run-1:call-1")
+        );
+        let mut ex = exchange(Some("timer:t@1"));
+        add_key(&mut ex, "san-mateo:acme?method=POST");
+        assert!(ex.input.header(IDEMPOTENCY_HEADER).is_some());
     }
 }

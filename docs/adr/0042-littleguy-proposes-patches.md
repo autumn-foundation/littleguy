@@ -193,3 +193,27 @@ sequenceDiagram
   tells the assistant to say that a patch waits.
 - CI holds no secrets today. A later job that needs a secret must not run
   for a `littleguy/` branch.
+
+## Amendment, 2026-12-07: a GitHub App
+
+San Mateo 0.2 has the `APP` auth mode and a built-in `github-app`
+provider. The patch integration can use it in place of the owner's
+token:
+
+```toml
+[[san_mateo.integration]]
+key = "littleguy-pr"
+provider = "github-app"
+client_id = "123456"                   # the app id
+client_secret_env = "LG_PR_APP_KEY"    # holds the PEM private key
+app_link = "https://github.com/apps/my-littleguy"
+```
+
+`lg connect littleguy-pr` goes to the install page of the app. GitHub
+calls back with the installation id, and San Mateo gets a new installation
+token before each one expires. Each commit and PR then shows the app as
+its author, not the owner. The app needs Contents and Pull requests read
+and write, and no Workflows permission. The ruleset on the base branch
+still keeps the merge with a person. The `github-pat` provider still
+works.
+

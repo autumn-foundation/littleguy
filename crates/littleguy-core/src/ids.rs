@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use autumn_harvest_agent::ToolContext;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -118,9 +119,53 @@ id_type!(
     "owner name"
 );
 
+/// The retry key of one tool call: the run, the tool round and the provider
+/// call id.
+///
+/// A retried call has the same key, so a store writes its row once, and a
+/// route sends one idempotency key. A provider may reuse a call id in a
+/// later round of the same run (issue #139). The round keeps that call
+/// apart, as the engine does when it names an approval wait (ADR 0008).
+#[must_use]
+pub fn call_key(ctx: &ToolContext) -> String {
+    format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ctx(run: &str, step: u32, call: &str) -> ToolContext {
+        ToolContext {
+            run_id: autumn_harvest_agent::RunId::new(run),
+            call_id: call.to_owned(),
+            session_id: None,
+            step,
+            workspace: None,
+        }
+    }
+
+    #[test]
+    fn a_call_key_names_the_run_the_round_and_the_call() {
+        assert_eq!(call_key(&ctx("run-1", 2, "call_0")), "run-1:2:call_0");
+    }
+
+    proptest::proptest! {
+        /// Within one run, two calls share a key only when they share the
+        /// round and the call id. A call id may hold a colon.
+        #[test]
+        fn a_call_key_tells_calls_of_one_run_apart(
+            step_a in 0_u32..1_000,
+            step_b in 0_u32..1_000,
+            call_a in "[a-z_:0-9]{1,8}",
+            call_b in "[a-z_:0-9]{1,8}",
+        ) {
+            let same = step_a == step_b && call_a == call_b;
+            let a = call_key(&ctx("run-1", step_a, &call_a));
+            let b = call_key(&ctx("run-1", step_b, &call_b));
+            proptest::prop_assert_eq!(a == b, same);
+        }
+    }
 
     #[test]
     fn a_printable_id_is_accepted() {

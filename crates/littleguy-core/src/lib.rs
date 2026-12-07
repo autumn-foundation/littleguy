@@ -39,7 +39,7 @@ pub use config::{
     ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, ToolsConfig, UiConfig,
     UserConfig, chat_user, discord_sender, san_mateo_integration, slack_sender,
 };
-pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId};
+pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};
 

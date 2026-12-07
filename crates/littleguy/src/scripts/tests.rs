@@ -159,6 +159,47 @@ async fn a_bad_name_runtime_or_description_is_refused() {
     assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
 }
 
+// Echo clone class `tool-call-key`: a retried call keeps its key, so the
+// store writes once. A new call with the same name revises the draft.
+#[tokio::test]
+async fn a_retried_propose_script_writes_once() {
+    let bench = Bench::new(false);
+    let id = bench.propose("echo-args", ECHO, "p1").await;
+    let first = bench.digest(id);
+    assert_eq!(bench.propose("echo-args", "echo two\n", "p1").await, id);
+    assert_eq!(bench.digest(id), first, "a retry does not revise");
+    assert_eq!(bench.propose("echo-args", "echo two\n", "p2").await, id);
+    assert_ne!(bench.digest(id), first, "a new call revises");
+}
+
+// Issue #139: a provider may reuse a call id in a later round of one run.
+// That call is a new call, so it revises the draft.
+#[tokio::test]
+async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
+    let bench = Bench::new(false);
+    let id = bench.propose("echo-args", ECHO, "p1").await;
+    let first = bench.digest(id);
+    let ctx = ToolContext {
+        run_id: RunId::new("run-1"),
+        call_id: String::from("p1"),
+        session_id: None,
+        step: 1,
+        workspace: None,
+    };
+    let draft = json!({
+        "name": "echo-args",
+        "runtime": "sh",
+        "description": "Print each argument on a line.",
+        "code": "echo two\n",
+    });
+    bench
+        .tool("propose_script")
+        .execute(draft, &ctx)
+        .await
+        .unwrap();
+    assert_ne!(bench.digest(id), first);
+}
+
 #[tokio::test]
 async fn acceptance_needs_the_digest_that_the_owner_read() {
     let bench = Bench::new(false);

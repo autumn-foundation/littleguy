@@ -34,7 +34,7 @@ use autumn_harvest_agent::Tool;
 ))]
 use autumn_harvest_agent::flow::labels;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
-use autumn_harvest_agent::{AgentError, ErrorKind, ToolContext};
+use autumn_harvest_agent::{AgentError, ErrorKind};
 #[cfg(any(
     feature = "plans",
     feature = "followups",
@@ -44,6 +44,8 @@ use autumn_harvest_agent::{AgentError, ErrorKind, ToolContext};
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use jiff::Timestamp;
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
 use littleguy_stores::plans::{Goal, Idea, Note};
@@ -54,13 +56,6 @@ use littleguy_stores::plans::{Goal, Idea, Note};
     feature = "self-debug"
 ))]
 use serde_json::{Value, json};
-
-/// The key of one tool call. A retried call has the same key, so the store
-/// adds its row once.
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
-fn call_key(ctx: &ToolContext) -> String {
-    format!("{}:{}", ctx.run_id.as_str(), ctx.call_id)
-}
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn now_ms() -> i64 {
@@ -724,7 +719,55 @@ fn goal_tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "plans")]
+    use autumn_harvest_agent::ToolContext;
+
     use super::*;
+
+    /// The context of the call `call` in round `step` of one run.
+    #[cfg(feature = "plans")]
+    fn ctx(call: &str, step: u32) -> ToolContext {
+        ToolContext {
+            run_id: autumn_harvest_agent::RunId::new("run-1"),
+            call_id: call.to_owned(),
+            session_id: None,
+            step,
+            workspace: None,
+        }
+    }
+
+    /// Calls `add_idea` in `ctx`, and returns the id of the idea.
+    #[cfg(feature = "plans")]
+    async fn add_idea(stores: &Arc<SqliteStores>, title: &str, ctx: &ToolContext) -> i64 {
+        let tools = goal_tools(stores);
+        let tool = tools.iter().find(|tool| tool.name() == "add_idea").unwrap();
+        let answer = tool
+            .execute(json!({"title": title, "body": "why"}), ctx)
+            .await
+            .unwrap();
+        answer["idea"].as_i64().unwrap()
+    }
+
+    // Echo clone class `tool-call-key`: a retried call keeps its key, so the
+    // store adds one row.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn a_retried_add_idea_adds_one_idea() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let first = add_idea(&stores, "A", &ctx("call_0", 0)).await;
+        assert_eq!(add_idea(&stores, "A", &ctx("call_0", 0)).await, first);
+        assert_ne!(add_idea(&stores, "B", &ctx("call_1", 0)).await, first);
+    }
+
+    // Issue #139: a provider may reuse a call id in a later round of one
+    // run. That call is a new call, so it adds a new idea.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn a_reused_call_id_in_a_later_round_adds_an_idea() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let first = add_idea(&stores, "A", &ctx("call_0", 0)).await;
+        assert_ne!(add_idea(&stores, "B", &ctx("call_0", 1)).await, first);
+    }
 
     #[test]
     fn every_tool_is_safe_unattended_and_none_accepts() {

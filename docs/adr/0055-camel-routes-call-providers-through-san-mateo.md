@@ -73,7 +73,8 @@ The facts that bind the design:
      `call_route` calls it, and a held run may call it too.
    - Any other route is `send_route`. Its effect is `external`, and each
      call waits for the owner, as `api_send` does.
-   - The header `LittleguyMessageId` is the run id and the call id.
+   - The header `LittleguyMessageId` is the run id, the tool round and
+     the call id (`littleguy_core::call_key`, issue #139).
      `send_route` also sends it upstream as `Idempotency-Key`, so a
      provider that supports the header runs a retried call once.
    - The owner writes each tool route. The model picks a route and a

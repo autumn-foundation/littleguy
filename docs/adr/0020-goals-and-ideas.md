@@ -42,7 +42,10 @@ must not set its own agenda.
   caps open ideas (100), proposed goals (20), active goals (50) and notes
   per item (50), so a run that loops stops at a cap.
 - **A retried call adds one row.** Each insert carries the key of its tool
-  call, the run id and the provider call id. A retry has the same key.
+  call, the run id, the tool round and the provider call id
+  (`littleguy_core::call_key`). A retry has the same key. A provider may
+  reuse a call id in a later round, so the round is part of the key
+  (issue #139).
 - **`list_plans` is untrusted.** An idea or a note can hold what a
   research read, so the listing carries the `untrusted_input` label.
 - **The Workspace page shows them.** Goals and ideas sit above the files.

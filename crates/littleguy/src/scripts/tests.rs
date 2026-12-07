@@ -172,6 +172,34 @@ async fn a_retried_propose_script_writes_once() {
     assert_ne!(bench.digest(id), first, "a new call revises");
 }
 
+// Issue #139: a provider may reuse a call id in a later round of one run.
+// That call is a new call, so it revises the draft.
+#[tokio::test]
+async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
+    let bench = Bench::new(false);
+    let id = bench.propose("echo-args", ECHO, "p1").await;
+    let first = bench.digest(id);
+    let ctx = ToolContext {
+        run_id: RunId::new("run-1"),
+        call_id: String::from("p1"),
+        session_id: None,
+        step: 1,
+        workspace: None,
+    };
+    let draft = json!({
+        "name": "echo-args",
+        "runtime": "sh",
+        "description": "Print each argument on a line.",
+        "code": "echo two\n",
+    });
+    bench
+        .tool("propose_script")
+        .execute(draft, &ctx)
+        .await
+        .unwrap();
+    assert_ne!(bench.digest(id), first);
+}
+
 #[tokio::test]
 async fn acceptance_needs_the_digest_that_the_owner_read() {
     let bench = Bench::new(false);

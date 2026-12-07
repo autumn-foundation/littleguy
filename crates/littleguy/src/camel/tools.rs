@@ -19,7 +19,7 @@ use std::time::Duration;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
 use camel_api::{Body, BoxProcessor, Exchange, Message, Value as CamelValue};
-use littleguy_core::CamelRoute;
+use littleguy_core::{CamelRoute, call_key};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -271,7 +271,7 @@ impl RouteTool {
             ))
         })?;
         let mut message = Message::new(body_of(input));
-        let key = format!("{}:{}", ctx.run_id.as_str(), ctx.call_id);
+        let key = call_key(ctx);
         message.set_header(ID_HEADER, CamelValue::String(key.clone()));
         if self.kind == Kind::Send {
             message.set_header(IDEMPOTENCY_HEADER, CamelValue::String(key));
@@ -432,6 +432,26 @@ mod tests {
         assert_eq!(approval_reason(CALL_TOOL), None);
     }
 
+    // Issue #139: a provider may reuse a call id in a later round of one
+    // run. That send is a new call, so it carries a new idempotency key.
+    #[tokio::test]
+    async fn a_reused_call_id_in_a_later_round_sends_a_new_key() {
+        let calls = Calls::default();
+        let seen = Seen::default();
+        calls.insert("issue", echo(&seen, Body::Empty, Some(201)));
+        let tools = route_tools(&[route("issue", false, 5)], &calls);
+        let send = tool(&tools, SEND_TOOL);
+        let later = ToolContext { step: 1, ..ctx() };
+        for ctx in [ctx(), ctx(), later] {
+            send.execute(json!({"route": "issue", "body": "x"}), &ctx)
+                .await
+                .unwrap();
+        }
+        let keys: Vec<Option<String>> = seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
+        assert_eq!(keys[0], keys[1], "a retry sends the same key");
+        assert_ne!(keys[0], keys[2], "a later round sends a new key");
+    }
+
     #[tokio::test]
     async fn a_call_sends_its_body_and_reads_the_answer() {
         let calls = Calls::default();
@@ -465,10 +485,14 @@ mod tests {
         assert_eq!(text["status"], json!(201));
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].0.as_deref(), Some("run-1:c-1"));
+        assert_eq!(seen[0].0.as_deref(), Some("run-1:0:c-1"));
         assert_eq!(seen[0].1, None, "a read sends no idempotency key");
         assert!(matches!(seen[0].2, Body::Empty));
-        assert_eq!(seen[1].1.as_deref(), Some("run-1:c-1"), "a send sends one");
+        assert_eq!(
+            seen[1].1.as_deref(),
+            Some("run-1:0:c-1"),
+            "a send sends one"
+        );
         assert!(matches!(&seen[1].2, Body::Json(v) if *v == json!({"title": "tea"})));
         assert!(matches!(&seen[2].2, Body::Text(t) if t == "plain"));
     }

@@ -38,8 +38,8 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::sandbox::{model_view, tool_error};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
-use littleguy_core::Config;
 use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
+use littleguy_core::{Config, call_key};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::scripts::{NewScriptRun, Script, ScriptDraft};
 use serde_json::{Value, json};
@@ -134,11 +134,6 @@ fn refuse(message: impl Into<String>) -> AgentError {
 
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
-}
-
-/// The key of one tool call. A retried call has the same key.
-fn call_key(ctx: &ToolContext) -> String {
-    format!("{}:{}", ctx.run_id.as_str(), ctx.call_id)
 }
 
 /// A script that the owner writes with no draft (ADR
@@ -569,10 +564,7 @@ impl Scripts {
         request.stdin.clone_from(&stdin);
         request.limits.timeout_ms = timeout_ms;
         let mut engine_env = BTreeMap::new();
-        engine_env.insert(
-            IDEMPOTENCY_KEY_ENV.to_owned(),
-            format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id),
-        );
+        engine_env.insert(IDEMPOTENCY_KEY_ENV.to_owned(), key.clone());
         let options = RunOptions {
             engine_env,
             time_left: None,

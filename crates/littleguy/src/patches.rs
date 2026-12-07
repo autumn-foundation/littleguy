@@ -21,8 +21,9 @@ pub mod github;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::patches::{NewPatch, Patch, PatchFor, PatchStatus};
 use serde_json::{Value, json};
@@ -613,11 +614,6 @@ pub fn tools(patches: &Arc<Patches>) -> Vec<Arc<dyn Tool>> {
         list_patches(patches),
         withdraw_patch(patches),
     ]
-}
-
-/// The key of one tool call. A retried call has the same key.
-fn call_key(ctx: &ToolContext) -> String {
-    format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id)
 }
 
 /// `propose_patch`: a patch that waits for the owner.

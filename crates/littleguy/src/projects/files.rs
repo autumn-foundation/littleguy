@@ -8,6 +8,7 @@
 //! checked with `symlink_metadata`.
 
 use std::collections::BTreeMap;
+use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
 use littleguy_core::patch_path::is_patch_path;
@@ -111,24 +112,30 @@ pub fn read(root: &Path, path: &str, offset: u64) -> Result<Read, String> {
         entries.truncate(MAX_LIST);
         return Ok(Read::Folder { entries, more });
     }
-    let bytes = std::fs::read(&full).map_err(|e| format!("`{path}`: {e}"))?;
+    // Only the window is read, so a large file costs no more memory than
+    // a small one.
     let size = meta.len();
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let end = start.saturating_add(MAX_READ_BYTES).min(bytes.len());
-    let mut slice = &bytes[start..end];
+    let start = offset.min(size);
+    let mut file = std::fs::File::open(&full).map_err(|e| format!("`{path}`: {e}"))?;
+    file.seek(std::io::SeekFrom::Start(start))
+        .map_err(|e| format!("`{path}`: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("`{path}`: {e}"))?;
+    let end = start.saturating_add(bytes.len() as u64);
+    let mut slice = bytes.as_slice();
     // A cut in the middle of a character ends the text before it.
     let text = loop {
         match std::str::from_utf8(slice) {
             Ok(text) => break text.to_owned(),
-            Err(error) if error.error_len().is_none() && end < bytes.len() => {
+            Err(error) if error.error_len().is_none() && end < size => {
                 slice = &slice[..error.valid_up_to()];
             }
             Err(_) => return Err(format!("`{path}` is not UTF-8 text")),
         }
     };
-    let more = start.saturating_add(text.len()) < bytes.len();
+    let more = start.saturating_add(text.len() as u64) < size;
     Ok(Read::File { text, size, more })
 }
 

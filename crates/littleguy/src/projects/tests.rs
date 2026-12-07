@@ -415,7 +415,12 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
     assert!(rig.remote_branch("lg/mark/key").is_none());
     // The scan reads whole files: a key past the cut of display output,
     // and the token that display output redacts, are both found.
-    for (file, tail) in [("big.txt", SECRET), ("token.txt", TOKEN)] {
+    let named = format!("{SECRET}.txt");
+    for (file, tail) in [
+        ("big.txt", SECRET),
+        ("token.txt", TOKEN),
+        (named.as_str(), ""),
+    ] {
         rig.ok("project_sync", json!({"project": "app", "discard": true}))
             .await;
         let filler = if file == "big.txt" {
@@ -547,4 +552,34 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     let git = projects.git(&project);
     assert_eq!(git.work_tree, Path::new("/srv/agent/projects/app"));
     assert_eq!(git.meta_dir, Path::new("/srv/agent/projects/.git/app"));
+}
+
+#[test]
+fn a_read_takes_only_its_window() {
+    use super::files::{MAX_READ_BYTES, Read, read};
+    let temp = tempfile::tempdir().unwrap();
+    // A two-byte character straddles the end of the first window.
+    let text = format!("{}é{}", "a".repeat(MAX_READ_BYTES - 1), "b".repeat(10));
+    std::fs::write(temp.path().join("big.txt"), &text).unwrap();
+    let size = text.len() as u64;
+    let window = |offset: u64| match read(temp.path(), "big.txt", offset).unwrap() {
+        Read::File {
+            text,
+            size: s,
+            more,
+        } => {
+            assert_eq!(s, size);
+            (text, more)
+        }
+        Read::Folder { .. } => panic!("a file reads as a file"),
+    };
+    let (first, more) = window(0);
+    assert_eq!(first.len(), MAX_READ_BYTES - 1);
+    assert!(more);
+    let (rest, more) = window(first.len() as u64);
+    assert_eq!(rest, format!("é{}", "b".repeat(10)));
+    assert!(!more);
+    let (past, more) = window(size + 100);
+    assert_eq!(past, "");
+    assert!(!more);
 }

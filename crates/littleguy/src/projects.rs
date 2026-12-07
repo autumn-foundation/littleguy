@@ -199,8 +199,9 @@ impl Projects {
 }
 
 /// Whether the staged change from `fork`, or `message`, holds the value of
-/// a house key. It reads each staged file whole, as bytes, so no cut or
-/// redaction of display output hides a key. A deleted file has no blob.
+/// a house key, in a file name or in a file. It reads each staged file
+/// whole, as bytes, so no cut or redaction of display output hides a key.
+/// A deleted file has no blob.
 async fn holds_secret_staged(
     projects: &Projects,
     git: &Git,
@@ -208,6 +209,14 @@ async fn holds_secret_staged(
     message: &str,
 ) -> Result<bool, AgentError> {
     if projects.holds_secret(&[message]) {
+        return Ok(true);
+    }
+    // The names count too: a key in a file name is in the tree.
+    let all = git
+        .bytes(&["diff", "--cached", "--name-only", "-z", fork])
+        .await
+        .map_err(refuse)?;
+    if projects.bytes_hold_secret(&all) {
         return Ok(true);
     }
     let names = git

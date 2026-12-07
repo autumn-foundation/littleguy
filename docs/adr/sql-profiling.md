@@ -63,6 +63,16 @@ schema version. Three reads change:
   prune reads the id of row `keep + 1` and deletes at or below it. The
   check reads one row, not a count.
 
+- **The journal of `memory.db`.** The held file of the stores was in the
+  default rollback journal mode. Each write created a `-journal` file and
+  deleted it at the commit. On a Sprite a file operation can stall: one
+  `INSERT INTO memory_samples` held the connection for 180 s, and an
+  approvals read waited behind it. The stores now open in WAL mode with
+  `synchronous = NORMAL`, and a start on a current file writes no
+  `user_version`. A test checks that a write leaves no `-journal` file and
+  that a second open writes nothing. The memory sample also writes on the
+  blocking pool, so a stalled write holds no runtime worker.
+
 ## Consequences
 
 - The profile lives in memory and starts again at each restart.

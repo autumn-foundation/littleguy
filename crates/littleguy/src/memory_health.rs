@@ -267,19 +267,33 @@ pub fn answer(request: &Request) -> Response {
 #[cfg(feature = "aletheia")]
 pub async fn sample_if_due(
     memory: &littleguy_stores::aletheia::AletheiaStores,
-    stores: &SqliteStores,
+    stores: &Arc<SqliteStores>,
     now_ms: i64,
 ) -> anyhow::Result<bool> {
     let every = i64::try_from(SAMPLE_EVERY.as_millis()).unwrap_or(i64::MAX);
-    if let Some(last) = stores.last_memory_sample_ms()?
+    let last = off_the_runtime(stores, SqliteStores::last_memory_sample_ms).await?;
+    if let Some(last) = last
         && now_ms.saturating_sub(last) < every
         && now_ms >= last
     {
         return Ok(false);
     }
-    let health = memory.health().await?;
-    stores.record_memory_sample(&health.sample(now_ms))?;
+    // The counts come first, with no SQLite connection held. Only the
+    // INSERT holds the connection.
+    let sample = memory.health().await?.sample(now_ms);
+    off_the_runtime(stores, move |stores| stores.record_memory_sample(&sample)).await?;
     Ok(true)
+}
+
+/// Runs a blocking call of `stores` on the blocking pool. A stalled disk
+/// then stalls that one thread, and no worker of the runtime.
+#[cfg(feature = "aletheia")]
+async fn off_the_runtime<T: Send + 'static>(
+    stores: &Arc<SqliteStores>,
+    call: impl FnOnce(&SqliteStores) -> Result<T, autumn_harvest_agent::AgentError> + Send + 'static,
+) -> anyhow::Result<T> {
+    let stores = Arc::clone(stores);
+    Ok(tokio::task::spawn_blocking(move || call(&stores)).await??)
 }
 
 /// Takes a sample at the start, then each hour, for as long as the daemon
@@ -331,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn the_health_carries_the_samples() {
         let memory = memory().await;
-        let stores = SqliteStores::open_in_memory().unwrap();
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         assert!(sample_if_due(&memory, &stores, 1_000).await.unwrap());
         let Response::MemoryHealth { health } =
             answer(Some(&memory), None, Some(&stores), &Request::MemoryHealth).await
@@ -347,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn a_sample_waits_an_hour() {
         let memory = memory().await;
-        let stores = SqliteStores::open_in_memory().unwrap();
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let hour = i64::try_from(SAMPLE_EVERY.as_millis()).unwrap();
         assert!(sample_if_due(&memory, &stores, 0).await.unwrap());
         assert!(!sample_if_due(&memory, &stores, hour - 1).await.unwrap());

@@ -2158,6 +2158,50 @@ async fn the_pages_open_while_the_assistant_thinks() {
     );
 }
 
+/// zerg checks an upgrade with an owner read. A heartbeat that is due at
+/// the restart holds the loop for its whole run. The read and its status
+/// headers answer beside the loop, or the upgrade fails after 180 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_read_answers_while_a_run_holds_the_loop() {
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let model = Gated {
+        entered: Arc::clone(&entered),
+        gate: Arc::clone(&gate),
+    };
+    let rig = rig_on(&owner_hooked(), None, Arc::new(model)).await;
+    let handle = rig.handle.clone();
+    let chat = tokio::spawn(async move {
+        handle
+            .ask(Request::Chat {
+                message_id: String::from("cli-1-1"),
+                text: String::from("think hard"),
+            })
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    for kind in ["approvals", "history"] {
+        let body = format!(r#"{{"owner":"mark","request":{{"kind":"{kind}"}}}}"#);
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            owner_call(&rig.client, Some(OWNER_TOKEN), &body),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the {kind} read waited for the run"));
+        asked.assert_status(200);
+        assert_eq!(
+            asked.header(hooks::WAITING_HEADER),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            "the {kind} read says what waits"
+        );
+    }
+    gate.notify_one();
+    let answer = chat.await.unwrap().unwrap();
+    assert!(matches!(answer, Response::Reply { .. }));
+}
+
 #[cfg(feature = "history")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_lists_past_conversations_and_opens_one_read_only() {

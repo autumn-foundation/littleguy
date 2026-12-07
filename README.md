@@ -1193,6 +1193,47 @@ holds the value of a house key is refused. The API tools never get the
 patch integration. [ADR 0042](docs/adr/0042-littleguy-proposes-patches.md)
 explains the design.
 
+## Projects
+
+With `[projects]`, littleguy codes in a checkout of a repository on its
+own disk. It needs zerg: the daemon clones and pushes through the git
+proxy of zerg with its MCP token, so your GitHub token never reaches the
+machine. Set the integration up on the Integrations page of zerg as a
+repository integration, and list the repositories on its role.
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example/sm", bearer_env = "ZERG_MCP_TOKEN" }
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[projects]
+# dir = "projects"                         # beside the config
+# git_url = "https://zerg.example/git"     # from the remote, by default
+
+[[projects.project]]
+name = "app"
+integration = "github"
+repo = "acme/app"
+# base = "main"
+# ticks = false     # true lets a heartbeat code here; needs tick_writes
+```
+
+The tools: `project_status`, `project_sync` (clone or fetch, then move a
+clean checkout to the base or to one of its branches), `project_read`,
+`project_edit` (exact edits, never under `.github/`), `propose_branch`
+(commit and push `lg/<agent>/<topic>`), `open_pr` (a draft PR, always)
+and `project_drop`. No tool merges, marks a PR ready or pushes another
+branch, and zerg refuses such a push too. The git folder of a project
+lives outside its checkout, and each git call runs no hook.
+
+A heartbeat works in a project only with `ticks = true`. On a tick,
+`open_pr` also needs a cap in `[tools.tick_calls]`, such as
+`open_pr = 3`. `run_code` in a checkout waits for the next engine
+release (ADR `coding-in-a-project`).
+
 ## Web pages
 
 `lg serve` is an autumn-web app. The home page is the chat: the

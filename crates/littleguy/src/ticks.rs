@@ -212,6 +212,67 @@ fn spent(tool: &str, cap: u32) -> String {
     )
 }
 
+/// The tools that work in a project (ADR `coding-in-a-project`). A tick
+/// may call them only in a project with `ticks = true`.
+pub const PROJECT_TOOLS: [&str; 5] = [
+    "project_sync",
+    "project_edit",
+    "propose_branch",
+    "open_pr",
+    "project_drop",
+];
+
+/// The project tool that a tick calls only up to its cap of
+/// `[tools.tick_calls]`, even in a project with `ticks = true`.
+pub const CAPPED_PROJECT_TOOL: &str = "open_pr";
+
+/// The projects where a tick may work, for the tick rule.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectTicks {
+    /// Whether the config has `[projects]`. Without it, no tool is a
+    /// project tool.
+    active: bool,
+    on: Vec<String>,
+}
+
+/// The reason for a project call that a tick may not make. The model
+/// reads it.
+pub const PROJECT_TICK_REFUSAL: &str = "the owner has not let ticks work in this project. \
+     Leave it for when the owner writes, or ask the owner to turn on ticks for it";
+
+impl ProjectTicks {
+    /// The projects of `config` with `ticks = true`.
+    #[must_use]
+    pub fn of(config: &littleguy_core::ProjectsConfig) -> Self {
+        Self {
+            active: true,
+            on: config
+                .projects
+                .iter()
+                .filter(|p| p.ticks)
+                .map(|p| p.name.clone())
+                .collect(),
+        }
+    }
+
+    /// The projects of `config`, or none when it has no `[projects]`.
+    #[must_use]
+    pub fn of_config(config: &littleguy_core::Config) -> Self {
+        config.projects.as_ref().map(Self::of).unwrap_or_default()
+    }
+
+    /// Whether a tick may call `tool` with `arguments`. `None` when the
+    /// tool is not a project tool, so the other tick rules decide.
+    #[must_use]
+    pub fn allows(&self, tool: &str, arguments: &serde_json::Value) -> Option<bool> {
+        if !self.active || !PROJECT_TOOLS.contains(&tool) {
+            return None;
+        }
+        let project = arguments.get("project").and_then(serde_json::Value::as_str);
+        Some(project.is_some_and(|name| self.on.iter().any(|on| on == name)))
+    }
+}
+
 /// A policy that gives a tick the workspace and nothing more. `inner`
 /// decides each call of an attended run, and each call that a tick may
 /// make, so a flow rule still holds it. With `calls`, a tick may also call
@@ -221,6 +282,7 @@ pub struct TickRuns {
     inner: Arc<dyn ToolPolicy>,
     attended: Arc<Attended>,
     calls: Option<TickCalls>,
+    projects: ProjectTicks,
 }
 
 impl TickRuns {
@@ -236,7 +298,15 @@ impl TickRuns {
             inner,
             attended,
             calls,
+            projects: ProjectTicks::default(),
         }
+    }
+
+    /// The rule with the projects where a tick may work.
+    #[must_use]
+    pub fn with_projects(mut self, projects: ProjectTicks) -> Self {
+        self.projects = projects;
+        self
     }
 }
 
@@ -253,10 +323,24 @@ impl ToolPolicy for TickRuns {
             let Some(known) = tool else {
                 return self.inner.decide(call, tool, info).await;
             };
-            if tick_may_call(known) || self.attended.holds(info.run_id.as_str()) {
-                return self.inner.decide(call, tool, info).await;
-            }
             let refuse = |reason: String| ToolDecision::Deny { reason };
+            match self.projects.allows(known.name(), &call.arguments) {
+                Some(_) if self.attended.holds(info.run_id.as_str()) => {
+                    return self.inner.decide(call, tool, info).await;
+                }
+                Some(false) => return refuse(String::from(PROJECT_TICK_REFUSAL)),
+                // The owner let ticks work here. Only a draft PR counts
+                // against a cap.
+                Some(true) if known.name() != CAPPED_PROJECT_TOOL => {
+                    return self.inner.decide(call, tool, info).await;
+                }
+                Some(true) => {}
+                None => {
+                    if tick_may_call(known) || self.attended.holds(info.run_id.as_str()) {
+                        return self.inner.decide(call, tool, info).await;
+                    }
+                }
+            }
             let Some(calls) = &self.calls else {
                 return refuse(String::from(TICK_REFUSAL));
             };
@@ -438,6 +522,108 @@ mod tests {
     fn named_policy(inner: Arc<dyn ToolPolicy>, caps: &[(&str, u32)]) -> TickRuns {
         let (calls, _) = named(caps);
         TickRuns::new(inner, Arc::new(Attended::default()), Some(calls))
+    }
+
+    async fn decide_in(
+        policy: &TickRuns,
+        tool: &Arc<dyn Tool>,
+        run: &str,
+        project: &str,
+    ) -> ToolDecision {
+        let call = ToolCall {
+            id: format!("c-{}", tool.name()),
+            name: tool.name().to_owned(),
+            arguments: json!({"project": project}),
+        };
+        policy.decide(&call, Some(tool.as_ref()), &info(run)).await
+    }
+
+    fn with_projects(policy: TickRuns) -> TickRuns {
+        let project = |name: &str, ticks: bool| littleguy_core::Project {
+            name: name.to_owned(),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: String::from("main"),
+            ticks,
+        };
+        policy.with_projects(ProjectTicks::of(&littleguy_core::ProjectsConfig {
+            dir: None,
+            git_url: String::from("https://zerg.example/git"),
+            projects: vec![project("on", true), project("off", false)],
+        }))
+    }
+
+    #[tokio::test]
+    async fn a_tick_works_only_in_a_project_that_the_owner_turned_on() {
+        let attended = Arc::new(Attended::default());
+        let policy = with_projects(TickRuns::new(
+            Arc::new(AllowAll),
+            Arc::clone(&attended),
+            None,
+        ));
+        let refused = |d: &ToolDecision| matches!(d, ToolDecision::Deny { reason } if reason == PROJECT_TICK_REFUSAL);
+        for (name, effect) in [
+            ("project_sync", ToolEffect::Write),
+            ("project_edit", ToolEffect::Write),
+            ("propose_branch", ToolEffect::External),
+            ("project_drop", ToolEffect::Write),
+        ] {
+            let tool = tool(name, effect, false);
+            assert_eq!(
+                decide_in(&policy, &tool, "r:s1", "on").await,
+                ToolDecision::Allow
+            );
+            assert!(refused(&decide_in(&policy, &tool, "r:s1", "off").await));
+            assert!(refused(&decide_in(&policy, &tool, "r:s1", "gone").await));
+            assert!(refused(&decide(&policy, &tool, "r:s1").await));
+        }
+        // An attended run works in each project.
+        attended.name("r:op");
+        let sync = tool("project_sync", ToolEffect::Write, false);
+        assert_eq!(
+            decide_in(&policy, &sync, "r:op", "off").await,
+            ToolDecision::Allow
+        );
+        // A read is plain everywhere.
+        let read = tool("project_read", ToolEffect::ReadOnly, false);
+        assert_eq!(
+            decide_in(&policy, &read, "r:s1", "off").await,
+            ToolDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tick_opens_a_draft_only_under_its_cap_in_a_project_turned_on() {
+        let open = tool("open_pr", ToolEffect::External, false);
+        let uncapped = with_projects(TickRuns::new(
+            Arc::new(AllowAll),
+            Arc::new(Attended::default()),
+            None,
+        ));
+        assert!(denied(&decide_in(&uncapped, &open, "r:s1", "on").await));
+        let capped = with_projects(named_policy(Arc::new(AllowAll), &[("open_pr", 1)]));
+        assert!(matches!(
+            decide_in(&capped, &open, "r:s1", "off").await,
+            ToolDecision::Deny { reason } if reason == PROJECT_TICK_REFUSAL
+        ));
+        assert_eq!(
+            decide_in(&capped, &open, "r:s1", "on").await,
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            decide_in(&capped, &open, "r:s2", "on").await,
+            ToolDecision::Deny { reason } if reason.contains("1 calls of open_pr")
+        ));
+    }
+
+    #[tokio::test]
+    async fn without_projects_no_tool_is_a_project_tool() {
+        let policy = named_policy(Arc::new(AllowAll), &[("open_pr", 1)]);
+        let open = tool("open_pr", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &open, "r:s1", "x").await,
+            ToolDecision::Allow
+        );
     }
 
     #[test]

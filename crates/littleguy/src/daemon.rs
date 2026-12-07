@@ -274,11 +274,10 @@ pub fn harness(
     // A tick runs with actions, and this rule takes them away again, save
     // the workspace (ADR `a-tick-writes-its-workspace`).
     if writes {
-        policy = Arc::new(crate::ticks::TickRuns::new(
-            policy,
-            Arc::clone(&holds.runs.attended),
-            holds.tick_calls,
-        ));
+        policy = Arc::new(
+            crate::ticks::TickRuns::new(policy, Arc::clone(&holds.runs.attended), holds.tick_calls)
+                .with_projects(holds.project_ticks),
+        );
     }
     let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
     if let Some(colleague) = refusing {
@@ -878,6 +877,8 @@ impl Daemon {
             camel: extras.camel,
             #[cfg(feature = "patches")]
             patches: None,
+            #[cfg(feature = "projects")]
+            projects_base: None,
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
             #[cfg(feature = "scripts")]

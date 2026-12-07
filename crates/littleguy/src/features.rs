@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 37] = [
+pub const ALL: [Feature; 38] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -169,6 +169,10 @@ pub const ALL: [Feature; 37] = [
         on: cfg!(feature = "patches"),
     },
     Feature {
+        name: "projects",
+        on: cfg!(feature = "projects"),
+    },
+    Feature {
         name: "fleet",
         on: cfg!(feature = "fleet"),
     },
@@ -219,6 +223,7 @@ pub fn check(config: &Config) -> Result<()> {
         (config.google.is_some(), "[google]", "google"),
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),
+        (config.projects.is_some(), "[projects]", "projects"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),

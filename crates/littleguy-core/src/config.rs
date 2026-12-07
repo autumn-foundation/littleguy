@@ -266,11 +266,15 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod projects;
 mod schema;
 mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use projects::{
+    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectsConfig, is_project_name,
+};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
     DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
@@ -460,6 +464,9 @@ pub enum ConfigError {
     /// The patches section is not valid.
     #[error("the patches section is not valid: {0}")]
     Patches(String),
+    /// The projects section is not valid.
+    #[error("the projects section is not valid: {0}")]
+    Projects(String),
     /// The ui section is not valid.
     #[error("the ui section is not valid: {0}")]
     Ui(String),
@@ -2916,6 +2923,9 @@ struct Raw {
     api: Option<RawApi>,
     /// The patches of the assistant, when the config has the section.
     patches: Option<RawPatches>,
+    /// The checkouts that the assistant codes in, when the config has the
+    /// section (ADR `coding-in-a-project`).
+    projects: Option<projects::RawProjects>,
     /// The memory settings.
     #[serde(default)]
     memory: RawMemory,
@@ -3611,6 +3621,9 @@ pub struct Config {
     pub api: Option<ApiConfig>,
     /// The patches of the assistant, when the config has the section.
     pub patches: Option<PatchesConfig>,
+    /// The checkouts that the assistant codes in, when the config has the
+    /// section (ADR `coding-in-a-project`).
+    pub projects: Option<ProjectsConfig>,
     /// The memory settings.
     pub memory: MemoryConfig,
     /// The morning brief, when the config has the section.
@@ -3694,6 +3707,7 @@ impl Config {
             google: None,
             api: None,
             patches: None,
+            projects: None,
             memory: MemoryConfig::default(),
             brief: None,
             heartbeat: None,
@@ -3729,18 +3743,10 @@ impl Config {
         let max_request_bytes = raw.max_request_bytes;
         let compaction_section = request_cap(max_request_bytes, raw.compaction.as_ref())?;
         let research_section = raw.research.as_ref().map(research).transpose()?;
-        let allowed = raw
-            .discord
-            .allowed
-            .iter()
-            .map(|id| discord_sender(id))
-            .collect::<Result<_, _>>()?;
-        let slack_allowed = raw
-            .slack
-            .allowed
-            .iter()
-            .map(|id| slack_sender(id))
-            .collect::<Result<_, _>>()?;
+        let allowed = raw.discord.allowed.iter().map(|id| discord_sender(id));
+        let allowed = allowed.collect::<Result<_, _>>()?;
+        let slack_allowed = raw.slack.allowed.iter().map(|id| slack_sender(id));
+        let slack_allowed = slack_allowed.collect::<Result<_, _>>()?;
         let memory = memory(raw.memory)?;
         let san_mateo_section = raw.san_mateo.map(san_mateo).transpose()?;
         let google_section = raw
@@ -3761,6 +3767,8 @@ impl Config {
                 )
             })
             .transpose()?;
+        let (tools_section, projects_section) =
+            projects::with_tools(&raw.tools, raw.projects, san_mateo_section.as_ref())?;
         let brief = raw
             .brief
             .map(|raw| brief(raw, &memory.timezone))
@@ -3797,13 +3805,14 @@ impl Config {
             google: google_section,
             api: api_section,
             patches: patches_section,
+            projects: projects_section,
             memory,
             brief,
             heartbeat,
             skills: SkillsConfig {
                 dir: raw.skills.dir.map(std::path::PathBuf::from),
             },
-            tools: tools(&raw.tools)?,
+            tools: tools_section,
             sandbox: sandbox_section,
             scripts: scripts_section,
             approvals: approvals(&raw.approvals)?,
@@ -4883,6 +4892,60 @@ mod tests {
         let alone = Config::parse("owner = \"m\"\n[api]\n");
         assert!(matches!(alone, Err(ConfigError::Api(why)) if why.contains("[san_mateo]")));
         assert_eq!(Config::parse("owner = \"m\"").unwrap().api, None);
+    }
+
+    #[test]
+    fn the_projects_section_needs_the_remote_and_finds_the_git_proxy() {
+        let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
+                      bearer_env = \"ZERG_MCP_TOKEN\" }\n\
+                      [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
+        let parse = |rest: &str| Config::parse(&format!("owner = \"m\"\n{remote}{rest}"));
+        let config = parse(
+            "[projects]\n[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+             repo = \"Acme/App\"\n",
+        )
+        .unwrap();
+        let section = config.projects.unwrap();
+        assert_eq!(section.git_url, "https://zerg.fly.dev/git");
+        assert_eq!(
+            section.project("app"),
+            Some(&Project {
+                name: String::from("app"),
+                integration: String::from("github"),
+                repo: String::from("acme/app"),
+                base: String::from("main"),
+                ticks: false,
+            })
+        );
+        let bad = |rest: &str| match parse(rest) {
+            Err(ConfigError::Projects(why)) => why,
+            other => panic!("{rest}: {other:?}"),
+        };
+        let one = |extra: &str| {
+            format!(
+                "[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+                 repo = \"a/b\"\n{extra}"
+            )
+        };
+        assert!(bad(&format!("{}ticks = true\n", one(""))).contains("tick_writes"));
+        let ticking = format!(
+            "[tools]\ntick_writes = \"workspace\"\n{}ticks = true\n",
+            one("")
+        );
+        assert!(parse(&ticking).unwrap().projects.unwrap().projects[0].ticks);
+        assert!(bad(&format!("{}{}", one(""), one(""))).contains("two projects"));
+        assert!(bad(&one("base = \"a..b/../c\"\n")).contains("branch"));
+        assert!(bad("[projects]\ngit_url = \"http://zerg.example/git\"\n").contains("https"));
+        assert!(
+            bad("[[projects.project]]\nname = \"App\"\nintegration = \"github\"\nrepo = \"a/b\"\n")
+                .contains("project name")
+        );
+        assert!(
+            bad("[[projects.project]]\nname = \"app\"\nintegration = \"gl\"\nrepo = \"a/b\"\n")
+                .contains("`gl`")
+        );
+        let alone = Config::parse("owner = \"m\"\n[projects]\n");
+        assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub(super) struct Kit {
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
+    /// The folder of the config file, where a relative `[projects] dir`
+    /// starts (ADR `coding-in-a-project`).
+    #[cfg(feature = "projects")]
+    pub(super) projects_base: Option<PathBuf>,
     /// The sandbox of the saved scripts, started at start (ADR 0046).
     #[cfg(feature = "scripts")]
     pub(super) scripts_runtime: Option<std::sync::Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -250,6 +254,10 @@ impl Kit {
                 tools = tools.with(crate::patches::tools(patches));
             }
         }
+        #[cfg(feature = "projects")]
+        if let Some(projects) = self.projects_of(config) {
+            tools = tools.with(crate::projects::tools(&projects));
+        }
         #[cfg(feature = "scripts")]
         {
             self.scripts = self.scripts_of(config)?;
@@ -344,6 +352,35 @@ impl Kit {
             stores: self.stores()?,
             secrets: Arc::new(secrets),
         })))
+    }
+
+    /// The projects of `config`, when it has a `[projects]` section, San
+    /// Mateo calls its remote, and the token of the remote names an agent.
+    #[cfg(feature = "projects")]
+    fn projects_of(&self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+        let section = config.projects.as_ref()?;
+        let Some((api, _)) = &self.api else {
+            tracing::warn!("the project tools are off: San Mateo did not start");
+            return None;
+        };
+        let remote = config.san_mateo.as_ref()?.remote.as_ref()?;
+        let Some(token) = self.keys.get(&remote.bearer_env) else {
+            tracing::warn!(var = %remote.bearer_env, "the project tools are off: the token is unset");
+            return None;
+        };
+        let base = self.projects_base.clone().unwrap_or_default();
+        let dir = match &section.dir {
+            Some(dir) if dir.is_absolute() => dir.clone(),
+            Some(dir) => base.join(dir),
+            None => base.join("projects"),
+        };
+        let secrets = crate::patches::scannable(crate::house_keys::values(&self.keys, config));
+        let projects =
+            crate::projects::Projects::new(section.clone(), dir, token, Arc::clone(api), secrets);
+        if projects.is_none() {
+            tracing::warn!("the project tools are off: the token of the remote names no agent");
+        }
+        projects.map(Arc::new)
     }
 
     /// Points the scripts folder at `[scripts] dir`, or at the default.
@@ -577,6 +614,7 @@ impl Kit {
                 runs: self.presence.clone(),
                 colleague: Arc::clone(self.untrusted.colleague()),
                 tick_calls: calls,
+                project_ticks: crate::ticks::ProjectTicks::of_config(config),
             },
         );
         #[cfg(feature = "refine")]

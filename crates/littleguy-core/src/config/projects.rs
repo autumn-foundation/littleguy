@@ -1,0 +1,265 @@
+//! The `[projects]` section: checkouts that the assistant codes in (ADR
+//! `coding-in-a-project`).
+//!
+//! Each project is a repository that the git proxy of zerg reaches. The
+//! daemon clones and pushes through it with the MCP token of the agent,
+//! so no token of the owner reaches the host. A push goes only to a branch
+//! under `lg/<agent>/`, and the agent opens a draft PR through the San
+//! Mateo remote. So the section needs `[san_mateo] remote`.
+
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use super::{
+    ConfigError, RawTools, SanMateoConfig, TickWrites, ToolsConfig, chat_relay::service_url,
+    is_name, is_repo,
+};
+
+/// The longest project name.
+pub const MAX_PROJECT_NAME: usize = 32;
+
+/// The most projects of one config.
+pub const MAX_PROJECTS: usize = 32;
+
+/// The branch that a project starts from when it names none.
+pub const DEFAULT_PROJECT_BASE: &str = "main";
+
+/// The `[projects]` section as the file holds it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawProjects {
+    /// The folder of the checkouts. A relative path starts at the folder
+    /// of the config. The default is `projects` beside the config.
+    dir: Option<String>,
+    /// The base URL of the git proxy, such as `https://zerg.example/git`.
+    /// The default takes the URL of `[san_mateo] remote` and puts `/git`
+    /// in place of its last `/sm`.
+    git_url: Option<String>,
+    /// The projects.
+    #[serde(default)]
+    project: Vec<RawProject>,
+}
+
+/// One project as the file holds it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawProject {
+    /// The name of the project: 1 to 32 of `a`-`z`, `0`-`9` and `-`.
+    name: String,
+    /// The git integration of zerg that reaches the repository.
+    integration: String,
+    /// The repository, `owner/name`.
+    repo: String,
+    /// The branch that work starts from and each PR targets. The default
+    /// is `main`.
+    base: Option<String>,
+    /// Whether a tick may code in the project: sync, edit, push a branch
+    /// and open a draft PR. The default is false. The owner turns it on
+    /// (ADR `coding-in-a-project`).
+    #[serde(default)]
+    ticks: bool,
+}
+
+/// The checkouts that the assistant codes in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectsConfig {
+    /// The folder of the checkouts, as the config names it.
+    pub dir: Option<PathBuf>,
+    /// The base URL of the git proxy, with no trailing `/`.
+    pub git_url: String,
+    /// The projects, in the order of the file.
+    pub projects: Vec<Project>,
+}
+
+impl ProjectsConfig {
+    /// The project named `name`.
+    #[must_use]
+    pub fn project(&self, name: &str) -> Option<&Project> {
+        self.projects.iter().find(|project| project.name == name)
+    }
+}
+
+/// One project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The name of the project.
+    pub name: String,
+    /// The git integration of zerg that reaches the repository.
+    pub integration: String,
+    /// The repository, `owner/name`.
+    pub repo: String,
+    /// The branch that work starts from and each PR targets.
+    pub base: String,
+    /// Whether a tick may code in the project.
+    pub ticks: bool,
+}
+
+/// Whether `name` is a project name.
+#[must_use]
+pub fn is_project_name(name: &str) -> bool {
+    (1..=MAX_PROJECT_NAME).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `branch` is a branch name of the config: parts split by `/`,
+/// each a name.
+fn is_branch(branch: &str) -> bool {
+    branch.split('/').all(is_name)
+}
+
+/// The git proxy of a San Mateo remote at `url`: its last `/sm` becomes
+/// `/git`.
+fn git_url_of(url: &str) -> Option<String> {
+    url.trim_end_matches('/')
+        .strip_suffix("/sm")
+        .map(|base| format!("{base}/git"))
+}
+
+/// Checks the `[tools]` section, then the `[projects]` section against it
+/// and the San Mateo remote.
+///
+/// # Errors
+///
+/// Returns the error of either section.
+pub(super) fn with_tools(
+    raw_tools: &RawTools,
+    raw: Option<RawProjects>,
+    san_mateo: Option<&SanMateoConfig>,
+) -> Result<(ToolsConfig, Option<ProjectsConfig>), ConfigError> {
+    let tools = super::tools(raw_tools)?;
+    let section = raw
+        .map(|raw| projects(raw, san_mateo, tools.tick_writes))
+        .transpose()?;
+    Ok((tools, section))
+}
+
+/// Checks the `[projects]` section against the San Mateo remote and the
+/// tick rule.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::Projects`] with the reason.
+fn projects(
+    raw: RawProjects,
+    san_mateo: Option<&SanMateoConfig>,
+    tick_writes: TickWrites,
+) -> Result<ProjectsConfig, ConfigError> {
+    let bad = |why: String| ConfigError::Projects(why);
+    let remote = san_mateo
+        .and_then(|section| section.remote.as_ref())
+        .ok_or_else(|| {
+            bad(String::from(
+                "it needs [san_mateo] remote: the daemon clones and pushes through zerg",
+            ))
+        })?;
+    let git_url = match raw.git_url {
+        Some(url) => url.trim_end_matches('/').to_owned(),
+        None => git_url_of(&remote.url).ok_or_else(|| {
+            bad(format!(
+                "set git_url: the remote `{}` does not end in /sm",
+                remote.url
+            ))
+        })?,
+    };
+    if !service_url(&git_url) {
+        return Err(bad(format!(
+            "git_url `{git_url}` is not an https URL, or http on a loopback host"
+        )));
+    }
+    if raw.project.len() > MAX_PROJECTS {
+        return Err(bad(format!("it has more than {MAX_PROJECTS} projects")));
+    }
+    let mut projects: Vec<Project> = Vec::new();
+    for project in raw.project {
+        if !is_project_name(&project.name) {
+            return Err(bad(format!(
+                "`{}` is not a project name: 1 to {MAX_PROJECT_NAME} of a-z, 0-9 and -",
+                project.name
+            )));
+        }
+        if projects.iter().any(|p| p.name == project.name) {
+            return Err(bad(format!("two projects are named `{}`", project.name)));
+        }
+        // The draft PR goes through the San Mateo remote, which knows only
+        // the integrations of the config.
+        let known = san_mateo.is_some_and(|section| {
+            section
+                .integrations
+                .iter()
+                .any(|integration| integration.key == project.integration)
+        });
+        if !is_name(&project.integration) || !known {
+            return Err(bad(format!(
+                "project `{}`: integration `{}` is not a [[san_mateo.integration]]",
+                project.name, project.integration
+            )));
+        }
+        if !is_repo(&project.repo) {
+            return Err(bad(format!(
+                "project `{}`: repo `{}` does not read `owner/name`",
+                project.name, project.repo
+            )));
+        }
+        let base = project
+            .base
+            .unwrap_or_else(|| String::from(DEFAULT_PROJECT_BASE));
+        if !is_branch(&base) {
+            return Err(bad(format!(
+                "project `{}`: base `{base}` is not a branch name",
+                project.name
+            )));
+        }
+        // A tick runs read-only in the engine unless ticks write.
+        if project.ticks && !tick_writes.workspace() {
+            return Err(bad(format!(
+                "project `{}` sets ticks = true, which needs [tools] tick_writes = \"workspace\"",
+                project.name
+            )));
+        }
+        projects.push(Project {
+            name: project.name,
+            integration: project.integration,
+            repo: project.repo.to_ascii_lowercase(),
+            base,
+            ticks: project.ticks,
+        });
+    }
+    Ok(ProjectsConfig {
+        dir: raw.dir.map(PathBuf::from),
+        git_url,
+        projects,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_name_is_short_lower_case_text() {
+        assert!(is_project_name("app"));
+        assert!(is_project_name("my-app-2"));
+        assert!(!is_project_name(""));
+        assert!(!is_project_name("App"));
+        assert!(!is_project_name("a/b"));
+        assert!(!is_project_name(".."));
+        assert!(!is_project_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn the_git_proxy_follows_the_san_mateo_remote() {
+        assert_eq!(
+            git_url_of("https://zerg.example/sm").as_deref(),
+            Some("https://zerg.example/git")
+        );
+        assert_eq!(
+            git_url_of("https://zerg.example/sm/").as_deref(),
+            Some("https://zerg.example/git")
+        );
+        assert_eq!(git_url_of("https://zerg.example/proxy"), None);
+    }
+}

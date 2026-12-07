@@ -63,6 +63,8 @@ mod pairs;
 mod patches;
 mod paths;
 mod plans;
+#[cfg(feature = "projects")]
+mod projects;
 mod protocol;
 #[cfg(feature = "aletheia")]
 mod recall;
@@ -1172,9 +1174,16 @@ fn with_config_file(
     let skills = folder.as_ref().map(|folder| folder.join("skills"));
     #[cfg(feature = "scripts")]
     let scripts = folder.as_ref().map(|folder| folder.join("scripts"));
-    #[cfg(not(any(feature = "skills", feature = "scripts")))]
+    #[cfg(feature = "projects")]
+    let projects = folder;
+    #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
     let _ = folder;
     let daemon = daemon.with_config_file(file);
+    #[cfg(feature = "projects")]
+    let daemon = match projects {
+        Some(dir) => daemon.with_projects_base(dir),
+        None => daemon,
+    };
     #[cfg(feature = "skills")]
     let daemon = match skills {
         Some(dir) => daemon.with_skills_dir(dir),

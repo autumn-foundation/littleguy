@@ -2,11 +2,15 @@
 
 ## Status
 
-Proposed, 2026-12-06. Mark: "thinking about how to get the littleguys to
+Accepted, 2026-12-07. Mark: "thinking about how to get the littleguys to
 be coding agent little guys ... once I get a github integration up ...
 they should be able to start pulling repos down, and start coding, but
 rust will be a problem, and that is super concentrated to MY usecase."
-Nothing here is built. zerg ADR `repos-through-zerg` is the other half.
+Mark chose to build it, engine first. The project tools are built (see
+the amendment at the end). `run_code` in a project, `project_fetch` and
+the toolchains wait for the engine release with read-write folders
+(autumn-harvest issue #2952). zerg ADR `repos-through-zerg` is the other
+half.
 
 ## Context
 
@@ -206,3 +210,33 @@ PR is not a destructive action."
   and no view of the daemon.
 - A project costs disk on the Sprite. `project_drop` removes one, and the
   Sprite checkpoint keeps it until then.
+
+## Amendment: the project tools as built
+
+2026-12-07. The first step ships what works without the engine change.
+
+- **`[projects]`** (feature `projects`, in `full`) needs `[san_mateo]
+  remote`. Each project names a `[[san_mateo.integration]]`, a
+  repository and a base branch. `git_url` defaults to the remote URL
+  with `/git` in place of `/sm`. A project with `ticks = true` needs
+  `[tools] tick_writes = "workspace"`.
+- **The agent name comes from the MCP token** (`zmcp.<agent>.<mac>`), the
+  same name that zerg reads for its ref guard. So the branch prefix
+  always matches.
+- **The model reads and edits through the daemon** until `run_code` can
+  bind a checkout: `project_read` and `project_edit`, with the exact edit
+  kernel of ADR 0042. A path never leaves the checkout, never names
+  `.git` and never passes a link. Each git call also sets
+  `core.symlinks=false`, so git makes no link in a checkout.
+- **The tools and their effects**: `project_status` and `project_read`
+  read. `project_sync`, `project_edit` and `project_drop` write.
+  `propose_branch` and `open_pr` are external. `propose_branch` pushes
+  with force, since the branch belongs to the agent, and refuses a range
+  that changes `.github/` or holds a house key.
+- **The tick rule** (`ticks::ProjectTicks`) refuses each project tool on
+  a tick, unless the project has `ticks = true`. Then a tick may sync,
+  edit, push and drop. `open_pr` still needs its cap in
+  `[tools.tick_calls]`.
+- **Not built yet**: `run_code` in a project, `project_fetch`, the
+  toolchains, `[projects] limits` and `egress`, and the branch record in
+  the inbox. They come with the engine release.

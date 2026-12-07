@@ -1162,6 +1162,70 @@
       ],
       "type": "object"
     },
+    "RawProject": {
+      "additionalProperties": false,
+      "description": "One project as the file holds it.",
+      "properties": {
+        "base": {
+          "description": "The branch that work starts from and each PR targets. The default\nis `main`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "integration": {
+          "description": "The git integration of zerg that reaches the repository.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The name of the project: 1 to 32 of `a`-`z`, `0`-`9` and `-`.",
+          "type": "string"
+        },
+        "repo": {
+          "description": "The repository, `owner/name`.",
+          "type": "string"
+        },
+        "ticks": {
+          "default": false,
+          "description": "Whether a tick may code in the project: sync, edit, push a branch\nand open a draft PR. The default is false. The owner turns it on\n(ADR `coding-in-a-project`).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "integration",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "RawProjects": {
+      "additionalProperties": false,
+      "description": "The `[projects]` section as the file holds it.",
+      "properties": {
+        "dir": {
+          "description": "The folder of the checkouts. A relative path starts at the folder\nof the config. The default is `projects` beside the config.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "git_url": {
+          "description": "The base URL of the git proxy, such as `https://zerg.example/git`.\nThe default takes the URL of `[san_mateo] remote` and puts `/git`\nin place of its last `/sm`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "The projects.",
+          "items": {
+            "$ref": "#/$defs/RawProject"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "RawRefine": {
       "additionalProperties": false,
       "description": "The refine loop: proposals for the assistant profile, from its own\ntranscript. A proposal waits until the owner activates it.",
@@ -1905,6 +1969,17 @@
         }
       ],
       "description": "The patches of the assistant, when the config has the section."
+    },
+    "projects": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawProjects"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The checkouts that the assistant codes in, when the config has the\nsection (ADR `coding-in-a-project`)."
     },
     "refine": {
       "anyOf": [

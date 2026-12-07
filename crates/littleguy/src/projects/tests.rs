@@ -398,6 +398,34 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(ci.contains(".github/"), "{ci}");
     assert!(rig.remote_branch("lg/mark/ci").is_none());
+    // A rename out of .github/ deletes the workflow, so it is refused too.
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    std::fs::rename(
+        rig.checkout().join(".github/workflows/ci.yml"),
+        rig.checkout().join("ci.yml"),
+    )
+    .unwrap();
+    let renamed = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "ci", "message": "x"}),
+        )
+        .await;
+    assert!(renamed.contains(".github/"), "{renamed}");
+    assert!(rig.remote_branch("lg/mark/ci").is_none());
+    // A topic names a published branch, so a key in it is refused.
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let topic = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": SECRET, "message": "x"}),
+        )
+        .await;
+    assert!(topic.contains("house key"), "{topic}");
+    assert!(rig.remote_branch(&format!("lg/mark/{SECRET}")).is_none());
     rig.ok("project_sync", json!({"project": "app", "discard": true}))
         .await;
     rig.ok(
@@ -582,4 +610,50 @@ fn a_read_takes_only_its_window() {
     let (past, more) = window(size + 100);
     assert_eq!(past, "");
     assert!(!more);
+}
+
+#[test]
+fn an_edit_batch_writes_all_or_none() {
+    use crate::patches::edit::Change;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("keep.txt"), "old\n").unwrap();
+    let change = |path: &str, after: Option<&str>| Change {
+        path: path.to_owned(),
+        before: None,
+        after: after.map(str::to_owned),
+    };
+    // `a` and `a/b` cannot both be files: refused before any write.
+    let why = super::files::write(
+        root,
+        &[
+            change("keep.txt", Some("new\n")),
+            change("a", Some("x")),
+            change("a/b", Some("y")),
+        ],
+    )
+    .unwrap_err();
+    assert!(why.contains("folder of"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "old\n"
+    );
+    assert!(!root.join("a").exists());
+    // A write that fails late puts back the writes before it.
+    std::fs::write(root.join("blocker"), "file\n").unwrap();
+    let why = super::files::write(
+        root,
+        &[
+            change("keep.txt", Some("new\n")),
+            change("fresh/one.txt", Some("1")),
+            change("blocker/inner.txt", Some("2")),
+        ],
+    )
+    .unwrap_err();
+    assert!(why.contains("blocker/inner.txt"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "old\n"
+    );
+    assert!(!root.join("fresh").exists());
 }

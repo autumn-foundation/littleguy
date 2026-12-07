@@ -213,7 +213,14 @@ async fn holds_secret_staged(
     }
     // The names count too: a key in a file name is in the tree.
     let all = git
-        .bytes(&["diff", "--cached", "--name-only", "-z", fork])
+        .bytes(&[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            fork,
+        ])
         .await
         .map_err(refuse)?;
     if projects.bytes_hold_secret(&all) {
@@ -223,6 +230,7 @@ async fn holds_secret_staged(
         .bytes(&[
             "diff",
             "--cached",
+            "--no-renames",
             "--name-only",
             "-z",
             "--diff-filter=d",
@@ -622,6 +630,10 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 if message.is_empty() {
                     return Err(refuse("`message` is the commit message"));
                 }
+                // The topic names the branch on the remote, so it is published.
+                if projects.holds_secret(&[topic]) {
+                    return Err(refuse("the topic holds the value of a house key"));
+                }
                 push_branch(&projects, &project, topic, &message).await
             }
         },
@@ -655,7 +667,17 @@ async fn push_branch(
     // The index against the fork point: the earlier commits and the new
     // changes together.
     let names = git
-        .ok(&["diff", "--cached", "--name-only", "-z", fork], false)
+        .ok(
+            &[
+                "diff",
+                "--cached",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                fork,
+            ],
+            false,
+        )
         .await
         .map_err(refuse)?;
     let names: Vec<&str> = names.split('\0').filter(|n| !n.is_empty()).collect();
@@ -751,7 +773,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     return Err(refuse("`title` is one line of text"));
                 }
                 let body = text(&input, "body")?;
-                if projects.holds_secret(&[title, body]) {
+                if projects.holds_secret(&[topic, title, body]) {
                     return Err(refuse("the PR text holds the value of a house key"));
                 }
                 draft_pr(&projects, &project, topic, title, body).await

@@ -164,26 +164,86 @@ pub fn base_files<'a>(
     Ok(files)
 }
 
-/// Writes `changes` to `root`: a new text, or a delete.
+/// Writes `changes` to `root`: a new text, or a delete. All or none: a
+/// path that is also the folder of another path is refused before any
+/// write, and a write that fails puts back the files written before it.
 ///
 /// # Errors
 ///
 /// Returns why a file did not write.
 pub fn write(root: &Path, changes: &[Change]) -> Result<(), String> {
-    for change in changes {
-        let full = inside(root, &change.path)?;
-        match &change.after {
-            Some(text) => {
-                if let Some(parent) = full.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("`{}`: {e}", change.path))?;
-                }
-                // A parent made just now holds no link, but check again.
-                inside(root, &change.path)?;
-                std::fs::write(&full, text).map_err(|e| format!("`{}`: {e}", change.path))?;
+    let written: std::collections::BTreeSet<&str> = changes
+        .iter()
+        .filter(|change| change.after.is_some())
+        .map(|change| change.path.as_str())
+        .collect();
+    for path in &written {
+        let mut folder = Path::new(path).parent();
+        while let Some(dir) = folder.filter(|dir| !dir.as_os_str().is_empty()) {
+            if dir.to_str().is_some_and(|dir| written.contains(dir)) {
+                return Err(format!(
+                    "`{}` is a file and the folder of `{path}`",
+                    dir.display()
+                ));
             }
-            None => std::fs::remove_file(&full).map_err(|e| format!("`{}`: {e}", change.path))?,
+            folder = dir.parent();
+        }
+    }
+    let mut before: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut made: Vec<PathBuf> = Vec::new();
+    for change in changes {
+        if let Err(why) = write_one(root, change, &mut before, &mut made) {
+            undo(&before, &made);
+            return Err(why);
         }
     }
     Ok(())
+}
+
+/// Writes one change, and notes what it replaces and the folders it makes.
+fn write_one(
+    root: &Path,
+    change: &Change,
+    before: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+    made: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let full = inside(root, &change.path)?;
+    let old = match std::fs::read(&full) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("`{}`: {error}", change.path)),
+    };
+    let Some(text) = &change.after else {
+        before.push((full.clone(), old));
+        return std::fs::remove_file(&full).map_err(|e| format!("`{}`: {e}", change.path));
+    };
+    if let Some(parent) = full.parent() {
+        let mut missing = Vec::new();
+        let mut dir = Some(parent);
+        while let Some(folder) = dir.filter(|folder| !folder.exists()) {
+            missing.push(folder.to_path_buf());
+            dir = folder.parent();
+        }
+        std::fs::create_dir_all(parent).map_err(|e| format!("`{}`: {e}", change.path))?;
+        made.extend(missing.into_iter().rev());
+    }
+    // A parent made just now holds no link, but check again.
+    inside(root, &change.path)?;
+    before.push((full.clone(), old));
+    std::fs::write(&full, text).map_err(|e| format!("`{}`: {e}", change.path))?;
+    Ok(())
+}
+
+/// Puts back the files of `before` and removes the folders of `made`, last
+/// first. It is best effort: the error that led here is the one returned.
+fn undo(before: &[(PathBuf, Option<Vec<u8>>)], made: &[PathBuf]) {
+    for (path, old) in before.iter().rev() {
+        let _ = old.as_ref().map_or_else(
+            || std::fs::remove_file(path),
+            |bytes| std::fs::write(path, bytes),
+        );
+    }
+    for dir in made.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }

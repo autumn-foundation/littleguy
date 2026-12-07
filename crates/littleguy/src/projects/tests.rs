@@ -1,0 +1,659 @@
+//! The project tools on a bare repository on disk, which stands in for
+//! the git proxy, and a fake San Mateo remote that records each call.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use autumn_harvest_agent::{AgentError, BoxFuture, RunId, Tool, ToolContext, ToolEffect};
+use littleguy_core::{Project, ProjectsConfig};
+use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
+use serde_json::{Value, json};
+
+use super::{Projects, agent_of_token, is_topic, tools};
+use crate::patches::scannable;
+
+const TOKEN: &str = "zmcp.mark.0123456789abcdef";
+const SECRET: &str = "sk-live-0123456789";
+
+/// A San Mateo remote that answers each call with a draft PR.
+#[derive(Debug, Default)]
+struct Remote {
+    calls: Mutex<Vec<ApiCall>>,
+}
+
+impl ProviderApi for Remote {
+    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+        self.calls.lock().unwrap().push(call);
+        Box::pin(async {
+            Ok(ApiAnswer {
+                status: 201,
+                headers: Vec::new(),
+                body: serde_json::to_vec(
+                    &json!({"number": 7, "html_url": "https://github.com/acme/app/pull/7"}),
+                )
+                .unwrap(),
+            })
+        })
+    }
+}
+
+struct Rig {
+    _temp: tempfile::TempDir,
+    remote: PathBuf,
+    dir: PathBuf,
+    api: Arc<Remote>,
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+/// Runs plain git in `dir`, for the setup of a test.
+fn sh_git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A bare repository `acme/app` with `src/lib.rs` and a workflow on
+/// `main`, and the tools of the project `app` on it.
+fn rig(ticks: bool) -> Rig {
+    let temp = tempfile::tempdir().unwrap();
+    let seed = temp.path().join("seed");
+    std::fs::create_dir_all(seed.join("src")).unwrap();
+    std::fs::create_dir_all(seed.join(".github/workflows")).unwrap();
+    std::fs::write(seed.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    std::fs::write(seed.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    sh_git(&seed, &["init", "-q"]);
+    sh_git(&seed, &["add", "-A"]);
+    sh_git(&seed, &["commit", "-q", "-m", "seed"]);
+    let remote = temp.path().join("proxy/github/acme/app.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    sh_git(&remote, &["init", "-q", "--bare"]);
+    sh_git(
+        &seed,
+        &[
+            "push",
+            "-q",
+            remote.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    let dir = temp.path().join("projects");
+    let config = ProjectsConfig {
+        dir: None,
+        git_url: format!("file://{}", temp.path().join("proxy").display()),
+        projects: vec![Project {
+            name: String::from("app"),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: String::from("main"),
+            ticks,
+        }],
+    };
+    let api = Arc::new(Remote::default());
+    let projects = Projects::new(
+        config,
+        crate::projects::Dir::new(dir.clone()),
+        String::from(TOKEN),
+        Arc::clone(&api) as Arc<dyn ProviderApi>,
+        scannable([String::from(SECRET), String::from(TOKEN)]),
+    )
+    .unwrap();
+    let tools = tools(&Arc::new(projects));
+    Rig {
+        _temp: temp,
+        remote,
+        dir,
+        api,
+        tools,
+    }
+}
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        run_id: RunId::new("r"),
+        call_id: String::from("c"),
+        session_id: None,
+        step: 0,
+        workspace: None,
+    }
+}
+
+impl Rig {
+    async fn call(&self, name: &str, input: Value) -> Result<Value, AgentError> {
+        let tool = self.tools.iter().find(|tool| tool.name() == name).unwrap();
+        tool.execute(input, &ctx()).await
+    }
+
+    async fn ok(&self, name: &str, input: Value) -> Value {
+        self.call(name, input)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    async fn refused(&self, name: &str, input: Value) -> String {
+        self.call(name, input).await.unwrap_err().to_string()
+    }
+
+    fn checkout(&self) -> PathBuf {
+        self.dir.join("app")
+    }
+
+    fn remote_branch(&self, branch: &str) -> Option<String> {
+        let output = std::process::Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(&self.remote)
+            .output()
+            .unwrap();
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).unwrap().trim().to_owned())
+    }
+
+    fn remote_file(&self, branch: &str, path: &str) -> String {
+        sh_git(&self.remote, &["show", &format!("{branch}:{path}")])
+    }
+}
+
+#[test]
+fn an_mcp_token_names_its_agent() {
+    assert_eq!(agent_of_token(TOKEN).as_deref(), Some("mark"));
+    assert_eq!(agent_of_token("zmcp.mark."), None);
+    assert_eq!(agent_of_token("zmcp.Mark.x"), None);
+    assert_eq!(agent_of_token("zboard.mark.x"), None);
+    assert_eq!(agent_of_token("mark"), None);
+}
+
+#[test]
+fn a_topic_is_a_short_branch_name() {
+    for good in ["fix", "fix-login", "a/b", "v1.2"] {
+        assert!(is_topic(good), "{good}");
+    }
+    for bad in [
+        "",
+        "a//b",
+        "../x",
+        "a..b",
+        "x.lock",
+        "a b",
+        "/a",
+        &"a".repeat(65),
+    ] {
+        assert!(!is_topic(bad), "{bad}");
+    }
+}
+
+#[test]
+fn the_project_tools_declare_their_effects() {
+    let rig = rig(false);
+    let effect = |name: &str| {
+        rig.tools
+            .iter()
+            .find(|tool| tool.name() == name)
+            .unwrap()
+            .effect()
+    };
+    assert_eq!(effect("project_status"), ToolEffect::ReadOnly);
+    assert_eq!(effect("project_read"), ToolEffect::ReadOnly);
+    assert_eq!(effect("project_sync"), ToolEffect::Write);
+    assert_eq!(effect("project_edit"), ToolEffect::Write);
+    assert_eq!(effect("project_drop"), ToolEffect::Write);
+    assert_eq!(effect("propose_branch"), ToolEffect::External);
+    assert_eq!(effect("open_pr"), ToolEffect::External);
+}
+
+#[tokio::test]
+async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
+    let rig = rig(false);
+    let status = rig.ok("project_status", json!({})).await;
+    assert_eq!(status["projects"][0]["checked_out"], false);
+    let synced = rig.ok("project_sync", json!({"project": "app"})).await;
+    assert_eq!(synced["checked_out"], true);
+    assert_eq!(synced["moved_to"], "refs/remotes/origin/main");
+    // The git folder is outside the checkout.
+    assert!(!rig.checkout().join(".git").exists());
+    assert!(rig.dir.join(".git/app/HEAD").is_file());
+    let top = rig.ok("project_read", json!({"project": "app"})).await;
+    assert_eq!(top["entries"], json!([".github/", "src/"]));
+    let file = rig
+        .ok(
+            "project_read",
+            json!({"project": "app", "path": "src/lib.rs"}),
+        )
+        .await;
+    assert_eq!(file["text"], "fn a() {}\nfn b() {}\n");
+    let edited = rig
+        .ok(
+            "project_edit",
+            json!({"project": "app", "edits": [
+                {"path": "src/lib.rs", "old": "fn b() {}", "new": "fn b() -> u8 { 1 }"},
+                {"path": "src/new.rs", "create": "pub fn c() {}\n"},
+            ]}),
+        )
+        .await;
+    assert_eq!(edited["files"], json!(["src/lib.rs", "src/new.rs"]));
+    assert!(
+        edited["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+fn b() -> u8 { 1 }")
+    );
+    let shown = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(shown["changed"].as_array().unwrap().len(), 2, "{shown}");
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "fix-b", "message": "Make b return one"}),
+        )
+        .await;
+    assert_eq!(pushed["branch"], "lg/mark/fix-b");
+    assert_eq!(
+        rig.remote_branch("lg/mark/fix-b").as_deref(),
+        pushed["commit"].as_str()
+    );
+    assert_eq!(
+        rig.remote_file("lg/mark/fix-b", "src/new.rs"),
+        "pub fn c() {}\n"
+    );
+    // The base stays where it was.
+    assert!(rig.remote_file("main", "src/lib.rs").contains("fn b() {}"));
+    let opened = rig
+        .ok(
+            "open_pr",
+            json!({"project": "app", "topic": "fix-b", "title": "Make b return one", "body": "Tested by hand."}),
+        )
+        .await;
+    assert_eq!(opened["url"], "https://github.com/acme/app/pull/7");
+    let calls = rig.api.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].integration, "github");
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, "/repos/acme/app/pulls");
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body["head"], "lg/mark/fix-b");
+    assert_eq!(body["base"], "main");
+    assert_eq!(body["draft"], true);
+}
+
+#[tokio::test]
+async fn a_second_push_adds_a_commit_and_a_sync_goes_on_with_the_topic() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let edit = |new: &str| json!({"project": "app", "edits": [{"path": "src/lib.rs", "old": "fn a() {}", "new": new}]});
+    rig.ok("project_edit", edit("fn a() { 1; }")).await;
+    let first = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "t", "message": "one"}),
+        )
+        .await;
+    rig.ok("project_drop", json!({"project": "app"})).await;
+    assert!(!rig.checkout().exists());
+    let synced = rig
+        .ok("project_sync", json!({"project": "app", "topic": "t"}))
+        .await;
+    assert_eq!(synced["moved_to"], "refs/remotes/origin/lg/mark/t");
+    assert_eq!(synced["head"], first["commit"]);
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/lib.rs", "old": "fn a() { 1; }", "new": "fn a() { 2; }"}]}),
+    )
+    .await;
+    let second = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "t", "message": "two"}),
+        )
+        .await;
+    assert_ne!(second["commit"], first["commit"]);
+    let parent = sh_git(&rig.remote, &["rev-parse", "lg/mark/t^"]);
+    assert_eq!(parent.trim(), first["commit"].as_str().unwrap());
+    // A checkout at its base has nothing to push.
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let none = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "t2", "message": "x"}),
+        )
+        .await;
+    assert!(none.contains("nothing to push"), "{none}");
+}
+
+#[tokio::test]
+async fn a_sync_keeps_changes_unless_told_to_discard_them() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("src/lib.rs"), "changed\n").unwrap();
+    let kept = rig.ok("project_sync", json!({"project": "app"})).await;
+    assert_eq!(kept["moved_to"], Value::Null);
+    assert!(kept["note"].as_str().unwrap().contains("discard"));
+    assert_eq!(
+        std::fs::read_to_string(rig.checkout().join("src/lib.rs")).unwrap(),
+        "changed\n"
+    );
+    let gone = rig
+        .ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    assert_eq!(gone["changed"], json!([]));
+    assert!(
+        std::fs::read_to_string(rig.checkout().join("src/lib.rs"))
+            .unwrap()
+            .contains("fn b")
+    );
+    let missing = rig
+        .ok("project_sync", json!({"project": "app", "topic": "never"}))
+        .await;
+    assert!(
+        missing["note"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist yet")
+    );
+}
+
+#[tokio::test]
+async fn a_branch_never_changes_ci_or_holds_a_secret() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let edit = rig
+        .refused(
+            "project_edit",
+            json!({"project": "app", "edits": [{"path": ".github/workflows/ci.yml", "old": "push", "new": "pull_request"}]}),
+        )
+        .await;
+    assert!(edit.contains(".github/"), "{edit}");
+    // Code in a run could still write there, so the push checks too.
+    std::fs::write(
+        rig.checkout().join(".github/workflows/ci.yml"),
+        "on: [push, pull_request]\n",
+    )
+    .unwrap();
+    let ci = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "ci", "message": "x"}),
+        )
+        .await;
+    assert!(ci.contains(".github/"), "{ci}");
+    assert!(rig.remote_branch("lg/mark/ci").is_none());
+    // A rename out of .github/ deletes the workflow, so it is refused too.
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    std::fs::rename(
+        rig.checkout().join(".github/workflows/ci.yml"),
+        rig.checkout().join("ci.yml"),
+    )
+    .unwrap();
+    let renamed = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "ci", "message": "x"}),
+        )
+        .await;
+    assert!(renamed.contains(".github/"), "{renamed}");
+    assert!(rig.remote_branch("lg/mark/ci").is_none());
+    // A topic names a published branch, so a key in it is refused.
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let topic = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": SECRET, "message": "x"}),
+        )
+        .await;
+    assert!(topic.contains("house key"), "{topic}");
+    assert!(rig.remote_branch(&format!("lg/mark/{SECRET}")).is_none());
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/key.rs", "create": format!("const K: &str = \"{SECRET}\";\n")}]}),
+    )
+    .await;
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "key", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("house key"), "{refusal}");
+    assert!(rig.remote_branch("lg/mark/key").is_none());
+    // The scan reads whole files: a key past the cut of display output,
+    // and the token that display output redacts, are both found.
+    let named = format!("{SECRET}.txt");
+    for (file, tail) in [
+        ("big.txt", SECRET),
+        ("token.txt", TOKEN),
+        (named.as_str(), ""),
+    ] {
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        let filler = if file == "big.txt" {
+            5 * 1024 * 1024
+        } else {
+            0
+        };
+        let text = format!("{}{tail}\n", "a".repeat(filler));
+        std::fs::write(rig.checkout().join(file), text).unwrap();
+        let refusal = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "key", "message": "x"}),
+            )
+            .await;
+        assert!(refusal.contains("house key"), "{file}: {refusal}");
+        assert!(rig.remote_branch("lg/mark/key").is_none());
+    }
+    let draft = rig
+        .refused(
+            "open_pr",
+            json!({"project": "app", "topic": "key", "title": "t", "body": "b"}),
+        )
+        .await;
+    assert!(draft.contains("was not pushed"), "{draft}");
+    assert!(rig.api.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_stays_in_the_checkout() {
+    let rig = rig(false);
+    let early = rig
+        .refused("project_read", json!({"project": "app", "path": "src"}))
+        .await;
+    assert!(early.contains("project_sync"), "{early}");
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let ci = rig
+        .ok(
+            "project_read",
+            json!({"project": "app", "path": ".github/workflows/ci.yml"}),
+        )
+        .await;
+    assert_eq!(ci["text"], "on: push\n");
+    for path in ["../x", ".git/config", "src/../../x"] {
+        let why = rig
+            .refused("project_read", json!({"project": "app", "path": path}))
+            .await;
+        assert!(why.contains("not a path"), "{path}: {why}");
+    }
+    // A leading `/` still names a path of the checkout.
+    let rooted = rig
+        .refused(
+            "project_read",
+            json!({"project": "app", "path": "/etc/hostname"}),
+        )
+        .await;
+    assert!(rooted.contains("No such file"), "{rooted}");
+    std::os::unix::fs::symlink("/etc", rig.checkout().join("etc")).unwrap();
+    let link = rig
+        .refused(
+            "project_read",
+            json!({"project": "app", "path": "etc/hostname"}),
+        )
+        .await;
+    assert!(link.contains("link"), "{link}");
+    let other = rig.refused("project_sync", json!({"project": "web"})).await;
+    assert!(other.contains("The projects: app"), "{other}");
+}
+
+#[tokio::test]
+async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let marker = rig.dir.join("hook-ran");
+    let hooks = rig.dir.join(".git/app/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in ["pre-commit", "pre-push", "post-commit"] {
+        let path = hooks.join(hook);
+        std::fs::write(&path, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+    // A `.git` file in the checkout would point git elsewhere.
+    std::fs::write(rig.checkout().join(".git"), "gitdir: /nowhere\n").unwrap();
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/lib.rs", "old": "fn a() {}", "new": "fn a() { }"}]}),
+    )
+    .await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "h", "message": "m"}),
+    )
+    .await;
+    assert!(!marker.exists(), "a hook ran");
+    assert!(rig.remote_branch("lg/mark/h").is_some());
+}
+
+#[test]
+fn the_folder_set_after_the_tools_is_the_folder_they_use() {
+    let config = ProjectsConfig {
+        dir: None,
+        git_url: String::from("https://zerg.example.com/git"),
+        projects: vec![Project {
+            name: String::from("app"),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: String::from("main"),
+            ticks: false,
+        }],
+    };
+    let dir = super::Dir::new(PathBuf::from("projects"));
+    let projects = Projects::new(
+        config,
+        dir.clone(),
+        String::from(TOKEN),
+        Arc::new(Remote::default()) as Arc<dyn ProviderApi>,
+        Vec::new(),
+    )
+    .unwrap();
+    let project = projects.config.projects[0].clone();
+    // A relative folder starts at the folder of the daemon, not inside
+    // the checkout where git runs.
+    let git = projects.git(&project);
+    assert!(git.work_tree.is_absolute(), "{}", git.work_tree.display());
+    assert!(git.meta_dir.is_absolute(), "{}", git.meta_dir.display());
+    assert!(git.meta_dir.ends_with("projects/.git/app"));
+    dir.set(PathBuf::from("/srv/agent/projects"));
+    let git = projects.git(&project);
+    assert_eq!(git.work_tree, Path::new("/srv/agent/projects/app"));
+    assert_eq!(git.meta_dir, Path::new("/srv/agent/projects/.git/app"));
+}
+
+#[test]
+fn a_read_takes_only_its_window() {
+    use super::files::{MAX_READ_BYTES, Read, read};
+    let temp = tempfile::tempdir().unwrap();
+    // A two-byte character straddles the end of the first window.
+    let text = format!("{}é{}", "a".repeat(MAX_READ_BYTES - 1), "b".repeat(10));
+    std::fs::write(temp.path().join("big.txt"), &text).unwrap();
+    let size = text.len() as u64;
+    let window = |offset: u64| match read(temp.path(), "big.txt", offset).unwrap() {
+        Read::File {
+            text,
+            size: s,
+            more,
+        } => {
+            assert_eq!(s, size);
+            (text, more)
+        }
+        Read::Folder { .. } => panic!("a file reads as a file"),
+    };
+    let (first, more) = window(0);
+    assert_eq!(first.len(), MAX_READ_BYTES - 1);
+    assert!(more);
+    let (rest, more) = window(first.len() as u64);
+    assert_eq!(rest, format!("é{}", "b".repeat(10)));
+    assert!(!more);
+    let (past, more) = window(size + 100);
+    assert_eq!(past, "");
+    assert!(!more);
+}
+
+#[test]
+fn an_edit_batch_writes_all_or_none() {
+    use crate::patches::edit::Change;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("keep.txt"), "old\n").unwrap();
+    let change = |path: &str, after: Option<&str>| Change {
+        path: path.to_owned(),
+        before: None,
+        after: after.map(str::to_owned),
+    };
+    // `a` and `a/b` cannot both be files: refused before any write.
+    let why = super::files::write(
+        root,
+        &[
+            change("keep.txt", Some("new\n")),
+            change("a", Some("x")),
+            change("a/b", Some("y")),
+        ],
+    )
+    .unwrap_err();
+    assert!(why.contains("folder of"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "old\n"
+    );
+    assert!(!root.join("a").exists());
+    // A write that fails late puts back the writes before it.
+    std::fs::write(root.join("blocker"), "file\n").unwrap();
+    let why = super::files::write(
+        root,
+        &[
+            change("keep.txt", Some("new\n")),
+            change("fresh/one.txt", Some("1")),
+            change("blocker/inner.txt", Some("2")),
+        ],
+    )
+    .unwrap_err();
+    assert!(why.contains("blocker/inner.txt"), "{why}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+        "old\n"
+    );
+    assert!(!root.join("fresh").exists());
+}

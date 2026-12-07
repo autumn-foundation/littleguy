@@ -1,0 +1,230 @@
+//! The git calls of a project (ADR `coding-in-a-project`).
+//!
+//! Only the daemon runs `git`. Each call reads no system and no global
+//! config, runs no hook, no fsmonitor and no credential helper, and
+//! reaches only the scheme of the git proxy. The git folder of a project
+//! lives outside its checkout, so a file in the checkout cannot add a hook
+//! or a filter. The MCP token reaches only the calls that talk to the
+//! proxy, in the environment of that one call, never in a file.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+/// The longest that one git call takes.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The most bytes of the output of one git call that the daemon keeps.
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// What a git call printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitOutput {
+    /// Whether it ended with status 0.
+    pub ok: bool,
+    /// What it printed on stdout.
+    pub stdout: String,
+    /// What it printed on stderr.
+    pub stderr: String,
+}
+
+/// The git of one project: its checkout, its git folder and the proxy.
+#[derive(Clone)]
+pub struct Git {
+    /// The checkout.
+    pub work_tree: PathBuf,
+    /// The git folder, outside the checkout.
+    pub meta_dir: PathBuf,
+    /// The URL of the repository at the proxy.
+    pub url: String,
+    /// The MCP token of the agent.
+    token: String,
+    /// The name and the mail of each commit.
+    author: String,
+}
+
+impl std::fmt::Debug for Git {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Git")
+            .field("work_tree", &self.work_tree)
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The scheme of `url`, such as `https`.
+fn scheme(url: &str) -> &str {
+    url.split_once("://").map_or("file", |(scheme, _)| scheme)
+}
+
+impl Git {
+    /// The git of a project. `author` names each commit.
+    #[must_use]
+    pub fn new(
+        work_tree: PathBuf,
+        meta_dir: PathBuf,
+        url: String,
+        token: String,
+        author: &str,
+    ) -> Self {
+        // git runs inside the checkout, so a relative path would start
+        // there. Both paths start at the folder of the daemon instead.
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+        Self {
+            work_tree: absolute(work_tree),
+            meta_dir: absolute(meta_dir),
+            url,
+            token,
+            author: author.to_owned(),
+        }
+    }
+
+    /// Whether the project has a git folder.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.meta_dir.join("HEAD").is_file()
+    }
+
+    /// Runs `git` with `args`. With `remote`, the call carries the token
+    /// and may reach the proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run or did not end in time.
+    pub async fn run(&self, args: &[&str], remote: bool) -> Result<GitOutput, String> {
+        let (ok, stdout, stderr) = self.spawn(args, remote).await?;
+        let text = |bytes: &[u8]| {
+            let kept = &bytes[..bytes.len().min(MAX_OUTPUT)];
+            String::from_utf8_lossy(kept).replace(&self.token, "<token>")
+        };
+        Ok(GitOutput {
+            ok,
+            stdout: text(&stdout),
+            stderr: text(&stderr),
+        })
+    }
+
+    /// The whole stdout of a local `git` call, as bytes: no cut and no
+    /// redaction. The secret scan reads it, so it must see every byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run, or its stderr when it failed.
+    pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let (ok, stdout, stderr) = self.spawn(args, false).await?;
+        if ok {
+            Ok(stdout)
+        } else {
+            let kept = &stderr[..stderr.len().min(MAX_OUTPUT)];
+            Err(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(kept)
+                    .replace(&self.token, "<token>")
+                    .trim()
+            ))
+        }
+    }
+
+    /// Runs `git` with `args`, and returns its status, stdout and stderr.
+    async fn spawn(&self, args: &[&str], remote: bool) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+        let child = self
+            .command(args, remote)
+            .spawn()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?
+            .map_err(|e| format!("git did not run: {e}"))?;
+        Ok((output.status.success(), output.stdout, output.stderr))
+    }
+
+    /// The `git` command of `args`. With `remote`, it carries the token.
+    fn command(&self, args: &[&str], remote: bool) -> Command {
+        let mut command = Command::new("git");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        command
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", home_of(&self.meta_dir))
+            .env("LC_ALL", "C")
+            .env("GIT_DIR", &self.meta_dir)
+            .env("GIT_WORK_TREE", &self.work_tree)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_AUTHOR_NAME", &self.author)
+            .env(
+                "GIT_AUTHOR_EMAIL",
+                format!("{}@littleguy.invalid", self.author),
+            )
+            .env("GIT_COMMITTER_NAME", &self.author)
+            .env(
+                "GIT_COMMITTER_EMAIL",
+                format!("{}@littleguy.invalid", self.author),
+            )
+            .current_dir(&self.work_tree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for setting in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            // A link in the checkout is a plain file, so no read follows it.
+            "core.symlinks=false",
+            "credential.helper=",
+            "protocol.allow=never",
+            "submodule.recurse=false",
+            "commit.gpgSign=false",
+            "init.defaultBranch=main",
+        ] {
+            command.arg("-c").arg(setting);
+        }
+        command
+            .arg("-c")
+            .arg(format!("protocol.{}.allow=always", scheme(&self.url)));
+        if remote {
+            // The token goes in the environment of this call only.
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Bearer {}", self.token),
+                );
+        }
+        command.args(args);
+        command
+    }
+
+    /// Runs `git` with `args`, and returns its stdout, or its stderr as the
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git failed.
+    pub async fn ok(&self, args: &[&str], remote: bool) -> Result<String, String> {
+        let output = self.run(args, remote).await?;
+        if output.ok {
+            Ok(output.stdout)
+        } else {
+            Err(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                output.stderr.trim()
+            ))
+        }
+    }
+}
+
+/// The home folder of git calls: the folder of the git folders, which
+/// holds no config.
+fn home_of(meta_dir: &Path) -> PathBuf {
+    meta_dir
+        .parent()
+        .map_or_else(|| meta_dir.to_path_buf(), Path::to_path_buf)
+}

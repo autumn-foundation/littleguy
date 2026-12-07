@@ -310,6 +310,8 @@ pub struct Holds {
     pub colleague: Arc<Colleague>,
     /// The tools that a tick may call beyond its workspace.
     pub tick_calls: Option<crate::ticks::TickCalls>,
+    /// The projects where a tick may work (ADR `coding-in-a-project`).
+    pub project_ticks: crate::ticks::ProjectTicks,
 }
 
 /// The most read-only runs that [`Unattended`] holds. A run that ended

@@ -102,4 +102,16 @@ impl Daemon {
         self.publish();
         self
     }
+
+    /// Sets the folder where a relative `[projects] dir` starts: the
+    /// folder of the config file (ADR `coding-in-a-project`).
+    #[cfg(feature = "projects")]
+    #[must_use]
+    pub fn with_projects_base(mut self, dir: std::path::PathBuf) -> Self {
+        self.kit.projects_base = Some(dir);
+        // The tools exist already. They read the folder at each call.
+        let config = self.kit.config.clone();
+        self.kit.set_projects_dir(&config);
+        self
+    }
 }

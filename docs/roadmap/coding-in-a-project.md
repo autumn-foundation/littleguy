@@ -1,5 +1,5 @@
 ---
-status: idea
+status: planned
 ---
 
 Coding in a project: a checkout on the disk of the Sprite that

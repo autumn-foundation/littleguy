@@ -176,7 +176,8 @@ records the settings of the temporal vector index in
 the history again.
 
 - **`[memory] history` sets the snapshots.** It is a count, and 0 turns
-  the index off. The default is 0 for now: see the costs below. The store
+  the index off. The default was 0: see the costs below. It is 10 000
+  since AletheiaDB 0.4 (amended 2026-12-07, below). The store
   takes a snapshot at each write that changes a vector, as the fill from
   the history does, so an as-of search is exact. About one snapshot in 32
   is a full copy of the vector index. The others hold the vectors that
@@ -223,6 +224,30 @@ of a write grow as the store grows. The owner turns the index on when the
 history of cleared items is worth that cost. autumn-foundation/AletheiaDB#3936
 asks the engine to keep old snapshots on disk. Then the count would cost
 no start time or write time, and the default can change.
+
+### Snapshot tiers (amended 2026-12-07)
+
+AletheiaDB 0.4 and `autumn-plugin-aletheiadb` 0.4 ship #3936 as ADR-0072.
+A snapshot is now a change record. The newest 64 stay in memory, and the
+older ones go to a spill file in the data directory. An open rebuilds the
+records from the history and builds no HNSW. An as-of search scans a small
+snapshot, or builds an HNSW on first use through a bounded cache.
+
+So the default of `[memory] history` is now 10 000, the engine default, by
+the owner's choice. An agent with no `history` key turns the index on at
+its next start, and the engine fills it from the history. `history = 0`
+still turns it off. Measured in a release build with 1 500 episodes of 256
+dimensions:
+
+| `history` | 1 500 writes | a reopen | an as-of recall | directory |
+|---|---|---|---|---|
+| 0 | 19.9 s | 0.22 s | 0.7 ms | 8.7 MB |
+| 1 000 | 20.4 s | 0.24 s | 2.1 ms | 10.3 MB |
+| 10 000 | 19.9 s | 0.23 s | 2.6 ms | 10.3 MB |
+
+0.4 also fixes an open that failed with "a temporal rule was violated"
+after a retract (AletheiaDB#3950), and the plugin now names the rule that a
+temporal error breaks.
 
 ## Consequences
 

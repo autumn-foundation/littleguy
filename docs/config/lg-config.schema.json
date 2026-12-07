@@ -1031,7 +1031,7 @@
           ]
         },
         "history": {
-          "default": 0,
+          "default": 10000,
           "description": "The snapshots of the temporal vector index of the AletheiaDB store\n(ADR 0047). A recall as of a past time reads them. Each write that\nchanges a vector takes one, and the oldest goes past this count.\nZero turns the index off. The store reads it at a start.",
           "format": "uint",
           "minimum": 0,

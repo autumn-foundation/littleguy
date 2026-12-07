@@ -622,9 +622,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-plugin-aletheiadb"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f742bbc47e5a02bda5abe5f01a620823e5921480d8777ad1b677ad71d8c495f"
+checksum = "c4fb94a6867838dcbf7c1b3a698bbeb7e910a2290ac87458d9cf76c45fad4f9f"
 dependencies = [
  "aletheiadb",
  "autumn-web 0.11.0",
@@ -5602,7 +5602,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

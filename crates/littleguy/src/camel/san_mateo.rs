@@ -162,20 +162,23 @@ pub fn idempotency_key(exchange: &Exchange, uri: &str) -> Option<String> {
 }
 
 /// Sets the idempotency key of the step `uri`, unless the exchange has one.
-fn add_key(exchange: &mut Exchange, uri: &str) {
+/// Returns whether it set one, so the step takes it off after its call and
+/// the next step makes its own.
+fn add_key(exchange: &mut Exchange, uri: &str) -> bool {
     let has_key = exchange
         .input
         .header(IDEMPOTENCY_HEADER)
         .and_then(|value| value.as_str())
         .is_some_and(|key| !key.trim().is_empty());
     if has_key {
-        return;
+        return false;
     }
-    if let Some(key) = idempotency_key(exchange, uri) {
+    idempotency_key(exchange, uri).is_some_and(|key| {
         exchange
             .input
             .set_header(IDEMPOTENCY_HEADER, camel_api::Value::String(key));
-    }
+        true
+    })
 }
 
 /// The URI of a step with its connection: `uri` as it is when it names
@@ -244,11 +247,15 @@ impl Endpoint for StepEndpoint {
             let (inner, steps) = (inner.clone(), Arc::clone(&steps));
             async move {
                 let mut exchange = exchange;
-                if keyed {
-                    add_key(&mut exchange, &uri);
-                }
+                let added = keyed && add_key(&mut exchange, &uri);
                 let uri = connected(&uri, &integration, named, &steps).await?;
-                send(uri, inner, exchange).await
+                let mut sent = send(uri, inner, exchange).await?;
+                if added {
+                    // The key belongs to this step. A later step of the
+                    // route makes its own from its own URI.
+                    sent.input.remove_header(IDEMPOTENCY_HEADER);
+                }
+                Ok(sent)
             }
         }))
     }
@@ -293,13 +300,13 @@ mod tests {
         let mut ex = exchange(Some("timer:t@1"));
         ex.input
             .set_header(IDEMPOTENCY_HEADER, Value::from("run-1:call-1"));
-        add_key(&mut ex, "san-mateo:acme?method=POST");
+        assert!(!add_key(&mut ex, "san-mateo:acme?method=POST"));
         assert_eq!(
             ex.input.header(IDEMPOTENCY_HEADER).and_then(Value::as_str),
             Some("run-1:call-1")
         );
         let mut ex = exchange(Some("timer:t@1"));
-        add_key(&mut ex, "san-mateo:acme?method=POST");
+        assert!(add_key(&mut ex, "san-mateo:acme?method=POST"));
         assert!(ex.input.header(IDEMPOTENCY_HEADER).is_some());
     }
 }

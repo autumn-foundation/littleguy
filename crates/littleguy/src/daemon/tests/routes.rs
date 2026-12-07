@@ -413,19 +413,26 @@ async fn a_reload_adds_and_removes_tool_routes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_post_step_of_a_timer_route_sends_an_idempotency_key() {
     // San Mateo 0.2 sends a POST again only with a key. Each fire of the
-    // timer is one message, so each POST gets its own key.
+    // timer is one message, so each POST gets its own key. Each step of a
+    // route makes its own key too.
     let dir = tempfile::tempdir().unwrap();
     let fake = MemoryTransport::new();
     let ping = format!("{ACME}/v1/ping");
-    fake.reply(
-        "POST",
-        &ping,
-        HttpResponse::json(200, &serde_json::json!({"ok": true})),
-    );
+    let second_url = format!("{ACME}/v1/pong");
+    for url in [&ping, &second_url] {
+        fake.reply(
+            "POST",
+            url,
+            HttpResponse::json(200, &serde_json::json!({"ok": true})),
+        );
+    }
     let config = routes_config(vec![CamelRoute {
         id: String::from("ping"),
         from: String::from("timer:ping?period=100"),
-        to: vec![String::from("san-mateo:acme?path=/v1/ping&method=POST")],
+        to: vec![
+            String::from("san-mateo:acme?path=/v1/ping&method=POST"),
+            String::from("san-mateo:acme?path=/v1/pong&method=POST"),
+        ],
         prompt: None,
         reply: None,
         tool: None,
@@ -469,19 +476,27 @@ async fn a_post_step_of_a_timer_route_sends_an_idempotency_key() {
     if let Some(connections) = connections {
         connections.stop().await;
     }
-    let keys: Vec<String> = fake
-        .requests_to(&ping)
-        .into_iter()
-        .map(|request| {
-            request
-                .headers
-                .into_iter()
-                .find(|(name, _)| name == "idempotency-key")
-                .map(|(_, value)| value)
-                .expect("each POST has a key")
-        })
-        .collect();
+    let keys_of = |url: &str| -> Vec<String> {
+        fake.requests_to(url)
+            .into_iter()
+            .map(|request| {
+                request
+                    .headers
+                    .into_iter()
+                    .find(|(name, _)| name == "idempotency-key")
+                    .map(|(_, value)| value)
+                    .expect("each POST has a key")
+            })
+            .collect()
+    };
+    let keys = keys_of(&ping);
     assert!(keys.len() >= 2, "{keys:?}");
     assert!(keys.iter().all(|key| key.starts_with("lg:ping:timer:")));
     assert_ne!(keys[0], keys[1], "each fire has its own key");
+    let second = keys_of(&second_url);
+    assert_ne!(second.len(), 0, "the second step ran");
+    assert!(
+        second.iter().all(|key| !keys.contains(key)),
+        "the second step makes its own key: {keys:?} {second:?}"
+    );
 }

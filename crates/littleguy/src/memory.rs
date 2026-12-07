@@ -395,20 +395,24 @@ mod tests {
     async fn the_history_follows_the_config() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
-        let off = MemoryConfig::default();
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert!(
+            stores.history_snapshots().await.unwrap().is_some(),
+            "on by default since AletheiaDB 0.4"
+        );
+        drop(stores);
+        let off = MemoryConfig {
+            history: 0,
+            ..MemoryConfig::default()
+        };
         let stores = open_aletheia(&db, &off, |_| None).await.unwrap();
         assert_eq!(
             stores.history_snapshots().await.unwrap(),
             None,
-            "off by default"
+            "zero turns it off"
         );
-        drop(stores);
-        let on = MemoryConfig {
-            history: 50,
-            ..MemoryConfig::default()
-        };
-        let stores = open_aletheia(&db, &on, |_| None).await.unwrap();
-        assert!(stores.history_snapshots().await.unwrap().is_some());
     }
 
     #[cfg(feature = "aletheia")]

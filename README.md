@@ -405,7 +405,7 @@ that matches shared words, not meaning:
 ```toml
 [memory]
 backend = "aletheia"            # the default; "sqlite" keeps memory.db
-history = 0                     # snapshots for as-of recall of cleared items
+history = 10000                 # snapshots for as-of recall of cleared items
 
 [memory.embeddings]
 url = "https://api.openai.com/v1"   # or http://localhost:11434/v1 for Ollama
@@ -429,10 +429,10 @@ AletheiaDB keeps it immutable.
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
 as far back as the snapshots reach. Each write that changes a vector takes a
-snapshot, and the store keeps the newest `history` of them. The default is 0,
-off: the snapshots cost memory and slow each start and each write, and the
-cost grows with the store. `history = 200` is a good start. It applies at the
-next start. The fleet ships SQLite files only, so `lg serve`
+snapshot, and the store keeps the newest `history` of them. The default is
+10 000. Since AletheiaDB 0.4 the newest 64 snapshots stay in memory and the
+older ones go to a spill file on disk, so the count does not slow a start or
+a write. `history = 0` turns the index off. It applies at the next start. The fleet ships SQLite files only, so `lg serve`
 refuses `backend = "aletheia"` with a `[fleet]`.
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.

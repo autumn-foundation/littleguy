@@ -1322,12 +1322,14 @@ pub struct EmbeddingsConfig {
 /// AletheiaDB takes no more.
 pub const MAX_EMBEDDING_DIMENSIONS: u32 = 65_536;
 
-/// The default count of snapshots of the temporal vector index: none.
+/// The default count of snapshots of the temporal vector index: 10 000.
 ///
-/// About one in 32 snapshots is a full copy of the vector index, so the
-/// memory, the time of a start and the time of a write grow with the count
-/// and with the nodes of the store. The owner turns it on.
-pub const DEFAULT_HISTORY: usize = 0;
+/// Since AletheiaDB 0.4 a snapshot is a change record. The newest 64 stay
+/// in memory and the older ones go to a spill file on disk (ADR-0072). So
+/// the count sets how far back an as-of recall reaches, and not the time
+/// of a start or a write. The engine default is the same count. Zero
+/// turns the index off.
+pub const DEFAULT_HISTORY: usize = 10_000;
 
 /// The default size of the `memory` block. The engine default is 2 200,
 /// which fills in a day.

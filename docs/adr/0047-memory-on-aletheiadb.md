@@ -246,8 +246,7 @@ dimensions:
 | 10 000 | 19.9 s | 0.23 s | 2.6 ms | 10.3 MB |
 
 0.4 also fixes an open that failed with "a temporal rule was violated"
-after a retract (AletheiaDB#3950), and the plugin now names the rule that a
-temporal error breaks.
+after a retract (AletheiaDB#3950).
 
 ## Consequences
 

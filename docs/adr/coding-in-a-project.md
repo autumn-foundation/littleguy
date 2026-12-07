@@ -119,7 +119,8 @@ workspace, that `run_code` can work in. Nothing in it names a language.
   `lg/<agent>/<topic>` through zerg, and the proposal waits in the
   inbox as a patch does, with its diff and digest. Open draft PR runs
   the same `POST /pulls`. No tool merges, marks ready or pushes to
-  another branch, and zerg refuses such a push as well.
+  another branch, and zerg refuses such a push as well. The amendment
+  below lets the agent open the draft PR itself.
 
 ```mermaid
 sequenceDiagram
@@ -135,8 +136,8 @@ sequenceDiagram
   M->>S: run_code build and test (no network, unasked)
   M->>D: propose_branch
   D->>Z: git push lg/agent/topic
-  Note over D: the owner reads the diff in the inbox
-  D->>Z: POST /pulls draft (on Open)
+  M->>D: open_pr (draft, counted against its cap)
+  D->>Z: POST /pulls draft
 ```
 
 ## Options
@@ -167,14 +168,35 @@ Mark answered both questions on 2026-12-06.
   on the zerg page or in the config. Then a tick may run `project_sync`,
   `project_fetch`, `run_code` in that project and `propose_branch`.
   Those are new tick writes, so the tick rule of ADR
-  `a-tick-writes-its-workspace` names them for that project only. The
-  branch still waits for the owner, as every patch does.
+  `a-tick-writes-its-workspace` names them for that project only. A
+  tick may also open the draft PR (see the amendment below).
 - **A fetch skips the reviewer under an egress policy.** zerg writes
   `[projects] egress = "registries"` only when it holds the Sprite to the
   package registries policy of Sprites 2 (zerg ADR `repos-through-zerg`).
   With that key, every fetch runs unasked, since the policy bounds the
   hosts that it can reach. Without it, every fetch goes through the
   reviewer.
+
+## Amendment: the agent opens its draft PR
+
+2026-12-07. Mark: "They should be able to open the PR on a heartbeat. A
+PR is not a destructive action."
+
+- **`open_pr`** opens a draft PR from a branch that `propose_branch`
+  pushed, into the base branch of the project. It is `External`, so an
+  attended run follows the flow rules and the reviewer as other external
+  tools do.
+- **A tick may call it** in a project with `ticks = true`, through
+  `[tools.tick_calls]` (ADR `a-tick-calls-named-tools`). zerg writes a
+  cap of 3 a day for a Coding agent. The owner can change the cap.
+- **The PR is a draft, always.** The daemon sends `draft: true`, and
+  zerg refuses a `POST /pulls` without it. No tool marks a PR ready,
+  merges, approves or comments for the owner. The owner reviews and
+  merges on GitHub.
+- **The branch stays in the inbox as a record**, with its diff, the PR
+  link and its state. The owner can close a PR from there.
+- This supersedes the line of ADR 0042 that every patch waits for the
+  owner, for a branch of a project only. `propose_patch` keeps its rule.
 
 ## Consequences
 

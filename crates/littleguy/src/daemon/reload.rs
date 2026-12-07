@@ -72,6 +72,10 @@ pub(super) struct Kit {
     /// starts (ADR `coding-in-a-project`).
     #[cfg(feature = "projects")]
     pub(super) projects_base: Option<PathBuf>,
+    /// The folder of the checkouts that the project tools read, set at
+    /// each assembly and when the daemon learns its config folder.
+    #[cfg(feature = "projects")]
+    pub(super) projects_dir: crate::projects::Dir,
     /// The sandbox of the saved scripts, started at start (ADR 0046).
     #[cfg(feature = "scripts")]
     pub(super) scripts_runtime: Option<std::sync::Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -368,19 +372,34 @@ impl Kit {
             tracing::warn!(var = %remote.bearer_env, "the project tools are off: the token is unset");
             return None;
         };
-        let base = self.projects_base.clone().unwrap_or_default();
-        let dir = match &section.dir {
-            Some(dir) if dir.is_absolute() => dir.clone(),
-            Some(dir) => base.join(dir),
-            None => base.join("projects"),
-        };
+        self.set_projects_dir(config);
         let secrets = crate::patches::scannable(crate::house_keys::values(&self.keys, config));
-        let projects =
-            crate::projects::Projects::new(section.clone(), dir, token, Arc::clone(api), secrets);
+        let projects = crate::projects::Projects::new(
+            section.clone(),
+            self.projects_dir.clone(),
+            token,
+            Arc::clone(api),
+            secrets,
+        );
         if projects.is_none() {
             tracing::warn!("the project tools are off: the token of the remote names no agent");
         }
         projects.map(Arc::new)
+    }
+
+    /// Points the folder of the checkouts at `[projects] dir`, from the
+    /// folder of the config file when it is relative.
+    #[cfg(feature = "projects")]
+    pub(super) fn set_projects_dir(&self, config: &Config) {
+        let Some(section) = &config.projects else {
+            return;
+        };
+        let base = self.projects_base.clone().unwrap_or_default();
+        self.projects_dir.set(match &section.dir {
+            Some(dir) if dir.is_absolute() => dir.clone(),
+            Some(dir) => base.join(dir),
+            None => base.join("projects"),
+        });
     }
 
     /// Points the scripts folder at `[scripts] dir`, or at the default.

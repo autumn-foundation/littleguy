@@ -109,10 +109,10 @@ fn rig(ticks: bool) -> Rig {
     let api = Arc::new(Remote::default());
     let projects = Projects::new(
         config,
-        dir.clone(),
+        crate::projects::Dir::new(dir.clone()),
         String::from(TOKEN),
         Arc::clone(&api) as Arc<dyn ProviderApi>,
-        scannable([String::from(SECRET)]),
+        scannable([String::from(SECRET), String::from(TOKEN)]),
     )
     .unwrap();
     let tools = tools(&Arc::new(projects));
@@ -405,14 +405,35 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         json!({"project": "app", "edits": [{"path": "src/key.rs", "create": format!("const K: &str = \"{SECRET}\";\n")}]}),
     )
     .await;
-    let secret = rig
+    let refusal = rig
         .refused(
             "propose_branch",
             json!({"project": "app", "topic": "key", "message": "x"}),
         )
         .await;
-    assert!(secret.contains("house key"), "{secret}");
+    assert!(refusal.contains("house key"), "{refusal}");
     assert!(rig.remote_branch("lg/mark/key").is_none());
+    // The scan reads whole files: a key past the cut of display output,
+    // and the token that display output redacts, are both found.
+    for (file, tail) in [("big.txt", SECRET), ("token.txt", TOKEN)] {
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        let filler = if file == "big.txt" {
+            5 * 1024 * 1024
+        } else {
+            0
+        };
+        let text = format!("{}{tail}\n", "a".repeat(filler));
+        std::fs::write(rig.checkout().join(file), text).unwrap();
+        let refusal = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "key", "message": "x"}),
+            )
+            .await;
+        assert!(refusal.contains("house key"), "{file}: {refusal}");
+        assert!(rig.remote_branch("lg/mark/key").is_none());
+    }
     let draft = rig
         .refused(
             "open_pr",
@@ -491,4 +512,39 @@ async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
     .await;
     assert!(!marker.exists(), "a hook ran");
     assert!(rig.remote_branch("lg/mark/h").is_some());
+}
+
+#[test]
+fn the_folder_set_after_the_tools_is_the_folder_they_use() {
+    let config = ProjectsConfig {
+        dir: None,
+        git_url: String::from("https://zerg.example.com/git"),
+        projects: vec![Project {
+            name: String::from("app"),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: String::from("main"),
+            ticks: false,
+        }],
+    };
+    let dir = super::Dir::new(PathBuf::from("projects"));
+    let projects = Projects::new(
+        config,
+        dir.clone(),
+        String::from(TOKEN),
+        Arc::new(Remote::default()) as Arc<dyn ProviderApi>,
+        Vec::new(),
+    )
+    .unwrap();
+    let project = projects.config.projects[0].clone();
+    // A relative folder starts at the folder of the daemon, not inside
+    // the checkout where git runs.
+    let git = projects.git(&project);
+    assert!(git.work_tree.is_absolute(), "{}", git.work_tree.display());
+    assert!(git.meta_dir.is_absolute(), "{}", git.meta_dir.display());
+    assert!(git.meta_dir.ends_with("projects/.git/app"));
+    dir.set(PathBuf::from("/srv/agent/projects"));
+    let git = projects.git(&project);
+    assert_eq!(git.work_tree, Path::new("/srv/agent/projects/app"));
+    assert_eq!(git.meta_dir, Path::new("/srv/agent/projects/.git/app"));
 }

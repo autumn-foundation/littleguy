@@ -109,6 +109,9 @@ impl Daemon {
     #[must_use]
     pub fn with_projects_base(mut self, dir: std::path::PathBuf) -> Self {
         self.kit.projects_base = Some(dir);
+        // The tools exist already. They read the folder at each call.
+        let config = self.kit.config.clone();
+        self.kit.set_projects_dir(&config);
         self
     }
 }

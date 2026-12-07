@@ -69,9 +69,12 @@ impl Git {
         token: String,
         author: &str,
     ) -> Self {
+        // git runs inside the checkout, so a relative path would start
+        // there. Both paths start at the folder of the daemon instead.
+        let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
         Self {
-            work_tree,
-            meta_dir,
+            work_tree: absolute(work_tree),
+            meta_dir: absolute(meta_dir),
             url,
             token,
             author: author.to_owned(),
@@ -91,6 +94,55 @@ impl Git {
     ///
     /// Returns why git did not run or did not end in time.
     pub async fn run(&self, args: &[&str], remote: bool) -> Result<GitOutput, String> {
+        let (ok, stdout, stderr) = self.spawn(args, remote).await?;
+        let text = |bytes: &[u8]| {
+            let kept = &bytes[..bytes.len().min(MAX_OUTPUT)];
+            String::from_utf8_lossy(kept).replace(&self.token, "<token>")
+        };
+        Ok(GitOutput {
+            ok,
+            stdout: text(&stdout),
+            stderr: text(&stderr),
+        })
+    }
+
+    /// The whole stdout of a local `git` call, as bytes: no cut and no
+    /// redaction. The secret scan reads it, so it must see every byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run, or its stderr when it failed.
+    pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let (ok, stdout, stderr) = self.spawn(args, false).await?;
+        if ok {
+            Ok(stdout)
+        } else {
+            let kept = &stderr[..stderr.len().min(MAX_OUTPUT)];
+            Err(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(kept)
+                    .replace(&self.token, "<token>")
+                    .trim()
+            ))
+        }
+    }
+
+    /// Runs `git` with `args`, and returns its status, stdout and stderr.
+    async fn spawn(&self, args: &[&str], remote: bool) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+        let child = self
+            .command(args, remote)
+            .spawn()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?
+            .map_err(|e| format!("git did not run: {e}"))?;
+        Ok((output.status.success(), output.stdout, output.stderr))
+    }
+
+    /// The `git` command of `args`. With `remote`, it carries the token.
+    fn command(&self, args: &[&str], remote: bool) -> Command {
         let mut command = Command::new("git");
         let path = std::env::var_os("PATH").unwrap_or_default();
         command
@@ -146,22 +198,7 @@ impl Git {
                 );
         }
         command.args(args);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("git did not start: {e}"))?;
-        let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?
-            .map_err(|e| format!("git did not run: {e}"))?;
-        let text = |bytes: &[u8]| {
-            let kept = &bytes[..bytes.len().min(MAX_OUTPUT)];
-            String::from_utf8_lossy(kept).replace(&self.token, "<token>")
-        };
-        Ok(GitOutput {
-            ok: output.status.success(),
-            stdout: text(&output.stdout),
-            stderr: text(&output.stderr),
-        })
+        command
     }
 
     /// Runs `git` with `args`, and returns its stdout, or its stderr as the

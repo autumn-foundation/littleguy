@@ -87,7 +87,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     );
     live!(discord, slack, camel);
     keep!(san_mateo, google);
-    live!(memory, brief, heartbeat, skills);
+    live!(memory, brief, heartbeat, skills, projects);
     profile!(tools);
     keep!(sandbox, scripts);
     live!(approvals, flow);
@@ -117,6 +117,19 @@ mod tests {
         assert!(merge.is_empty());
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert_eq!(merge.config, config);
+    }
+
+    #[test]
+    fn a_project_change_applies_at_once() {
+        let head = "[san_mateo]\nremote = { url = \"https://zerg.example.com/sm\", bearer_env = \"T\" }\n\
+                    [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n\
+                    [tools]\nfiles = true\ntick_writes = \"workspace\"\n\
+                    [[projects.project]]\nname = \"app\"\nintegration = \"github\"\nrepo = \"a/b\"\n";
+        let merge = merge(
+            &parse(&format!("{head}ticks = true")),
+            parse(&format!("{head}ticks = false")),
+        );
+        assert_eq!(merge.applied, ["projects"]);
     }
 
     #[test]

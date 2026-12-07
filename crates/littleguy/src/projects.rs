@@ -35,13 +35,46 @@ pub const MAX_TOPIC: usize = 64;
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
 
+/// The folder of the checkouts, shared with the daemon. The daemon learns
+/// the folder of its config file after it builds the tools, so the tools
+/// read the folder at each call.
+#[derive(Debug, Clone, Default)]
+pub struct Dir(Arc<std::sync::RwLock<PathBuf>>);
+
+impl Dir {
+    /// A folder that holds `path`. The daemon starts from the default and
+    /// sets it, so only tests build one this way.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(path)))
+    }
+
+    /// Points the folder at `path`.
+    pub fn set(&self, path: PathBuf) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    /// The folder.
+    #[must_use]
+    pub fn get(&self) -> PathBuf {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// What the project tools share.
 #[derive(Clone)]
 pub struct Projects {
     /// The section of the config.
     pub config: ProjectsConfig,
     /// The folder of the checkouts.
-    pub dir: PathBuf,
+    pub dir: Dir,
     /// The name of the agent in zerg, which names its branches.
     pub agent: String,
     /// The MCP token of the agent.
@@ -97,7 +130,7 @@ impl Projects {
     #[must_use]
     pub fn new(
         config: ProjectsConfig,
-        dir: PathBuf,
+        dir: Dir,
         token: String,
         api: Arc<dyn ProviderApi>,
         secrets: Vec<String>,
@@ -131,9 +164,10 @@ impl Projects {
 
     /// The git of `project`.
     fn git(&self, project: &Project) -> Git {
+        let dir = self.dir.get();
         Git::new(
-            self.dir.join(&project.name),
-            self.dir.join(".git").join(&project.name),
+            dir.join(&project.name),
+            dir.join(".git").join(&project.name),
             format!(
                 "{}/{}/{}.git",
                 self.config.git_url, project.integration, project.repo
@@ -150,10 +184,54 @@ impl Projects {
 
     /// Whether `texts` hold a house key.
     fn holds_secret(&self, texts: &[&str]) -> bool {
-        self.secrets
+        texts
             .iter()
-            .any(|secret| texts.iter().any(|text| text.contains(secret.as_str())))
+            .any(|text| self.bytes_hold_secret(text.as_bytes()))
     }
+
+    /// Whether `bytes` hold the value of a house key.
+    fn bytes_hold_secret(&self, bytes: &[u8]) -> bool {
+        self.secrets.iter().any(|secret| {
+            let secret = secret.as_bytes();
+            !secret.is_empty() && bytes.windows(secret.len()).any(|part| part == secret)
+        })
+    }
+}
+
+/// Whether the staged change from `fork`, or `message`, holds the value of
+/// a house key. It reads each staged file whole, as bytes, so no cut or
+/// redaction of display output hides a key. A deleted file has no blob.
+async fn holds_secret_staged(
+    projects: &Projects,
+    git: &Git,
+    fork: &str,
+    message: &str,
+) -> Result<bool, AgentError> {
+    if projects.holds_secret(&[message]) {
+        return Ok(true);
+    }
+    let names = git
+        .bytes(&[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--diff-filter=d",
+            fork,
+        ])
+        .await
+        .map_err(refuse)?;
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(name);
+        let blob = git
+            .bytes(&["cat-file", "blob", &format!(":{name}")])
+            .await
+            .map_err(refuse)?;
+        if projects.bytes_hold_secret(&blob) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The text field `name` of `input`.
@@ -588,11 +666,7 @@ async fn push_branch(
              with project_edit, or sync with `discard`"
         )));
     }
-    let diff = git
-        .ok(&["diff", "--cached", fork], false)
-        .await
-        .map_err(refuse)?;
-    if projects.holds_secret(&[&diff, message]) {
+    if holds_secret_staged(projects, &git, fork, message).await? {
         git.run(&["reset", "-q"], false).await.ok();
         return Err(refuse(
             "the branch holds the value of a house key. Take it out before you push",

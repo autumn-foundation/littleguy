@@ -879,6 +879,8 @@ impl Daemon {
             patches: None,
             #[cfg(feature = "projects")]
             projects_base: None,
+            #[cfg(feature = "projects")]
+            projects_dir: crate::projects::Dir::default(),
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
             #[cfg(feature = "scripts")]

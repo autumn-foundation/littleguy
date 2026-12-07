@@ -2171,6 +2171,13 @@ impl Daemon {
     }
 
     /// The kinds of council drafts that the waiting counts name.
+    #[cfg_attr(
+        not(feature = "council"),
+        expect(
+            clippy::unused_self,
+            reason = "only the council config names the kinds"
+        )
+    )]
     fn waiting_kinds(&self) -> littleguy_stores::waiting::CouncilKinds {
         #[cfg(feature = "council")]
         let kinds = self.kit.config.council.as_ref().map_or_else(

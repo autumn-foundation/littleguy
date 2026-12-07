@@ -418,8 +418,8 @@ async fn a_post_step_of_a_timer_route_sends_an_idempotency_key() {
     let dir = tempfile::tempdir().unwrap();
     let fake = MemoryTransport::new();
     let ping = format!("{ACME}/v1/ping");
-    let pong = format!("{ACME}/v1/pong");
-    for url in [&ping, &pong] {
+    let second_url = format!("{ACME}/v1/pong");
+    for url in [&ping, &second_url] {
         fake.reply(
             "POST",
             url,
@@ -493,8 +493,8 @@ async fn a_post_step_of_a_timer_route_sends_an_idempotency_key() {
     assert!(keys.len() >= 2, "{keys:?}");
     assert!(keys.iter().all(|key| key.starts_with("lg:ping:timer:")));
     assert_ne!(keys[0], keys[1], "each fire has its own key");
-    let second = keys_of(&pong);
-    assert!(!second.is_empty());
+    let second = keys_of(&second_url);
+    assert_ne!(second.len(), 0, "the second step ran");
     assert!(
         second.iter().all(|key| !keys.contains(key)),
         "the second step makes its own key: {keys:?} {second:?}"

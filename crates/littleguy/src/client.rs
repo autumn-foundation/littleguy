@@ -212,6 +212,7 @@ pub fn render(response: &Response) -> (String, bool) {
             answered,
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
+        Response::Spend { models, .. } => (render_spend(models), true),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -408,6 +409,40 @@ pub fn render_patch(patch: &PatchEntry) -> String {
 /// One line per goal and per idea, with its number.
 /// The SQL profile as lines: the slowest statements by total time, each
 /// with its runs and the flags of its plan (ADR sql-profiling).
+/// One line for each model, then the total. A cost with unpriced calls is
+/// a floor, so it carries a `+`.
+fn render_spend(models: &[crate::protocol::ModelSpend]) -> String {
+    if models.is_empty() {
+        return String::from("no model calls");
+    }
+    let dollars = |micros: u64, floor: bool| {
+        let cents = micros.div_ceil(10_000);
+        format!(
+            "${}.{:02}{}",
+            cents / 100,
+            cents % 100,
+            if floor { "+" } else { "" }
+        )
+    };
+    let mut lines: Vec<String> = models
+        .iter()
+        .map(|row| {
+            format!(
+                "{}: {} calls, {} in, {} out, {}",
+                row.model,
+                row.calls,
+                row.input_tokens,
+                row.output_tokens,
+                dollars(row.cost_usd_micros, row.unpriced_calls > 0)
+            )
+        })
+        .collect();
+    let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
+    let floor = models.iter().any(|row| row.unpriced_calls > 0);
+    lines.push(format!("total: {}", dollars(total, floor)));
+    lines.join("\n")
+}
+
 fn render_sql(profile: &littleguy_stores::sql_profile::Snapshot) -> String {
     use littleguy_stores::sql_profile::millis;
     let mut lines = vec![format!(
@@ -648,6 +683,30 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::ScriptFault;
+
+    #[test]
+    fn the_spend_lists_each_model_and_a_total() {
+        assert_eq!(render_spend(&[]), "no model calls");
+        let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
+            model: model.to_owned(),
+            calls: 3,
+            input_tokens: 900,
+            output_tokens: 120,
+            cost_usd_micros: cost,
+            unpriced_calls: unpriced,
+        };
+        assert_eq!(
+            render_spend(&[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)]),
+            "sonnet: 3 calls, 900 in, 120 out, $1.24\n\
+             haiku: 3 calls, 900 in, 120 out, $0.01\n\
+             total: $1.24"
+        );
+        // An unpriced call makes the cost a floor.
+        assert_eq!(
+            render_spend(&[row("free", 0, 2)]),
+            "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
+        );
+    }
 
     #[test]
     fn the_scripts_listing_names_drafts_drift_and_runs() {

@@ -163,6 +163,14 @@ enum Command {
     },
     /// List the calls that wait for an approval.
     Approvals,
+    /// Show what the assistant spent on models, by model, from its cost
+    /// ledger (ADR spend-of-an-agent).
+    Spend {
+        /// The window in days, up to now. The ledger keeps the runs of
+        /// `[runs] keep_days`.
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+    },
     /// List the past conversations of the web and the CLI, or show one by
     /// its id. It reads only: it cannot continue an old one.
     History {
@@ -2011,6 +2019,12 @@ async fn run(cli: Cli) -> Result<bool> {
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
+        Command::Spend { days } => {
+            let request = Request::Spend {
+                since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
+            };
+            ask(&socket, &request).await
+        }
         Command::History { id } => {
             let request = id.map_or(Request::Conversations, |id| Request::Conversation { id });
             ask(&socket, &request).await
@@ -2142,8 +2156,30 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The start of a window of `days` that ends at `now_ms`.
+fn spend_since(now_ms: i64, days: u32) -> i64 {
+    now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spend_takes_a_window_in_days() {
+        match Cli::try_parse_from(["lg", "spend", "--days", "7"])
+            .unwrap()
+            .command
+        {
+            Command::Spend { days } => assert_eq!(days, 7),
+            _ => panic!("not spend"),
+        }
+        match Cli::try_parse_from(["lg", "spend"]).unwrap().command {
+            Command::Spend { days } => assert_eq!(days, 1),
+            _ => panic!("not spend"),
+        }
+        assert_eq!(super::spend_since(10 * 86_400_000, 7), 3 * 86_400_000);
+        assert_eq!(super::spend_since(0, 1), -86_400_000);
+    }
+
     use super::*;
 
     #[cfg(all(feature = "fleet", feature = "sealed-keys"))]

@@ -176,6 +176,7 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
+            Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)
@@ -357,4 +358,40 @@ pub(super) fn committed_state(db: &std::path::Path, id: &AgentId) -> Result<Comm
     };
     let state = serde_json::from_value(state.clone()).context("decoding a state snapshot")?;
     Ok(Committed::State(Box::new(state)))
+}
+
+/// What the assistant spent since `since_ms`. The ledger read blocks,
+/// so it runs on a blocking thread.
+#[cfg(feature = "self-debug")]
+async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
+    let log = littleguy_stores::runlog::RunLog::new(runtime);
+    let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
+        .await
+        .context("the spend read stopped")?
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    let models = rows
+        .into_iter()
+        .map(|row| crate::protocol::ModelSpend {
+            calls: count(row.calls),
+            input_tokens: count(row.input_tokens),
+            output_tokens: count(row.output_tokens),
+            cost_usd_micros: count(row.cost_usd_micros),
+            unpriced_calls: count(row.unpriced),
+            model: row.model,
+        })
+        .collect();
+    Ok(Response::Spend { since_ms, models })
+}
+
+/// The spend answer of a build without the run log, which reads no ledger.
+#[cfg(not(feature = "self-debug"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the run log build awaits a blocking read, and the caller awaits both"
+)]
+async fn spend(_runtime: &std::path::Path, _since_ms: i64) -> Result<Response> {
+    Ok(Response::Off {
+        message: crate::features::missing("the spend read", "self-debug"),
+    })
 }

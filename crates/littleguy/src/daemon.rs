@@ -1187,6 +1187,7 @@ impl Daemon {
             request @ (Request::Approvals
             | Request::Notes
             | Request::SqlProfile
+            | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
             | Request::MemoryNodes { .. }
@@ -7228,6 +7229,49 @@ mod tests {
                 unpriced_calls: 0,
             }
         );
+    }
+
+    #[cfg(feature = "self-debug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_the_spend_of_each_model_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = Daemon::open(&db, &config(), Arc::new(PricedModel), UID, false).unwrap();
+        let spend = |since_ms| Request::Spend { since_ms };
+        assert_eq!(
+            daemon.handle_request(UID, spend(0)).await,
+            Response::Spend {
+                since_ms: 0,
+                models: Vec::new(),
+            }
+        );
+        daemon.handle_request(UID, request("s-1", "hello")).await;
+        daemon.handle_request(UID, request("s-2", "again")).await;
+        let Response::Spend { models, .. } = daemon.handle_request(UID, spend(0)).await else {
+            panic!("no spend");
+        };
+        assert_eq!(models.len(), 1);
+        let row = &models[0];
+        assert_eq!(row.model, "priced-test");
+        assert_eq!(
+            (row.calls, row.input_tokens, row.output_tokens),
+            (2, 200, 40)
+        );
+        assert_eq!(row.cost_usd_micros, 2 * (100 * 3 + 20 * 15));
+        assert_eq!(row.unpriced_calls, 0);
+        // A window that starts after the calls holds none.
+        let later = i64::MAX / 2;
+        assert_eq!(
+            daemon.handle_request(UID, spend(later)).await,
+            Response::Spend {
+                since_ms: later,
+                models: Vec::new(),
+            }
+        );
+        assert!(matches!(
+            daemon.handle_request(UID + 1, spend(0)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
     }
 
     #[test]

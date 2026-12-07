@@ -409,3 +409,79 @@ async fn a_reload_adds_and_removes_tool_routes() {
     assert_eq!(calls.ids(), ["items"], "a refused reload changes nothing");
     close(daemon, camel).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_step_of_a_timer_route_sends_an_idempotency_key() {
+    // San Mateo 0.2 sends a POST again only with a key. Each fire of the
+    // timer is one message, so each POST gets its own key.
+    let dir = tempfile::tempdir().unwrap();
+    let fake = MemoryTransport::new();
+    let ping = format!("{ACME}/v1/ping");
+    fake.reply(
+        "POST",
+        &ping,
+        HttpResponse::json(200, &serde_json::json!({"ok": true})),
+    );
+    let config = routes_config(vec![CamelRoute {
+        id: String::from("ping"),
+        from: String::from("timer:ping?period=100"),
+        to: vec![String::from("san-mateo:acme?path=/v1/ping&method=POST")],
+        prompt: None,
+        reply: None,
+        tool: None,
+    }]);
+    let model = Arc::new(OfflineModel::new());
+    let (daemon, camel, jobs) = open_with_routes(
+        dir.path(),
+        &config,
+        &fake,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    )
+    .await;
+    let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let fake_watch = &fake;
+    let watch = async {
+        for _ in 0..150 {
+            if fake_watch.requests_to(&ping).len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop_tx.send(()).unwrap();
+    };
+    let mut daemon = daemon;
+    let connections = daemon.connections.take();
+    let (served, ()) = tokio::join!(
+        run(
+            daemon,
+            listener,
+            Links::default(),
+            Some(camel),
+            jobs,
+            async {
+                let _ = stop_rx.await;
+            }
+        ),
+        watch
+    );
+    served.unwrap();
+    if let Some(connections) = connections {
+        connections.stop().await;
+    }
+    let keys: Vec<String> = fake
+        .requests_to(&ping)
+        .into_iter()
+        .map(|request| {
+            request
+                .headers
+                .into_iter()
+                .find(|(name, _)| name == "idempotency-key")
+                .map(|(_, value)| value)
+                .expect("each POST has a key")
+        })
+        .collect();
+    assert!(keys.len() >= 2, "{keys:?}");
+    assert!(keys.iter().all(|key| key.starts_with("lg:ping:timer:")));
+    assert_ne!(keys[0], keys[1], "each fire has its own key");
+}

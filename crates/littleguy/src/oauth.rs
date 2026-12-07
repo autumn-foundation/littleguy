@@ -198,7 +198,7 @@ impl Connections {
             .server_url(server_url.as_str())
             .environment(EnvironmentConfig::new(ENVIRONMENT, fresh_secret_key()?))
             .key_ring(keys)
-            .store(Arc::new(store));
+            .store(Arc::new(store.sqlite()));
         if let Some(transport) = hooks.transport {
             builder = builder.transport(transport);
         }
@@ -366,10 +366,11 @@ impl Connections {
     }
 
     /// Whether a connect of `provider` needs nothing from the owner but a
-    /// sign-in at the provider: OAuth, with no field to fill in first.
+    /// sign-in at the provider: OAuth or a GitHub App install, with no
+    /// field to fill in first.
     fn straight_to_provider(&self, provider: &str) -> bool {
         self.san.catalog().get(provider).is_some_and(|p| {
-            p.auth_mode == AuthMode::OAuth2
+            matches!(p.auth_mode, AuthMode::OAuth2 | AuthMode::App)
                 && p.connection_config
                     .values()
                     .all(|field| field.automated.unwrap_or(false))
@@ -637,6 +638,13 @@ async fn put_integration(
         )),
         None => None,
     };
+    // A GitHub App keeps its public link in the custom config.
+    let custom = integration.app_link.as_ref().map(|link| {
+        std::collections::BTreeMap::from([(
+            String::from(san_mateo::service::APP_LINK),
+            link.clone(),
+        )])
+    });
     match san.get_integration(ENVIRONMENT, &integration.key).await {
         Ok(current) if current.provider != integration.provider => bail!(
             "integration `{}` is stored with provider `{}`, not `{}`. Use a new key",
@@ -649,6 +657,7 @@ async fn put_integration(
                 client_id: integration.client_id.clone(),
                 client_secret,
                 scopes: Some(integration.scopes.clone()),
+                custom,
                 ..IntegrationPatch::default()
             };
             san.update_integration(ENVIRONMENT, &integration.key, patch)
@@ -662,6 +671,7 @@ async fn put_integration(
                 client_id: integration.client_id.clone(),
                 client_secret,
                 scopes: integration.scopes.clone(),
+                custom: custom.unwrap_or_default(),
                 ..NewIntegration::default()
             };
             san.create_integration(ENVIRONMENT, input)
@@ -848,6 +858,7 @@ widgets:
             client_id: Some(String::from("client-w")),
             client_secret_env: None,
             scopes: Vec::new(),
+            app_link: None,
         });
         config.catalog = Some(file);
         let fake = MemoryTransport::new();
@@ -942,6 +953,7 @@ widgets:
                 client_id: Some(String::from("client-1")),
                 client_secret_env: secret_env.map(ToOwned::to_owned),
                 scopes: vec![String::from("read")],
+                app_link: None,
             }],
             catalog: None,
         }
@@ -1084,6 +1096,48 @@ widgets:
         assert_eq!(again.list().await.unwrap(), Vec::new());
         again.stop().await;
         assert!(path_for(&db).exists());
+    }
+
+    /// A GitHub App integration keeps its public link, and a connect goes
+    /// straight to the install page of the app. GitHub then calls back
+    /// with the installation id (San Mateo 0.2, ADR 0042).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_github_app_connect_goes_to_the_install_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = MemoryTransport::new();
+        let mut config = section("github-app", Some("LG_ACME_SECRET"));
+        config.integrations[0].key = String::from("littleguy-pr");
+        config.integrations[0].client_id = Some(String::from("123456"));
+        config.integrations[0].scopes = Vec::new();
+        config.integrations[0].app_link = Some(String::from("https://github.com/apps/lg-patches"));
+        let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from(CLIENT_SECRET));
+        let hooks = Hooks {
+            transport: Some(Arc::new(fake.clone())),
+            catalog: Some(Catalog::builtin().unwrap()),
+        };
+        let keys = KeyRing::from_base64("k1", KEY).unwrap();
+        let db = dir.path().join("lg.db");
+        let connections = Connections::start(&config, "mark", &db, None, keys, secret, hooks)
+            .await
+            .unwrap();
+        let link = connections.connect("littleguy-pr").await.unwrap();
+        let page = reqwest::Url::parse(&link).unwrap();
+        assert_eq!(page.path(), "/oauth/connect/littleguy-pr", "no form first");
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let start_page = browser.get(&link).send().await.unwrap();
+        assert_eq!(start_page.status(), reqwest::StatusCode::FOUND);
+        let location = start_page.headers()["location"].to_str().unwrap();
+        let install = reqwest::Url::parse(location).unwrap();
+        assert_eq!(
+            install.as_str().split('?').next(),
+            Some("https://github.com/apps/lg-patches/installations/new")
+        );
+        assert!(query(&install, "state").is_some());
+        connections.stop().await;
     }
 
     /// A provider that takes an API key gets the connect page of San
@@ -1292,19 +1346,30 @@ widgets:
             client_secret: None,
             scopes: Vec::new(),
             custom: std::collections::BTreeMap::new(),
+            webhook_secret: None,
+            allow_unverified_webhooks: false,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
-        san_mateo::store::Store::insert_integration(&old, row)
+        san_mateo::store::Store::insert_integration(&*old, row)
             .await
             .unwrap();
         drop(old);
+        // A store connection never checkpoints on close, so the rows can
+        // still be in the WAL. The copy takes the WAL too.
         let copy = dir.path().join("copy.db");
+        let wal = |path: &Path| PathBuf::from(format!("{}-wal", path.display()));
         std::fs::copy(path_for(&db), &copy).unwrap();
+        if wal(&path_for(&db)).exists() {
+            std::fs::copy(wal(&path_for(&db)), wal(&copy)).unwrap();
+        }
         let (tenant, keeper) = tenant(dir.path());
         drop(open_store(&db, Some(&tenant)).await.unwrap());
         // A crash after the copy and before the rename leaves the old file.
         std::fs::rename(&copy, path_for(&db)).unwrap();
+        if wal(&copy).exists() {
+            std::fs::rename(wal(&copy), wal(&path_for(&db))).unwrap();
+        }
         drop(open_store(&db, Some(&tenant)).await.unwrap());
         assert!(!path_for(&db).exists());
         assert!(dir.path().join(format!("{IMPORTED_FILE}.2")).exists());
@@ -1437,6 +1502,7 @@ widgets:
             client_id: None,
             client_secret_env: None,
             scopes: Vec::new(),
+            app_link: None,
         });
         config.remote = Some(RemoteSanMateo {
             url: String::from(REMOTE),

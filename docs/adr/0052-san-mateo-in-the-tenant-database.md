@@ -95,3 +95,21 @@ flowchart LR
 - San Mateo now shares the tenant with other writers. A write waits up to
   5 s for the lock. A refresh whose write fails after the provider rotated
   the token loses that token. The owner then runs `lg connect` again.
+
+## Amendment, 2026-12-07: the published store takes a factory
+
+San Mateo 2026-12 (`san-mateo-sqlite` 0.3.0) adds
+`SqliteStore::with_connector`. It gets a connection from a factory of the
+app for each operation, and sets `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` on it.
+So the copy of the store is gone. `SanMateoStore` wraps the published
+store, and keeps the move of `san-mateo.db`:
+
+- On a fleet, the factory is `connect_shared`, as before.
+- Without a fleet, the factory opens `san-mateo.db`. Its connections do
+  not checkpoint on close either, so the automatic checkpoint of SQLite
+  folds the WAL in. A copy of the file takes its `-wal` file too.
+- The factory attaches the SQL profile, so `/sql` shows each statement of
+  the store. The profile no longer names the call site of an operation.
+- The move copies the four new tables too: API keys, environment states,
+  grants and grant calls.
+- The new store runs the new migrations at start (`migrate`).

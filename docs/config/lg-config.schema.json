@@ -836,6 +836,13 @@
       "additionalProperties": false,
       "description": "One OAuth integration that San Mateo keeps tokens for.",
       "properties": {
+        "app_link": {
+          "description": "The public link of a GitHub App, such as\n`https://github.com/apps/my-app`, for the provider `github-app`. A\nconnect goes to the install page of the app.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "client_id": {
           "description": "The OAuth client id.",
           "type": [
@@ -844,7 +851,7 @@
           ]
         },
         "client_secret_env": {
-          "description": "The variable that holds the OAuth client secret.",
+          "description": "The variable that holds the OAuth client secret. For a GitHub App,\nthe variable holds the PEM private key of the app.",
           "type": [
             "string",
             "null"

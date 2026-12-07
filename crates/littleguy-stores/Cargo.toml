@@ -56,15 +56,15 @@ rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
 rusqlite = { version = "0.42", features = ["bundled", "trace"] }
-san-mateo = { version = "0.1", optional = true }
-san-mateo-sqlite = { version = "0.2", optional = true }
+san-mateo = { version = "0.2", optional = true }
+san-mateo-sqlite = { version = "0.3", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
-san-mateo = { version = "0.1", features = ["test-support"] }
+san-mateo = { version = "0.2", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
 littleguy-core = { workspace = true }
 tokio = { workspace = true }

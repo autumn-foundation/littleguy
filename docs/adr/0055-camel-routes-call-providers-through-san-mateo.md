@@ -111,3 +111,15 @@ flowchart LR
   carry the labels of `api_get`, so the flow rules see them.
 - A build without `camel-san-mateo` fails `lg serve` at start on a
   `san-mateo:` step, and names the feature.
+
+## Amendment, 2026-12-07: camel 0.72 and idempotency keys
+
+San Mateo 2026-12 moves `san-mateo-camel` to camel 0.72, and littleguy
+moves with it (harvest-camel 0.6). The component no longer sends a `POST`
+or `PATCH` again after a 5xx, a 408, a 425 or a network error, unless the
+call has an idempotency key. So each `san-mateo:` step with a method that
+is not idempotent gets the key `lg:<route>:<message id>:<hash of the
+step URI>`, unless the exchange has one. A `send_route` call keeps its
+own key, the run and the call id. A file that is read again keeps its
+message id, so the provider sees the same key. An owner who wants the old
+retry sets `retryNonIdempotent=true` on the step.

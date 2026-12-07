@@ -135,7 +135,7 @@ dependencies = [
  "quick_cache",
  "rand 0.9.5",
  "rayon",
- "redb",
+ "redb 4.5.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1114,7 +1114,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "cpufeatures 0.3.1",
 ]
 
@@ -1326,9 +1326,9 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "camel-api"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a68c099293a4a4adbd7251b636c401746f288d071b1b1e91340486fc161fbed"
+checksum = "74d3b9e6efe6c8688fc9da278947ccd310243c9720447796f23f0ad5db0b2eca"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1347,15 +1347,16 @@ dependencies = [
  "tokio-util",
  "toml 1.2.1+spec-1.1.0",
  "tower",
+ "tracing",
  "ts-rs",
  "uuid",
 ]
 
 [[package]]
 name = "camel-auth"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "682a56c25e37439839239ed05d132531ec7b0c7aac544679e67752263f3561c9"
+checksum = "4854e99496a0e70739c14640ca688efee1d2eaa89276eae90c3aeb6d58320a8c"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1380,9 +1381,9 @@ dependencies = [
 
 [[package]]
 name = "camel-bean"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "636fea1163e9c691927ee1ed810474eb1b01fb491f0b80e0a9850fd1f87c675d"
+checksum = "ed93dcf5ea354eb191356b8461c1dde0174e650e5ac17c8940e401edfbaa8ee6"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1396,9 +1397,9 @@ dependencies = [
 
 [[package]]
 name = "camel-bean-macros"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a8b944b4adbfedfdf702a80744f4a538699ad2a411e401a7cabbcf2bda579ca"
+checksum = "c38479e1eb136d2f22612b08919682b21a27316101cdd86b2195208898c4940c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1408,9 +1409,9 @@ dependencies = [
 
 [[package]]
 name = "camel-builder"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19f724dce2baf5f49a4a1c15c634093e8a775e7a6fe0ea084fece43bf3b0260d"
+checksum = "a5dd5b605f3159ce1356c9bd75af290b83ccdf7013acda79bdaaf7d74f368c97"
 dependencies = [
  "camel-api",
  "camel-auth",
@@ -1424,9 +1425,9 @@ dependencies = [
 
 [[package]]
 name = "camel-component-api"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51ffd971bfa8c0f8bded145881ab12632acc2aad627754d77a15bd8fa16e4686"
+checksum = "fcd71cdae0c40867f170c88bf6e732935b19432b62a83beabd20ac9f98db1e52"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1436,6 +1437,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures",
+ "percent-encoding",
  "rand 0.10.3",
  "rustls",
  "rustls-pemfile",
@@ -1449,9 +1451,9 @@ dependencies = [
 
 [[package]]
 name = "camel-component-direct"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51fa5d27d439d7b987313902ebdc2044503474a4426e60274f8f0659bb22e1a5"
+checksum = "b8bbc2bc6e516b8e429f95ef395ab48962e11b435d0040350951047d9a61c054"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1464,9 +1466,9 @@ dependencies = [
 
 [[package]]
 name = "camel-component-file"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f0db14c71c2a3d045fd32ac101b313746455819f8ee7fea3fca5e139729cbfe"
+checksum = "c3c78f26e7fb313d9f4553c5796b58e52c3b773c99f082cbae09a038f1b63b07"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1492,9 +1494,9 @@ dependencies = [
 
 [[package]]
 name = "camel-component-timer"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dc6f07d950f1249afe59a87e82516ff96dd9139fb519dc0d362e5527def19ae"
+checksum = "43af58c859e23d5de47dfe121fcfba9d6e9ba28902cde345f2cfc6260c7decff"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1508,9 +1510,9 @@ dependencies = [
 
 [[package]]
 name = "camel-core"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8f66a1c08d7c6665f44f60c53e809f7af7bf53986a896abd850d45f14935144"
+checksum = "6391ff124e426ac99ebb8b1625cf72d0e49293a8e02427198a7ecead33537864"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -1533,7 +1535,7 @@ dependencies = [
  "notify",
  "opentelemetry",
  "parking_lot",
- "redb",
+ "redb 5.0.1",
  "serde",
  "serde_json",
  "thiserror",
@@ -1546,9 +1548,9 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abac4d9948ab2e74c6e305372e7a93f2417f987a63ef552ae40adb55ae789b01"
+checksum = "3a0f79983c142f616061b85c533f83fbbeb173a00a3a00901fbfb2531459a3a3"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1560,9 +1562,9 @@ dependencies = [
 
 [[package]]
 name = "camel-endpoint-macros"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5853a58ca00786a6345e1f50b944674f8ef397c80b650d1ef26c61977e9dd3db"
+checksum = "b24890a3b2e1cacefac211e8acddfbf757f0ba2ebac3ba9d0b4269537ef79ac8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1570,10 +1572,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "camel-language-api"
-version = "0.57.0"
+name = "camel-json-schema"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34c15ba21a583c3424d838bb8415b2411f6e14b65b4d00b88c20d744e3f85bf1"
+checksum = "b2d4090c4a8dd3a089fee4ee3eddaa36f63fff15af449e10c8a61ac74f15bdbb"
+dependencies = [
+ "jsonschema",
+ "noyalib",
+ "percent-encoding",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "camel-language-api"
+version = "0.72.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f57d83cd0910e1cc2acb2731dc34e6f975318ca062f9a9014efbe510b7c71794"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -1583,21 +1598,22 @@ dependencies = [
 
 [[package]]
 name = "camel-language-simple"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "011396eaa7f05c66e48f83a467453b5ceb55d3d8c5819b44a5d4cde9c9bb0e20"
+checksum = "cec465cd6c2cf0c13d5a7a549758969c77c688cf520a0230cd6c754180830f98"
 dependencies = [
  "async-trait",
  "camel-api",
  "camel-language-api",
+ "chrono",
  "serde_json",
 ]
 
 [[package]]
 name = "camel-processor"
-version = "0.57.0"
+version = "0.72.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af73b31692241d2473abea0a0cddfa95ab68077879f0d8e3711315f6c5dac718"
+checksum = "ac224edda2b18423571ebdb3ce7be31172725f7cde8ed5deb6792e4db86a1be0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1605,11 +1621,12 @@ dependencies = [
  "camel-api",
  "camel-auth",
  "camel-component-api",
+ "camel-json-schema",
  "camel-language-api",
  "csv",
  "flate2",
  "futures",
- "jsonschema",
+ "mail-parser",
  "rand 0.10.3",
  "regex",
  "serde",
@@ -1914,6 +1931,15 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -3366,9 +3392,9 @@ dependencies = [
 
 [[package]]
 name = "harvest-camel"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caee245885e3075cd62436e65f2fba7877c6d2689ab5d319de19ad02ab69472f"
+checksum = "0a4f131791d61507e6ab817d34921f7e02e4a6c412ced1deb84a4d7adb44fef5"
 dependencies = [
  "async-trait",
  "autumn-harvest",
@@ -3412,6 +3438,18 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
+]
+
+[[package]]
+name = "hashify"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd1246c0e5493286aeb2dde35b1f4eb9c4ce00e628641210a5e553fc001a1f26"
+dependencies = [
+ "indexmap 2.14.2",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4079,9 +4117,9 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.58.6"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f622c574a29fb3034a0a90645afee194dfedc75fc124228801b6e77041075bd1"
+checksum = "a42a11b47492e6a2cc76e9c7bcc8077776cb31dac444e0795d7f61bcc6441c08"
 dependencies = [
  "ahash",
  "bytecount",
@@ -4107,23 +4145,24 @@ dependencies = [
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.58.6"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a968fffd387b2ab005bf00c1851f5d26e90df05b6f7ad609ed0d620033cca5e7"
+checksum = "107aeb6ff14b8deb5610096a8ce5c554ec89806b521147eaeb3cae05b07edb7a"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.58.6"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39b7670345e5ce87371339d13705dbb9276b7e3e934bbe1efa2c6734a1f65a96"
+checksum = "e281d6b177bb4834f2ffd6f92aa0443cffe29c996b251c8d94eb6f456186feba"
 dependencies = [
  "ahash",
  "bytecount",
  "fraction",
  "getrandom 0.3.4",
+ "memchr",
  "num-cmp",
  "num-traits",
  "serde_json",
@@ -4442,6 +4481,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "mail-parser"
+version = "0.11.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
+dependencies = [
+ "hashify",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4686,6 +4734,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a437a9308232ce794b1e7fdf540d38ea37efc3c73492640c13b4c8568b8f108"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "noyalib"
+version = "0.0.54"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3414a2eb882cd54548a3a4203a0b79d5d63a80c8a6260a715512ab1d0a613d13"
+dependencies = [
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "itoa",
+ "libm",
+ "memchr",
+ "rustc-hash",
+ "ryu",
+ "serde_core",
+ "serde_ignored",
+ "smallvec",
 ]
 
 [[package]]
@@ -5842,6 +5908,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5872,9 +5947,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.58.6"
+version = "0.60.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558f3855529c0a7e78a48e409fa653456e55f1b167eab4109c16a255b7727e3f"
+checksum = "f42818036d3b37cda6bd4c494543158a36e431cb717015ef7c93acc6ba214d3b"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -6287,9 +6362,9 @@ dependencies = [
 
 [[package]]
 name = "san-mateo"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eea98b6a714e8b99740a9892fd9bc8f400639c7aa9ab69124b7d20244809531"
+checksum = "c30c1ecf3334e040148992d2d719d68f009dcb93c2f3a5dd0a662aec84de76a4"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",
@@ -6304,24 +6379,28 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
+ "rustls",
  "serde",
  "serde_json",
- "serde_yaml",
+ "serde_norway",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "subtle",
  "thiserror",
  "tokio",
  "tokio-util",
+ "tower",
  "tracing",
  "url",
  "uuid",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
 name = "san-mateo-camel"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78ce4fda24f4fe3a7661de498c5c07842a4eb1c2d050a7f5146a87ebaeaeed0f"
+checksum = "94785862d5b1be45d5432c6782c5b2696c15747f85c48c4158585210ff7888e3"
 dependencies = [
  "async-trait",
  "camel-api",
@@ -6336,9 +6415,9 @@ dependencies = [
 
 [[package]]
 name = "san-mateo-sqlite"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbf8a62d97034c3e602e2064e7d806a11ee5aa36582b01bb950211fbd4ba8cf9"
+checksum = "77fd5c3283bae958c2c9752ef30434667458076c0c0ba0484272d1d4fe7c2dcd"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6552,6 +6631,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6562,6 +6651,19 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_norway"
+version = "0.9.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e408f29489b5fd500fab51ff1484fc859bb655f32c671f307dcd733b72e8168c"
+dependencies = [
+ "indexmap 2.14.2",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml-norway",
 ]
 
 [[package]]
@@ -6638,19 +6740,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.14.2",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -7921,9 +8010,9 @@ dependencies = [
 
 [[package]]
 name = "typed-path"
-version = "0.12.4"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
 
 [[package]]
 name = "typenum"
@@ -8009,10 +8098,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
+name = "unsafe-libyaml-norway"
+version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 
 [[package]]
 name = "untrusted"
@@ -8915,15 +9004,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.3",
  "indexmap 2.14.2",
+ "libc",
  "memchr",
+ "nix 0.32.0",
  "typed-path",
+ "windows-sys 0.61.2",
+ "zeroize",
  "zopfli",
 ]
 

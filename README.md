@@ -1164,6 +1164,25 @@ until you open a patch, and nothing merges unless you merge it.
 4. On GitHub, add a ruleset on the base branch that requires your review,
    so the token cannot merge either.
 
+To have the PRs come from a GitHub App and not from your account, use the
+built-in `github-app` provider in place of steps 1 to 3. Make a GitHub App
+with the same permissions, set its Setup URL to
+`http://127.0.0.1:3003/oauth/callback` (your `[san_mateo] bind`), and keep
+its private key in a variable:
+
+```toml
+[[san_mateo.integration]]
+key = "littleguy-pr"
+provider = "github-app"
+client_id = "123456"                   # the app id
+client_secret_env = "LG_PR_APP_KEY"    # the PEM private key
+app_link = "https://github.com/apps/my-littleguy"
+```
+
+`lg connect littleguy-pr` opens the install page of the app. San Mateo
+keeps the installation and makes a fresh token before each call that needs
+one.
+
 littleguy calls `propose_patch` with exact edits against a commit. The
 Patches tab of the workspace page shows each patch as a diff, with Open
 draft PR and Decline. `lg patches` lists them, `lg patch show <id>` prints

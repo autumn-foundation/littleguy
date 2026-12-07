@@ -27,6 +27,8 @@ fn integration(key: &str) -> IntegrationRow {
         client_secret: Some("sm1.k1.sealed-secret".to_owned()),
         scopes: vec!["mail".to_owned()],
         custom: BTreeMap::new(),
+        webhook_secret: None,
+        allow_unverified_webhooks: false,
         created_at: t(0),
         updated_at: t(0),
     }
@@ -69,6 +71,8 @@ fn sync_state(conn: Uuid) -> SyncStateRow {
         last_success_at: None,
         last_error: None,
         last_counts: SyncCounts::default(),
+        frequency_override_ms: None,
+        checkpoint: None,
     }
 }
 
@@ -177,7 +181,7 @@ async fn a_held_store_passes_the_conformance_suite() {
     let store = held(&dir.path().join("san-mateo.db")).await;
     san_mateo::store::conformance::run_all(|| {
         let store = store.clone();
-        async move { Arc::new(store) as Arc<dyn Store> }
+        async move { Arc::new(store.sqlite()) as Arc<dyn Store> }
     })
     .await;
 }
@@ -189,7 +193,7 @@ async fn a_shared_store_passes_the_conformance_suite() {
     let store = shared(&path).await;
     san_mateo::store::conformance::run_all(|| {
         let store = store.clone();
-        async move { Arc::new(store) as Arc<dyn Store> }
+        async move { Arc::new(store.sqlite()) as Arc<dyn Store> }
     })
     .await;
 }
@@ -386,24 +390,48 @@ async fn holds_only_reads_the_old_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn each_oauth_operation_records_its_own_call_site() {
+async fn each_oauth_statement_reaches_the_sql_profile() {
     let dir = tempfile::tempdir().unwrap();
     let store = held(&dir.path().join("san-mateo.db")).await;
     store
         .insert_integration(integration("gmail"))
         .await
         .unwrap();
-    let sites: Vec<String> = crate::sql_profile::global()
+    let found = crate::sql_profile::global()
         .snapshot()
-        .sites
+        .statements
         .into_iter()
-        .filter(|site| site.db == crate::sql_profile::DbName::OAuth)
-        .map(|site| site.site)
-        .collect();
-    assert!(sites.iter().any(|site| site.starts_with("san_mateo.rs:")));
-    assert!(
-        sites
-            .iter()
-            .any(|site| site.starts_with("san_mateo/sql.rs:"))
-    );
+        .any(|stat| {
+            stat.db == crate::sql_profile::DbName::OAuth && stat.sql.contains("sm_integrations")
+        });
+    assert!(found, "the profile has no statement of the OAuth store");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_of_the_last_release_migrates_in_place() {
+    // An old file has the tables of 0.2.0. The new store adds the columns
+    // and tables of 0.3.0, and keeps the rows.
+    let dir = tempfile::tempdir().unwrap();
+    let (old, id) = old_file(dir.path()).await;
+    let conn = Connection::open(&old).unwrap();
+    conn.execute_batch(
+        "DELETE FROM sm_schema_migrations WHERE version NOT LIKE '20261106200622%'; \
+         DROP TABLE sm_api_keys; DROP TABLE sm_environment_states; \
+         DROP TABLE sm_grant_calls; DROP TABLE sm_grants; \
+         ALTER TABLE sm_records DROP COLUMN pruned_at; \
+         ALTER TABLE sm_integrations DROP COLUMN webhook_secret; \
+         ALTER TABLE sm_integrations DROP COLUMN allow_unverified_webhooks;",
+    )
+    .unwrap();
+    drop(conn);
+    let store = SanMateoStore::open(&old).unwrap();
+    let applied = store.migrate().await.unwrap();
+    assert_eq!(applied.len(), 4, "{applied:?}");
+    let moved = store
+        .get_connection(ENV, "google", "c-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(moved.id, id);
+    assert_eq!(store.migrate().await.unwrap(), Vec::<&str>::new());
 }

@@ -5394,8 +5394,12 @@ mod tests {
             if user != "recall" {
                 return ContentPart::Text(format!("ok: {user}"));
             }
+            // The house prompt has bullets of its own. Only the memory
+            // block holds notes.
+            let house: Vec<&str> = littleguy_core::config::DEFAULT_SYSTEM.lines().collect();
             let notes: Vec<&str> = system
                 .lines()
+                .filter(|line| !house.contains(line))
                 .filter_map(|line| line.strip_prefix("- "))
                 .collect();
             ContentPart::Text(format!("I know: {}", notes.join("; ")))

@@ -464,6 +464,14 @@ impl SqliteStores {
     fn with_connection(mut conn: Connection) -> Result<Self, StoreError> {
         sql_profile::global().attach(&mut conn, sql_profile::DbName::Stores)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // A rollback journal creates and deletes a file at each write. On a
+        // Sprite one such file operation once stalled an INSERT for 180 s,
+        // and every call behind it waited. The WAL appends to one file. A
+        // memory database answers `memory` and stays as it is.
+        conn.query_row("PRAGMA journal_mode = wal", [], |_| Ok(()))?;
+        // In WAL mode NORMAL syncs at each checkpoint, not at each commit.
+        // A crash of the process loses no commit.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
             source: Mutex::new(Source::Held(conn)),
@@ -945,7 +953,10 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     }
     add_missing_columns(conn)?;
     conn.execute_batch(SCHEMA)?;
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    // A current file takes no write, so a start does not wait for a lock.
+    if found != SCHEMA_VERSION {
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
     Ok(())
 }
 

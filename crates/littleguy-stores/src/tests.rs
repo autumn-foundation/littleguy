@@ -728,3 +728,47 @@ mod shared {
         assert!(stores.import(&old).is_err());
     }
 }
+
+/// A write of `memory.db` creates and deletes no file. A rollback journal
+/// does both at each write. On a Sprite each file operation can stall, and
+/// one INSERT once held the connection for 180 s.
+#[test]
+fn a_store_file_is_in_wal_mode_and_a_write_creates_no_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let stores = SqliteStores::open(&path).unwrap();
+    stores
+        .record_memory_sample(&super::memory_health::Sample::default())
+        .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert!(!dir.path().join("memory.db-journal").exists());
+    drop(conn);
+    drop(stores);
+    // The last close folds the WAL into the file, so a copy of the file
+    // alone holds every row.
+    assert!(!dir.path().join("memory.db-wal").exists());
+    let stores = SqliteStores::open(&path).unwrap();
+    assert_eq!(stores.memory_samples(10).unwrap().len(), 1);
+}
+
+/// A start on a current file writes nothing. The schema version write was
+/// a write transaction at each start.
+#[test]
+fn opening_a_current_store_file_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let first = SqliteStores::open(&path).unwrap();
+    let watcher = rusqlite::Connection::open(&path).unwrap();
+    let version = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version(&watcher);
+    let again = SqliteStores::open(&path).unwrap();
+    assert_eq!(version(&watcher), before);
+    drop((first, again));
+}

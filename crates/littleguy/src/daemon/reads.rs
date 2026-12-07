@@ -30,6 +30,10 @@ use crate::protocol::{Request, Response, WorkspaceEntry};
 #[derive(Clone)]
 pub struct View {
     pub(super) owner_uid: u32,
+    /// The next wake of the runtime when the view was published.
+    pub(super) next_wake_ms: Option<i64>,
+    /// The council kinds that the waiting counts name.
+    pub(super) waiting_kinds: littleguy_stores::waiting::CouncilKinds,
     pub(super) config: Arc<Config>,
     pub(super) stores: Option<Arc<SqliteStores>>,
     pub(super) approvals: Option<Arc<SqliteStores>>,
@@ -79,6 +83,24 @@ impl Reads {
     /// Keeps `view` as the newest.
     pub(super) fn publish(&self, view: View) {
         *self.now.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
+    }
+
+    /// The status of a hook answer, from the newest view: the next wake as
+    /// the loop last saw it, and the waiting counts read now. `None` before
+    /// the first view.
+    pub fn status(&self) -> Option<super::HookStatus> {
+        let view = self
+            .now
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        Some(super::HookStatus {
+            next_wake_ms: view.next_wake_ms,
+            waiting: view
+                .stores
+                .as_deref()
+                .and_then(|stores| super::waiting_in(stores, view.waiting_kinds)),
+        })
     }
 
     /// The answer to `request` from `uid`, when it is a read that needs no

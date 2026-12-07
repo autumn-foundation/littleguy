@@ -164,12 +164,11 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     if let Request::ChatStream { message_id, text } = call.request {
         return streamed(&owner.handle, message_id, text);
     }
-    let Ok(answer) = owner.handle.ask(call.request).await else {
-        return stopping();
-    };
     // A request can book or end a timer, or decide a proposal, so the
     // answer says the next wake and the waiting counts.
-    let status = owner.handle.status().await.unwrap_or_default();
+    let Ok((answer, status)) = owner.handle.ask_with_status(call.request).await else {
+        return stopping();
+    };
     with_status(json(&answer), status)
 }
 

@@ -1019,6 +1019,8 @@ impl Daemon {
     fn view(&self) -> reads::View {
         reads::View {
             owner_uid: self.owner_uid,
+            next_wake_ms: self.next_wake_ms(),
+            waiting_kinds: self.waiting_kinds(),
             config: Arc::new(self.kit.config.clone()),
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
@@ -2165,7 +2167,18 @@ impl Daemon {
     /// so a hook still answers.
     #[must_use]
     pub fn waiting(&self) -> Option<littleguy_stores::waiting::Waiting> {
-        let stores = self.kit.stores.as_ref()?;
+        waiting_in(self.kit.stores.as_deref()?, self.waiting_kinds())
+    }
+
+    /// The kinds of council drafts that the waiting counts name.
+    #[cfg_attr(
+        not(feature = "council"),
+        expect(
+            clippy::unused_self,
+            reason = "only the council config names the kinds"
+        )
+    )]
+    fn waiting_kinds(&self) -> littleguy_stores::waiting::CouncilKinds {
         #[cfg(feature = "council")]
         let kinds = self.kit.config.council.as_ref().map_or_else(
             littleguy_stores::waiting::CouncilKinds::default,
@@ -2173,10 +2186,7 @@ impl Daemon {
         );
         #[cfg(not(feature = "council"))]
         let kinds = littleguy_stores::waiting::CouncilKinds::default();
-        stores
-            .waiting(kinds)
-            .inspect_err(|error| tracing::warn!(%error, "the waiting counts could not be read"))
-            .ok()
+        kinds
     }
 
     /// What a hook answer says about this daemon.
@@ -2462,6 +2472,18 @@ pub struct HookStatus {
     pub waiting: Option<littleguy_stores::waiting::Waiting>,
 }
 
+/// What waits for the owner in `stores`. A failed read logs and gives
+/// none, so a hook still answers.
+fn waiting_in(
+    stores: &littleguy_stores::SqliteStores,
+    kinds: littleguy_stores::waiting::CouncilKinds,
+) -> Option<littleguy_stores::waiting::Waiting> {
+    stores
+        .waiting(kinds)
+        .inspect_err(|error| tracing::warn!(%error, "the waiting counts could not be read"))
+        .ok()
+}
+
 /// One button press, as each chat service gives it.
 #[derive(Debug, Clone)]
 struct Press {
@@ -2576,6 +2598,31 @@ impl Handle {
         {
             return Ok(answer);
         }
+        self.ask_loop(request).await
+    }
+
+    /// Sends `request` as the owner, and returns its answer with the
+    /// status that a hook answer carries. A read and its status answer
+    /// beside the loop, so a run that holds the loop never delays them.
+    /// zerg checks an upgrade with such a read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon stops before it answers.
+    pub async fn ask_with_status(&self, request: Request) -> Result<(Response, HookStatus)> {
+        if let Some(reads) = &self.reads
+            && let Some(answer) = reads.answer(self.uid, &request).await
+        {
+            return Ok((answer, reads.status().unwrap_or_default()));
+        }
+        let answer = self.ask_loop(request).await?;
+        // A write can book or end a timer, so its status comes from the loop.
+        let status = self.status().await.unwrap_or_default();
+        Ok((answer, status))
+    }
+
+    /// Sends `request` through the loop and waits for the answer.
+    async fn ask_loop(&self, request: Request) -> Result<Response> {
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Sent::from(Job::Socket {

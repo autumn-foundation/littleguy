@@ -79,6 +79,29 @@ fn fix() -> Value {
     })
 }
 
+/// Calls `propose_patch` with the call `call` in round `step`, and returns
+/// the id of the patch.
+async fn propose_at(rig: &Rig, call: &str, step: u32) -> i64 {
+    let tool = rig
+        .tools
+        .iter()
+        .find(|tool| tool.name() == "propose_patch")
+        .unwrap();
+    let ctx = ToolContext { step, ..ctx(call) };
+    let answer = tool.execute(fix(), &ctx).await.unwrap();
+    answer["patch"].as_i64().unwrap()
+}
+
+// Echo clone class `tool-call-key`: a retried call keeps its key, so the
+// store adds one row. A reused call id in a later round is a new call.
+#[tokio::test]
+async fn a_retried_propose_patch_adds_one_patch() {
+    let rig = rig();
+    let first = propose_at(&rig, "c1", 0).await;
+    assert_eq!(propose_at(&rig, "c1", 0).await, first, "a retry");
+    assert_ne!(propose_at(&rig, "c1", 1).await, first, "a later round");
+}
+
 #[tokio::test]
 async fn each_tool_runs_on_a_tick() {
     let rig = rig();

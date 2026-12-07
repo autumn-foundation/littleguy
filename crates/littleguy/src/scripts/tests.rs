@@ -159,6 +159,19 @@ async fn a_bad_name_runtime_or_description_is_refused() {
     assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
 }
 
+// Echo clone class `tool-call-key`: a retried call keeps its key, so the
+// store writes once. A new call with the same name revises the draft.
+#[tokio::test]
+async fn a_retried_propose_script_writes_once() {
+    let bench = Bench::new(false);
+    let id = bench.propose("echo-args", ECHO, "p1").await;
+    let first = bench.digest(id);
+    assert_eq!(bench.propose("echo-args", "echo two\n", "p1").await, id);
+    assert_eq!(bench.digest(id), first, "a retry does not revise");
+    assert_eq!(bench.propose("echo-args", "echo two\n", "p2").await, id);
+    assert_ne!(bench.digest(id), first, "a new call revises");
+}
+
 #[tokio::test]
 async fn acceptance_needs_the_digest_that_the_owner_read() {
     let bench = Bench::new(false);

@@ -631,6 +631,9 @@ fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
 struct Room {
     /// Its key in `sent_reports`.
     key: String,
+    /// The key of the same blocks with no refused pass, when they need
+    /// room with none.
+    bare: Option<String>,
     /// The section inside a reflection prompt.
     inside: String,
     /// The prompt of a clean-up with no reflection.
@@ -2207,6 +2210,7 @@ impl Daemon {
         let Some(stores) = self.kit.stores.clone() else {
             return Ok(());
         };
+        self.mark_ran(&stores)?;
         let filter = autumn_harvest_sqlite::ExecutionFilter {
             workflow_name: Some(String::from(
                 autumn_harvest_agent::consolidate::CONSOLIDATE_WORKFLOW_NAME,
@@ -2296,6 +2300,28 @@ impl Daemon {
         self.planned = Some(planned);
     }
 
+    /// Marks the keys of the clean-up that the daemon planned, once its
+    /// tick ran. A restart before the tick forgets the plan, so the next
+    /// look plans the clean-up again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    #[cfg(feature = "reflection")]
+    fn mark_ran(&mut self, stores: &SqliteStores) -> Result<()> {
+        let pending = &self.kit.pending_pass;
+        let Some(planned) = self.planned.take_if(|planned| !pending.is(&planned.pass)) else {
+            return Ok(());
+        };
+        if let Some(room) = planned.room {
+            stores.mark_sent(&room.key)?;
+            if let Some(bare) = &room.bare {
+                stores.mark_sent(bare)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reflection that the daemon planned and that did not run yet.
     #[cfg(feature = "reflection")]
     fn planned_waits(&self) -> Option<Planned> {
@@ -2354,18 +2380,16 @@ impl Daemon {
         if stores.was_sent(&key)? {
             return Ok(None);
         }
-        stores.mark_sent(&key)?;
-        // A later look with no refused pass sees this state again. It
-        // plans no second clean-up.
+        // A later look with no refused pass sees this state again. Once
+        // the clean-up ran, that look plans no second one.
         let bare = crate::cleanup::due(&blocks, &[], context);
-        if !bare.is_empty() {
-            stores.mark_sent(&crate::cleanup::key(&bare, &blocks, &[]))?;
-        }
+        let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[]));
         let labelled = crate::cleanup::labelled(&blocks);
         let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
         tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
         Ok(Some(Room {
             key,
+            bare,
             inside: crate::cleanup::section(&due, notes, labelled, false),
             alone: crate::cleanup::section(&due, notes, labelled, true),
         }))

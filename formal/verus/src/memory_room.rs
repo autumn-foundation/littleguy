@@ -121,4 +121,45 @@ pub fn target_chars(limit: u64) -> (r: u64)
     // mirror-end target_chars
 }
 
+// mirror: crates/littleguy-core/src/memory_room.rs room_target
+pub fn room_target(limit: u64, context: u64) -> (r: u64)
+    ensures
+        // A clean-up never aims past 70% of the size of the block.
+        r as int <= (limit as int) * 70 / 100,
+        // A block at the target needs no room for a known context.
+        context > 0 ==> r as int * 100 <= context as int * 10,
+{
+    proof {
+        let q = context as int / 100;
+        let m = context as int % 100;
+        assert(context as int == 100 * q + m);
+        assert(0 <= m < 100);
+        assert(q * 10 <= u64::MAX as int - 9) by (nonlinear_arith)
+            requires
+                100 * q + m <= u64::MAX as int,
+                0 <= q,
+                0 <= m,
+        ;
+        assert(m * 10 / 100 <= 9) by (nonlinear_arith)
+            requires
+                0 <= m < 100,
+        ;
+        assert((m * 10 / 100) * 100 <= m * 10) by (nonlinear_arith)
+            requires
+                0 <= m,
+        ;
+    }
+    // mirror-begin room_target
+    let own = target_chars(limit);
+    if context == 0 {
+        own
+    } else {
+        let share =
+            context / 100 * CONTEXT_SHARE_PERCENT + context % 100 * CONTEXT_SHARE_PERCENT / 100;
+        let shared = target_chars(share);
+        if shared < own { shared } else { own }
+    }
+    // mirror-end room_target
+}
+
 } // verus!

@@ -488,3 +488,26 @@ async fn a_clean_up_that_frees_no_room_waits_for_the_next_refused_pass() {
     tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 2).await;
     assert_eq!(model.tidies.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_before_the_clean_up_plans_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy::default());
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    {
+        let (mut daemon, _clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        fill(&stores, "memory").await;
+        daemon.tick().await.unwrap();
+        assert_eq!(armed(&daemon), Some(utc("2026-11-14T12:01:00Z")));
+    }
+
+    // The daemon stops before the tick, and starts again.
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:30Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:31Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
+}

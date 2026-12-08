@@ -42,6 +42,8 @@ pub struct Due {
     pub limit: u64,
     /// Why it needs room.
     pub why: Why,
+    /// The most characters that it holds after a clean-up.
+    pub target: u64,
 }
 
 /// The label of the block that a refusal names, such as `memory` in
@@ -83,6 +85,7 @@ pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due
                 used,
                 limit,
                 why,
+                target: memory_room::room_target(limit, context),
             })
         })
         .collect()
@@ -133,10 +136,7 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
             text,
             "- Block \"{}\" holds {} of {} characters ({percent}%). {why} Bring it to {} \
              characters or less.",
-            block.label,
-            block.used,
-            block.limit,
-            memory_room::target_chars(block.limit),
+            block.label, block.used, block.limit, block.target,
         );
     }
     text.push_str(
@@ -361,6 +361,7 @@ mod tests {
                 used: 90,
                 limit: 100,
                 why: Why::Full,
+                target: 70,
             }]
         );
     }
@@ -386,6 +387,9 @@ mod tests {
         let blocks = [block("memory", 1_000, &["x".repeat(101).as_str()])];
         let found = due(&blocks, &[], 1_000);
         assert_eq!(found[0].why, Why::Context);
+        // A clean-up aims under a tenth of the context, not 70% of the size.
+        assert_eq!(found[0].target, 70);
+        assert!(!memory_room::needs_room(found[0].target, 1_000, 1_000));
         assert_eq!(due(&blocks, &[], 0), Vec::new(), "no context known");
     }
 
@@ -420,6 +424,7 @@ mod tests {
             used: 2_090,
             limit: 2_200,
             why: Why::Refused,
+            target: 1_540,
         }];
         let text = section(&found, true, false, true);
         assert!(
@@ -448,6 +453,7 @@ mod tests {
             used: 95,
             limit: 100,
             why: Why::Full,
+            target: 70,
         }];
         let text = section(&found, true, true, true);
         assert!(!text.contains("write_note"), "{text}");

@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod container;
 mod features;
+mod onramp;
 mod profile;
 mod roadmap;
 mod verus;
@@ -57,6 +58,9 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Follow the README `Try it` block and the `lg.toml.example` header
+    /// in a fresh home, and log each step. CI does not run it.
+    Onramp(onramp::OnrampArgs),
     /// Profile under valgrind: the benches, or a running daemon. Needs
     /// valgrind. CI does not run it.
     #[command(subcommand)]
@@ -251,6 +255,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
@@ -314,6 +319,7 @@ mod tests {
             "config-schema",
             "container",
             "roadmap",
+            "onramp",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }

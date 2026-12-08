@@ -23,8 +23,10 @@ tools and one binary, `lg`.
 
 Every gate runs through `cargo xtask`, built on
 [smop](https://crates.io/crates/smop). Do not add a shell or Python script.
-Add a command to `xtask/src/main.rs`. [`docs/xtask.md`](docs/xtask.md) lists
-each command.
+Add a command to `xtask/src/main.rs`, with its doc comment as its help.
+`cargo xtask --help` lists each command. Do not keep a list of commands,
+such as a Markdown table, that each new command must edit: it conflicts
+across parallel branches.
 
 ## Features
 

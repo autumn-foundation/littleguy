@@ -2,8 +2,8 @@
 //!
 //! Every CI gate runs through this binary. The alias in `.cargo/config.toml`
 //! maps `cargo xtask <command>` to `cargo run -p xtask -- <command>`.
-//! `docs/xtask.md` lists each command. Do not add a shell script: add a
-//! command here.
+//! `cargo xtask --help` lists each command from its doc comment. Do not
+//! add a shell script: add a command here.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

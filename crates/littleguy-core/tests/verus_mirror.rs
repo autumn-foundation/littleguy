@@ -167,3 +167,11 @@ fn the_batch_wait_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/batch_wait.rs",
     )
 }
+
+#[test]
+fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/memory_room.rs",
+        "formal/verus/src/memory_room.rs",
+    )
+}

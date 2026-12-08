@@ -299,6 +299,13 @@ impl PendingPass {
     pub fn get(&self) -> Option<String> {
         self.slot().clone()
     }
+
+    /// Whether a pass waits for its reflection.
+    #[cfg(feature = "memory-cleanup")]
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.slot().is_some()
+    }
 }
 
 /// What a wake is for.
@@ -439,6 +446,10 @@ pub struct Wake {
     /// what it did.
     #[cfg(feature = "reflection")]
     reflect: Option<(String, String)>,
+    /// Whether the planned reflection may write the memory blocks: it
+    /// cleans up a full block (ADR `memory-makes-room`).
+    #[cfg(feature = "reflection")]
+    reflect_writes: bool,
     /// The next wake that the assistant booked.
     #[cfg(feature = "followups")]
     followup: Option<Timestamp>,
@@ -533,6 +544,8 @@ impl Wake {
             beat,
             #[cfg(feature = "reflection")]
             reflect: None,
+            #[cfg(feature = "reflection")]
+            reflect_writes: false,
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
@@ -557,6 +570,8 @@ impl Wake {
             beat: None,
             #[cfg(feature = "reflection")]
             reflect: None,
+            #[cfg(feature = "reflection")]
+            reflect_writes: false,
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
@@ -662,11 +677,27 @@ impl Wake {
     /// Plans one reflection on the consolidation pass `pass` with `prompt`,
     /// as the next wake. It replaces the arm that waits, which the next arm
     /// books again. `pending` is what the reflection precheck reads.
-    #[cfg(feature = "reflection")]
+    #[cfg(all(test, feature = "reflection"))]
     pub fn reflect(&mut self, pass: &str, prompt: &str, pending: &PendingPass) {
+        self.reflect_with(pass, prompt, pending, false);
+    }
+
+    /// [`reflect`](Self::reflect), and with `writes` the tick may write the
+    /// memory blocks. Only a clean-up sets it (ADR `memory-makes-room`).
+    /// The engine keeps it only when the profile heartbeat allows it too.
+    #[cfg(feature = "reflection")]
+    pub fn reflect_with(&mut self, pass: &str, prompt: &str, pending: &PendingPass, writes: bool) {
         self.reflect = Some((pass.to_owned(), prompt.to_owned()));
+        self.reflect_writes = writes;
         pending.set(pass);
         self.armed = None;
+    }
+
+    /// Whether the planned reflection may write the memory blocks.
+    #[cfg(feature = "reflection")]
+    #[must_use]
+    pub const fn pending_writes(&self) -> bool {
+        self.reflect_writes
     }
 
     /// Forgets the arm that waits, so the next [`arm`](Self::arm) arms
@@ -787,13 +818,13 @@ impl Wake {
             #[cfg(feature = "reflection")]
             Kind::Reflection => {
                 let (pass, prompt) = self.reflect.take().unwrap_or_default();
+                let mut beat = tick(&marked(REFLECT_MARK, &prompt), every, self.actions);
+                // Only a clean-up writes the memory blocks.
+                beat.allow_memory_writes = std::mem::take(&mut self.reflect_writes);
                 // The precheck runs it only while its pass is pending.
                 (
                     format!("{REFLECT_KEY}{pass}@"),
-                    unhurried(
-                        tick(&marked(REFLECT_MARK, &prompt), every, self.actions).precheck(),
-                        self.unattended,
-                    ),
+                    unhurried(beat.precheck(), self.unattended),
                 )
             }
         };
@@ -1171,6 +1202,22 @@ mod tests {
         let arm = wake.arm(now, 0).unwrap();
         assert!(arm.key.starts_with("reflect:pass-7@"));
         assert_eq!(set(&arm).model.as_deref(), Some(crate::batch::BATCH_MODEL));
+    }
+
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn only_a_clean_up_arm_writes_the_memory_blocks() {
+        let now = at("2026-11-14T03:05:00Z");
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.reflect("pass-7", "Two facts.", &PendingPass::default());
+        assert!(!wake.pending_writes());
+        assert!(!set(&wake.arm(now, 0).unwrap()).allow_memory_writes);
+        wake.reflect_with("pass-8", "Make room.", &PendingPass::default(), true);
+        assert!(wake.pending_writes());
+        let arm = wake.arm(now, 1).unwrap();
+        assert!(set(&arm).allow_memory_writes);
+        // The flag goes with its arm. The next plan starts without it.
+        assert!(!wake.pending_writes());
     }
 
     #[cfg(feature = "reflection")]

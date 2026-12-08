@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 38] = [
+pub const ALL: [Feature; 39] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -99,6 +99,10 @@ pub const ALL: [Feature; 38] = [
     Feature {
         name: "reflection",
         on: cfg!(feature = "reflection"),
+    },
+    Feature {
+        name: "memory-cleanup",
+        on: cfg!(feature = "memory-cleanup"),
     },
     Feature {
         name: "skills",
@@ -275,6 +279,11 @@ pub fn check(config: &Config) -> Result<()> {
     if !has("reflection") && config.memory.enabled && config.memory.reflect {
         tracing::info!(
             "the reflection after consolidation is off: this lg is built without the `reflection` feature"
+        );
+    }
+    if !has("memory-cleanup") && config.memory.enabled && config.memory.cleanup {
+        tracing::info!(
+            "the clean-up of a full memory block is off: this lg is built without the `memory-cleanup` feature"
         );
     }
     if !has("self-debug") && config.tools.runs {

@@ -24,6 +24,9 @@ council = ["plans", "skills"]
 history = []
 # The notes of the assistant (`notes`, ADR 0029).
 notes = []
+# The entries that left a memory block (`memory_left`, ADR
+# `memory-makes-room`).
+memory-cleanup = []
 # The patches that the assistant proposes and the owner opens as draft PRs
 # (`patches`, ADR 0042).
 patches = []

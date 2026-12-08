@@ -34,6 +34,8 @@ mod camel;
 #[path = "camel_off.rs"]
 mod camel;
 mod chats;
+#[cfg(feature = "memory-cleanup")]
+mod cleanup;
 mod client;
 mod clock;
 #[cfg(feature = "self-debug")]

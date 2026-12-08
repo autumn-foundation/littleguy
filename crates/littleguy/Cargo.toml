@@ -63,7 +63,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "fleet"]
 # Discord direct messages over the gateway.
@@ -114,6 +114,10 @@ followups = ["littleguy-stores/followups"]
 # The reflection after a memory consolidation pass: the assistant files
 # ideas and drafts skills from what the pass learned.
 reflection = ["plans"]
+# `[memory] cleanup`: a full memory block makes room. A clean-up tick
+# merges and shortens its entries, and the Memory tab of the Workspace page
+# shows each entry that left a block (ADR `memory-makes-room`).
+memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, `read_skill_draft`, and the Skills tab.
 skills = ["refine", "littleguy-stores/skills"]

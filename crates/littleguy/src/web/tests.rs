@@ -1315,6 +1315,44 @@ async fn the_owner_reads_the_notes_of_littleguy_on_the_notes_tab() {
     page.assert_selector_count("#file b", 0);
 }
 
+#[cfg(feature = "memory-cleanup")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_sees_each_entry_that_left_the_memory_on_the_memory_tab() {
+    let rig = rig_on(&config(false), None, Arc::new(Saver)).await;
+    sign_in(&rig).await;
+    rig.client
+        .get("/workspace?tab=memory")
+        .send()
+        .await
+        .assert_text_contains("#plan-view", "No entry left a memory block yet.");
+    for (id, edit) in [
+        (
+            "m-1",
+            r#"{"action": "add", "block": "memory", "text": "Mark likes <b>tea</b>."}"#,
+        ),
+        (
+            "m-2",
+            r#"{"action": "replace", "block": "memory", "old": "tea", "text": "Mark likes green tea."}"#,
+        ),
+    ] {
+        let answer = rig
+            .handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: format!("use memory {edit}"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply_text(&answer), "saved");
+    }
+    let page = rig.client.get("/workspace?tab=memory").send().await;
+    page.assert_text_contains("#tabs a[aria-current='page']", "Memory");
+    page.assert_text_contains("#plan-view .entry", "Mark likes <b>tea</b>.");
+    page.assert_text_contains("#plan-view .replaced", "Mark likes green tea.");
+    // The entry stays text.
+    page.assert_selector_count("#plan-view b", 0);
+}
+
 #[cfg(feature = "plans")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_accepts_a_proposed_goal_on_the_goals_tab() {

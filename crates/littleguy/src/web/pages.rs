@@ -460,6 +460,8 @@ enum Tab {
     Ideas,
     /// The notes of the assistant.
     Notes,
+    /// The entries that left a memory block (ADR `memory-makes-room`).
+    Memory,
     /// The skills, and the drafts that wait.
     Skills,
     /// The patches of the assistant (ADR 0042).
@@ -475,6 +477,7 @@ impl Tab {
             Some("goals") => Self::Goals,
             Some("ideas") => Self::Ideas,
             Some("notes") => Self::Notes,
+            Some("memory") => Self::Memory,
             Some("skills") => Self::Skills,
             Some("patches") => Self::Patches,
             Some("scripts") => Self::Scripts,
@@ -489,6 +492,7 @@ impl Tab {
             Self::Goals => "goals",
             Self::Ideas => "ideas",
             Self::Notes => "notes",
+            Self::Memory => "memory",
             Self::Skills => "skills",
             Self::Patches => "patches",
             Self::Scripts => "scripts",
@@ -575,6 +579,7 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
             }
             a href=(Tab::Ideas.url(None)) aria-current=[mark(Tab::Ideas)] { "Ideas" }
             a href=(Tab::Notes.url(None)) aria-current=[mark(Tab::Notes)] { "Notes" }
+            a href=(Tab::Memory.url(None)) aria-current=[mark(Tab::Memory)] { "Memory" }
             a href=(Tab::Skills.url(None)) aria-current=[mark(Tab::Skills)] {
                 "Skills"
                 @if drafts > 0 { span.count title="drafts wait for you" { (drafts) " waiting" } }
@@ -616,6 +621,7 @@ async fn workspace(
         Tab::Files => files_view(&web, open.path.as_deref()).await,
         Tab::Goals | Tab::Ideas => plans_view(tab, &counts.plans, open.id, None),
         Tab::Notes => notes_view(&ask(&web, Request::Notes).await, open.name.as_deref()),
+        Tab::Memory => memory_view(&ask(&web, Request::MemoryLeft).await),
         Tab::Skills if open.new.is_some() => {
             let form = SkillForm::of(&counts.skills, open.name.as_deref());
             skills_view(&counts.skills, None, None, None, Some(&form))
@@ -932,6 +938,40 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                     }
                 }
                 other => section #file.wide { (note(other)) },
+            }
+        }
+    }
+}
+
+/// The memory tab: each entry that left a memory block, newest first (ADR
+/// `memory-makes-room`). A clean-up merges and shortens entries, and the
+/// owner sees here what it took out.
+fn memory_view(left: &Answer) -> Markup {
+    html! {
+        section #plan-view.wide {
+            @match left {
+                Answer::MemoryLeft { entries } => {
+                    h2 { "Left the memory" }
+                    @if entries.is_empty() {
+                        p.note { "No entry left a memory block yet." }
+                    }
+                    ul.left {
+                        @for left in entries {
+                            li {
+                                p.meta { (when(left.at_ms)) " · block " code { (left.block) } }
+                                p.entry { (left.entry) }
+                                @match &left.replaced_by {
+                                    Some(new) => p.replaced { "Replaced by: " (new) },
+                                    None => p.removed { "Removed." },
+                                }
+                                @if !left.labels.is_empty() {
+                                    p.labels { "Labels: " (left.labels.join(", ")) }
+                                }
+                            }
+                        }
+                    }
+                }
+                other => (note(other)),
             }
         }
     }

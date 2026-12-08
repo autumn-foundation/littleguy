@@ -1003,6 +1003,14 @@
           ],
           "description": "The store of the blocks and the episode log (ADR 0047). When unset, it takes\nthe default of the build: AletheiaDB with the `aletheia` feature,\nSQLite without it."
         },
+        "cleanup": {
+          "default": true,
+          "description": "Make room in a full memory block with a clean-up tick (ADR\n`memory-makes-room`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "consolidate": {
           "default": "0 3 * * *",
           "description": "The cron expression of the consolidation pass, five fields.",

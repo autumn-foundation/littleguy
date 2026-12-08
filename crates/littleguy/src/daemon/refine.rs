@@ -181,7 +181,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::ExpectedPointer;
-    use crate::refine::NOTHING_TO_ROLL_BACK;
+    use crate::refine::nothing_to_roll_back;
 
     const UID: u32 = 1000;
 
@@ -591,24 +591,49 @@ mod tests {
         let show = Request::OverlayShow { version: 99 };
         assert_eq!(daemon.handle_request(UID, show).await, unknown);
 
-        let refused = Response::Error {
-            message: String::from(NOTHING_TO_ROLL_BACK),
+        let rollback = Request::OverlayRollback;
+        let refused = |active| Response::Error {
+            message: nothing_to_roll_back(active),
         };
-        // No move yet, and then a first move from no overlay.
+        // Rollback refuses before any move, and after the first move from
+        // no overlay.
         assert_eq!(
-            daemon.handle_request(UID, Request::OverlayRollback).await,
-            refused
+            daemon.handle_request(UID, rollback.clone()).await,
+            refused(None)
         );
         activate(&mut daemon, 1, None).await;
-        assert_eq!(
-            daemon.handle_request(UID, Request::OverlayRollback).await,
-            refused
-        );
+        assert_eq!(daemon.handle_request(UID, rollback).await, refused(Some(1)));
         assert_eq!(pointer(&mut daemon).await.active, Some(1), "no move");
     }
 
+    /// The way out that the refusal names: store `{}`, activate it, and
+    /// the rollback works again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_config_profile_comes_back_with_an_empty_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(dir.path(), true);
+        let pirate = Request::OverlayPut {
+            overlay: format!("{{\"system\": \"{PIRATE}\"}}"),
+        };
+        daemon.handle_request(UID, pirate).await;
+        activate(&mut daemon, 1, None).await;
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+
+        put_versions(&mut daemon, 1).await;
+        activate(&mut daemon, 2, None).await;
+        assert!(
+            !say(&mut daemon, "m-2").await.contains(PIRATE),
+            "the config"
+        );
+        let back = daemon.handle_request(UID, Request::OverlayRollback).await;
+        assert!(
+            matches!(back, Response::OverlayActive { version: 1, .. }),
+            "{back:?}"
+        );
+    }
+
     /// Rollback goes back one move, so a second rollback undoes the
-    /// first. It does not walk the history (ADR 0013).
+    /// first. It goes back one move only (ADR 0013).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rollback_undoes_only_the_last_move() {
         let dir = tempfile::tempdir().unwrap();
@@ -617,9 +642,17 @@ mod tests {
         for version in 1..=3 {
             activate(&mut daemon, version, None).await;
         }
-        for expected in [2, 3, 2] {
-            daemon.handle_request(UID, Request::OverlayRollback).await;
-            assert_eq!(pointer(&mut daemon).await.active, Some(expected));
+        for (from, to) in [(3, 2), (2, 3), (3, 2)] {
+            let back = daemon.handle_request(UID, Request::OverlayRollback).await;
+            assert!(
+                matches!(
+                    back,
+                    Response::OverlayActive { version, previous: Some(previous), .. }
+                        if version == to && previous == from
+                ),
+                "{back:?}"
+            );
+            assert_eq!(pointer(&mut daemon).await.active, Some(to));
         }
     }
 

@@ -1412,10 +1412,10 @@ lg refine rollback     # back to the version before
 lg refine put base.json   # your own overlay; {} is the config profile
 ```
 
-A rollback undoes the last move only. A second rollback undoes the
-first, so it does not walk back through the history. To use a version
-from further back, activate it by its number. To use the config profile
-again, put `{}` and activate it.
+A rollback undoes the last move only, so a second rollback undoes the
+first. To use an older version, activate it by its number. To use the
+config profile again, put `{}` and activate it. This also removes the
+skills of the skills folder until the folder changes.
 
 An overlay can change the system prompt, guardrails, tool guidance and
 skills, and narrow the bounds. It cannot raise a bound or pick another
@@ -1614,10 +1614,12 @@ connection. Only the user who runs the daemon reaches the assistant from the
 socket, and only that user may pair, list or unpair.
 
 A request is one JSON line of at most 64 KiB (65536 bytes), with its
-newline. The daemon refuses a longer line with an `error` and closes the
-connection before it reads the rest. So a client that gets a write error
-must still read the answer line: it gives the reason. `lg` refuses such a
-request before it sends it.
+newline. The daemon refuses a longer line with an `error`, and closes the
+connection before it reads the rest. A client that gets a write error
+must read the answer line. That line gives the reason. `lg` does not send
+a longer request, so `lg chat` takes a message of less than 64 KiB. For
+a longer text, such as a log, put it in a file in `workspace/`, next to
+`lg.db`, and tell the assistant its name. `read_file` reads it.
 
 A `reply` on the socket carries the `usage` of its op: the model calls that
 its drive recorded in the cost ledger, their tokens, the cost of the priced

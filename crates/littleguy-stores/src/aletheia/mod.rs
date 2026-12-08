@@ -653,7 +653,7 @@ impl AletheiaStores {
                     update.push(("blocks", Value::from(blocks)));
                 }
                 put_version(tx, SCOPE, &scope, node.as_ref(), update, at)?;
-                write_facts(tx, &scope, &changes, &vectors, replace)
+                write_facts(tx, &scope, &changes, &vectors, replace, false)
             })
             .await
             .map_err(|e| agent(&e))?;
@@ -799,12 +799,16 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// An ended fact keeps its node, with the time it ended in `ended_ms`. So
 /// the vector index keeps it, and a recall as of a past time finds it. Its
 /// `live` key goes, so no later edit finds it as an entry of the block.
+///
+/// An `undated` fact gets the property `undated`. Its `added_ms` is then
+/// only a bound: the fact was added at or before it (issue 129).
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,
     changes: &Changes,
     vectors: &[Option<Vec<f32>>],
     replace: bool,
+    undated: bool,
 ) -> Result<(), AletheiaDbError> {
     let mut gone = Vec::new();
     let ended_ms = now_ms();
@@ -841,6 +845,9 @@ fn write_facts(
             ("ended_ms", Value::Null),
             ("replaces", replaces.clone()),
         ];
+        if undated {
+            more.push(("undated", Value::Bool(true)));
+        }
         if let Some(Some(v)) = vectors.get(n) {
             more.push((EMBEDDING, vector(v)));
         }
@@ -1267,7 +1274,9 @@ impl AletheiaStores {
                         removed: Vec::new(),
                         added: entries(blocks),
                     };
-                    write_facts(tx, scope, &added, &[], false)?;
+                    // `memory.db` keeps no add time, so each moved fact is
+                    // undated.
+                    write_facts(tx, scope, &added, &[], false, true)?;
                 }
                 for (scope, blocks) in stored {
                     let seq = next.get(&scope).copied().unwrap_or(0);
@@ -1331,6 +1340,8 @@ impl AletheiaStores {
 mod health_tests;
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod import_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;

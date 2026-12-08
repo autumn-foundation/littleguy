@@ -8,6 +8,7 @@ use vstd::prelude::*;
 
 pub mod addr;
 pub mod argv;
+pub mod as_of;
 pub mod batch_wait;
 pub mod colleague;
 pub mod compaction;

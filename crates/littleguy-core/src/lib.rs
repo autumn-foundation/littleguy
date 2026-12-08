@@ -5,6 +5,7 @@
 
 pub mod addr;
 pub mod argv;
+pub mod as_of;
 pub mod batch_wait;
 pub mod clock;
 pub mod colleague;

@@ -390,6 +390,49 @@ mod tests {
         );
     }
 
+    /// Issue 129: after the move, `recall` as of a time before it finds
+    /// the facts of `memory.db`, and says that their time is a bound.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_recall_as_of_a_time_before_the_move_finds_the_moved_facts() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let scope = crate::recall::scope_of("mark");
+        {
+            let old = open(&db, None).unwrap();
+            let tea = MemoryOp::Add {
+                block: "memory".into(),
+                text: "I prefer green tea".into(),
+            };
+            old.apply(&scope, tea, &EditKey::new("k1")).await.unwrap();
+        }
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        let settings = littleguy_stores::aletheia::reembed::Settings::default();
+        assert_eq!(stores.fill(&settings).await.unwrap(), 1);
+        let ask = |input| {
+            let stores = Arc::clone(&stores);
+            async move {
+                let recall =
+                    crate::recall::parse(&input, &crate::recall::scope_of("mark")).unwrap();
+                crate::recall::reply(&stores.recall(&recall).await.unwrap())
+            }
+        };
+        let then = ask(json!({"query": "green tea", "kind": "facts", "as_of": "2026-01-01"})).await;
+        assert_eq!(
+            then["hits"][0]["text"],
+            json!("I prefer green tea"),
+            "{then}"
+        );
+        assert_eq!(then["hits"][0]["undated"], json!(true));
+        let now = ask(json!({"query": "green tea", "kind": "facts"})).await;
+        assert_eq!(now["hits"][0]["undated"], json!(true), "{now}");
+        assert!(now["hits"][0]["at"].is_string());
+    }
+
     #[cfg(feature = "aletheia")]
     #[tokio::test]
     async fn the_history_follows_the_config() {

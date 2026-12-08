@@ -616,6 +616,10 @@ pub struct RecallHit {
     /// When it was written, as RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Whether the add time of a fact is not known: it came from
+    /// `memory.db` at the move, at or before `at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undated: bool,
 }
 
 /// One open or answered idea.

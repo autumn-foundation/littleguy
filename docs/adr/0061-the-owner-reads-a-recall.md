@@ -25,6 +25,8 @@ transcript, and the answer is the model's account, not the memory.
   `recalled` with the hits, best first. Each hit is the tool's row: the
   kind, the text, the score in permille, whether it is current, the block
   of a fact, the name of a note or the number of an idea, and the time.
+  A fact that the move from `memory.db` wrote is `undated`: its time is a
+  bound (amended 2026-12-08).
 - **It reads only.** It calls no model, and it writes nothing but the
   knowledge mirror refresh that the tool also runs (ADR 0050).
 - **It answers beside the loop** (ADR 0038), as the other reads do. A run

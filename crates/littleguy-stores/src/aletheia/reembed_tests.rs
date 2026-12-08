@@ -487,3 +487,28 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
     assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
     assert_eq!(embedder.calls(), 3);
 }
+
+/// Issue 129: a fact of the move from `memory.db` stays undated in a move
+/// to new embeddings.
+#[tokio::test]
+async fn a_move_keeps_the_mark_of_an_undated_fact() {
+    use crate::tests::now as ready;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    ready(sqlite.apply(&scope(), add("I prefer green tea"), &EditKey::new("k1"))).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(DIRECTORY);
+    let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+    assert!(store.import(sqlite.memory_rows().unwrap()).await.unwrap());
+    store.fill(&quick(4)).await.unwrap();
+    drop(store);
+    let store = AletheiaStores::open(&path, Arc::new(Scripted::new()), 0)
+        .await
+        .unwrap();
+    assert_eq!(reembed::status(&path).unwrap().unwrap().phase, Phase::Done);
+    store.fill(&quick(4)).await.unwrap();
+    let mut past = recall("green tea", vec![RecallKind::Fact]);
+    past.as_of_ms = Some(1);
+    let hits = store.recall(&past).await.unwrap();
+    assert_eq!(hits.len(), 1, "found as of a time long before the move");
+    assert!(hits[0].undated);
+}

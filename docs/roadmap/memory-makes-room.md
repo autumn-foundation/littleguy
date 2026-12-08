@@ -1,5 +1,5 @@
 ---
-status: next
+status: done
 ---
 
 A full memory block makes room. A clean-up tick merges duplicates,

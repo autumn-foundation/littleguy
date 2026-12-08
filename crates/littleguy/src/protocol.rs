@@ -18,8 +18,28 @@
 pub use littleguy_stores::seen::SeenMark;
 use serde::{Deserialize, Serialize};
 
-/// The largest request line, in bytes. A longer line is refused unread.
+/// The largest request line, in bytes, with its newline. The daemon
+/// refuses a longer line and does not read the rest.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
+/// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
+/// daemon and the client give the same text.
+#[must_use]
+pub fn too_long() -> String {
+    format!("the request is longer than {MAX_REQUEST_BYTES} bytes")
+}
+
+/// A chat with the id `message_id` whose request line, with its newline,
+/// has `bytes` bytes.
+#[cfg(test)]
+pub fn chat_of(bytes: usize, message_id: &str) -> Request {
+    let chat = |text: String| Request::Chat {
+        message_id: String::from(message_id),
+        text,
+    };
+    let empty = serde_json::to_vec(&chat(String::new())).unwrap().len() + 1;
+    chat("x".repeat(bytes - empty))
+}
 
 /// The overlay pointer that `overlay_activate` expects (ADR 0013). A
 /// caller copies both fields from the `overlays` answer that it read.

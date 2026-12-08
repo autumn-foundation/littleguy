@@ -52,7 +52,7 @@ use crate::chats::Chats;
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
 use crate::protocol::{
-    MAX_REQUEST_BYTES, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry,
+    MAX_REQUEST_BYTES, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
 };
 use crate::wake::Wake;
 
@@ -3677,17 +3677,19 @@ async fn serve_connection(
     }
     let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
     let mut reader = BufReader::new(read.take(limit + 1));
-    let mut line = String::new();
+    // The line is bytes, not text. The cap can cut a character in two, and
+    // a caller can send bytes that are not UTF-8. Each one gets an answer.
+    let mut line = Vec::new();
     reader
-        .read_line(&mut line)
+        .read_until(b'\n', &mut line)
         .await
         .context("reading the request")?;
     let response = if line.len() > MAX_REQUEST_BYTES {
         Response::Error {
-            message: format!("the request is longer than {MAX_REQUEST_BYTES} bytes"),
+            message: too_long(),
         }
     } else {
-        match serde_json::from_str::<Request>(&line) {
+        match serde_json::from_slice::<Request>(&line) {
             Ok(Request::ChatStream { message_id, text }) => {
                 stream_chat(uid, message_id, text, &tx, taps, &mut write).await?
             }
@@ -4595,10 +4597,29 @@ mod tests {
                 .unwrap();
             let bad_json = raw(&socket, b"not json\n").await;
             let too_long = raw(&socket, &vec![b'x'; MAX_REQUEST_BYTES + 2]).await;
+            let wait = crate::client::DAEMON_START_WAIT;
+            // Issue #126: the daemon answers and closes before it reads a
+            // large line. The client still gets the reason.
+            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20], wait).await;
+            // The cap cuts a character in two. The daemon still answers.
+            let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
+            cut.extend("é".repeat(1 << 18).bytes());
+            let cut = crate::client::exchange(&socket, &cut, wait).await;
+            let not_utf8 = raw(&socket, b"\xff\n").await;
+            // The client and the daemon take a line at the cap.
+            let at = crate::protocol::chat_of(MAX_REQUEST_BYTES, "m-at");
+            let at = crate::client::exchange(&socket, &line_of(&at), wait).await;
+            let above = crate::protocol::chat_of(MAX_REQUEST_BYTES + 1, "m-above");
+            let above = crate::client::exchange(&socket, &line_of(&above), wait).await;
             stop_tx.send(()).unwrap();
-            (reply, bad_json, too_long)
+            (
+                reply,
+                bad_json,
+                (too_long, huge, cut, not_utf8),
+                (at, above),
+            )
         };
-        let (served, (reply, bad_json, too_long)) = tokio::join!(
+        let (served, (reply, bad_json, (too_long, huge, cut, not_utf8), (at, above))) = tokio::join!(
             run(daemon, listener, Links::default(), None, jobs(UID).1, stop),
             client
         );
@@ -4612,6 +4633,33 @@ mod tests {
             matches!(&too_long, Response::Error { message } if message.contains("longer than")),
             "{too_long:?}"
         );
+        let too_long = Ok(too_long);
+        assert_eq!(huge.map_err(|e| format!("{e:#}")), too_long, "a huge line");
+        assert_eq!(
+            cut.map_err(|e| format!("{e:#}")),
+            too_long,
+            "a cut character"
+        );
+        assert!(
+            matches!(&not_utf8, Response::Error { message } if message.contains("not valid")),
+            "a line that is not UTF-8 gets an error"
+        );
+        assert!(
+            matches!(at, Ok(Response::Reply { .. })),
+            "a line at the cap gets a reply"
+        );
+        assert_eq!(
+            above.map_err(|e| format!("{e:#}")),
+            too_long,
+            "one byte above"
+        );
+    }
+
+    /// The request line of `request`, with its newline.
+    fn line_of(request: &Request) -> Vec<u8> {
+        let mut line = serde_json::to_vec(request).unwrap();
+        line.push(b'\n');
+        line
     }
 
     #[test]

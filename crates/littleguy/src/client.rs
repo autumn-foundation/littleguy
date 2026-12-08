@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, OverlayEntry, PairEntry, Request,
-    Response, Speaker, Turn, WorkspaceEntry,
+    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES, OverlayEntry,
+    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -42,6 +42,9 @@ const RETRY_PAUSE: Duration = Duration::from_millis(50);
 
 /// Sends `request` to the daemon on `socket` and returns its answer. It
 /// waits up to [`DAEMON_START_WAIT`] for a daemon that is starting.
+///
+/// The client does not send a request line above [`MAX_REQUEST_BYTES`].
+/// It returns the error that the daemon gives for that line (issue #126).
 ///
 /// # Errors
 ///
@@ -90,21 +93,44 @@ async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
 /// Returns an error when no daemon answers within `wait`, or the answer is
 /// not valid.
 pub async fn send_within(socket: &Path, request: &Request, wait: Duration) -> Result<Response> {
-    let stream = connect(socket, wait).await?;
-    let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
-    write
-        .write_all(&line)
-        .await
-        .context("sending the message")?;
+    if line.len() > MAX_REQUEST_BYTES {
+        return Ok(Response::Error {
+            message: too_long(),
+        });
+    }
+    exchange(socket, &line, wait).await
+}
+
+/// Sends one request `line` to the daemon on `socket` and reads the answer.
+/// It waits up to `wait` for a daemon that is starting.
+///
+/// The daemon can answer and close before it reads the whole line. Then
+/// the write fails, but the answer can still arrive. So the client reads
+/// the answer first. A failed write is the error only if no answer
+/// arrives.
+///
+/// # Errors
+///
+/// Returns an error when no daemon answers within `wait`, or the answer is
+/// not valid.
+pub async fn exchange(socket: &Path, line: &[u8], wait: Duration) -> Result<Response> {
+    let stream = connect(socket, wait).await?;
+    let (read, mut write) = stream.into_split();
+    let sent = write.write_all(line).await;
+    // The drop closes the write side. The daemon then reads the end of
+    // file, also after a failed write or a line with no newline. So the
+    // daemon always answers, and the read below does not wait forever.
+    drop(write);
     let mut answer = String::new();
-    BufReader::new(read)
-        .read_line(&mut answer)
-        .await
-        .context("reading the answer")?;
-    if answer.is_empty() {
-        bail!("the daemon closed the connection without an answer");
+    let read = BufReader::new(read).read_line(&mut answer).await;
+    if !answer.ends_with('\n') {
+        sent.context("sending the message")?;
+        read.context("reading the answer")?;
+        if answer.is_empty() {
+            bail!("the daemon closed the connection without an answer");
+        }
     }
     serde_json::from_str(&answer).context("the answer is not valid")
 }
@@ -842,7 +868,7 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::ScriptFault;
+    use crate::protocol::{ScriptFault, chat_of};
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {
@@ -1360,6 +1386,40 @@ mod tests {
         };
         let error = send(&socket, &request).await.unwrap_err().to_string();
         assert!(error.contains("none.sock"), "{error}");
+    }
+
+    /// A failed write with no answer gives the write error.
+    #[tokio::test]
+    async fn a_failed_write_with_no_answer_is_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let line = vec![b'x'; 1 << 20];
+        let close = async { drop(listener.accept().await.unwrap()) };
+        let (answer, ()) = tokio::join!(exchange(&socket, &line, Duration::ZERO), close);
+        let error = format!("{:#}", answer.unwrap_err());
+        assert!(error.starts_with("sending the message"), "{error}");
+    }
+
+    /// Issue #126: the client refuses a line above the cap before it
+    /// connects, with the answer of the daemon. A line at the cap goes.
+    #[tokio::test]
+    async fn a_request_above_the_cap_is_refused_before_it_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("none.sock");
+        let above = send(&socket, &chat_of(MAX_REQUEST_BYTES + 1, "m")).await;
+        assert_eq!(
+            above.unwrap(),
+            Response::Error {
+                message: too_long()
+            }
+        );
+        let at = send_within(&socket, &chat_of(MAX_REQUEST_BYTES, "m"), Duration::ZERO).await;
+        let error = at.unwrap_err().to_string();
+        assert!(
+            error.contains("none.sock"),
+            "a line at the cap goes: {error}"
+        );
     }
 
     /// The README starts `lg serve &` and runs `lg chat` at once. The

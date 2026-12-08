@@ -118,7 +118,7 @@ async fn answer(
         Request::OverlayShow { version } => match refine.show(version).await? {
             Some((entry, overlay)) => Response::Overlay { entry, overlay },
             None => Response::Error {
-                message: format!("no overlay version {version}"),
+                message: crate::refine::unknown_version(version),
             },
         },
         Request::OverlayPut { overlay } => Response::OverlayStored {
@@ -181,6 +181,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::ExpectedPointer;
+    use crate::refine::nothing_to_roll_back;
 
     const UID: u32 = 1000;
 
@@ -572,6 +573,86 @@ mod tests {
             "version 0 is an error"
         );
         assert_eq!(pointer(&mut daemon).await, fresh, "nothing moved");
+    }
+
+    /// Issue #126: an owner error names no engine term, such as "the
+    /// kind". An unknown version reads the same on each path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owner_errors_use_owner_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(dir.path(), true);
+        put_versions(&mut daemon, 1).await;
+        let unknown = Response::Error {
+            message: String::from("no overlay version 99"),
+        };
+        let fresh = pointer(&mut daemon).await;
+        assert_eq!(activate(&mut daemon, 99, None).await, unknown);
+        assert_eq!(activate(&mut daemon, 99, Some(fresh)).await, unknown);
+        let show = Request::OverlayShow { version: 99 };
+        assert_eq!(daemon.handle_request(UID, show).await, unknown);
+
+        let rollback = Request::OverlayRollback;
+        let refused = |active| Response::Error {
+            message: nothing_to_roll_back(active),
+        };
+        // Rollback refuses before any move, and after the first move from
+        // no overlay.
+        assert_eq!(
+            daemon.handle_request(UID, rollback.clone()).await,
+            refused(None)
+        );
+        activate(&mut daemon, 1, None).await;
+        assert_eq!(daemon.handle_request(UID, rollback).await, refused(Some(1)));
+        assert_eq!(pointer(&mut daemon).await.active, Some(1), "no move");
+    }
+
+    /// The way out that the refusal names: store `{}`, activate it, and
+    /// the rollback works again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_config_profile_comes_back_with_an_empty_overlay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(dir.path(), true);
+        let pirate = Request::OverlayPut {
+            overlay: format!("{{\"system\": \"{PIRATE}\"}}"),
+        };
+        daemon.handle_request(UID, pirate).await;
+        activate(&mut daemon, 1, None).await;
+        assert!(say(&mut daemon, "m-1").await.contains(PIRATE));
+
+        put_versions(&mut daemon, 1).await;
+        activate(&mut daemon, 2, None).await;
+        assert!(
+            !say(&mut daemon, "m-2").await.contains(PIRATE),
+            "the config"
+        );
+        let back = daemon.handle_request(UID, Request::OverlayRollback).await;
+        assert!(
+            matches!(back, Response::OverlayActive { version: 1, .. }),
+            "the rollback goes back to version 1"
+        );
+    }
+
+    /// Rollback goes back one move, so a second rollback undoes the
+    /// first. It goes back one move only (ADR 0013).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rollback_undoes_only_the_last_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(dir.path(), true);
+        put_versions(&mut daemon, 3).await;
+        for version in 1..=3 {
+            activate(&mut daemon, version, None).await;
+        }
+        for (from, to) in [(3, 2), (2, 3), (3, 2)] {
+            let back = daemon.handle_request(UID, Request::OverlayRollback).await;
+            let Response::OverlayActive {
+                version, previous, ..
+            } = back
+            else {
+                panic!("expected an active overlay");
+            };
+            assert_eq!((previous, version), (Some(from), to));
+            assert_eq!(pointer(&mut daemon).await.active, Some(to));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

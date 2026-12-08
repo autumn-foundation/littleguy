@@ -6,6 +6,8 @@ Accepted, 2026-11-10. Amended 2026-11-25: an activation can name the
 pointer it read, and it moves only when no move came in between.
 Amended 2026-11-26: `overlay_active` names the head of its move.
 Amended 2026-11-30: on a fleet, the store lives in the tenant database.
+Amended 2026-12-08: a rollback undoes the last move only, and an owner
+error does not say "the kind".
 
 ## Context
 
@@ -89,7 +91,7 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
   names the head of a later move. A read after the swap that fails also
   leaves `head` out, with a warning in the log. The move has committed,
   so the answer is still `overlay_active`. An error would invite a
-  retry: a retried rollback moves one version further, and a guarded
+  retry: a retried rollback undoes the first one, and a guarded
   retry gets `overlay_moved` for its own move. The field is optional:
   an older reader ignores it, and an older daemon leaves it out. A
   caller with no `head` reads `overlays` again and loses only the check
@@ -97,6 +99,20 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
 - **The owner can write a version too.** `lg refine put <file>` stores an
   overlay JSON file. `{}` is the config profile with no change, so an owner
   turns every overlay off by putting and activating it.
+- **A rollback undoes the last move only** (amended 2026-12-08, issue
+  #126). The engine store moves back to the version that was active
+  before the last move. So a second rollback undoes the first. Activate
+  1, 2 and 3, then roll back two times: version 3 is active again, not
+  version 1. The engine store decides this, and littleguy keeps the
+  engine behavior. To use an older version, activate it by its number.
+  A rollback with no earlier activation fails. Its error tells the owner
+  to put `{}` and activate it. `{}` also removes the skills of the skills
+  folder until the folder changes (ADR 0024).
+- **An owner error uses owner words** (amended 2026-12-08, issue #126).
+  The engine says "the kind" in the errors for an unknown version and
+  for a rollback with no earlier activation. The daemon changes them to
+  owner words, as in `no overlay version 99`. A rollback that another
+  process interrupts gets its own error, not the engine text.
 - **Every command goes through the daemon.** The daemon holds the store,
   so the socket checks that the owner sends each request, as it does for
   approvals.

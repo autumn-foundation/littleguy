@@ -63,6 +63,48 @@ pub const SKILLS_ID: &str = "lg-skills";
 /// fit the ceilings gets its reason back on the next attempt.
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// The error text of a rollback with no earlier activation, when `active`
+/// is the active version. It tells the owner what runs, and how to use the
+/// config profile again.
+#[must_use]
+pub fn nothing_to_roll_back(active: Option<u64>) -> String {
+    active.map_or_else(
+        || String::from("no overlay is active, so rollback cannot move. The config profile runs"),
+        |active| {
+            format!(
+                "no version was active before version {active}, so rollback cannot move. To \
+                 use the config profile again, write {{}} to a file, store it with \
+                 `lg refine put <file>`, and activate the new version"
+            )
+        },
+    )
+}
+
+/// The error text for an unknown overlay `version`.
+#[must_use]
+pub fn unknown_version(version: u64) -> String {
+    format!("no overlay version {version}")
+}
+
+/// `error` in the words of an owner. The engine says "the kind" in the
+/// errors that an owner can get (issue #126). An owner does not know that
+/// term. `active` is the active version before the call.
+fn for_owner(error: OverlayStoreError, active: Option<u64>) -> anyhow::Error {
+    match error {
+        OverlayStoreError::UnknownVersion { version } => {
+            anyhow::anyhow!(unknown_version(version.get()))
+        }
+        OverlayStoreError::NoEarlierActivation => anyhow::anyhow!(nothing_to_roll_back(active)),
+        // Only a rollback gets here: an activation reads a conflict as a
+        // refusal. Another process moved the pointer after the read.
+        OverlayStoreError::Conflict { actual } => anyhow::anyhow!(
+            "the active overlay moved to {} meanwhile, so the rollback did not move it",
+            crate::client::show_version(actual.map(OverlayVersion::get))
+        ),
+        other => other.into(),
+    }
+}
+
 /// The path of the overlay store for the database `db`.
 #[must_use]
 pub fn path_for(db: &Path) -> PathBuf {
@@ -445,12 +487,13 @@ impl Refine {
                     head: now.head,
                 })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(for_owner(error, before.active)),
         }
     }
 
     /// Activates the version that was active before the current one, by
-    /// `owner`.
+    /// `owner`. A second rollback undoes the first. It goes back one move
+    /// only.
     ///
     /// # Errors
     ///
@@ -462,7 +505,8 @@ impl Refine {
         let Rollback { from, to } = self
             .store
             .rollback(ASSISTANT_KIND, Provenance::operator(owner))
-            .await?;
+            .await
+            .map_err(|error| for_owner(error, before.active))?;
         let from = from.get();
         let to = to.get();
         // The rollback moves from the last move that the store reads. It is
@@ -673,6 +717,32 @@ pub mod tests {
     };
 
     use super::*;
+
+    /// Issue #126: no engine error that an owner gets says "the kind".
+    #[test]
+    fn owner_errors_name_no_engine_term() {
+        let v3 = OverlayVersion::new(3);
+        let texts = [
+            for_owner(
+                OverlayStoreError::UnknownVersion {
+                    version: v3.unwrap(),
+                },
+                None,
+            ),
+            for_owner(OverlayStoreError::NoEarlierActivation, None),
+            for_owner(OverlayStoreError::NoEarlierActivation, Some(3)),
+            for_owner(OverlayStoreError::Conflict { actual: v3 }, Some(2)),
+        ]
+        .map(|error| error.to_string());
+        assert_eq!(texts[0], "no overlay version 3");
+        assert_eq!(
+            texts[3],
+            "the active overlay moved to v3 meanwhile, so the rollback did not move it"
+        );
+        for text in texts {
+            assert!(!text.contains("kind"), "{text}");
+        }
+    }
 
     /// A model that gives each scripted reply in turn, and records each
     /// request.

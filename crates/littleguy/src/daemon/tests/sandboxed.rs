@@ -1111,3 +1111,58 @@ async fn with_approve_local_code_with_no_network_never_waits() {
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }
+
+/// ADR 0036: a `sweep` call brings outside text. Each source run reads a
+/// page, and its row lands in the assistant window. So the call marks the
+/// conversation, as a `web_fetch` call does, and code waits after it.
+#[cfg(feature = "research")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Untrusted;
+    }
+    config.research = Config::parse("owner = \"mark\"\n[research]\n")
+        .unwrap()
+        .research;
+    let mut daemon = open_sandboxed(&db, &config, &backend);
+
+    let swept = daemon
+        .handle_request(
+            UID,
+            request(
+                "s-1",
+                r#"use sweep {"instruction": "Summarize it.", "items": [{"label": "a", "source": "Source: https://a.example"}]}"#,
+            ),
+        )
+        .await;
+    let rows = reply_text(&swept);
+    assert!(rows.contains("Source: https://a.example"), "the source run answered: {rows}");
+
+    let after = daemon
+        .handle_request(UID, request("s-2", "run echo hi"))
+        .await;
+    assert!(
+        matches!(after, Response::Waiting { .. }),
+        "code after a sweep runs unasked: {after:?}"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0, "it ran unasked");
+
+    // A restart reads the mark from the transcript again.
+    daemon
+        .handle_request(UID, Request::Deny { id: 1, reason: None })
+        .await;
+    drop(daemon);
+    let mut again = open_sandboxed(&db, &config, &backend);
+    let later = again
+        .handle_request(UID, request("s-3", "run echo hi"))
+        .await;
+    assert!(
+        matches!(later, Response::Waiting { .. }),
+        "the sweep in the transcript marks it after a restart: {later:?}"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+}

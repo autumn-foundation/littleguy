@@ -23,14 +23,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::MemoryScope;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use super::graph::{EMBEDDING, FINDING, PAGE, find_all, join, props, text, vector};
+use super::edges::link;
+use super::graph::{EMBEDDING, FINDING, FROM, PAGE, find_all, join, props, text, vector};
 use super::mirror::EMBED_CHARS;
 use super::{AletheiaStores, agent, now_ms};
-
-/// The label of the edge from a finding to the page it read.
-pub const FROM: &str = "FROM";
 
 /// One item of research from a transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +191,7 @@ impl AletheiaStores {
                         }
                         Learned::Finding { source, .. } => {
                             if let Some(page) = pages.get(source.trim()) {
-                                tx.create_edge(id, *page, FROM, &Map::new())?;
+                                link(tx, id, *page, FROM)?;
                             }
                         }
                     }

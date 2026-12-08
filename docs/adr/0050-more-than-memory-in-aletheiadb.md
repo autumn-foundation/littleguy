@@ -36,7 +36,9 @@ Three gaps follow:
    text is gone. A memory entry keeps every version.
 3. The graph has one edge kind, `replaces`. The engines of the reasoning
    cohort that ADR 0049 left off (Prophet, Oracle, trust propagation)
-   need edges between kinds.
+   need edges between kinds. (Amended 2026-12-08: the store now writes
+   `REPLACES`, `FROM` and `NEXT` edges. Read [ADR: the memory writes its
+   edges](memory-writes-its-edges.md).)
 
 The plugin 0.3.0 re-exports `aletheiadb` and makes each semantic cohort a
 feature, so a store can run any engine on any node kind that it writes.
@@ -130,7 +132,10 @@ The order of the build:
 2. C, `Finding` and `Page` with their edges, and a `kind` of `findings`
    for `recall`.
 3. `Fact -LEARNED_IN-> Episode`, then a later ADR on the engines that the
-   edges unlock.
+   edges unlock. (Amended 2026-12-08: this ships as `Fact -FROM-> Episode`
+   for a fact of a tool call. A fact of a consolidation pass gets no edge,
+   because the pass mark does not name the episode of each fact. Read
+   [ADR: the memory writes its edges](memory-writes-its-edges.md).)
 
 ## Consequences
 

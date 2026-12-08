@@ -310,9 +310,10 @@ pub struct BatchModel {
     /// The provider refused a batch of this model. Each later call goes
     /// live with no try.
     refused: Arc<AtomicBool>,
-    /// The kind of the last refusal of a batch of this model. A second
-    /// refusal of the same kind marks the model refused.
-    last_refusal: Arc<Mutex<Option<String>>>,
+    /// The batch id and the kind of the last refusal of a batch of this
+    /// model. A refusal of the same kind in another batch marks the model
+    /// refused.
+    last_refusal: Arc<Mutex<Option<(String, String)>>>,
     clock: Clock,
     /// The model id, so a response cache keeps batched answers apart.
     id: String,
@@ -523,9 +524,10 @@ impl BatchModel {
         }
     }
 
-    /// Logs why batch `batch_id` failed. A second refusal of the same kind
-    /// in a row marks the model refused, so each later call goes live with
-    /// no try.
+    /// Logs why batch `batch_id` failed. A refusal of the same kind in a
+    /// second batch, next in a row, marks the model refused, so each later
+    /// call goes live with no try. A retry of a call polls its booked batch
+    /// again, so the same batch never counts twice.
     fn failed(&self, batch_id: &str, failure: &Failure) {
         let model = self.live.model_name();
         tracing::warn!(model, batch = batch_id, reason = %failure.reason, "a batch failed, so the call goes live");
@@ -536,11 +538,13 @@ impl BatchModel {
             .last_refusal
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if last.as_deref() == Some(kind.as_str()) {
-            tracing::warn!(model, reason = %kind, "OpenRouter refused two batches of this model the same way, so its calls go live");
-            self.refused.store(true, Ordering::SeqCst);
-        } else {
-            *last = Some(kind.clone());
+        match last.as_ref() {
+            Some((seen, _)) if seen == batch_id => {}
+            Some((_, seen)) if seen == kind => {
+                tracing::warn!(model, reason = %kind, "OpenRouter refused two batches of this model the same way, so its calls go live");
+                self.refused.store(true, Ordering::SeqCst);
+            }
+            _ => *last = Some((batch_id.to_owned(), kind.clone())),
         }
     }
 
@@ -1201,6 +1205,8 @@ mod tests {
             "k",
         ));
         tracing::subscriber::with_default(subscriber, || {
+            model.failed("batch_7", &failed);
+            // A retry polls the same batch again. It is one refusal.
             model.failed("batch_7", &failed);
             assert!(!model.refused.load(Ordering::SeqCst));
             model.failed("batch_8", &failed);

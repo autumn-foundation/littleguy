@@ -466,10 +466,15 @@ async fn a_stalled_poll_ends_with_its_slice() -> TestResult {
     Ok(())
 }
 
-/// A batch that the provider refused, with the error of OpenAI's shape.
-fn refused(message: &str) -> Value {
+/// The answer to the submit of batch `n`.
+fn created_as(n: u32) -> Value {
+    json!({"id": format!("batch_{n}"), "object": "batch", "status": "validating", "results": null})
+}
+
+/// Batch `n`, which the provider refused, with the error of OpenAI's shape.
+fn refused(n: u32, message: &str) -> Value {
     json!({
-        "id": "batch_1",
+        "id": format!("batch_{n}"),
         "status": "failed",
         "error_file_id": "file_1",
         "errors": {"object": "list", "data": [{"code": "invalid_request", "message": message, "line": 1}]},
@@ -480,11 +485,11 @@ fn refused(message: &str) -> Value {
 #[tokio::test]
 async fn the_same_refusal_twice_marks_the_model_refused() -> TestResult {
     let (base, seen) = serve(vec![
-        (202, created()),
-        (200, refused("Unknown field: reasoning")),
+        (202, created_as(1)),
+        (200, refused(1, "Unknown field: reasoning")),
         (200, completion("live one")),
-        (202, created()),
-        (200, refused("Unknown field: reasoning")),
+        (202, created_as(2)),
+        (200, refused(2, "Unknown field: reasoning")),
         (200, completion("live two")),
         (200, completion("live three")),
     ])
@@ -500,7 +505,7 @@ async fn the_same_refusal_twice_marks_the_model_refused() -> TestResult {
             "GET batches/batch_1",
             "POST chat/completions",
             "POST batches",
-            "GET batches/batch_1",
+            "GET batches/batch_2",
             "POST chat/completions",
             // The third call goes live with no try.
             "POST chat/completions",
@@ -513,20 +518,20 @@ async fn the_same_refusal_twice_marks_the_model_refused() -> TestResult {
 async fn a_failure_that_can_pass_or_a_new_refusal_keeps_batching() -> TestResult {
     let expired = json!({"id": "batch_1", "status": "expired", "results": null});
     let (base, seen) = serve(vec![
-        (202, created()),
+        (202, created_as(1)),
         (200, expired.clone()),
         (200, completion("live one")),
-        (202, created()),
+        (202, created_as(2)),
         (200, expired),
         (200, completion("live two")),
-        (202, created()),
-        (200, refused("Unknown field: reasoning")),
+        (202, created_as(3)),
+        (200, refused(3, "Unknown field: reasoning")),
         (200, completion("live three")),
-        (202, created()),
-        (200, refused("Unknown field: tools")),
+        (202, created_as(4)),
+        (200, refused(4, "Unknown field: tools")),
         (200, completion("live four")),
-        (202, created()),
-        (200, refused("Unknown field: tools")),
+        (202, created_as(5)),
+        (200, refused(5, "Unknown field: tools")),
         (200, completion("live five")),
     ])
     .await?;
@@ -548,15 +553,15 @@ async fn a_failure_that_can_pass_or_a_new_refusal_keeps_batching() -> TestResult
 async fn a_batch_that_answers_between_two_refusals_resets_the_count() -> TestResult {
     let id = custom_id_of("two").await?;
     let (base, seen) = serve(vec![
-        (202, created()),
-        (200, refused("Unknown field: reasoning")),
+        (202, created_as(1)),
+        (200, refused(1, "Unknown field: reasoning")),
         (200, completion("live one")),
-        (202, created()),
+        (202, created_as(2)),
         (200, finished(&id, "batched two")),
-        (202, created()),
-        (200, refused("Unknown field: reasoning")),
+        (202, created_as(3)),
+        (200, refused(3, "Unknown field: reasoning")),
         (200, completion("live three")),
-        (202, created()),
+        (202, created_as(4)),
         (200, finished("lg-none", "never read")),
     ])
     .await?;
@@ -570,6 +575,42 @@ async fn a_batch_that_answers_between_two_refusals_resets_the_count() -> TestRes
     assert_eq!(
         sent.iter().filter(|line| *line == "POST batches").count(),
         4
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retry_that_polls_the_same_refused_batch_counts_it_once() -> TestResult {
+    let (base, seen) = serve(vec![
+        (202, created_as(1)),
+        (200, refused(1, "Unknown field: reasoning")),
+        // The live call fails, so the engine retries the request.
+        (500, json!({"error": {"message": "busy"}})),
+        // The retry finds batch_1 in the book and polls it again.
+        (200, refused(1, "Unknown field: reasoning")),
+        (200, completion("live one")),
+        // A new request still goes by batch.
+        (202, created_as(2)),
+        (200, refused(2, "Unknown field: reasoning")),
+        (200, completion("live two")),
+    ])
+    .await?;
+    let model = model(&base, Arc::new(Book::default()), Pace::shared())?;
+    assert!(model.chat(&ask("one")).await.is_err());
+    model.chat(&ask("one")).await?;
+    model.chat(&ask("two")).await?;
+    assert_eq!(
+        lines(&seen)?,
+        [
+            "POST batches",
+            "GET batches/batch_1",
+            "POST chat/completions",
+            "GET batches/batch_1",
+            "POST chat/completions",
+            "POST batches",
+            "GET batches/batch_2",
+            "POST chat/completions",
+        ]
     );
     Ok(())
 }

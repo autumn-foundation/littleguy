@@ -78,6 +78,21 @@ The owner settled three questions on 2026-11-23:
   The daemon recomputes it and refuses a draft that changed. Code in a run
   can write `memory.db`, so a draft can change between the read and the
   press.
+- **The owner sees each code point** (issue 119). The digest covers the
+  bytes. The view must show them too. A browser turns CR LF into LF, and a
+  terminal moves back on a CR. So each view of a script marks each code
+  point that does not show as `<U+XXXX>`: a control other than tab and
+  line feed, a character that draws nothing (issue 117), or a combining
+  mark with no base. The tab marks the code, the description and the
+  stdin of a run. `lg scripts`, `lg script show` and `lg script accept`
+  mark the code and the description. A warning counts the marks, so code that only looks like a mark does not
+  hide one. `littleguy_core::code_text` is the kernel, and
+  `formal/verus/src/code_text.rs` proves it.
+- **`propose_script` does not refuse these code points.** Real code holds
+  them: an emoji with a joiner, CR LF line ends. The marks also cover
+  drafts that wait now, scripts that the owner adds, and files on disk. A
+  refusal covers none of these. Homoglyphs, such as a Cyrillic `а`, show,
+  so the marks do not cover them.
 - **Acceptance writes the file and pins it.** The daemon writes the code to
   `<dir>/<name>.<ext>`, with the extension of the runtime, such as
   `walk-repo.py`. It records the SHA-256 of those bytes in `memory.db`.

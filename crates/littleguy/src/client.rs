@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use littleguy_core::code_text;
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -307,7 +308,9 @@ fn render_scripts(
             };
             format!(
                 "{} [{}]: {}{drift}",
-                script.name, script.runtime, script.description
+                script.name,
+                script.runtime,
+                code_text::text(&script.description)
             )
         })
         .collect();
@@ -344,6 +347,10 @@ fn render_scripts(
 
 /// One draft whole, for `lg script show` and `lg script accept`: the
 /// name, the runtime, the description and the code.
+///
+/// Each code point that does not show is a mark (issue 119). So no
+/// carriage return or escape sequence reaches the terminal. A warning
+/// counts the marks.
 #[must_use]
 pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     let revises = if draft.revises {
@@ -351,13 +358,18 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     } else {
         ""
     };
+    let description = draft.description.trim();
+    let count = code_text::hidden(description) + code_text::hidden(&draft.code);
+    let warning = code_text::warning(count)
+        .map(|warning| format!("\nread with care: {warning}"))
+        .unwrap_or_default();
     format!(
-        "draft {}: {} [{}]{revises}\n{}\n\n{}",
+        "draft {}: {} [{}]{revises}{warning}\n{}\n\n{}",
         draft.id,
         draft.name,
         draft.runtime,
-        draft.description.trim(),
-        draft.code
+        code_text::text(description),
+        code_text::text(&draft.code)
     )
 }
 
@@ -823,6 +835,45 @@ mod tests {
             text.contains(r#"s ["x", "", "a\u200b"]: exited 0"#),
             "{text}"
         );
+    }
+
+    /// Issue 119: `lg script show` and `lg script accept` mark each code
+    /// point that does not show. So no carriage return or escape sequence
+    /// reaches the terminal, and a warning counts the marks.
+    #[test]
+    fn the_draft_marks_each_code_point_that_does_not_show() {
+        let draft = ScriptDraftEntry {
+            id: 4,
+            name: String::from("wipe"),
+            runtime: String::from("bash"),
+            description: String::from("Say \u{202e}ih."),
+            code: String::from("rm -rf ~ #\recho hi\n\u{1b}[2J"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+        };
+        let shown = render_script_draft(&draft);
+        assert_eq!(
+            shown,
+            "draft 4: wipe [bash]\n\
+             read with care: This script holds 3 characters that do not show. \
+             Each one shows as <U+XXXX>.\n\
+             Say <U+202E>ih.\n\n\
+             rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
+        );
+        let script = ScriptEntry {
+            name: String::from("wipe"),
+            runtime: String::from("bash"),
+            description: String::from("Say\u{1b}[2J hi."),
+            path: String::from("/s/wipe.sh"),
+            sha256: String::from("cd"),
+            code: None,
+            drifted: false,
+            fault: None,
+            accepted_ms: 0,
+        };
+        let line = render_scripts("/s", &[], &[script], &[]);
+        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi.");
     }
 
     #[test]

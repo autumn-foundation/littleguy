@@ -292,7 +292,7 @@ mod tests {
     use littleguy_core::embed::HashingEmbedder;
     use proptest::prelude::*;
 
-    use super::super::{Recall, RecallKind};
+    use super::super::{Recall, RecallKind, Window};
     use super::*;
 
     fn scope() -> MemoryScope {
@@ -323,7 +323,7 @@ mod tests {
             query: query.to_owned(),
             limit: 5,
             kinds: vec![RecallKind::Note],
-            as_of_ms,
+            window: Window::of(as_of_ms),
         }
     }
 
@@ -364,12 +364,11 @@ mod tests {
             .await
             .unwrap();
         let now = stores.recall(&recall("dentist Silva", None)).await.unwrap();
-        assert!(
-            now.iter()
-                .filter(|hit| hit.text == "Dr Silva on Fridays")
-                .all(|hit| !hit.current),
-            "a search with no time says the old text is not current"
-        );
+        let old = now
+            .iter()
+            .find(|hit| hit.text == "Dr Silva on Fridays")
+            .expect("a search with no time finds the old text");
+        assert!(!old.current);
         let then = stores
             .recall(&recall("dentist Silva", Some(between)))
             .await
@@ -401,7 +400,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_search_shows_one_version_of_a_note() {
+    async fn many_versions_of_a_note_leave_room_for_other_notes() {
+        let stores = stores().await;
+        for n in 0..12 {
+            let text = format!("green tea, cup {n}");
+            stores
+                .put_notes(&scope(), vec![put("tea", Some(&text))])
+                .await
+                .unwrap();
+        }
+        stores
+            .put_notes(
+                &scope(),
+                vec![
+                    put("shop", Some("tea at the shop")),
+                    put("four", Some("tea at four")),
+                ],
+            )
+            .await
+            .unwrap();
+        let hits = stores.recall(&recall("green tea", None)).await.unwrap();
+        let mut names: Vec<&str> = hits.iter().filter_map(|hit| hit.name.as_deref()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names, vec!["four", "shop", "tea"], "{hits:?}");
+        let tea = hits.iter().filter(|hit| hit.name.as_deref() == Some("tea"));
+        assert!(tea.count() <= 2, "the closest and the current version only");
+    }
+
+    #[tokio::test]
+    async fn a_search_shows_the_closest_and_the_current_version_of_a_note() {
         let stores = stores().await;
         for text in [
             "Dr Silva on Fridays",
@@ -417,9 +445,18 @@ mod tests {
             .recall(&recall("dentist Silva Fridays", None))
             .await
             .unwrap();
-        assert_eq!(old.len(), 1, "{old:?}");
-        assert_eq!(old[0].text, "Dr Silva on Fridays", "the closest version");
-        assert!(!old[0].current);
+        let texts: Vec<(&str, bool)> = old
+            .iter()
+            .map(|hit| (hit.text.as_str(), hit.current))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("Dr Silva on Fridays", false),
+                ("Dr Costa on Mondays", true)
+            ],
+            "the closest version, then the current one; not the version between"
+        );
         let new = stores
             .recall(&recall("dentist Costa Mondays", None))
             .await

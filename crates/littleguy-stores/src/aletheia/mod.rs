@@ -75,6 +75,7 @@ use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
 pub use self::research::{FROM, Learned};
+pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
 pub const MAX_EDIT_KEYS: u64 = 4_096;

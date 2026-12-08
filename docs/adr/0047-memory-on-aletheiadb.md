@@ -261,14 +261,19 @@ nothing and answered "I have no record".
 
 - **A recall with no `as_of` searches every time.** It keeps the current
   nodes and the ended nodes. Each hit says if it is current. The tool
-  text tells the model never to give a hit that is not current as true.
-- **One version of each named item.** A note, idea, goal, skill or script
-  gets a new node for each version. A goal changes at each progress note.
-  So a recall shows only the closest version of each one, and old
-  versions cannot fill the limit.
+  text tells the model never to give a hit that is not current as true,
+  and never to follow the steps of an old skill or script.
+- **`as_of` "now" searches only the current nodes.** A reader that shows
+  only what is true now, such as agent-mud (ADR 0061), uses it.
+- **Two versions of each named item at most.** A note, idea, goal, skill
+  or script gets a new node for each version. A goal changes at each
+  progress note. So a recall shows the closest version and the current
+  version of each one. Old versions cannot fill the limit, and an old
+  version cannot hide a goal that is still active.
 - **`connect` searches now.** An ended node is no seed and no bridge.
-- **A clear still forgets.** A clear retracts its nodes, so only an
-  `as_of` time before the clear finds them, as before.
+- **Only a clear forgets.** A remove, a delete, a drop or a retire keeps
+  the text, and a plain recall finds it. A clear retracts its nodes, so
+  only an `as_of` time before the clear finds them, as before.
 - `littleguy_core::recall_window::fits` holds the three windows (every
   time, now, a past time). `formal/verus/src/recall_window.rs` proves
   each one.

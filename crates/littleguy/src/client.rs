@@ -73,7 +73,7 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     }
     hits.iter()
         .map(|hit| {
-            let old = if hit.current { "" } else { " (replaced)" };
+            let old = if hit.current { "" } else { " (not current)" };
             let at = hit
                 .at
                 .as_deref()
@@ -683,6 +683,25 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::ScriptFault;
+
+    #[test]
+    fn a_recall_marks_a_hit_that_is_not_current() {
+        assert_eq!(render_recalled(&[]), "nothing found");
+        let hit = |text: &str, current| crate::protocol::RecallHit {
+            kind: String::from("fact"),
+            text: text.to_owned(),
+            score_permille: 500,
+            current,
+            block: None,
+            name: None,
+            at: Some(String::from("2026-12-08T09:00:00Z")),
+        };
+        assert_eq!(
+            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
+            "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
+             [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {

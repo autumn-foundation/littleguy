@@ -231,7 +231,7 @@ mod tests {
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),
-            as_of_ms: None,
+            window: Window::Now,
         }
     }
 
@@ -347,6 +347,11 @@ mod tests {
             .connect(&connect(&["Mark drinks green tea", "cycles to work"], 5))
             .await
             .unwrap();
+        assert_eq!(
+            found.seeds.iter().flatten().count(),
+            2,
+            "a current fact seeds each topic"
+        );
         assert!(found.seeds.iter().flatten().all(|seed| seed.current));
         assert!(found.bridges.iter().all(|bridge| bridge.current));
         assert!(

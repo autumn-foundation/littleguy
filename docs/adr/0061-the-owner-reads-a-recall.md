@@ -4,7 +4,8 @@
 
 Accepted, 2026-12-05. Milestone M5.16. Asked for by agent-mud's player
 layer (its phase P5), which shows a player what a character remembers of
-them.
+them. Amended 2026-12-08: a plain recall also finds old facts, and
+`as_of` "now" finds only current ones (ADR 0047, amended 2026-12-08).
 
 ## Context
 
@@ -33,7 +34,12 @@ transcript, and the answer is the model's account, not the memory.
   owner request. The owner hook relays it as any other request.
 - **It needs the memory.** With `[memory] enabled = false`, or in a build
   without `aletheia`, the answer is `off`, with the way to turn it on.
-- **`lg recall`** prints the hits, one line each.
+- **`lg recall`** prints the hits, one line each. It marks a hit that is
+  not current.
+- **The time (amended 2026-12-08).** With no `as_of`, the request
+  searches every time, as the tool does. A hit that an edit replaced or
+  removed comes back with `current` false. `as_of` "now" keeps only the
+  current hits, so ended hits do not take the places of the limit.
 
 ```json
 {"kind": "recall", "query": "Kestrel", "what": "facts", "limit": 5}
@@ -43,7 +49,8 @@ transcript, and the answer is the model's account, not the memory.
 
 - A program that owns an agent can show its memory without a model call.
   agent-mud filters the hits to one player, so a player sees only what
-  the character remembers of them.
+  the character remembers of them. To show only what the character holds
+  true now, it sends `as_of` "now".
 - The hits can hold outside text, as the tool's hits can. A reader shows
   them as text, never as markup or instructions.
 - A relay that allows only named kinds, such as zerg's app relay, must add

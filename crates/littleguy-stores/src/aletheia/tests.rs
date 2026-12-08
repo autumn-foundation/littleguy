@@ -82,7 +82,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         query: query.to_owned(),
         limit: 5,
         kinds,
-        as_of_ms: None,
+        window: Window::Ever,
     }
 }
 
@@ -374,6 +374,27 @@ async fn a_recall_with_no_time_finds_a_removed_fact() {
     assert!(!hits[0].current, "the remove ended it");
 }
 
+/// A search for now keeps the removed fact out.
+#[tokio::test]
+async fn a_recall_of_now_keeps_out_a_removed_fact() {
+    let store = store().await;
+    store
+        .apply(
+            &scope(),
+            add("my allergy is penicillin"),
+            &EditKey::new("k1"),
+        )
+        .await
+        .unwrap();
+    store
+        .apply(&scope(), remove("penicillin"), &EditKey::new("k2"))
+        .await
+        .unwrap();
+    let mut now = recall("allergy penicillin", vec![RecallKind::Fact]);
+    now.window = Window::Now;
+    assert_eq!(store.recall(&now).await.unwrap(), Vec::new());
+}
+
 #[tokio::test]
 async fn recall_as_of_a_past_time_finds_the_old_fact() {
     let store = store().await;
@@ -399,15 +420,13 @@ async fn recall_as_of_a_past_time_finds_the_old_fact() {
         ))
         .await
         .unwrap();
-    assert!(
-        now_hits
-            .iter()
-            .filter(|hit| hit.text.contains("Lisbon"))
-            .all(|hit| !hit.current),
-        "a search with no time finds the removed fact as not current"
-    );
+    let removed = now_hits
+        .iter()
+        .find(|hit| hit.text.contains("Lisbon"))
+        .expect("a search with no time finds the removed fact");
+    assert!(!removed.current);
     let mut past = recall("where does the owner live Lisbon", vec![RecallKind::Fact]);
-    past.as_of_ms = Some(then);
+    past.window = Window::Then(then);
     let past_hits = store.recall(&past).await.unwrap();
     assert_eq!(
         past_hits

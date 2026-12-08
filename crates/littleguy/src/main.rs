@@ -211,6 +211,8 @@ enum Command {
         #[arg(long)]
         limit: Option<u64>,
         /// Search the memory as it was then: an RFC 3339 time or a date.
+        /// `now` searches only what is current. Leave it out to search
+        /// every time.
         #[arg(long)]
         as_of: Option<String>,
     },

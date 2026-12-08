@@ -240,7 +240,7 @@ mod tests {
 
     use littleguy_core::embed::HashingEmbedder;
 
-    use super::super::{Recall, RecallKind};
+    use super::super::{Recall, RecallKind, Window};
     use super::*;
 
     fn scope() -> MemoryScope {
@@ -258,7 +258,7 @@ mod tests {
             query: query.to_owned(),
             limit: 5,
             kinds,
-            as_of_ms: None,
+            window: Window::Ever,
         }
     }
 

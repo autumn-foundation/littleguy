@@ -12,7 +12,7 @@
 //! A current idea is open, and a current goal is proposed or active. A
 //! current skill loads from the folder, and a current script is accepted.
 //! One that leaves its record ends in the mirror. Its versions stay, so
-//! `as_of` finds it.
+//! `recall` finds it, and says that it is not current.
 
 #[cfg(any(feature = "plans", feature = "skills", feature = "scripts"))]
 use std::collections::BTreeMap;

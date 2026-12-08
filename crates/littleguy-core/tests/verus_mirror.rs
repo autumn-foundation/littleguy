@@ -183,3 +183,11 @@ fn the_as_of_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/as_of.rs",
     )
 }
+
+#[test]
+fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/run_key.rs",
+        "formal/verus/src/run_key.rs",
+    )
+}

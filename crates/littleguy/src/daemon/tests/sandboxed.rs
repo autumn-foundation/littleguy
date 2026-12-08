@@ -1142,7 +1142,7 @@ async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
     let rows = reply_text(&swept);
     assert!(
         rows.contains("Source: https://a.example"),
-        "the source run answered: {rows}"
+        "the source run answered"
     );
 
     let after = daemon
@@ -1150,7 +1150,7 @@ async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
         .await;
     assert!(
         matches!(after, Response::Waiting { .. }),
-        "code after a sweep runs unasked: {after:?}"
+        "code after a sweep runs unasked"
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0, "it ran unasked");
 
@@ -1171,7 +1171,7 @@ async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
         .await;
     assert!(
         matches!(later, Response::Waiting { .. }),
-        "the sweep in the transcript marks it after a restart: {later:?}"
+        "the sweep in the transcript marks it after a restart"
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }

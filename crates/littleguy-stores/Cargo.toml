@@ -74,5 +74,10 @@ tokio = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 
+# The test reads the global SQL profiler, so it runs alone in its binary.
+[[test]]
+name = "conversation_open"
+required-features = ["history"]
+
 [lints]
 workspace = true

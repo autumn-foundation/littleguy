@@ -1,0 +1,418 @@
+//! `cargo xtask profile sql`: the SQL work of the owner reads of a long
+//! history (ADR `sql-profiling`).
+//!
+//! The run starts a real `lg serve` with the offline model in a fresh home.
+//! It sends turns through `lg chat` and starts a new conversation with
+//! `lg new` after each one. The conversation lengths follow a fixed,
+//! skewed sequence: most are short, a few are long. One message in four
+//! comes from another source, as a chat service message does, so it is an
+//! op and no turn. Then it reads the listing of the past conversations and
+//! opens four of them: the oldest, the middle one, the newest past one and
+//! the live one.
+//!
+//! The daemon answers its SQL profile on the socket. The run takes one
+//! snapshot before each phase and one after it, and reports the difference
+//! per statement: runs, VM steps, full-scan steps, sorts and rows of an
+//! automatic index. These counters come from SQLite and do not depend on
+//! the load of the machine. The report also holds the query plan of each
+//! statement and the hold of each call site.
+
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command as Process, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use smop::prelude::*;
+
+use crate::profile::{Daemon, build_lg, out_dir, path_env, wait_for};
+
+/// Arguments of `cargo xtask profile sql`.
+#[derive(Debug, Args)]
+pub struct SqlArgs {
+    /// How many turns the history holds. Each turn is one `lg chat`.
+    #[arg(long, default_value_t = 400)]
+    pub turns: u32,
+    /// Write the report to this file too, such as a baseline in `docs/`.
+    #[arg(long)]
+    pub write: Option<std::path::PathBuf>,
+    /// After the measured reads, open every past conversation and write
+    /// each answer to this file, so a change can show the same answers.
+    #[arg(long)]
+    pub answers: Option<std::path::PathBuf>,
+}
+
+/// The lengths of the conversations, in turns, in a fixed cycle. Most
+/// conversations are short. A few are long, as a working session is.
+const LENGTHS: [u32; 12] = [2, 5, 1, 9, 3, 40, 4, 2, 14, 1, 6, 90];
+
+/// One message in this many comes from another source.
+const OTHER_SOURCE_EVERY: u32 = 4;
+
+/// The counters that SQLite reports for each statement.
+const COUNTERS: [&str; 4] = ["vm_steps", "fullscan_steps", "sorts", "autoindex_rows"];
+
+/// One statement of a phase: the difference of two snapshots.
+struct Row {
+    db: String,
+    sql: String,
+    runs: u64,
+    counters: [u64; 4],
+    plan: Vec<String>,
+}
+
+/// Sends one request on the socket and reads its answer.
+fn ask(socket: &Path, request: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket).context("connecting to the daemon")?;
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer)?;
+    serde_json::from_str(&answer).context("reading the answer of the daemon")
+}
+
+/// The SQL profile of the daemon.
+fn snapshot(socket: &Path) -> Result<Value> {
+    let answer = ask(socket, &serde_json::json!({"kind": "sql_profile"}))?;
+    answer
+        .get("profile")
+        .cloned()
+        .context("the daemon answered no SQL profile")
+}
+
+fn number(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn nanos(value: &Value) -> u64 {
+    number(value, "secs") * 1_000_000_000 + number(value, "nanos")
+}
+
+/// The statements that ran between `before` and `after`.
+fn rows(before: &Value, after: &Value) -> Vec<Row> {
+    let empty = Vec::new();
+    let list = |profile: &Value| {
+        profile
+            .get("statements")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty)
+            .clone()
+    };
+    let old = list(before);
+    let mut rows = Vec::new();
+    for stat in list(after) {
+        let db = stat["db"].as_str().unwrap_or_default().to_owned();
+        let sql = stat["sql"].as_str().unwrap_or_default().to_owned();
+        let prior = old
+            .iter()
+            .find(|o| o["db"].as_str() == Some(&db) && o["sql"].as_str() == Some(&sql));
+        let runs = number(&stat, "runs") - prior.map_or(0, |p| number(p, "runs"));
+        if runs == 0 {
+            continue;
+        }
+        let counters = COUNTERS.map(|key| {
+            number(&stat["counters"], key) - prior.map_or(0, |p| number(&p["counters"], key))
+        });
+        let plan = stat["plan"]["lines"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.push(Row {
+            db,
+            sql,
+            runs,
+            counters,
+            plan,
+        });
+    }
+    rows.sort_by(|a, b| b.counters[0].cmp(&a.counters[0]).then(a.sql.cmp(&b.sql)));
+    rows
+}
+
+/// The hold of each call site between `before` and `after`, in
+/// microseconds. Hold is a time, so it is context and no gate.
+fn holds(before: &Value, after: &Value) -> Vec<(String, u64, u64)> {
+    let empty = Vec::new();
+    let old = before["sites"].as_array().unwrap_or(&empty);
+    let mut sites = Vec::new();
+    for site in after["sites"].as_array().unwrap_or(&empty) {
+        let name = format!(
+            "{} {}",
+            site["db"].as_str().unwrap_or_default(),
+            site["site"].as_str().unwrap_or_default()
+        );
+        let prior = old
+            .iter()
+            .find(|o| o["db"] == site["db"] && o["site"] == site["site"]);
+        let calls = number(site, "calls") - prior.map_or(0, |p| number(p, "calls"));
+        if calls == 0 {
+            continue;
+        }
+        let held = nanos(&site["held"]) - prior.map_or(0, |p| nanos(&p["held"]));
+        sites.push((name, calls, held / 1000));
+    }
+    sites.sort();
+    sites
+}
+
+fn percent(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return String::from("0.0%");
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a share in a report needs one decimal, not every bit"
+    )]
+    let share = part as f64 * 100.0 / whole as f64;
+    format!("{share:.1}%")
+}
+
+/// The report of one phase as Markdown.
+fn phase(out: &mut String, title: &str, before: &Value, after: &Value) -> Result<()> {
+    let rows = rows(before, after);
+    let runs: u64 = rows.iter().map(|row| row.runs).sum();
+    let totals: Vec<u64> = (0..4)
+        .map(|i| rows.iter().map(|row| row.counters[i]).sum())
+        .collect();
+    writeln!(out, "## {title}\n")?;
+    writeln!(
+        out,
+        "{runs} statements, {} VM steps, {} full-scan steps, {} sorts, {} automatic-index rows.\n",
+        totals[0], totals[1], totals[2], totals[3]
+    )?;
+    writeln!(
+        out,
+        "| db | runs | share of runs | VM steps | share of VM steps | full-scan steps | sorts | autoindex rows | statement |"
+    )?;
+    writeln!(out, "|---|---:|---:|---:|---:|---:|---:|---:|---|")?;
+    for row in &rows {
+        let mut sql: String = row.sql.chars().take(120).collect();
+        if sql.len() < row.sql.len() {
+            sql.push_str("...");
+        }
+        writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | `{}` |",
+            row.db,
+            row.runs,
+            percent(row.runs, runs),
+            row.counters[0],
+            percent(row.counters[0], totals[0]),
+            row.counters[1],
+            row.counters[2],
+            row.counters[3],
+            sql.replace('|', "\\|")
+        )?;
+    }
+    writeln!(out, "\nHold per call site (microseconds, context only):\n")?;
+    for (site, calls, held) in holds(before, after) {
+        writeln!(out, "- `{site}`: {calls} calls, {held} us held")?;
+    }
+    writeln!(
+        out,
+        "\nPlans (EXPLAIN QUERY PLAN, each parameter bound as NULL):\n"
+    )?;
+    for row in rows.iter().filter(|row| !row.plan.is_empty()) {
+        writeln!(out, "```text\n-- {}\n{}\n```", row.sql, row.plan.join("\n"))?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Sends one `lg` command to the daemon of `home`.
+fn lg(lg: &Path, home: &Path, args: &[&str]) -> Result<()> {
+    let output = Process::new(lg)
+        .arg("--socket")
+        .arg(home.join("lg.sock"))
+        .args(args)
+        // A clean environment: `LG_TENANT` would send it to another socket.
+        .env_clear()
+        .envs(path_env())
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running lg {}", args.join(" ")))?;
+    if !output.status.success() {
+        bail!(
+            "lg {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Fills the history with `turns` turns in skewed conversations.
+fn seed(lg_bin: &Path, home: &Path, turns: u32) -> Result<u32> {
+    let mut sent = 0;
+    let mut message = 0;
+    let mut conversations = 0;
+    for length in LENGTHS.iter().cycle() {
+        for _ in 0..*length {
+            if sent == turns {
+                return Ok(conversations);
+            }
+            message += 1;
+            if message % OTHER_SOURCE_EVERY == 0 {
+                // An op from another source: it is no turn of the history.
+                let id = format!("relay-{message}");
+                lg(
+                    lg_bin,
+                    home,
+                    &["chat", "A note from a chat service.", "--message-id", &id],
+                )?;
+                continue;
+            }
+            let id = format!("cli-seed-{message}");
+            let text = format!(
+                "Turn {sent}: remember that the Lisbon trip is in May, and book the hotel near Alfama."
+            );
+            lg(lg_bin, home, &["chat", &text, "--message-id", &id])?;
+            sent += 1;
+        }
+        lg(lg_bin, home, &["new"])?;
+        conversations += 1;
+    }
+    Ok(conversations)
+}
+
+/// Starts `lg serve` with the offline model in a fresh `home`.
+fn serve(lg_bin: &Path, home: &Path, log: &Path) -> Result<Daemon> {
+    if home.exists() {
+        std::fs::remove_dir_all(home).context("clearing the last home")?;
+    }
+    fs::create_dir_all(home)?;
+    let config = home.join("lg.toml");
+    fs::write_string(&config, crate::profile::DAEMON_CONFIG)?;
+    let socket = home.join("lg.sock");
+    let mut serve = Process::new(lg_bin);
+    serve
+        .arg("--socket")
+        .arg(&socket)
+        .arg("serve")
+        .args(["--model", "offline"])
+        .arg("--config")
+        .arg(&config)
+        .arg("--db")
+        .arg(home.join("lg.db"))
+        .env_clear()
+        .envs(path_env())
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(log)?)
+        .stderr(std::fs::File::create(log)?.try_clone()?);
+    let mut daemon = Daemon::spawn(&mut serve)?;
+    wait_for(&socket, &mut daemon, Duration::from_secs(120))?;
+    Ok(daemon)
+}
+
+/// The oldest, the middle, the newest past and the live conversation of
+/// a listing that is newest first.
+fn picks(ids: &[i64]) -> Vec<i64> {
+    match ids {
+        [] => Vec::new(),
+        [only] => vec![*only],
+        _ => {
+            let mut picks = vec![ids[ids.len() - 1], ids[ids.len() / 2], ids[1], ids[0]];
+            picks.dedup();
+            picks
+        }
+    }
+}
+
+/// Lists the past conversations and opens the picks, and reports both
+/// phases. It answers the ids of the listing.
+fn reads(socket: &Path, report: &mut String) -> Result<Vec<i64>> {
+    let before = snapshot(socket)?;
+    let listing = ask(socket, &serde_json::json!({"kind": "conversations"}))?;
+    let after_list = snapshot(socket)?;
+    phase(report, "List the past conversations", &before, &after_list)?;
+    let ids: Vec<i64> = listing["entries"]
+        .as_array()
+        .context("the listing holds no entries")?
+        .iter()
+        .filter_map(|entry| entry["id"].as_i64())
+        .collect();
+    let picks = picks(&ids);
+    let mut turns = 0;
+    for id in &picks {
+        let answer = ask(
+            socket,
+            &serde_json::json!({"kind": "conversation", "id": id}),
+        )?;
+        let Some(shown) = answer["turns"].as_array() else {
+            bail!("conversation {id} did not open: {answer}");
+        };
+        turns += shown.len();
+    }
+    let after_open = snapshot(socket)?;
+    let title = format!(
+        "Open {} conversations ({picks:?}, {turns} turns shown)",
+        picks.len()
+    );
+    phase(report, &title, &after_list, &after_open)?;
+    Ok(ids)
+}
+
+/// Runs the harness.
+pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
+    let lg_bin = build_lg(root)?;
+    let out = out_dir(root);
+    let home = out.join("sql-home");
+    let socket = home.join("lg.sock");
+    let daemon = serve(&lg_bin, &home, &out.join("sql.stderr"))?;
+
+    let started = Instant::now();
+    let past = seed(&lg_bin, &home, args.turns)?;
+    println!(
+        "{} turns in {past} past conversations after {:.1}s",
+        args.turns,
+        started.elapsed().as_secs_f64()
+    );
+
+    let mut report = String::new();
+    writeln!(
+        report,
+        "# SQL profile: the owner reads a history of {} turns\n",
+        args.turns
+    )?;
+    writeln!(
+        report,
+        "`cargo xtask profile sql --turns {}`. {past} past conversations of lengths in the cycle {LENGTHS:?}, \
+         one message in {OTHER_SOURCE_EVERY} from another source, and the live conversation.\n",
+        args.turns
+    )?;
+    let ids = reads(&socket, &mut report)?;
+    if let Some(path) = &args.answers {
+        let mut all = Vec::with_capacity(ids.len());
+        for id in &ids {
+            all.push(ask(
+                &socket,
+                &serde_json::json!({"kind": "conversation", "id": id}),
+            )?);
+        }
+        fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;
+        println!("{} answers: {}", all.len(), path.display());
+    }
+    daemon.stop()?;
+
+    let file = out.join(format!("sql.{}.md", args.turns));
+    fs::write_string(&file, &report)?;
+    if let Some(write) = &args.write {
+        fs::write_string(root.join(write), &report)?;
+    }
+    println!("{report}\nreport: {}", file.display());
+    Ok(())
+}

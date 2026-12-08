@@ -15,6 +15,7 @@ mod features;
 mod onramp;
 mod profile;
 mod roadmap;
+mod sql;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -61,8 +62,9 @@ enum Command {
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. CI does not run it.
     Onramp(onramp::OnrampArgs),
-    /// Profile under valgrind: the benches, or a running daemon. Needs
-    /// valgrind. CI does not run it.
+    /// Profile the benches or a running daemon under valgrind, or the SQL
+    /// of a running daemon. Only `sql` runs with no valgrind. CI does not
+    /// run it.
     #[command(subcommand)]
     Profile(Profile),
 }
@@ -74,6 +76,9 @@ enum Profile {
     Bench(profile::BenchArgs),
     /// Run `lg serve` under one valgrind tool, send it messages, and stop it.
     Daemon(profile::DaemonArgs),
+    /// Run `lg serve` with no valgrind, fill a long history, and report
+    /// the SQL counters of the owner reads of it.
+    Sql(sql::SqlArgs),
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -254,6 +259,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Dist => dist(),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
+        Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {

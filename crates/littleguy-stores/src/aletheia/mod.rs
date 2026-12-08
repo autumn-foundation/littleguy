@@ -842,6 +842,12 @@ fn write_facts(
     }
     let replaces = (replace && gone.len() == 1 && changes.added.len() == 1).then(|| gone[0]);
     let run = key.and_then(littleguy_core::run_key::run_of);
+    // The engine appends the episode at the end of the op, so it is most
+    // often not there yet. Then the episode write links the fact.
+    let episodes = match run {
+        Some(run) => edges::episodes_of(tx, run)?,
+        None => Vec::new(),
+    };
     let added_ms = now_ms();
     for (n, entry) in changes.added.iter().enumerate() {
         let mut more = vec![
@@ -868,8 +874,8 @@ fn write_facts(
         if let Some(old) = replaces {
             edges::link(tx, fact, old, REPLACES)?;
         }
-        if let Some(run) = run {
-            edges::link_fact(tx, fact, run)?;
+        for episode in &episodes {
+            edges::link(tx, fact, *episode, FROM)?;
         }
     }
     Ok(())
@@ -895,6 +901,8 @@ struct StoredItem {
 struct StoredLog {
     log_node: Option<u64>,
     next: u64,
+    /// The newest episode of the scope, as the log node records it.
+    last: Option<u64>,
     parts: Parts,
     entries: Vec<StoredEntry>,
     keys: Vec<StoredItem>,
@@ -914,6 +922,7 @@ fn read_log(tx: &impl Reads, scope: &str) -> Result<StoredLog, AletheiaDbError> 
     if let Some(node) = find_one(tx, LOG, "scope", scope)? {
         stored.log_node = Some(node.id);
         stored.next = uint(&node, "next");
+        stored.last = node.properties.get("last").and_then(Value::as_u64);
         stored.parts.generation = uint(&node, "generation");
         stored.parts.dropped = uint(&node, "dropped");
     }
@@ -985,8 +994,11 @@ fn write_log(
         }
     }
     // A clear retracts the episodes, so the next one starts a new chain.
+    // A log from before keeps no `last`, so it reads the ids once.
     let mut last = if cleared {
         None
+    } else if old.last.is_some() {
+        old.last
     } else {
         edges::last_episode(tx, scope)?
     };
@@ -1043,6 +1055,7 @@ fn write_log(
         ("generation", Value::from(new.generation)),
         ("dropped", Value::from(new.dropped)),
         ("next", Value::from(next)),
+        ("last", last.map_or(Value::Null, Value::from)),
     ];
     let node = old.log_node.map(|id| tx.get_node(id)).transpose()?;
     put_version(tx, LOG, scope, node.as_ref(), scalars, at)?;
@@ -1117,6 +1130,7 @@ impl MemoryStore for AletheiaStores {
         Box::pin(async move {
             let _writer = self.writer.lock().await;
             let scope = scope.as_str().to_owned();
+            self.end_edges(FACT, &scope).await?;
             self.db
                 .write(move |tx| {
                     let at = now()?;
@@ -1181,6 +1195,7 @@ impl EpisodeStore for AletheiaStores {
                 let cleared = text(last, "cleared").unwrap_or_default();
                 return serde_json::from_str(&cleared).map_err(undecodable);
             }
+            self.end_edges(EPISODE, &name).await?;
             let old = self.read_log(&name).await?;
             let mut log = old.parts.log().map_err(undecodable)?;
             let cleared = log.clear();

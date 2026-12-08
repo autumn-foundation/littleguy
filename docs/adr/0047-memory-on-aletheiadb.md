@@ -78,9 +78,9 @@ durable workflow continues as new. The temporal vector index waited for
   | Label | One per | Holds |
   |---|---|---|
   | `MemoryScope` | scope | the blocks as one JSON value (small: each block has a limit) |
-  | `Fact` | version of an entry | the block, the text, the flow labels, an embedding |
+  | `Fact` | version of an entry | the block, the text, the flow labels, an embedding, the edit key and its run (amended 2026-12-08) |
   | `EditKey` | memory edit key | the key, the error or none, a sequence number |
-  | `EpisodeLog` | scope | the generation, the drop count, the next sequence number |
+  | `EpisodeLog` | scope | the generation, the drop count, the next sequence number, the newest episode (amended 2026-12-08) |
   | `Episode` | episode | the text, the time, how the op ended, an embedding |
   | `LogEntry` | episode in the log | the episode id, the consolidated flag, its place |
   | `LogKey` | key of the log | the key and its place |

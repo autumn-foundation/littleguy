@@ -2,9 +2,10 @@
 //!
 //! SQLite stays the record of each note, idea and goal. The mirror keeps
 //! one node per version, with an embedding, so `recall` and `connect` find
-//! it by its meaning. A [`Mirrored`] kind names the label of the nodes. A changed note gets a new node. The old node gets
-//! `ended_ms` and loses its `live` key, as a replaced fact does. So the
-//! mirror keeps the history that `write_note` overwrites.
+//! it by its meaning. A [`Mirrored`] kind names the label of the nodes. A
+//! changed note gets a new node with a `REPLACES` edge to the old node. The
+//! old node gets `ended_ms` and loses its `live` key, as a replaced fact
+//! does. So the mirror keeps the history that `write_note` overwrites.
 //!
 //! The note tools write SQLite first, then the mirror. A crash between the
 //! two writes leaves the mirror behind. [`AletheiaStores::reconcile_notes`]

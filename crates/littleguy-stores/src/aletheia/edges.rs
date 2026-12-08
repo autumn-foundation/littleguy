@@ -11,35 +11,41 @@
 //! - `NEXT`: from an episode to the next episode of its scope. The current
 //!   episodes of a scope make one chain, in the order of their node ids.
 //!
-//! Each write of a node writes its edges in the same transaction. A retract
-//! of a node ends its edges first. AletheiaDB keeps the edges of a
-//! retracted node, and refuses a new edge to it.
+//! Each write of a node writes its edges in the same transaction.
+//! AletheiaDB keeps the edges of a retracted node, and refuses a new edge
+//! to it. So a retract ends the edges of its nodes. A clear ends them
+//! first, in writes of at most [`EDGES_PER_WRITE`], so a clear of a large
+//! scope stays below the operation cap of one transaction.
 //!
 //! [`AletheiaStores::link_existing`] writes the edges that an older
-//! directory records in its nodes. The `Meta` node records that it ran.
+//! directory records in its nodes. It reads the nodes in pages, so a large
+//! directory does not fill the memory. The `Meta` node records that it ran.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use autumn_harvest_agent::AgentError;
-use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, WriteTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, ReadTx, WriteTx};
 use serde_json::{Map, Value};
 
 use super::graph::{
     EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL,
-    find_all, find_one, int, patch, text,
+    find_one, int, patch, text,
 };
-use super::{AletheiaStores, agent};
+use super::{AletheiaStores, agent, now};
 
-/// The edge layout that this build writes. A directory that records less
-/// gets [`AletheiaStores::link_existing`] at its open.
+/// The edge layout that this build writes. A directory that records an
+/// older layout gets [`AletheiaStores::link_existing`] at its open.
 pub const EDGES_VERSION: i64 = 1;
 
 /// The labels whose new version records the old one in `replaces`.
 pub const VERSIONED: [&str; 6] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT];
 
-/// The most edges that one write of the backfill holds. A transaction
-/// holds at most 50 000 operations.
-const LINKS_PER_WRITE: usize = 10_000;
+/// The most edges that one write of the backfill or of a clear holds. A
+/// transaction holds at most 50 000 operations.
+pub const EDGES_PER_WRITE: usize = 10_000;
+
+/// The most nodes that one read of the backfill holds.
+const NODES_PER_READ: usize = 512;
 
 /// Writes the edge `label` from `source` to `target`.
 pub fn link(
@@ -68,12 +74,9 @@ pub fn retract(tx: &mut WriteTx<'_>, ids: &[u64], at: AletheiaTime) -> Result<()
     Ok(())
 }
 
-/// Links the new fact `fact` to each current episode of the run `run`.
-pub fn link_fact(tx: &mut WriteTx<'_>, fact: u64, run: &str) -> Result<(), AletheiaDbError> {
-    for episode in tx.find(EPISODE, "episode_id", &Value::from(run))? {
-        link(tx, fact, episode, FROM)?;
-    }
-    Ok(())
+/// The current episodes of the run `run`.
+pub fn episodes_of(tx: &impl Reads, run: &str) -> Result<Vec<u64>, AletheiaDbError> {
+    tx.find(EPISODE, "episode_id", &Value::from(run))
 }
 
 /// Links each current fact of the run `run` to its new episode `episode`.
@@ -84,7 +87,8 @@ pub fn link_run(tx: &mut WriteTx<'_>, episode: u64, run: &str) -> Result<(), Ale
     Ok(())
 }
 
-/// The newest current episode of `scope`, or `None`.
+/// The newest current episode of `scope`, or `None`. It reads every
+/// episode id, so the log keeps the answer in `last`.
 pub fn last_episode(tx: &impl Reads, scope: &str) -> Result<Option<u64>, AletheiaDbError> {
     Ok(tx
         .find(EPISODE, "scope", &Value::from(scope))?
@@ -92,37 +96,68 @@ pub fn last_episode(tx: &impl Reads, scope: &str) -> Result<Option<u64>, Alethei
         .max())
 }
 
-/// The edges that the current nodes record and the store does not hold:
-/// each `replaces` to a current node, and each pair of episodes of one
-/// scope in id order.
-fn missing(tx: &impl Reads) -> Result<Vec<(u64, u64, &'static str)>, AletheiaDbError> {
-    let mut links = Vec::new();
-    for label in VERSIONED {
-        for node in find_all(tx, label, "kind", label)? {
-            let Some(old) = node.properties.get("replaces").and_then(Value::as_u64) else {
-                continue;
-            };
-            if tx.node(old).is_ok() && tx.out(node.id, REPLACES)?.is_empty() {
-                links.push((node.id, old, REPLACES));
-            }
+/// Runs `read` on each page of `ids`, one read transaction per page.
+async fn paged<T: Send + 'static>(
+    store: &AletheiaStores,
+    ids: &[u64],
+    read: fn(&ReadTx<'_>, &[u64], &mut Vec<T>) -> Result<(), AletheiaDbError>,
+) -> Result<Vec<T>, AgentError> {
+    let mut out = Vec::new();
+    for page in ids.chunks(NODES_PER_READ) {
+        let page = page.to_vec();
+        let mut found = store
+            .db
+            .read(move |tx| {
+                let mut found = Vec::new();
+                read(tx, &page, &mut found)?;
+                Ok(found)
+            })
+            .await
+            .map_err(|e| agent(&e))?;
+        out.append(&mut found);
+    }
+    Ok(out)
+}
+
+/// Each `REPLACES` that a node of `ids` records and the store does not
+/// hold. A link to a retracted node is left out.
+fn missing_replaces(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    out: &mut Vec<(u64, u64, &'static str)>,
+) -> Result<(), AletheiaDbError> {
+    for id in ids {
+        let node = tx.node(*id)?;
+        let Some(old) = node.properties.get("replaces").and_then(Value::as_u64) else {
+            continue;
+        };
+        if tx.node(old).is_ok() && tx.out(*id, REPLACES)?.is_empty() {
+            out.push((*id, old, REPLACES));
         }
     }
-    let mut scopes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for node in find_all(tx, EPISODE, "kind", EPISODE)? {
-        scopes
-            .entry(text(&node, "scope").unwrap_or_default())
-            .or_default()
-            .push(node.id);
+    Ok(())
+}
+
+/// The scope of each episode of `ids`.
+fn scopes_of(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    out: &mut Vec<(String, u64)>,
+) -> Result<(), AletheiaDbError> {
+    for id in ids {
+        out.push((text(&tx.node(*id)?, "scope").unwrap_or_default(), *id));
     }
-    for ids in scopes.values_mut() {
-        ids.sort_unstable();
-        for pair in ids.windows(2) {
-            if tx.out(pair[0], NEXT)?.is_empty() {
-                links.push((pair[0], pair[1], NEXT));
-            }
+    Ok(())
+}
+
+/// The episodes of `ids` that have no `NEXT` edge out.
+fn without_next(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), AletheiaDbError> {
+    for id in ids {
+        if tx.out(*id, NEXT)?.is_empty() {
+            out.push(*id);
         }
     }
-    Ok(links)
+    Ok(())
 }
 
 impl AletheiaStores {
@@ -146,12 +181,34 @@ impl AletheiaStores {
     /// Returns an error when the store cannot read or write.
     pub async fn link_existing(&self) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
-        let links = self
+        let (versioned, episodes) = self
             .db
-            .read(|tx| missing(tx))
+            .read(|tx| {
+                let mut versioned = Vec::new();
+                for label in VERSIONED {
+                    versioned.extend(tx.find(label, "kind", &Value::from(label))?);
+                }
+                Ok((versioned, tx.find(EPISODE, "kind", &Value::from(EPISODE))?))
+            })
             .await
             .map_err(|e| agent(&e))?;
-        for chunk in links.chunks(LINKS_PER_WRITE) {
+        let mut links = paged(self, &versioned, missing_replaces).await?;
+        let mut scopes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (scope, id) in paged(self, &episodes, scopes_of).await? {
+            scopes.entry(scope).or_default().push(id);
+        }
+        let mut pairs = BTreeMap::new();
+        for ids in scopes.values_mut() {
+            ids.sort_unstable();
+            pairs.extend(ids.windows(2).map(|pair| (pair[0], pair[1])));
+        }
+        let sources: Vec<u64> = pairs.keys().copied().collect();
+        for source in paged(self, &sources, without_next).await? {
+            if let Some(target) = pairs.get(&source) {
+                links.push((source, *target, NEXT));
+            }
+        }
+        for chunk in links.chunks(EDGES_PER_WRITE) {
             let chunk = chunk.to_vec();
             self.db
                 .write(move |tx| {
@@ -173,5 +230,45 @@ impl AletheiaStores {
             .await
             .map_err(|e| agent(&e))?;
         Ok(links.len())
+    }
+
+    /// Ends each edge of the nodes of `label` in `scope`, in writes of at
+    /// most [`EDGES_PER_WRITE`]. A clear calls it first, with the write
+    /// lock held, so its own transaction stays small.
+    ///
+    /// When the clear then fails, the nodes stay without their edges. A
+    /// retry of the clear removes the nodes.
+    pub(super) async fn end_edges(
+        &self,
+        label: &'static str,
+        scope: &str,
+    ) -> Result<(), AgentError> {
+        let scope = scope.to_owned();
+        let edges: Vec<u64> = self
+            .db
+            .read(move |tx| {
+                let mut edges = BTreeSet::new();
+                for id in tx.find(label, "scope", &Value::from(scope))? {
+                    edges.extend(tx.outgoing(id, None)?.into_iter().map(|edge| edge.id));
+                    edges.extend(tx.incoming(id, None)?.into_iter().map(|edge| edge.id));
+                }
+                Ok(edges.into_iter().collect())
+            })
+            .await
+            .map_err(|e| agent(&e))?;
+        for chunk in edges.chunks(EDGES_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(move |tx| {
+                    let at = now()?;
+                    for edge in chunk {
+                        tx.retract_edge(edge, at)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| agent(&e))?;
+        }
+        Ok(())
     }
 }

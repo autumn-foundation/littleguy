@@ -206,11 +206,23 @@ pub fn run_len_bytes(p: &[u8]) -> (r: usize)
         r != 0 ==> shape(p@, r as int),
         // A key of the shape always gives its run.
         r == 0 ==> (forall|n: int| !#[trigger] shape(p@, n)),
+        // So the kernel finds exactly the run: no other length has the shape.
+        forall|n: int| #[trigger] shape(p@, n) ==> n == r,
 {
+    let r = {
     // mirror-begin run_len_bytes
     let call = colon_before(p, p.len());
     run_at(p, call, colon_before(p, call))
     // mirror-end run_len_bytes
+    };
+    proof {
+        assert forall|n: int| #[trigger] shape(p@, n) implies n == r by {
+            let c = choose|c: int| shape_at(p@, n, c);
+            let c2 = choose|c2: int| shape_at(p@, r as int, c2);
+            lemma_the_shape_is_one(p@, n, c, r as int, c2);
+        }
+    }
+    r
 }
 
 /// A key that the engine builds has the shape, at its run and only there.

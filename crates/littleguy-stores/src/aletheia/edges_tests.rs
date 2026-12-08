@@ -110,13 +110,17 @@ async fn a_replace_links_the_new_fact_to_the_old_one() {
 #[tokio::test]
 async fn a_fact_of_a_tool_call_links_to_the_episode_of_its_run() {
     let store = store().await;
+    // The engine builds the key, so a change of its format fails here.
+    let call = autumn_harvest_agent::ToolContext {
+        run_id: autumn_harvest_agent::message::RunId::new("inc:s1"),
+        call_id: String::from("call_a"),
+        session_id: None,
+        step: 0,
+        workspace: None,
+    };
     // The fact comes first: the episode is written at the end of the op.
     store
-        .apply(
-            &scope(),
-            add("Mark likes tea"),
-            &EditKey::new("inc:s1:0:call_a"),
-        )
+        .apply(&scope(), add("Mark likes tea"), &EditKey::for_call(&call))
         .await
         .unwrap();
     store
@@ -151,7 +155,7 @@ async fn a_fact_of_a_tool_call_links_to_the_episode_of_its_run() {
 async fn the_episodes_of_a_scope_chain_with_next_in_time_order() {
     let store = store().await;
     let other = MemoryScope::new("agent:helper/mark:episodes");
-    // A log of two evicts, and the chain still goes on.
+    // The log keeps two episodes. An evicted episode stays in the chain.
     for id in ["e1", "e2", "e3"] {
         append(&store, &log_scope(), id, 2).await;
     }
@@ -305,13 +309,16 @@ async fn an_imported_log_chains_its_episodes() {
     assert_eq!(out(&store, e1, NEXT).await, vec![e2]);
 }
 
-/// Ends every edge and takes the edge version off the `Meta` node, as in a
-/// directory from before the store wrote edges.
+/// Ends every edge, and takes the edge version off the `Meta` node and the
+/// last episode off each log, as in a directory from before the edges.
 async fn forget_edges(store: &AletheiaStores) {
     store
         .db
         .write(|tx| {
             let at = now()?;
+            for log in tx.find_nodes(LOG, "kind", &Value::from(LOG))? {
+                tx.update_node(log, &patch(vec![("last", Value::Null)]))?;
+            }
             for label in [FACT, EPISODE, NOTE] {
                 for node in tx.find_nodes(label, "kind", &Value::from(label))? {
                     for edge in tx.outgoing(node, None)? {
@@ -380,10 +387,43 @@ async fn a_reopen_links_the_nodes_of_an_old_directory_once() {
     let one = id(&store, NOTE, "text", "one").await;
     let two = id(&store, NOTE, "text", "two").await;
     assert_eq!(out(&store, two, REPLACES).await, vec![one]);
+    assert_eq!(out(&store, new, FROM).await, Vec::<u64>::new());
+    // A store that holds each edge writes none again.
+    assert_eq!(store.link_existing().await.unwrap(), 0);
     drop(store);
     // The backfill runs once.
     let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
     assert_eq!(edges(&store).await, 4);
+    // A log from before finds its last episode, so the chain goes on.
+    append(&store, &log_scope(), "e4", 2).await;
+    let e4 = id(&store, EPISODE, "episode_id", "e4").await;
+    assert_eq!(out(&store, e3, NEXT).await, vec![e4]);
+}
+
+#[tokio::test]
+async fn each_mirrored_kind_links_its_versions() {
+    let store = store().await;
+    let plans = MemoryScope::new("agent:assistant/mark:plans");
+    for kind in [
+        Mirrored::Note,
+        Mirrored::Idea,
+        Mirrored::Goal,
+        Mirrored::Skill,
+        Mirrored::Script,
+    ] {
+        for text in ["first", "second"] {
+            let change = NoteChange {
+                name: String::from("7"),
+                text: Some(format!("{text} {kind:?}")),
+            };
+            store.put_docs(kind, &plans, vec![change]).await.unwrap();
+        }
+        let label = kind.label();
+        let old = id(&store, label, "text", &format!("first {kind:?}")).await;
+        let new = id(&store, label, "text", &format!("second {kind:?}")).await;
+        assert_eq!(out(&store, new, REPLACES).await, vec![old], "{kind:?}");
+    }
+    assert_eq!(edges(&store).await, 5);
 }
 
 #[tokio::test]
@@ -424,7 +464,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Each scope holds one chain: each episode has at most one `NEXT` in
-    /// and one out, and the chain links each episode once.
+    /// and one out, and the chain follows the order of the first appends.
     #[test]
     fn each_scope_keeps_one_chain_of_next(
         appends in prop::collection::vec((0_usize..2, 0_usize..6), 1..12),
@@ -434,10 +474,13 @@ proptest! {
             let store = store().await;
             let scopes = [log_scope(), MemoryScope::new("agent:helper/mark:episodes")];
             let mut seen = [BTreeSet::new(), BTreeSet::new()];
+            let mut order: [Vec<String>; 2] = [Vec::new(), Vec::new()];
             for (s, n) in &appends {
                 let id = format!("s{s}e{n}");
                 append(&store, &scopes[*s], &id, max).await;
-                seen[*s].insert(id);
+                if seen[*s].insert(id.clone()) {
+                    order[*s].push(id);
+                }
             }
             let mut want = 0;
             for (s, ids_of) in seen.iter().enumerate() {
@@ -457,6 +500,13 @@ proptest! {
                     }
                 }
                 prop_assert_eq!(heads, 1);
+                // Walk the chain from its head.
+                let mut node = id(&store, EPISODE, "episode_id", &order[s][0]).await;
+                for episode_id in &order[s][1..] {
+                    let next = id(&store, EPISODE, "episode_id", episode_id).await;
+                    prop_assert_eq!(out(&store, node, NEXT).await, vec![next]);
+                    node = next;
+                }
             }
             prop_assert_eq!(edges(&store).await, want as u64);
             Ok(())

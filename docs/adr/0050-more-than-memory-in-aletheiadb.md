@@ -131,7 +131,10 @@ The order of the build:
 2. C, `Finding` and `Page` with their edges, and a `kind` of `findings`
    for `recall`.
 3. `Fact -LEARNED_IN-> Episode`, then a later ADR on the engines that the
-   edges unlock.
+   edges unlock. (Amended 2026-12-08: this ships as `Fact -FROM-> Episode`
+   for a fact of a tool call. A fact of a consolidation pass gets no edge,
+   because the pass mark does not name the episode of each fact. Read
+   [ADR: the memory writes its edges](memory-writes-its-edges.md).)
 
 ## Consequences
 

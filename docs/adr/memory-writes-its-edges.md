@@ -4,8 +4,10 @@
 
 Accepted, 2026-12-08. Roadmap entry
 [memory-writes-its-edges](../roadmap/memory-writes-its-edges.md). It amends
-[ADR 0047](0047-memory-on-aletheiadb.md) and
-[ADR 0050](0050-more-than-memory-in-aletheiadb.md).
+[ADR 0047](0047-memory-on-aletheiadb.md),
+[ADR 0049](0049-connect-by-meaning.md) and
+[ADR 0050](0050-more-than-memory-in-aletheiadb.md). It is step 3 of ADR
+0050, with the label `FROM` in place of `LEARNED_IN`.
 
 ## Context
 
@@ -40,17 +42,23 @@ whole transaction.
   an episode that is there already. A fact keeps its edit key in `key` and
   its run in `run`. `formal/verus/src/run_key.rs` proves that the kernel
   finds the run of each key of that shape, and of no other key.
-- **`NEXT` points forward in time.** The current episodes of a scope make
-  one chain in the order of their node ids. The request said "from an episode
-  to the one before it". The label then reads backwards, so the edge goes
-  from the earlier episode to the later one.
+- **`NEXT` points forward in time.** An edge `A NEXT B` reads "B comes
+  after A". So it goes from the earlier episode to the later one. The first
+  design said "from an episode to the one before it", which reads
+  backwards. The current episodes of a scope make one chain in the order
+  of their node ids. The `EpisodeLog` node keeps the newest episode in
+  `last`, so an append does not read every episode.
 - **A retract ends the edges first.** A memory clear and an episode clear
   end the edges of each node that they retract. So the health counts only
-  live edges, and no later write links a retracted node.
+  live edges, and no later write links a retracted node. A clear ends the
+  edges in writes of at most 10 000 before its own transaction. So a clear
+  of a large scope stays below the cap of 50 000 operations. When the clear
+  then fails, its nodes stay without edges, and a retry removes them.
 - **The backfill.** At the first open of an older directory, the store
   writes each `REPLACES` that a `replaces` property records, and the `NEXT`
-  chain of each scope. It writes at most 10 000 edges per transaction, and
-  skips an edge that exists. The `Meta` node then records `edges = 1`. A new
+  chain of each scope. It reads 512 nodes per transaction, writes at most
+  10 000 edges per transaction, and skips an edge that exists. A backfill
+  that stops runs again at the next open. The `Meta` node then records `edges = 1`. A new
   directory records it at once.
 - **`memory_health` and `memory_node` need no change.** They read the edge
   counters and the edges of AletheiaDB.
@@ -72,8 +80,10 @@ whole transaction.
 - zerg shows the edges in its Browse view with no change.
 - Each op adds about one `NEXT` edge, and one `FROM` edge for each fact
   that a tool call wrote.
-- An append reads the ids of the episodes of its scope to find the last
-  one. It reads ids only, not nodes.
+- AletheiaDB finds a node by a property with a scan of each node of the
+  label. The store already finds an episode by its id this way. An append
+  now also finds the facts of its run, and an edit of a tool call finds
+  the episodes of its run. An engine property index removes these scans.
 - A call id with `:` names no run, or a run with no episode. Its fact then
   gets no `FROM` edge, never a wrong one.
 - The design reads the key format of autumn-harvest 0.11 for a tool call,

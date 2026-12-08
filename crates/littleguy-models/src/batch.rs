@@ -18,13 +18,16 @@
 //! - A person who writes raises [`Pace`]. A waiting call then goes live at
 //!   once, so the owner never waits for a batch.
 //! - A batch that fails, a provider that refuses the batch, or a model with
-//!   no batch price goes live.
+//!   no batch price goes live. lg logs the reason of each failed batch with
+//!   its id. Two refusals of the same kind in a row mark the model refused,
+//!   as a refused submit does.
 //!
 //! A batch that a call leaves runs on, and OpenRouter bills it when it
 //! ends: it has no cancel for most providers. So a call that gives up pays
 //! about one and a half times the live price. Most batches end in minutes.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +56,9 @@ const LATER_POLL_MS: u64 = 60_000;
 
 /// When a call moves to [`LATER_POLL_MS`].
 const FIRST_POLLS_MS: u64 = 120_000;
+
+/// The most characters of a reason that lg keeps.
+const REASON_CHARS: usize = 500;
 
 /// The longest that one question to OpenRouter takes. The HTTP client
 /// bounds only the connection, so a stalled answer ends here.
@@ -304,6 +310,10 @@ pub struct BatchModel {
     /// The provider refused a batch of this model. Each later call goes
     /// live with no try.
     refused: Arc<AtomicBool>,
+    /// The batch id and the kind of the last refusal of a batch of this
+    /// model. A refusal of the same kind in another batch marks the model
+    /// refused.
+    last_refusal: Arc<Mutex<Option<(String, String)>>>,
     clock: Clock,
     /// The model id, so a response cache keeps batched answers apart.
     id: String,
@@ -343,6 +353,12 @@ impl BatchModel {
             return Err(BatchError::Provider);
         }
         let id = format!("openrouter-batch:{}", live.model_name());
+        if !batches_tools(live.model_name(), 2) {
+            tracing::info!(
+                model = live.model_name(),
+                "Google refuses a batch with more than one tool, so such a call of this model goes live"
+            );
+        }
         Ok(Self {
             live,
             book,
@@ -351,6 +367,7 @@ impl BatchModel {
             slice_ms: batch_wait::SLICE_MS,
             polls_ms: (FIRST_POLL_MS, LATER_POLL_MS),
             refused: Arc::default(),
+            last_refusal: Arc::default(),
             clock: Arc::new(now_ms),
             id,
         })
@@ -393,6 +410,7 @@ impl BatchModel {
     async fn call(&self, request: &ChatRequest) -> Result<ChatResponse, AgentError> {
         let spell = spell(request);
         if self.refused.load(Ordering::SeqCst)
+            || !batches_tools(self.live.model_name(), request.tools.len())
             || self.pace.hurried()
             || self.pace.left(&spell, self.budget_ms) == 0
         {
@@ -454,11 +472,7 @@ impl BatchModel {
             };
             waited_here = waited_here.saturating_add(took);
             slice_left = slice_left.saturating_sub(took);
-            let (status, answer) = match polled.unwrap_or(Polled::Pending) {
-                Polled::Pending => (Status::Pending, None),
-                Polled::Failed => (Status::Failed, None),
-                Polled::Done(answer) => (Status::Done, Some(answer)),
-            };
+            let (status, answer) = self.status(&booked.batch_id, polled);
             let poll_ms = if waited_here < FIRST_POLLS_MS {
                 self.polls_ms.0
             } else {
@@ -497,6 +511,58 @@ impl BatchModel {
         }
     }
 
+    /// The status of batch `batch_id` from what one poll found, and its
+    /// answer when it has one. A poll that did not end is pending.
+    fn status(
+        &self,
+        batch_id: &str,
+        polled: Option<Polled>,
+    ) -> (Status, Option<Result<ChatResponse, AgentError>>) {
+        match polled.unwrap_or(Polled::Pending) {
+            Polled::Pending => (Status::Pending, None),
+            Polled::Failed(failure) => {
+                self.failed(batch_id, &failure);
+                (Status::Failed, None)
+            }
+            Polled::Done(answer) => {
+                self.forget_refusal();
+                (Status::Done, Some(answer))
+            }
+        }
+    }
+
+    /// Logs why batch `batch_id` failed. A refusal of the same kind in a
+    /// second batch, next in a row, marks the model refused, so each later
+    /// call goes live with no try. A retry of a call polls its booked batch
+    /// again, so the same batch never counts twice.
+    fn failed(&self, batch_id: &str, failure: &Failure) {
+        let model = self.live.model_name();
+        tracing::warn!(model, batch = batch_id, reason = %failure.reason, "a batch failed, so the call goes live");
+        let Some(kind) = &failure.refusal else {
+            return;
+        };
+        let mut last = self
+            .last_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match last.as_ref() {
+            Some((seen, _)) if seen == batch_id => {}
+            Some((_, seen)) if seen == kind => {
+                tracing::warn!(model, reason = %kind, "OpenRouter refused two batches of this model the same way, so its calls go live");
+                self.refused.store(true, Ordering::SeqCst);
+            }
+            _ => *last = Some((batch_id.to_owned(), kind.clone())),
+        }
+    }
+
+    /// A batch answered, so an earlier refusal does not repeat.
+    fn forget_refusal(&self) {
+        *self
+            .last_refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Sends a batch of one request. Returns its id, or why it did not go.
     async fn submit(&self, body: &Value, key: &str) -> Result<String, Refusal> {
         let batch = self.batch_body(body, key);
@@ -516,7 +582,7 @@ impl BatchModel {
             let error = format!("HTTP {status}: {detail}");
             // A model with no batch price answers 400 or 404, and a key
             // that may not batch 403. Neither passes with time.
-            return Err(if matches!(status, 400 | 403 | 404 | 422) {
+            return Err(if refuses(u64::from(status)) {
                 Refusal::permanent(error)
             } else {
                 Refusal::passing(error)
@@ -549,8 +615,7 @@ impl BatchModel {
             }
             Err(error) if error.kind() == ErrorKind::Provider => {
                 // A batch that is gone (404, 410) never ends.
-                tracing::info!(error = %error, "a batch is gone");
-                Polled::Failed
+                Polled::Failed(Failure::passing(format!("the batch is gone: {error}")))
             }
             Err(error) => {
                 tracing::debug!(error = %error, "a batch poll failed");
@@ -605,24 +670,144 @@ impl Refusal {
     }
 }
 
+/// Whether a batch line of model `model` can carry `tools` tools.
+///
+/// The batch path of OpenRouter to Google files the fields of one tool
+/// under another, so Google refuses every line with more than one tool.
+/// It names the first tool and a field of the second: "schema at
+/// `properties.b` must be a boolean or an object". It does so on
+/// each endpoint, and the same body runs live (issue 231). A call of such
+/// a line goes live with no batch. The other calls of the model, and the
+/// models of other vendors, still go by batch.
+fn batches_tools(model: &str, tools: usize) -> bool {
+    tools <= 1 || !model.starts_with("google/")
+}
+
+/// Whether an HTTP status `code` refuses the request itself. A resend of
+/// the same request gets the same answer.
+const fn refuses(code: u64) -> bool {
+    matches!(code, 400 | 403 | 404 | 422)
+}
+
 /// What one poll found.
 #[derive(Debug)]
 enum Polled {
     /// The batch has not ended, or its answer is not there yet.
     Pending,
     /// The batch failed, or its request failed.
-    Failed,
+    Failed(Failure),
     /// The answer of the request, or why it does not parse.
     Done(Result<ChatResponse, AgentError>),
+}
+
+/// Why a batch or its request failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Failure {
+    /// What OpenRouter or the provider said, for the log.
+    reason: String,
+    /// The kind of a refusal of the request itself, with no id of one
+    /// batch in it. `None` when the failure can pass, such as an expired
+    /// batch or a fault of the upstream vendor.
+    refusal: Option<String>,
+}
+
+impl Failure {
+    fn passing(reason: impl Into<String>) -> Self {
+        Self {
+            reason: clip(&reason.into()),
+            refusal: None,
+        }
+    }
+
+    fn refused(reason: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            reason: clip(&reason.into()),
+            refusal: Some(clip(&kind.into())),
+        }
+    }
+
+    /// A failure of one request with the HTTP status `code`. A refusal
+    /// when the code refuses the request itself.
+    fn of_request(text: String, code: Option<u64>) -> Self {
+        if code.is_some_and(refuses) {
+            Self::refused(text.clone(), text)
+        } else {
+            Self::passing(text)
+        }
+    }
 }
 
 /// What the batch object `batch` says of the request with digest `key`.
 fn read_batch(batch: &Value, key: &str) -> Polled {
     match batch["status"].as_str() {
-        Some("failed" | "expired" | "cancelled" | "cancelling") => Polled::Failed,
+        // A failed batch did not pass the checks of the provider, such as
+        // the check of each line against its request schema.
+        Some("failed") => {
+            let (reason, kind) = batch_reason(batch, "failed");
+            Polled::Failed(Failure::refused(reason, kind))
+        }
+        Some(status @ ("expired" | "cancelled" | "cancelling")) => {
+            Polled::Failed(Failure::passing(batch_reason(batch, status).0))
+        }
         Some("completed") => read_results(&batch["results"], key),
         _ => Polled::Pending,
     }
+}
+
+/// Why the batch object `batch` ended with `status`: the text for the log,
+/// and the kind of the failure. The kind leaves out the error file, whose
+/// id differs in each batch.
+fn batch_reason(batch: &Value, status: &str) -> (String, String) {
+    let errors = batch["errors"]
+        .as_array()
+        .or_else(|| batch["errors"]["data"].as_array());
+    let mut said: Vec<String> = errors.into_iter().flatten().map(error_text).collect();
+    if !batch["error"].is_null() {
+        said.push(error_text(&batch["error"]));
+    }
+    let kind = if said.is_empty() {
+        format!("the batch ended {status}")
+    } else {
+        format!("the batch ended {status}: {}", said.join("; "))
+    };
+    let reason = match batch["error_file_id"].as_str() {
+        Some(file) if !file.is_empty() => format!("{kind} (error file {file})"),
+        _ => kind.clone(),
+    };
+    (reason, kind)
+}
+
+/// The text of an error: a string, or an object with a code, a message, a
+/// param and a line, as OpenAI and OpenRouter send them.
+fn error_text(error: &Value) -> String {
+    if let Some(text) = error.as_str() {
+        return text.to_owned();
+    }
+    // OpenRouter names the kind of a row error in `type`, not `code`.
+    let code = match (&error["code"], &error["type"]) {
+        (Value::String(code), _) | (_, Value::String(code)) => code.clone(),
+        (Value::Number(code), _) => code.to_string(),
+        _ => String::new(),
+    };
+    let message = error["message"].as_str().unwrap_or_default();
+    let mut text = match (code.is_empty(), message.is_empty()) {
+        (false, false) => format!("{code}: {message}"),
+        (false, true) => code,
+        (true, false) => message.to_owned(),
+        (true, true) => error.to_string(),
+    };
+    if let Some(param) = error["param"].as_str() {
+        let _ = write!(text, " (param {param})");
+    }
+    if let Some(line) = error["line"].as_u64() {
+        let _ = write!(text, " (line {line})");
+    }
+    text
+}
+
+/// `text`, cut to [`REASON_CHARS`].
+fn clip(text: &str) -> String {
+    text.chars().take(REASON_CHARS).collect()
 }
 
 /// The row of the request with digest `key` in `results`: an array of rows,
@@ -641,22 +826,41 @@ fn read_results(results: &Value, key: &str) -> Polled {
     else {
         return Polled::Pending;
     };
-    if !row["error"].is_null() || row["response"].is_null() {
-        return Polled::Failed;
+    let error = &row["error"];
+    if !error.is_null() {
+        let text = format!("the request failed: {}", error_text(error));
+        // The provider refused the request. Its words after the first `;`
+        // hold a trace that differs in each batch, so the kind ends there.
+        if error["type"] == "invalid_request_error" {
+            let kind = text.split(';').next().unwrap_or_default().to_owned();
+            return Polled::Failed(Failure::refused(text, kind));
+        }
+        return Polled::Failed(Failure::of_request(text, error["code"].as_u64()));
     }
     let response = &row["response"];
+    if response.is_null() {
+        return Polled::Failed(Failure::passing("the request has no response"));
+    }
+    let body = &response["body"];
     if let Some(code) = response["status_code"].as_u64()
         && !(200..300).contains(&code)
     {
-        return Polled::Failed;
+        let detail = if body["error"].is_null() {
+            body.to_string()
+        } else {
+            error_text(&body["error"])
+        };
+        let text = format!("the request failed with HTTP {code}: {detail}");
+        return Polled::Failed(Failure::of_request(text, Some(code)));
     }
     // An upstream fault can come back with status 200 and an error in the
     // body. It is a fault of the batch, not an answer, so the call goes
     // live and a retry does not take the same fault again.
-    if response["body"]["error"].is_object() {
-        return Polled::Failed;
+    if body["error"].is_object() {
+        let text = format!("the upstream vendor failed: {}", error_text(&body["error"]));
+        return Polled::Failed(Failure::of_request(text, body["error"]["code"].as_u64()));
     }
-    Polled::Done(parse_response(&response["body"]))
+    Polled::Done(parse_response(body))
 }
 
 /// The wall clock in epoch milliseconds.
@@ -673,7 +877,6 @@ fn digest(body: &Value) -> String {
     let hash = Sha256::digest(body.to_string().as_bytes());
     hash.iter()
         .fold(String::with_capacity(64), |mut out, byte| {
-            use std::fmt::Write as _;
             let _ = write!(out, "{byte:02x}");
             out
         })
@@ -727,26 +930,42 @@ mod tests {
         assert!(matches!(read_batch(&batch, "k"), Polled::Pending));
     }
 
+    /// The failure that `polled` holds.
+    fn failure(polled: Polled) -> Failure {
+        match polled {
+            Polled::Failed(failure) => failure,
+            other => panic!("not a failure: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_failed_row_or_batch_fails() {
         let key = "k";
         let row = json!({"status": "completed", "results": [
             {"custom_id": custom_id(key), "response": null, "error": {"message": "no"}}
         ]});
-        assert!(matches!(read_batch(&row, key), Polled::Failed));
+        assert_eq!(
+            failure(read_batch(&row, key)),
+            Failure::passing("the request failed: no")
+        );
         let upstream = json!({"status": "completed", "results": [
             {"custom_id": custom_id(key), "error": null, "response": {
                 "status_code": 200,
                 "body": {"error": {"code": 502, "message": "upstream went away"}}
             }}
         ]});
-        assert!(matches!(read_batch(&upstream, key), Polled::Failed));
-        for status in ["failed", "expired", "cancelled"] {
-            assert!(matches!(
-                read_batch(&json!({"status": status}), key),
-                Polled::Failed
-            ));
+        assert_eq!(
+            failure(read_batch(&upstream, key)),
+            Failure::passing("the upstream vendor failed: 502: upstream went away")
+        );
+        for status in ["expired", "cancelled"] {
+            let failed = failure(read_batch(&json!({"status": status}), key));
+            assert_eq!(failed.reason, format!("the batch ended {status}"));
+            assert_eq!(failed.refusal, None, "{status} can pass");
         }
+        let bare = failure(read_batch(&json!({"status": "failed"}), key));
+        assert_eq!(bare.reason, "the batch ended failed");
+        assert_eq!(bare.refusal.as_deref(), Some("the batch ended failed"));
         for status in ["validating", "in_progress", "finalizing"] {
             assert!(matches!(
                 read_batch(&json!({"status": status}), key),
@@ -761,7 +980,134 @@ mod tests {
         let page = json!({"data": [
             {"custom_id": custom_id(key), "response": {"status_code": 500, "body": {}}, "error": null}
         ]});
-        assert!(matches!(read_results(&page, key), Polled::Failed));
+        assert_eq!(
+            failure(read_results(&page, key)),
+            Failure::passing("the request failed with HTTP 500: {}")
+        );
+    }
+
+    #[test]
+    fn a_failed_batch_keeps_what_the_provider_said() {
+        // OpenAI and OpenRouter list the errors of a batch under `data`.
+        let batch = json!({
+            "id": "batch_9",
+            "status": "failed",
+            "error_file_id": "file_77",
+            "errors": {"object": "list", "data": [{
+                "code": "invalid_request",
+                "message": "Unknown field: reasoning",
+                "param": "body.reasoning",
+                "line": 1
+            }]},
+        });
+        let failed = failure(read_batch(&batch, "k"));
+        let said = "the batch ended failed: invalid_request: Unknown field: reasoning \
+                    (param body.reasoning) (line 1)";
+        assert_eq!(failed.reason, format!("{said} (error file file_77)"));
+        // The kind leaves out the error file, so two batches compare.
+        assert_eq!(failed.refusal.as_deref(), Some(said));
+        // A plain list and a lone `error` read the same.
+        let plain =
+            json!({"status": "failed", "errors": ["bad line"], "error": {"message": "and more"}});
+        assert_eq!(
+            failure(read_batch(&plain, "k")).reason,
+            "the batch ended failed: bad line; and more"
+        );
+    }
+
+    #[test]
+    fn a_refused_row_is_a_refusal_and_a_fault_is_not() {
+        let key = "k";
+        let row = |response: Value, error: Value| {
+            json!({"status": "completed", "results": [
+                {"custom_id": custom_id(key), "response": response, "error": error}
+            ]})
+        };
+        let refused = failure(read_batch(
+            &row(
+                json!({"status_code": 400, "body": {"error": {"code": 400, "message": "unknown field reasoning"}}}),
+                Value::Null,
+            ),
+            key,
+        ));
+        let text = "the request failed with HTTP 400: 400: unknown field reasoning";
+        assert_eq!(refused, Failure::refused(text, text));
+        let fault = failure(read_batch(
+            &row(
+                json!({"status_code": 503, "body": {"error": {"message": "busy"}}}),
+                Value::Null,
+            ),
+            key,
+        ));
+        assert_eq!(fault.refusal, None);
+        let errored = failure(read_batch(
+            &row(Value::Null, json!({"code": 422, "message": "bad schema"})),
+            key,
+        ));
+        assert!(errored.refusal.is_some());
+        let empty = failure(read_batch(&row(Value::Null, Value::Null), key));
+        assert_eq!(empty, Failure::passing("the request has no response"));
+    }
+
+    // The rows of two real batches of `google/gemini-4-neon`. The traces
+    // after the first `;` differ, and the refusal is the same.
+    #[test]
+    fn two_rows_with_one_refusal_and_two_traces_have_one_kind() {
+        let row = |trace: &str| {
+            json!({"status": "completed", "results": [{
+                "custom_id": custom_id("k"),
+                "response": null,
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": format!(
+                        "Failed to parse parameters_json_schema for function 'default_api:memory': \
+                         schema at additionalProperties must be a boolean or an object \
+                         (qos=SHEDDABLE); RPC to BAG server failed: {trace}"
+                    ),
+                    "param": null
+                }
+            }]})
+        };
+        let one = failure(read_batch(
+            &row("[ErrorSpacePayload] [MessageSetPayload]"),
+            "k",
+        ));
+        let two = failure(read_batch(
+            &row("[MessageSetPayload] [ErrorSpacePayload]"),
+            "k",
+        ));
+        assert_ne!(one.reason, two.reason);
+        assert_eq!(one.refusal, two.refusal);
+        assert!(
+            one.reason
+                .contains("invalid_request_error: Failed to parse")
+        );
+        assert!(
+            one.refusal
+                .as_deref()
+                .is_some_and(|kind| kind.ends_with("(qos=SHEDDABLE)")),
+            "{one:?}"
+        );
+    }
+
+    #[test]
+    fn only_a_google_line_with_many_tools_goes_live() {
+        assert!(batches_tools("google/gemini-4-neon", 0));
+        assert!(batches_tools("google/gemini-4-neon", 1));
+        assert!(!batches_tools("google/gemini-4-neon", 2));
+        assert!(!batches_tools("google/gemini-4-neon", 29));
+        assert!(batches_tools("anthropic/claude-haiku-5.5", 3));
+        assert!(batches_tools("vendor/google-like", 3));
+    }
+
+    #[test]
+    fn a_long_reason_is_cut() {
+        let long = "x".repeat(REASON_CHARS * 2);
+        let failed = failure(read_batch(
+            &json!({"status": "failed", "errors": [long]}),
+            "k",
+        ));
+        assert_eq!(failed.reason.chars().count(), REASON_CHARS);
     }
 
     #[test]
@@ -836,6 +1182,72 @@ mod tests {
             pace.spend(&n.to_string(), 1);
         }
         assert_eq!(pace.left("tick", 1_000), 1_000);
+    }
+
+    /// A book that keeps nothing.
+    #[derive(Debug)]
+    struct NoBook;
+
+    impl BatchBook for NoBook {
+        fn batch_of(&self, _key: &str) -> Result<Option<Booked>, AgentError> {
+            Ok(None)
+        }
+        fn book_batch(&self, _key: &str, _booked: &Booked) -> Result<(), AgentError> {
+            Ok(())
+        }
+        fn note_outcome(&self, _key: &str, _outcome: Outcome) -> Result<(), AgentError> {
+            Ok(())
+        }
+    }
+
+    /// A sink for the log lines of one test.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Only this test reaches the log lines of `failed`. A scoped
+    // subscriber can miss a callsite that another test thread registers
+    // at the same time, so the integration tests do not check the log.
+    #[test]
+    fn a_failed_batch_logs_its_reason_with_its_id_and_a_repeat_refuses() {
+        let live = OpenAiModel::new(Provider::OpenRouter, "sk-test", "vendor/small");
+        let model = BatchModel::new(live, Arc::new(NoBook), Pace::shared(), 1).unwrap();
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let failed = failure(read_batch(
+            &json!({"status": "failed", "error_file_id": "file_1", "errors": [
+                {"code": "invalid_request", "message": "Unknown field: reasoning"}
+            ]}),
+            "k",
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            model.failed("batch_7", &failed);
+            // A retry polls the same batch again. It is one refusal.
+            model.failed("batch_7", &failed);
+            assert!(!model.refused.load(Ordering::SeqCst));
+            model.failed("batch_8", &failed);
+        });
+        assert!(model.refused.load(Ordering::SeqCst));
+        let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("WARN"), "{logs}");
+        assert!(logs.contains("batch_7"), "{logs}");
+        assert!(logs.contains("Unknown field: reasoning"), "{logs}");
+        assert!(logs.contains("file_1"), "{logs}");
+        assert!(logs.contains("refused two batches"), "{logs}");
     }
 
     fn turn(messages: Vec<ChatMessage>) -> ChatRequest {

@@ -1,5 +1,6 @@
 ---
-status: next
+status: done
+pr: 236
 ---
 
 The AletheiaDB memory is durable: with `[durability]`, the memory

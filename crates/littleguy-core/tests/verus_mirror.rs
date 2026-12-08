@@ -121,6 +121,14 @@ fn the_argv_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_code_text_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/code_text.rs",
+        "formal/verus/src/code_text.rs",
+    )
+}
+
+#[test]
 fn the_unread_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/unread.rs",

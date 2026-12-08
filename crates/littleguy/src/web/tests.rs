@@ -1907,6 +1907,79 @@ async fn the_run_log_shows_each_argv_entry_as_lg_scripts_does() {
     }
 }
 
+/// Issue 119: the tab marks each code point that does not show, in the
+/// code, the description and the stdin. The accepted file keeps the bytes.
+#[cfg(feature = "scripts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
+    let (rig, folder) = scripts_rig().await;
+    let token = sign_in(&rig).await;
+    let drafted = say(
+        &rig,
+        "s-1",
+        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   "}"#,
+    )
+    .await;
+    assert_eq!(reply_text(&drafted), "saved");
+
+    let page = rig.client.get("/workspace?tab=scripts").send().await;
+    let marks = page.selector_text("#file .doc .hidden-char");
+    assert_eq!(marks, ["<U+200B>", "<U+000D>"]);
+    let labels = page.selector_attr("#file .doc .hidden-char[role='img']", "aria-label");
+    assert_eq!(
+        labels,
+        [
+            Some(String::from("hidden character U+200B")),
+            Some(String::from("hidden character U+000D"))
+        ]
+    );
+    page.assert_text_contains(
+        "#file .doc .error.marks",
+        "This script holds 2 characters that do not show: 1 × U+000D, 1 × U+200B.",
+    );
+    // The code shows in the order of its bytes, so right-to-left letters
+    // do not change its order.
+    page.assert_selector_count("#file .doc pre code.bytes", 1);
+    page.assert_text(
+        "#file .doc pre code",
+        "print(\"x\")\n\tindented<U+000D>\nend   ",
+    );
+    assert!(!page.text().contains('\r'), "a raw CR reaches the page");
+
+    let Response::Scripts { drafts, .. } = rig.handle.ask(Request::Scripts).await.unwrap() else {
+        panic!("not a listing");
+    };
+    let accepted = rig
+        .client
+        .post(&format!("/scripts/accept/1/{}", drafts[0].digest))
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    accepted.assert_status(200);
+    // The accepted script shows the same marks, and its file keeps the CR.
+    assert_eq!(
+        accepted.selector_text("#file .doc .hidden-char"),
+        ["<U+200B>", "<U+000D>"]
+    );
+    accepted.assert_text_contains("#file .doc .error.marks", "2 characters that do not show");
+    let file = std::fs::read(folder.path().join("walk-repo.sh")).unwrap();
+    assert_eq!(file, b"print(\"x\")\n\tindented\r\nend   ");
+
+    // The stdin of a run shows its marks too.
+    say(
+        &rig,
+        "s-2",
+        r#"use run_script {"name": "walk-repo", "stdin": "a\rb"}"#,
+    )
+    .await;
+    let page = rig.client.get("/workspace?tab=scripts").send().await;
+    page.assert_text("#plan-view .runs summary", "3 chars · 1 hidden");
+    assert_eq!(
+        page.selector_text("#plan-view .runs pre code.bytes .hidden-char"),
+        ["<U+000D>"]
+    );
+}
+
 /// Issue 118: a file that is not in the folder shows as missing, with the
 /// folder, and not as a change.
 #[cfg(feature = "scripts")]

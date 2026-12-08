@@ -78,6 +78,38 @@ The owner settled three questions on 2026-11-23:
   The daemon recomputes it and refuses a draft that changed. Code in a run
   can write `memory.db`, so a draft can change between the read and the
   press.
+- **The owner sees each code point** (issue 119). The digest covers the
+  bytes. The view must show them too. A browser turns CR LF into LF, and a
+  terminal moves back on a CR. So each view of a script shows a
+  `<U+XXXX>` mark for each code point that does not show. These are a
+  control other than tab and line feed, a character that draws nothing
+  (issue 117), and a combining mark with no base. The UI calls them
+  hidden characters.
+- **Each view marks them.** The Scripts tab marks the code, the
+  description and the stdin of a run. The History page marks the
+  arguments and the result of each tool call. `lg script show` and
+  `lg script accept` mark the name, the runtime, the description and the
+  code. `lg scripts` marks the name, the runtime and the description.
+  `littleguy_core::code_text` is the kernel, and
+  `formal/verus/src/code_text.rs` proves it.
+- **A warning counts the marks.** It names each code point with its
+  count, so one bidi control cannot hide among many CRs. On the tab, a
+  mark has a red box. Text that only looks like a mark, such as a typed
+  `<U+000D>`, has no box and no count.
+- **Code shows in the order of its bytes.** Right-to-left letters are
+  visible, but they can change the order of the code around them. So the
+  tab shows the code and the stdin with a bidi override. A right-to-left
+  word then reads from left to right. A terminal can still reorder such
+  text.
+- **`propose_script` does not refuse these code points.** Real code holds
+  them: an emoji with a joiner or a variation selector, CR LF line ends.
+  Such an emoji shows marks too, so the warning shows for it. The marks also cover
+  drafts that wait now, scripts that the owner adds, and files on disk. A
+  refusal covers none of these.
+- **Some tricks stay open.** Homoglyphs, such as a Cyrillic `а`, show, so
+  no mark covers them. The code view does not wrap, so text after many
+  spaces shows only after a scroll. A copy of the code from the tab holds
+  the marks, not the bytes.
 - **Acceptance writes the file and pins it.** The daemon writes the code to
   `<dir>/<name>.<ext>`, with the extension of the runtime, such as
   `walk-repo.py`. It records the SHA-256 of those bytes in `memory.db`.

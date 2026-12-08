@@ -86,7 +86,7 @@ const fn surrogates(c: u32) -> (u32, u32) {
 ///
 /// A combining mark shows only after a plain character. After a quote or
 /// an escape, the mark joins that character. So the text escapes the mark.
-fn shows(c: char, after_plain: bool) -> bool {
+pub(crate) fn shows(c: char, after_plain: bool) -> bool {
     // `escape_debug` escapes `'`, but `'` shows.
     if c == '\'' {
         return true;

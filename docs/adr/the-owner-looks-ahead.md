@@ -29,6 +29,13 @@ cost?" had no answer short of the logs.
   it. The window is two days by default and seven days at most, as far as
   a booked wake may be. The list holds 50 entries at most, and 14 brief
   slots at most.
+- **A goal check is a due time, not a wake.** The wake plan arms only
+  booked wakes, brief slots, reflections and heartbeats. A goal check runs
+  in the first heartbeat at or after its due time. So the list marks it
+  "goal due, checked at the next heartbeat", and leaves it out with no
+  heartbeat, where nothing runs it.
+- **A booked wake shows only with goals and ideas on.** The daemon arms a
+  booked wake only with `[tools] plans`, so the list follows that rule.
 - **The heartbeat shows when it is armed.** The wake plan aims the one
   engine timer at the earliest wake, and each other wake that runs arms
   the heartbeat again. So only the armed beat has a fixed time. The list

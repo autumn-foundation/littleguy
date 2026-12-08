@@ -5,6 +5,11 @@
 //! the heartbeat in the config and the wake plan. This read puts them on
 //! one list, the soonest first, and changes nothing.
 //!
+//! A goal check wakes nothing itself. The list shows the time that it
+//! comes due, and the next heartbeat after that time runs it. With no
+//! heartbeat, nothing runs it, so the list leaves it out. A booked wake
+//! shows only with goals and ideas on, as the daemon arms it only then.
+//!
 //! The heartbeat shows only when the engine timer aims at it. Each other
 //! wake that runs arms the heartbeat again, so a later beat has no fixed
 //! time yet. The entry also says whether its precheck lets it spend a
@@ -55,7 +60,8 @@ pub(super) fn answer(
     let mut first_check = None;
     let mut ideas = false;
     let plans_on = config.tools.plans && stores.is_some();
-    if let Some(stores) = stores {
+    // The daemon arms a booked wake only with goals and ideas on.
+    if let Some(stores) = stores.filter(|_| plans_on) {
         entries.extend(stores.pending_wakes()?.into_iter().map(|wake| Entry {
             at_ms: wake.at_ms,
             reason: Reason::Booked,
@@ -63,7 +69,7 @@ pub(super) fn answer(
             about: wake.about,
             spends: None,
         }));
-        if plans_on {
+        {
             let plans = stores.plans()?;
             ideas = !plans.ideas.is_empty();
             for goal in plans.goals {
@@ -71,6 +77,12 @@ pub(super) fn answer(
                     continue;
                 };
                 first_check = Some(first_check.map_or(at_ms, |first: i64| first.min(at_ms)));
+                // A goal check wakes nothing itself: the next heartbeat at
+                // or after it runs the check. With no heartbeat, nothing
+                // runs it.
+                if config.heartbeat.is_none() {
+                    continue;
+                }
                 entries.push(Entry {
                     at_ms,
                     reason: Reason::Goal,
@@ -303,6 +315,29 @@ mod tests {
         };
         let answer = answer(&config, Some(&stores), timers, None, NOW).unwrap();
         assert_eq!(entries(&answer), [(Reason::Heartbeat, HOUR, Some(true))]);
+    }
+
+    #[test]
+    fn a_goal_with_no_heartbeat_is_left_out() {
+        let stores = stores();
+        let goal = stores
+            .propose_goal("g", "Fix links", "Dead ends.", Some(3_600), None, NOW)
+            .unwrap();
+        assert!(stores.accept_goal(goal, NOW).unwrap());
+        let answer = answer(&config(true), Some(&stores), Timers::default(), None, NOW).unwrap();
+        assert_eq!(entries(&answer), [], "no heartbeat runs the check");
+    }
+
+    #[test]
+    fn a_booked_wake_with_goals_off_is_left_out() {
+        let stores = stores();
+        stores
+            .add_wake("k1", NOW + HOUR, "the deploy", NOW, NOW)
+            .unwrap();
+        let off = answer(&config(false), Some(&stores), Timers::default(), None, NOW).unwrap();
+        assert_eq!(entries(&off), [], "the daemon does not arm it");
+        let on = answer(&config(true), Some(&stores), Timers::default(), None, NOW).unwrap();
+        assert_eq!(entries(&on), [(Reason::Booked, HOUR, None)]);
     }
 
     #[test]

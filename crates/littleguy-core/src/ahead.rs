@@ -1,10 +1,11 @@
 //! The look-ahead kernel (ADR `the-owner-looks-ahead`): what wakes the
 //! assistant next, and whether a heartbeat will spend a model call.
 //!
-//! The assistant wakes on its own for four reasons: a wake that it booked
-//! with `wake_me`, the check of an active goal, a slot of the morning brief
-//! and the heartbeat. Each lives in its own store or config section. The
-//! owner sees them on one list here, the soonest first.
+//! The assistant wakes on its own for three reasons: a wake that it booked
+//! with `wake_me`, a slot of the morning brief and the heartbeat. A goal
+//! check comes due between them, and the next heartbeat runs it. Each lives
+//! in its own store or config section. The owner sees them on one list
+//! here, the soonest first.
 //!
 //! The heartbeat precheck skips a tick with no model call when no goal is
 //! due and no idea waits for research. So the list also says, for the next
@@ -36,7 +37,8 @@ pub const MAX_ENTRIES: usize = 50;
 pub enum Reason {
     /// A wake that the assistant booked with `wake_me`.
     Booked,
-    /// The check of an active goal.
+    /// The time when the check of an active goal comes due. It wakes
+    /// nothing itself: the next heartbeat at or after it runs the check.
     Goal,
     /// A slot of the morning brief.
     Brief,
@@ -61,7 +63,7 @@ impl Reason {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Booked => "booked wake",
-            Self::Goal => "goal check",
+            Self::Goal => "goal due",
             Self::Brief => "morning brief",
             Self::Heartbeat => "heartbeat",
         }
@@ -87,14 +89,16 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// What the precheck forecast says, for the owner, or `None` for an
-    /// entry that always runs.
+    /// What the forecast says, for the owner, or `None` for a wake that
+    /// always runs.
     #[must_use]
     pub const fn forecast(&self) -> Option<&'static str> {
-        match self.spends {
-            Some(true) => Some("spends a model call"),
-            Some(false) => Some("skips, with no model call"),
-            None => None,
+        match (self.reason, self.spends) {
+            (_, Some(true)) => Some("spends a model call"),
+            (_, Some(false)) => Some("skips, with no model call"),
+            // A goal check wakes nothing itself.
+            (Reason::Goal, None) => Some("checked at the next heartbeat"),
+            (_, None) => None,
         }
     }
 }
@@ -265,13 +269,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_heartbeat_has_a_forecast() {
+    fn a_heartbeat_and_a_goal_have_a_forecast() {
         let mut beat = entry(0, Reason::Heartbeat, None);
         beat.spends = Some(false);
         assert_eq!(beat.forecast(), Some("skips, with no model call"));
         beat.spends = Some(true);
         assert_eq!(beat.forecast(), Some("spends a model call"));
-        assert_eq!(entry(0, Reason::Goal, Some(1)).forecast(), None);
+        assert_eq!(
+            entry(0, Reason::Goal, Some(1)).forecast(),
+            Some("checked at the next heartbeat")
+        );
+        assert_eq!(entry(0, Reason::Booked, Some(1)).forecast(), None);
     }
 
     #[test]

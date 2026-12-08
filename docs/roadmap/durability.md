@@ -1,5 +1,6 @@
 ---
-status: next
+status: done
+pr: 233
 ---
 
 Durability, not a fleet: the feature `fleet` and the section `[fleet]`

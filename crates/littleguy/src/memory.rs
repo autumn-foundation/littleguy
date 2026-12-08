@@ -382,7 +382,9 @@ async fn open_on_fleet(
 /// Moves the memory directory `old` beside `lg.db` into `data`, the data
 /// directory of the durable memory `dir`, the first time: when the fleet
 /// holds neither a directory nor a backup of the owner. A move to new
-/// embeddings in flight settles first. Returns whether it moved.
+/// embeddings in flight settles first, before the check for `old`: a crash
+/// between two steps of a move can leave no `old`, only its checked copy
+/// beside it. Returns whether it moved.
 ///
 /// # Errors
 ///
@@ -395,10 +397,15 @@ async fn move_into_fleet(
     data: &Path,
     embedder: &Arc<dyn littleguy_core::embed::Embedder>,
 ) -> Result<bool> {
-    if !old.is_dir() || crate::durability::memory_exists(dir) {
+    // The fleet holds the memory, so the directory beside lg.db stays as
+    // it is.
+    if crate::durability::memory_exists(dir) {
         return Ok(false);
     }
     littleguy_stores::aletheia::AletheiaStores::settle(old, embedder).await?;
+    if !old.is_dir() {
+        return Ok(false);
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::rename(old, data).with_context(|| {
         format!(
@@ -1055,6 +1062,45 @@ mod tests {
             reembed::status(&data).unwrap().unwrap().phase,
             littleguy_core::reembed::Phase::Done
         );
+        drop(stores);
+        durability.close().await;
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_start_finishes_a_legacy_move_before_it_moves_the_memory() {
+        use littleguy_stores::aletheia::{AletheiaStores, reembed};
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let old = littleguy_stores::aletheia::path_for(&db);
+        {
+            let stores = AletheiaStores::open(&old, hashing(16), 0).await.unwrap();
+            stores.mark_imported().await.unwrap();
+            add_fact(&stores, "Mark drinks tea").await;
+        }
+        // A move to new embeddings beside lg.db, before durability.
+        drop(AletheiaStores::open(&old, hashing(32), 0).await.unwrap());
+        // A crash after the retire and before the promote: no
+        // memory.aletheia, only its checked copy beside it.
+        let mut journal = reembed::status(&old).unwrap().unwrap();
+        journal.phase = littleguy_core::reembed::Phase::Ready;
+        std::fs::write(
+            reembed::journal_path(&old),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&old, reembed::next_path(&old)).unwrap();
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(!old.exists());
+        assert!(!reembed::next_path(&old).exists());
         drop(stores);
         durability.close().await;
     }

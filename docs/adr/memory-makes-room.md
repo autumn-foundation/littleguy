@@ -1,0 +1,128 @@
+# ADR: Memory makes room
+
+## Status
+
+Accepted, 2026-12-08.
+
+## Context
+
+A memory block only grows. Each consolidation pass adds one entry for
+each fact (ADR 0005), and the `memory` tool adds entries. When a block
+is full, the store refuses the edit. The pass counts the fact as
+refused, and its episodes stay pending. The assistant cannot note a new
+fact. The owner sets the size of each block (`[memory] memory_chars`),
+with no cap, so a block can also grow past what the context of the
+model holds.
+
+On 2026-11-14 the assistant filled its 2,200-character block to 95% in
+about a day.
+
+Some facts bind the design:
+
+- A tick gets the `memory` tool only when its arm sets
+  `allow_memory_writes`. The engine keeps the flag only when the profile
+  heartbeat sets it too (`AgentHeartbeat::narrowed`). It is off by
+  default, because a tick can read untrusted data. `[compaction]` sets
+  it on each tick, because the same flag keeps the progress notes of a
+  tick (ADR 0043).
+- `write_note` is `Internal` (ADR 0029), so a tick may write a note. The
+  workspace files are not: a tick saves no file unless `[tools]
+  tick_writes` allows it.
+- A run that reads the blocks takes the flow labels of each entry. An
+  entry that the run adds or replaces takes the labels of the run. So a
+  merge in the run keeps the labels of each entry that it merges.
+- A note keeps no flow labels.
+
+## Decision
+
+- **A clean-up rewrites a full block.** It is a reflection tick (ADR
+  0022) with a clean-up prompt. Its arm sets `allow_memory_writes`. The
+  profile heartbeat sets the flag when the clean-up is on, so the engine
+  keeps it. Each other arm sets the flag only with `[compaction]`, as
+  before. The prompt names each block that needs room, its size, and
+  why. It tells the assistant to merge duplicates, shorten long entries
+  to one line, and move detail into a note. It asks for 70% of the size
+  at most.
+- **A block needs room** when one of these is true:
+  - a pass refused a fact because the block is full;
+  - the block holds 90% of its size or more;
+  - the block holds more than a tenth of the context of the model. The
+    context is the request cap (`max_request_bytes`, 2 MiB by default).
+    When `[model] name` names a model with a known window, the context
+    is the smaller of the cap and four characters for each token.
+
+  An empty block never needs room. `formal/verus/src/memory_room.rs`
+  proves the rule.
+- **Detail moves into a note**, not into a workspace file. A read-only
+  run may write a note, so the clean-up needs no attended step. A note
+  keeps no flow labels, so the prompt asks for no move when an entry of
+  the block has labels. Then the assistant only merges and shortens.
+- **A clean-up runs once for each state.** The daemon looks once a
+  minute, as for a reflection. The key is a digest of the entries of the
+  blocks and of the passes that refused a fact. `memory.db` keeps it in
+  `sent_reports`, so a restart never cleans up twice. The daemon also
+  keeps the key of the same blocks with no refused pass. So a clean-up
+  that frees no room runs again only after the next refused pass.
+- **A clean-up waits for a planned reflection.** When a pass is new,
+  the reflection and the clean-up share one tick and one prompt. A
+  clean-up that waits for its tick stays in the plan of a new pass and
+  over a config reload, until its tick runs.
+- **Each entry that leaves a block is recorded.** A wrapper of the
+  memory store records the entry before a remove or a replace changes
+  it. It keeps the block, the text, the flow labels, the new text of a
+  replace, the edit key and the time, in the table `memory_left`. One
+  edit takes out one entry at most, so the edit key makes the record
+  once. A failed edit leaves no record, and a record of an entry that is
+  still in the block goes. The record covers each writer: the clean-up,
+  the pass and the assistant.
+- **The record is on in each build with the feature**, also with
+  `cleanup = false`.
+- **The owner reads the record** on the Memory tab of the Workspace
+  page. The model has no tool that reads it. So a labelled entry never
+  reaches a run without its labels.
+- `[memory] cleanup = true` turns the clean-up on. It is on by default,
+  and it needs memory on. The `memory-cleanup` feature builds it, and it
+  needs `reflection`. A build without the feature logs that it ignores
+  the key, and starts. `cleanup` is a key, not a section, as `reflect`
+  is.
+
+```mermaid
+sequenceDiagram
+  participant P as consolidation pass
+  participant D as daemon tick
+  participant A as assistant (clean-up tick)
+  participant S as memory store
+  participant L as memory_left
+  P->>S: add a fact
+  S-->>P: refused: the block is full
+  D->>S: load the blocks
+  D->>D: needs room? key new?
+  D->>A: plan one clean-up tick
+  A->>S: replace and remove entries
+  S->>L: record each entry that leaves
+  P->>S: the next pass adds the fact
+```
+
+## Consequences
+
+- A full block makes room, and the next pass keeps its facts.
+- The owner sees each fact that left a block, with its labels.
+- A clean-up costs one model call for each state that needs room.
+- A clean-up tick can read untrusted data, and it writes the memory. Each
+  entry that it writes takes the flow labels of its run, so a later run
+  that reads the entry takes them too. Flow labels exist only when a
+  flow rule is on (ADR 0009). With no rule, an entry from a tick that
+  read a web page carries no label.
+- The prompt is the only guard against detail with labels in a note.
+  The daemon reads the labels when it plans the tick, and an entry with
+  labels can arrive before the tick runs. A note keeps no labels (ADR
+  0029), so `write_note` should refuse a run with labels. That is a
+  change for a later ADR.
+- A crash after the record and before the edit leaves a record of an
+  entry that is still in the block. The engine retries the edit with the
+  same key. A retry that fails forgets the record.
+- A concurrent edit between the record and the edit can make the record
+  name another entry. The assistant runs one op at a time, so only a
+  pass can overlap.
+- The table grows with each edit that takes out an entry. The page
+  shows the newest 200.

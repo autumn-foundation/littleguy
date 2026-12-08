@@ -16,6 +16,7 @@ pub mod embed;
 pub mod house_keys;
 pub mod ids;
 pub mod latency;
+pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
 pub mod reembed;

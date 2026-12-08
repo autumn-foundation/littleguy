@@ -67,6 +67,27 @@ pub fn show_version(version: Option<u64>) -> String {
     version.map_or_else(|| String::from("none"), |version| format!("v{version}"))
 }
 
+/// The entries that left a memory block, one per line, newest first.
+fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
+    if entries.is_empty() {
+        return String::from("no entry left a memory block");
+    }
+    entries
+        .iter()
+        .map(|left| {
+            let mut line = format!("[{}] {}", left.block, left.entry);
+            if let Some(new) = &left.replaced_by {
+                let _ = write!(line, " -> {new}");
+            }
+            if !left.labels.is_empty() {
+                let _ = write!(line, " (labels: {})", left.labels.join(", "));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What `lg recall` prints: one line per hit, best first.
 fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     if hits.is_empty() {
@@ -228,6 +249,7 @@ pub fn render(response: &Response) -> (String, bool) {
             },
             true,
         ),
+        Response::MemoryLeft { entries } => (render_left(entries), true),
         Response::Recalled { hits } => (render_recalled(hits), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {
@@ -701,6 +723,33 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::ScriptFault;
+
+    #[test]
+    fn an_entry_that_left_shows_its_block_its_new_text_and_its_labels() {
+        use crate::protocol::LeftEntry;
+        assert_eq!(render_left(&[]), "no entry left a memory block");
+        let entries = [
+            LeftEntry {
+                block: String::from("memory"),
+                entry: String::from("mark likes tea"),
+                labels: vec![String::from("private")],
+                replaced_by: Some(String::from("mark likes green tea")),
+                at_ms: 2,
+            },
+            LeftEntry {
+                block: String::from("user"),
+                entry: String::from("mark lives in Ohio"),
+                labels: Vec::new(),
+                replaced_by: None,
+                at_ms: 1,
+            },
+        ];
+        assert_eq!(
+            render_left(&entries),
+            "[memory] mark likes tea -> mark likes green tea (labels: private)\n\
+             [user] mark lives in Ohio"
+        );
+    }
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {

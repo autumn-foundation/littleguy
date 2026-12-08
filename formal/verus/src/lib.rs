@@ -15,6 +15,7 @@ pub mod colleague;
 pub mod compaction;
 pub mod house_keys;
 pub mod latency;
+pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
 pub mod reembed;

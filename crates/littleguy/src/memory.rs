@@ -102,9 +102,14 @@ pub fn open(db: &Path, tenant: Option<&Path>) -> Result<Arc<SqliteStores>> {
 pub enum Stores {
     /// `memory.db`, or the tenant database of a fleet.
     Sqlite(Arc<SqliteStores>),
-    /// The AletheiaDB directory `memory.aletheia` (ADR 0047).
+    /// The AletheiaDB directory `memory.aletheia` (ADR 0047), and the
+    /// SQLite stores that keep the record of each entry that leaves a
+    /// block (ADR `memory-makes-room`).
     #[cfg(feature = "aletheia")]
-    Aletheia(Arc<littleguy_stores::aletheia::AletheiaStores>),
+    Aletheia(
+        Arc<littleguy_stores::aletheia::AletheiaStores>,
+        Arc<SqliteStores>,
+    ),
 }
 
 /// The store that `config` asks for. With no `backend`, a build with the
@@ -126,11 +131,34 @@ pub fn backend(config: &Config) -> MemoryBackend {
 #[must_use]
 pub fn harness(harness: AgentHarness, stores: Stores, db: &Path) -> AgentHarness {
     let harness = match stores {
-        Stores::Sqlite(stores) => harness.memory(stores.clone()).episodes(stores),
+        Stores::Sqlite(stores) => harness
+            .memory(recorded(stores.clone(), &stores))
+            .episodes(stores),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores) => harness.memory(stores.clone()).episodes(stores),
+        Stores::Aletheia(stores, log) => harness
+            .memory(recorded(stores.clone(), &log))
+            .episodes(stores),
     };
     harness.directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+}
+
+/// `memory`, with a record in `log` of each entry that leaves a block
+/// (ADR `memory-makes-room`).
+#[cfg(feature = "memory-cleanup")]
+fn recorded(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    log: &Arc<SqliteStores>,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    Arc::new(crate::cleanup::Recorded::new(memory, Arc::clone(log)))
+}
+
+/// A build without the clean-up keeps no record.
+#[cfg(not(feature = "memory-cleanup"))]
+fn recorded(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    _log: &Arc<SqliteStores>,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    memory
 }
 
 /// The embedder of `config`: the endpoint of `[memory.embeddings]`, or the

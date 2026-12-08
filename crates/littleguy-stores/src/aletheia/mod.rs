@@ -670,7 +670,15 @@ impl AletheiaStores {
                     update.push(("blocks", Value::from(blocks)));
                 }
                 put_version(tx, SCOPE, &scope, node.as_ref(), update, at)?;
-                write_facts(tx, &scope, &changes, &vectors, replace, Some(&fact_key))
+                write_facts(
+                    tx,
+                    &scope,
+                    &changes,
+                    &vectors,
+                    replace,
+                    Some(&fact_key),
+                    false,
+                )
             })
             .await
             .map_err(|e| agent(&e))?;
@@ -817,6 +825,9 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// An ended fact keeps its node, with the time it ended in `ended_ms`. So
 /// the vector index keeps it, and a recall as of a past time finds it. Its
 /// `live` key goes, so no later edit finds it as an entry of the block.
+///
+/// When `undated` is true, each new fact gets `undated: true`. Its
+/// `added_ms` is then the latest possible add time (issue 129).
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -824,6 +835,7 @@ fn write_facts(
     vectors: &[Option<Vec<f32>>],
     replace: bool,
     key: Option<&str>,
+    undated: bool,
 ) -> Result<(), AletheiaDbError> {
     let mut gone = Vec::new();
     let ended_ms = now_ms();
@@ -867,6 +879,9 @@ fn write_facts(
             ("key", key.map_or(Value::Null, Value::from)),
             ("run", run.map_or(Value::Null, Value::from)),
         ];
+        if undated {
+            more.push(("undated", Value::Bool(true)));
+        }
         if let Some(Some(v)) = vectors.get(n) {
             more.push((EMBEDDING, vector(v)));
         }
@@ -1325,7 +1340,9 @@ impl AletheiaStores {
                         removed: Vec::new(),
                         added: entries(blocks),
                     };
-                    write_facts(tx, scope, &added, &[], false, None)?;
+                    // `memory.db` keeps no add time, so each moved fact is
+                    // undated.
+                    write_facts(tx, scope, &added, &[], false, None, true)?;
                 }
                 for (scope, blocks) in stored {
                     let seq = next.get(&scope).copied().unwrap_or(0);
@@ -1391,6 +1408,8 @@ mod edges_tests;
 mod health_tests;
 #[cfg(test)]
 mod history_tests;
+#[cfg(test)]
+mod import_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;

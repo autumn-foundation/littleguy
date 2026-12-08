@@ -11,6 +11,8 @@
 //! - The live index, with a filter on the times that each node keeps:
 //!   `added_ms` and `ended_ms` of a fact, `at_ms` of an episode. An ended
 //!   fact keeps its node, so this search reaches back to the first fact.
+//!   The move from `memory.db` writes undated facts. [`held`] is the
+//!   filter, and it ignores the add time of an undated fact.
 //! - The temporal vector index, as of that time. It reads each hit as it
 //!   was then, so it also finds a node that a clear retracted since. It
 //!   holds the newest snapshots only, and none from before the last change
@@ -25,7 +27,11 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
 use serde_json::Value;
 
-use super::graph::{EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, int, text};
+use littleguy_core::as_of::held;
+
+use super::graph::{
+    EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, flag, int, text,
+};
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -142,6 +148,10 @@ pub struct Recalled {
     /// Whether the hit is still in the memory now. A fact that an edit
     /// replaced or removed, or an episode that a clear removed, is not.
     pub current: bool,
+    /// Whether the add time of a fact is not known. The move from
+    /// `memory.db` writes an undated fact: it was added at or before
+    /// `at_ms`.
+    pub undated: bool,
 }
 
 impl AletheiaStores {
@@ -367,10 +377,10 @@ pub(super) fn keep(
         RecallKind::Episode => int(node, "at_ms"),
         _ => int(node, "added_ms"),
     };
-    let fits = recall.as_of_ms.map_or_else(
-        || ended.is_none(),
-        |then| at_ms <= then && ended.is_none_or(|end| end > then),
-    );
+    let undated = flag(node, "undated");
+    let fits = recall
+        .as_of_ms
+        .map_or_else(|| ended.is_none(), |then| held(then, at_ms, undated, ended));
     fits.then(|| Recalled {
         kind,
         text: excerpt(kind, text(node, "text").unwrap_or_default()),
@@ -379,6 +389,7 @@ pub(super) fn keep(
         score,
         at_ms,
         current: ended.is_none(),
+        undated,
     })
 }
 
@@ -411,6 +422,7 @@ mod tests {
             score,
             at_ms: 0,
             current,
+            undated: false,
         }
     }
 

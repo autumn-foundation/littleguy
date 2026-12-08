@@ -4,7 +4,9 @@
 
 Accepted, 2026-11-27. Amended 2026-12-01: AletheiaDB 0.3 keeps the
 temporal vector index over a reopen, and `[memory] history` turns it on
-for `recall` (see "The temporal vector index" below).
+for `recall` (see "The temporal vector index" below). Amended
+2026-12-08: a fact that the move from `memory.db` writes is undated
+([ADR: a moved fact has no add time](a-moved-fact-has-no-add-time.md)).
 
 ## Context
 
@@ -134,7 +136,9 @@ durable workflow continues as new. The temporal vector index waited for
 - **The first start moves the memory.** When the directory holds no
   scope and `memory.db` holds memory rows, the store copies each scope,
   each edit key, each episode log and each episode clear, in one
-  transaction. A `Meta` node records the move, so it runs once. The rows
+  transaction. A `Meta` node records the move, so it runs once.
+  `memory.db` keeps no add time, so each moved fact is undated, and an
+  `as_of` before the move finds it (amended 2026-12-08). The rows
   stay in `memory.db`, so `backend = "sqlite"` goes back to the memory as
   it was before the move. A full `memory.db` is about 15 000 operations,
   well below the cap of 50 000.

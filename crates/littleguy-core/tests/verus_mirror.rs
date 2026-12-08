@@ -177,6 +177,14 @@ fn the_batch_wait_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_as_of_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/as_of.rs",
+        "formal/verus/src/as_of.rs",
+    )
+}
+
+#[test]
 fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/memory_room.rs",

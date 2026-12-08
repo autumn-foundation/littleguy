@@ -628,7 +628,7 @@ mod tests {
         let back = daemon.handle_request(UID, Request::OverlayRollback).await;
         assert!(
             matches!(back, Response::OverlayActive { version: 1, .. }),
-            "{back:?}"
+            "the rollback goes back to version 1"
         );
     }
 
@@ -644,14 +644,13 @@ mod tests {
         }
         for (from, to) in [(3, 2), (2, 3), (3, 2)] {
             let back = daemon.handle_request(UID, Request::OverlayRollback).await;
-            assert!(
-                matches!(
-                    back,
-                    Response::OverlayActive { version, previous: Some(previous), .. }
-                        if version == to && previous == from
-                ),
-                "{back:?}"
-            );
+            let Response::OverlayActive {
+                version, previous, ..
+            } = back
+            else {
+                panic!("expected an active overlay");
+            };
+            assert_eq!((previous, version), (Some(from), to));
             assert_eq!(pointer(&mut daemon).await.active, Some(to));
         }
     }

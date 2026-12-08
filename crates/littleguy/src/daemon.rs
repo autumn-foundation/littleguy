@@ -4348,11 +4348,11 @@ mod tests {
         );
         assert!(
             matches!(&not_utf8, Response::Error { message } if message.contains("not valid")),
-            "{not_utf8:?}"
+            "a line that is not UTF-8 gets an error"
         );
         assert!(
             matches!(at, Ok(Response::Reply { .. })),
-            "a line at the cap gets a reply: {at:?}"
+            "a line at the cap gets a reply"
         );
         assert_eq!(
             above.map_err(|e| format!("{e:#}")),

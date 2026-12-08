@@ -241,10 +241,11 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config
 }
 
-/// The settings that a durable fleet opens the memory directory with
-/// (ADR `aletheiadb-memory-is-durable`): those of [`AletheiaStores::open`]
-/// for an embedder of `dimensions` and `history` snapshots. The fleet sets
-/// the path.
+/// The settings of the memory directory on a durable fleet.
+///
+/// They are those of [`AletheiaStores::open`] for an embedder of
+/// `dimensions` and `history` snapshots (ADR
+/// `aletheiadb-memory-is-durable`). The fleet sets the path.
 #[must_use]
 pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
     db_config(String::new(), dimensions, history)

@@ -543,10 +543,12 @@ impl Durability {
         let fleet = slot.as_mut().context("the memory fleet did not build")?;
         let started = std::time::Instant::now();
         let db = fleet.open().await?;
+        let data = fleet.path().join(DATA_DIR);
+        drop(slot);
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(OpenMemory {
             db,
-            data: fleet.path().join(DATA_DIR),
+            data,
             open_millis,
         })
     }

@@ -126,7 +126,7 @@ async fn without_restore_a_new_volume_starts_with_an_empty_memory() {
 
     let durable = open(&dir.path().join("b"), &replica, false).await;
     let stores = open_store(&durable).await;
-    assert!(entries(&stores).await.is_empty());
+    assert_eq!(entries(&stores).await, Vec::<String>::new());
     drop(stores);
     durable.close().await;
 }
@@ -256,7 +256,10 @@ fn the_memory_of_a_tenant_sits_under_its_tenant_key() {
         keys.list("littleguy/fleet/tenant/mark/epochs/").unwrap(),
         ["littleguy/fleet/tenant/mark/epochs/1"]
     );
-    assert!(keys.list("littleguy/fleet/tenant/ana/").unwrap().is_empty());
+    assert_eq!(
+        keys.list("littleguy/fleet/tenant/ana/").unwrap(),
+        Vec::<String>::new()
+    );
     // A bare tenant key is the memory folder itself.
     keys.put("littleguy/fleet/tenant/bo", b"t").unwrap();
     assert_eq!(raw.get("littleguy/tenants/bo/memory").unwrap(), b"t");

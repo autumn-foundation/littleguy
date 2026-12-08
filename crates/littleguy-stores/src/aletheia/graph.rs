@@ -8,7 +8,7 @@
 //! A lookup key joins its parts with [`SEP`], a unit separator. No scope,
 //! block or key that the engine makes holds that character.
 
-use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView, ReadTx, WriteTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, NodeView, ReadTx, WriteTx};
 use serde_json::{Map, Value};
 
 /// The label of the node that holds the blocks of one scope.
@@ -50,6 +50,18 @@ pub const PAGE: &str = "Page";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
 
+/// The label of the edge from a new version to the version it replaces.
+pub const REPLACES: &str = "REPLACES";
+/// The label of the edge from a fact to the episode of the run that wrote
+/// it, and from a finding to the page it read.
+pub const FROM: &str = "FROM";
+/// The label of the edge from an episode to the next episode of its scope.
+pub const NEXT: &str = "NEXT";
+
+/// The property of the `Meta` node that records the edge layout of the
+/// directory.
+pub const EDGES: &str = "edges";
+
 /// The property that carries the embedding of a fact, an episode or a
 /// note.
 pub const EMBEDDING: &str = "embedding";
@@ -78,6 +90,8 @@ pub trait Reads {
     /// in id order.
     fn find(&self, label: &str, property: &str, value: &Value)
     -> Result<Vec<u64>, AletheiaDbError>;
+    /// The current edges `label` out of the node `id`.
+    fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
 }
 
 impl Reads for WriteTx<'_> {
@@ -93,6 +107,10 @@ impl Reads for WriteTx<'_> {
     ) -> Result<Vec<u64>, AletheiaDbError> {
         self.find_nodes(label, property, value)
     }
+
+    fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.outgoing(id, Some(label))
+    }
 }
 
 impl Reads for ReadTx<'_> {
@@ -107,6 +125,10 @@ impl Reads for ReadTx<'_> {
         value: &Value,
     ) -> Result<Vec<u64>, AletheiaDbError> {
         self.find_nodes(label, property, value)
+    }
+
+    fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.outgoing(id, Some(label))
     }
 }
 
@@ -201,16 +223,14 @@ pub fn vector(values: &[f32]) -> Value {
     )
 }
 
-/// Ends the valid time of each node in `nodes` at `at`.
+/// Ends the valid time of each node in `nodes` and of its edges at `at`.
 pub fn retract_all(
     tx: &mut WriteTx<'_>,
     nodes: &[NodeView],
     at: autumn_plugin_aletheiadb::AletheiaTime,
 ) -> Result<(), AletheiaDbError> {
-    for node in nodes {
-        tx.retract_node(node.id, at)?;
-    }
-    Ok(())
+    let ids: Vec<u64> = nodes.iter().map(|node| node.id).collect();
+    super::edges::retract(tx, &ids, at)
 }
 
 #[cfg(test)]

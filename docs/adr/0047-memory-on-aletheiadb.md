@@ -78,9 +78,9 @@ durable workflow continues as new. The temporal vector index waited for
   | Label | One per | Holds |
   |---|---|---|
   | `MemoryScope` | scope | the blocks as one JSON value (small: each block has a limit) |
-  | `Fact` | version of an entry | the block, the text, the flow labels, an embedding |
+  | `Fact` | version of an entry | the block, the text, the flow labels, an embedding, the edit key and its run (amended 2026-12-08) |
   | `EditKey` | memory edit key | the key, the error or none, a sequence number |
-  | `EpisodeLog` | scope | the generation, the drop count, the next sequence number |
+  | `EpisodeLog` | scope | the generation, the drop count, the next sequence number, the newest episode (amended 2026-12-08) |
   | `Episode` | episode | the text, the time, how the op ended, an embedding |
   | `LogEntry` | episode in the log | the episode id, the consolidated flag, its place |
   | `LogKey` | key of the log | the key and its place |
@@ -95,7 +95,8 @@ durable workflow continues as new. The temporal vector index waited for
     appears gets a `Fact` node. An entry that goes away keeps its node: the
     store sets `ended_ms` and takes away its `live` key, so no later edit
     finds it as an entry. A replace links the new `Fact` to the old one in
-    `replaces`.
+    `replaces`, and with a `REPLACES` edge (amended 2026-12-08, [ADR: the
+    memory writes its edges](memory-writes-its-edges.md)).
   - The episode log is split up, so a change writes only what changed. The
     log grows by one episode per op, and a node keeps every version. One
     value would write the whole log again for each op.

@@ -47,7 +47,7 @@ and signals.
 The first run flagged forty statements. Fifteen indexes on the stores
 fix the lookups by status, by owner row and by time. An index has
 `IF NOT EXISTS`, so an older file gets it at its next open with no new
-schema version. Three reads change:
+schema version. Four reads change:
 
 - **The turns of a past conversation.** Each turn matched its op against
   each event of its run in a correlated subquery, and each event against
@@ -55,6 +55,14 @@ schema version. Three reads change:
   events. Now one pass reads the type, the name and the message id of
   each event of the run once, and a second read takes the one state that
   each turn shows.
+- **The open of a past conversation.** It numbered every op of the
+  history by the clears before it, twice for each open: once to check the
+  id and once to read the turns. So its work grew with the whole history.
+  Now two bounds walk the signals from the id to the nearest clear on each
+  side, and the turns are one range of `signal_seq`. The work grows with
+  the conversation alone. `cargo xtask profile sql` measures it, and
+  `docs/sql-profiles/conversation-open/` keeps the counters before and
+  after.
 - **The run log.** It sorted every run by `coalesce(started_at, 0)`. A run
   takes its row when it starts, so the row order is the start order, and
   the newest rows come first with no sort. The failed runs use the state

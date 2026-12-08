@@ -31,6 +31,7 @@ batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "http_models"

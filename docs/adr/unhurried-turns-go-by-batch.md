@@ -97,6 +97,15 @@ for the count of batches in flight.
   too. A 400, 403, 404 or 422 at submit means the model has no batch
   price or the key may not batch. Then every later call of that model
   goes live without a try until the restart, with one warning in the log.
+- **A failed batch keeps its reason** (issue 231). lg logs each failed
+  batch at warn, with its id and what the provider said: the `errors` and
+  `error` of the batch object and its `error_file_id`, or the error and
+  status of the row. A batch with the status `failed`, or a row with a
+  400, 403, 404 or 422, is a refusal of the request itself. When the
+  provider refuses two batches of one model in a row with the same words,
+  lg marks the model refused, as for a refused submit. An expired or
+  cancelled batch and an upstream fault can pass, so they count for
+  nothing. A batch that answers clears the last refusal.
 - **The kernel is proved.** `littleguy_core::batch_wait::next` decides
   each step: take the answer, wait, yield or go live. `wait_minutes`
   picks the budget. `formal/verus/src/batch_wait.rs` proves that a call

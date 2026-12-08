@@ -465,3 +465,111 @@ async fn a_stalled_poll_ends_with_its_slice() -> TestResult {
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     Ok(())
 }
+
+/// A batch that the provider refused, with the error of OpenAI's shape.
+fn refused(message: &str) -> Value {
+    json!({
+        "id": "batch_1",
+        "status": "failed",
+        "error_file_id": "file_1",
+        "errors": {"object": "list", "data": [{"code": "invalid_request", "message": message, "line": 1}]},
+        "results": null,
+    })
+}
+
+#[tokio::test]
+async fn the_same_refusal_twice_marks_the_model_refused() -> TestResult {
+    let (base, seen) = serve(vec![
+        (202, created()),
+        (200, refused("Unknown field: reasoning")),
+        (200, completion("live one")),
+        (202, created()),
+        (200, refused("Unknown field: reasoning")),
+        (200, completion("live two")),
+        (200, completion("live three")),
+    ])
+    .await?;
+    let model = model(&base, Arc::new(Book::default()), Pace::shared())?;
+    model.chat(&ask("one")).await?;
+    model.chat(&ask("two")).await?;
+    model.chat(&ask("three")).await?;
+    assert_eq!(
+        lines(&seen)?,
+        [
+            "POST batches",
+            "GET batches/batch_1",
+            "POST chat/completions",
+            "POST batches",
+            "GET batches/batch_1",
+            "POST chat/completions",
+            // The third call goes live with no try.
+            "POST chat/completions",
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failure_that_can_pass_or_a_new_refusal_keeps_batching() -> TestResult {
+    let expired = json!({"id": "batch_1", "status": "expired", "results": null});
+    let (base, seen) = serve(vec![
+        (202, created()),
+        (200, expired.clone()),
+        (200, completion("live one")),
+        (202, created()),
+        (200, expired),
+        (200, completion("live two")),
+        (202, created()),
+        (200, refused("Unknown field: reasoning")),
+        (200, completion("live three")),
+        (202, created()),
+        (200, refused("Unknown field: tools")),
+        (200, completion("live four")),
+        (202, created()),
+        (200, refused("Unknown field: tools")),
+        (200, completion("live five")),
+    ])
+    .await?;
+    let model = model(&base, Arc::new(Book::default()), Pace::shared())?;
+    for text in ["one", "two", "three", "four", "five"] {
+        model.chat(&ask(text)).await?;
+    }
+    let sent = lines(&seen)?;
+    // Two expired batches and two refusals of another kind each send a
+    // batch. Only the fifth call repeats the fourth refusal.
+    assert_eq!(
+        sent.iter().filter(|line| *line == "POST batches").count(),
+        5
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_that_answers_between_two_refusals_resets_the_count() -> TestResult {
+    let id = custom_id_of("two").await?;
+    let (base, seen) = serve(vec![
+        (202, created()),
+        (200, refused("Unknown field: reasoning")),
+        (200, completion("live one")),
+        (202, created()),
+        (200, finished(&id, "batched two")),
+        (202, created()),
+        (200, refused("Unknown field: reasoning")),
+        (200, completion("live three")),
+        (202, created()),
+        (200, finished("lg-none", "never read")),
+    ])
+    .await?;
+    let model = model(&base, Arc::new(Book::default()), Pace::shared())?;
+    for text in ["one", "two", "three"] {
+        model.chat(&ask(text)).await?;
+    }
+    // The fourth call still sends a batch.
+    let _ = tokio::time::timeout(Duration::from_secs(2), model.chat(&ask("four"))).await;
+    let sent = lines(&seen)?;
+    assert_eq!(
+        sent.iter().filter(|line| *line == "POST batches").count(),
+        4
+    );
+    Ok(())
+}

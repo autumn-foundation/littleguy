@@ -31,7 +31,9 @@ use autumn_harvest_agent::{
     AgentHarness, AgentMemory, AgentProfile, ConsolidateAll, EpisodeSettings,
 };
 use autumn_harvest_sqlite::{SqliteError, SqliteRuntime};
-use littleguy_core::{Config, MemoryBackend, MemoryConfig};
+use littleguy_core::MemoryConfig;
+#[cfg(any(feature = "aletheia", test))]
+use littleguy_core::{Config, MemoryBackend};
 use littleguy_stores::SqliteStores;
 
 /// The file name of the memory store, beside the database.
@@ -117,6 +119,9 @@ pub enum Stores {
 /// The store that `config` asks for. With no `backend`, a build with the
 /// `aletheia` feature takes AletheiaDB, with or without `[durability]`
 /// (ADR `aletheiadb-memory-is-durable`). A build without it takes SQLite.
+/// Only a build with `aletheia` has a choice to make, and the tests check
+/// both builds.
+#[cfg(any(feature = "aletheia", test))]
 #[must_use]
 pub fn backend(config: &Config) -> MemoryBackend {
     config
@@ -310,11 +315,12 @@ async fn open_durable_with(
     let dir = durability.memory_path()?;
     let data = dir.join(crate::durability::DATA_DIR);
     move_into_fleet(&aletheia::path_for(db), &dir, &data, &embedder).await?;
-    if data.exists() {
-        AletheiaStores::settle(&data, &embedder).await?;
-        if history == 0 {
-            AletheiaStores::forget_history(&data)?;
-        }
+    // A crash between two steps of a move can leave no `data/`, only the
+    // checked copy beside it. The settle promotes it, so it runs before the
+    // fleet looks for `data/`. With no journal it does nothing.
+    AletheiaStores::settle(&data, &embedder).await?;
+    if history == 0 && data.exists() {
+        AletheiaStores::forget_history(&data)?;
     }
     let stores = match open_on_fleet(durability, &embedder, history, &data).await? {
         Err(OpenError::Dimensions { stored, .. }) => {
@@ -330,9 +336,11 @@ async fn open_durable_with(
         .context("the tenant database is closed")?
         .path()
         .to_path_buf();
-    let rows = SqliteStores::open_shared(&tenant)
-        .with_context(|| format!("opening the stores in {}", tenant.display()))?;
-    import_once(&stores, Some(&rows), &tenant, &dir).await?;
+    // The first durable start moves the rows of `memory.db` into the
+    // tenant here, before the import reads it. The daemon opens the same
+    // stores later, and the move runs once.
+    let rows = open(db, Some(&tenant))?;
+    import_once(&stores, Some(&*rows), &tenant, &dir).await?;
     Ok(Arc::new(stores))
 }
 
@@ -970,6 +978,82 @@ mod tests {
         assert_eq!(
             mark_entries(&*stores).await,
             vec![String::from("Mark drinks tea")]
+        );
+        drop(stores);
+        durability.close().await;
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_durable_start_moves_memory_db_before_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        std::fs::create_dir_all(&volume).unwrap();
+        // A home on the SQLite memory, before any durability.
+        {
+            let old = open(&db, None).unwrap();
+            add_fact(&*old, "Mark drinks tea").await;
+        }
+        let durability = durable(&volume, &replica).await;
+        let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(!path_for(&db).exists());
+        assert!(volume.join(IMPORTED_FILE).exists());
+        drop(stores);
+        durability.close().await;
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_start_finishes_a_move_that_stopped_before_its_promote() {
+        use littleguy_stores::aletheia::reembed;
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        drop(stores);
+        durability.close_memory().await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
+            .await
+            .unwrap();
+        drop(stores);
+        durability.close_memory().await;
+        // A crash after the retire of the old directory and before the
+        // promote of the checked copy: no `data/`, only the copy beside it.
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        let mut journal = reembed::status(&data).unwrap().unwrap();
+        journal.phase = littleguy_core::reembed::Phase::Ready;
+        std::fs::write(
+            reembed::journal_path(&data),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&data, reembed::next_path(&data)).unwrap();
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(data.is_dir());
+        assert!(!reembed::next_path(&data).exists());
+        assert_eq!(
+            reembed::status(&data).unwrap().unwrap().phase,
+            littleguy_core::reembed::Phase::Done
         );
         drop(stores);
         durability.close().await;

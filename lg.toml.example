@@ -101,8 +101,9 @@ pass_episodes = 8
 # pass_tokens = 32000
 ## The store of the blocks and the episode log (ADR 0047). `aletheia`
 ## keeps every version of each fact and every episode, so `recall` finds
-## them by meaning. `sqlite` keeps them in memory.db. The default is
-## aletheia, or sqlite with [durability].
+## them by meaning. `sqlite` keeps them in memory.db, or in the tenant
+## database with [durability]. The default is aletheia. With
+## [durability], the AletheiaDB memory ships with the tenant.
 # backend = "aletheia"
 
 ## The endpoint that embeds facts, episodes and recall queries: any server

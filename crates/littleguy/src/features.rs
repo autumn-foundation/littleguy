@@ -204,17 +204,6 @@ pub fn missing(what: &str, feature: &str) -> String {
 ///
 /// Returns an error that names each section and its missing feature.
 pub fn check(config: &Config) -> Result<()> {
-    // Durability ships SQLite files only. The AletheiaDB directory waits
-    // for a later step (ADR 0047, ADR `durability`). With durability, the
-    // backend is AletheiaDB only when the config asks.
-    if config.durability.is_some()
-        && crate::memory::backend(config) == littleguy_core::MemoryBackend::Aletheia
-    {
-        bail!(
-            "memory.backend = \"aletheia\" does not run with [durability] yet: it ships SQLite \
-             files only. Set memory.backend = \"sqlite\", or remove [durability]"
-        );
-    }
     let needs = [
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
@@ -432,18 +421,24 @@ mod tests {
     }
 
     #[test]
-    fn aletheia_memory_does_not_run_with_durability_yet() {
+    fn aletheia_memory_runs_with_durability() {
         let config = parse(
             "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"\n[durability.replica]\npath = \"/tmp/replica\"",
         );
-        let error = check(&config).unwrap_err().to_string();
-        assert!(error.contains("memory.backend"), "{error}");
-        // Durability with no backend keeps the memory in its tenant database.
+        let result = check(&config);
+        if has("aletheia") && has("durability") {
+            result.unwrap();
+        } else {
+            assert!(result.is_err());
+        }
+        // Durability with no backend takes the default of the build.
         let plain = parse("owner = \"mark\"\n[durability.replica]\npath = \"/tmp/replica\"");
-        assert_eq!(
-            crate::memory::backend(&plain),
+        let expected = if has("aletheia") {
+            littleguy_core::MemoryBackend::Aletheia
+        } else {
             littleguy_core::MemoryBackend::Sqlite
-        );
+        };
+        assert_eq!(crate::memory::backend(&plain), expected);
     }
 
     #[test]

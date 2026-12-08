@@ -293,3 +293,97 @@ fn serve_refuses_an_old_fleet_section_and_the_tenant_flag() -> TestResult {
     assert!(String::from_utf8(output.stderr)?.contains("--tenant"));
     Ok(())
 }
+
+/// The files under `dir`, as paths relative to it.
+#[cfg(feature = "aletheia")]
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else if let Ok(relative) = path.strip_prefix(base) {
+                out.push(relative.display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// The AletheiaDB memory ships beside the tenant, and a new home brings it
+/// back (ADR `aletheiadb-memory-is-durable`).
+#[cfg(feature = "aletheia")]
+#[test]
+fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
+    let host = host()?;
+    // No backend: AletheiaDB is the default with durability too.
+    let config =
+        std::fs::read_to_string(&host.config)?.replace("[memory]\nbackend = \"sqlite\"\n", "");
+    std::fs::write(&host.config, &config)?;
+    let running = serve(&host)?;
+    answer(&chat(&host, "m-1", "tea")?)?;
+    stop(running)?;
+    assert!(exists(&host.path("fleet/memory/mark.aletheia/data")));
+    assert!(!exists(&host.path("memory.aletheia")));
+    let replica = host.path("replica");
+    let shipped = files_under(&replica.join("littleguy/tenants/mark/memory"));
+    assert!(
+        shipped.iter().any(|file| file.ends_with("manifest.json")),
+        "no generation of the memory: {shipped:?}"
+    );
+
+    // A new home with the same replica restores the memory before it opens.
+    let fresh = tempfile::tempdir()?;
+    let other = Host {
+        config: fresh.path().join("lg.toml"),
+        db: fresh.path().join("lg.db"),
+        socket: fresh.path().join("lg.sock"),
+        dir: fresh,
+    };
+    std::fs::write(
+        &other.config,
+        format!(
+            "owner = \"mark\"\n[ui]\nbind = \"127.0.0.1:0\"\n[durability]\nrestore_missing = true\n\
+             [durability.replica]\npath = \"{}\"\n",
+            replica.display()
+        ),
+    )?;
+    let log = other.path("serve.log");
+    let child = Command::new(LG)
+        .arg("--socket")
+        .arg(&other.socket)
+        .arg("serve")
+        .arg("--config")
+        .arg(&other.config)
+        .arg("--db")
+        .arg(&other.db)
+        .env("LG_LOG", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log)?)
+        .spawn()?;
+    let running = Running(child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while std::os::unix::net::UnixStream::connect(&other.socket).is_err() {
+        if Instant::now() > deadline {
+            return Err(format!("{} did not answer", other.socket.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The run of the first home came along: the id is a duplicate.
+    assert_eq!(
+        answer(&chat(&other, "m-1", "tea")?)?,
+        "(already delivered) littleguy (offline): you said 'tea'"
+    );
+    stop(running)?;
+    let text = std::fs::read_to_string(&log)?;
+    assert!(
+        text.contains("fleet database restored from its generations"),
+        "the memory did not come back: {text}"
+    );
+    assert!(exists(&other.path("fleet/memory/mark.aletheia/data")));
+    assert!(!text.contains("the memory does not open"), "{text}");
+    Ok(())
+}

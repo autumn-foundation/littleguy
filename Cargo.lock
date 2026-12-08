@@ -4292,6 +4292,7 @@ dependencies = [
  "autumn-harvest-agent",
  "autumn-harvest-plugin",
  "autumn-harvest-sqlite",
+ "autumn-plugin-aletheiadb",
  "autumn-plugin-markstream",
  "autumn-plugin-slack",
  "autumn-web 0.11.0",

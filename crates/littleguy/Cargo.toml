@@ -37,6 +37,7 @@ littleguy-channels = { workspace = true }
 littleguy-core = { workspace = true }
 littleguy-models = { workspace = true }
 littleguy-stores = { workspace = true }
+autumn-plugin-aletheiadb = { workspace = true, optional = true }
 littleguy-tools = { workspace = true }
 rustix = { workspace = true }
 san-mateo = { version = "0.2", optional = true }
@@ -154,7 +155,7 @@ history = ["littleguy-stores/history"]
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs
 # `openai`.
-aletheia = ["littleguy-stores/aletheia"]
+aletheia = ["littleguy-stores/aletheia", "dep:autumn-plugin-aletheiadb"]
 # `connect`: the assistant finds the facts and episodes that link two or
 # more topics, through the Muse engine of AletheiaDB (ADR 0049).
 semantic-reasoning = ["aletheia", "littleguy-stores/semantic-reasoning"]
@@ -217,8 +218,9 @@ projects = ["patches"]
 # back on a new disk (ADR `durability`). With `[durability.ownership]`,
 # the host claims its slots in zerg and ships under the epoch (ADR 0053).
 # It needs the `sqlite` backend of autumn-web. The plugin of `camel` then
-# needs it too.
-durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "dep:tokio-util"]
+# needs it too. With `aletheia`, the memory directory ships as generations
+# on the fleet of the AletheiaDB plugin (ADR `aletheiadb-memory-is-durable`).
+durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "autumn-plugin-aletheiadb?/fleet", "dep:tokio-util"]
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }

@@ -241,6 +241,16 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config
 }
 
+/// The settings of the memory directory on a durable fleet.
+///
+/// They are those of [`AletheiaStores::open`] for an embedder of
+/// `dimensions` and `history` snapshots (ADR
+/// `aletheiadb-memory-is-durable`). The fleet sets the path.
+#[must_use]
+pub fn fleet_template(dimensions: u32, history: usize) -> AletheiaDbConfig {
+    db_config(String::new(), dimensions, history)
+}
+
 /// Removes the record of the temporal vector index from the directory at
 /// `path`, so the next open does not turn it on with old settings.
 fn forget_history(path: &str) -> std::io::Result<()> {
@@ -357,9 +367,99 @@ impl AletheiaStores {
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");
+        Self::assemble(
+            db,
+            health::dir_of(&path, on_disk),
+            embedder,
+            lock,
+            history,
+            open_millis,
+        )
+        .await
+    }
+
+    /// Runs the store on `db`, which a durable fleet opened at the data
+    /// directory `dir` (ADR `aletheiadb-memory-is-durable`). The fleet
+    /// holds the lock of the directory, so the store takes none. Open `db`
+    /// with [`fleet_template`] of the same `history`.
+    ///
+    /// The fleet opens the directory, so this call cannot move it. Call
+    /// [`settle`](Self::settle) before the fleet opens it. On
+    /// [`OpenError::Dimensions`], close the database, call
+    /// [`move_dimensions`](Self::move_dimensions), and open it again.
+    /// `open_millis` is how long the fleet took to open it, for the health
+    /// of the memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Dimensions`] when the directory holds vectors of
+    /// other dimensions, or an error when a store call fails.
+    pub async fn on_fleet(
+        db: AletheiaDb,
+        dir: &Path,
+        embedder: Arc<dyn Embedder>,
+        history: usize,
+        open_millis: u64,
+    ) -> Result<Self, OpenError> {
+        Self::assemble(
+            db,
+            Some(dir.to_path_buf()),
+            embedder,
+            None,
+            history,
+            open_millis,
+        )
+        .await
+    }
+
+    /// Finishes a move to new embeddings that a crash left in `dir`. It
+    /// does nothing when no move is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Move`] when the move stops.
+    pub async fn settle(dir: &Path, embedder: &Arc<dyn Embedder>) -> Result<(), OpenError> {
+        Ok(reembed::settle(dir, embedder).await?)
+    }
+
+    /// Moves the closed directory `dir`, which holds vectors of `stored`
+    /// dimensions, to the length of `embedder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Move`] when the move stops. The directory then
+    /// stays as it was, and [`settle`](Self::settle) resumes the move.
+    pub async fn move_dimensions(
+        dir: &Path,
+        embedder: &Arc<dyn Embedder>,
+        stored: u32,
+    ) -> Result<(), OpenError> {
+        Ok(reembed::begin(dir, embedder, stored).await?)
+    }
+
+    /// Removes the record of the temporal vector index from `dir`. The
+    /// index is derived data, so the next open fills it again with the
+    /// settings of the config.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file is there and does not go.
+    pub fn forget_history(dir: &Path) -> std::io::Result<()> {
+        forget_history(&dir.to_string_lossy())
+    }
+
+    /// The store on the open database `db`, after its checks.
+    async fn assemble(
+        db: AletheiaDb,
+        dir: Option<PathBuf>,
+        embedder: Arc<dyn Embedder>,
+        lock: Option<Arc<std::fs::File>>,
+        history: usize,
+        open_millis: u64,
+    ) -> Result<Self, OpenError> {
         let store = Self {
             db: health::Db::new(db),
-            dir: health::dir_of(&path, on_disk),
+            dir,
             history,
             opened_ms: now_ms(),
             open_millis,

@@ -4,6 +4,9 @@
 
 Accepted, 2026-11-14.
 
+Amended 2026-12-08 by [ADR: memory makes room](memory-makes-room.md): a
+reflection that also cleans up a full block may write the memory blocks.
+
 ## Context
 
 Each night a consolidation pass turns the episodes of the day into facts

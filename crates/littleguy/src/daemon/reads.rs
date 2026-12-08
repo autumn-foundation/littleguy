@@ -197,6 +197,7 @@ impl View {
             }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
+            Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
             Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
             Request::Recall { .. } => Ok(self.recall(request).await),

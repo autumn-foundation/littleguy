@@ -200,6 +200,9 @@ pub enum Request {
     Plans,
     /// The notes of the assistant. Only the owner may.
     Notes,
+    /// The entries that left a memory block, newest first (ADR
+    /// `memory-makes-room`). Only the owner may.
+    MemoryLeft,
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
@@ -591,6 +594,21 @@ pub struct NoteEntry {
     pub text: String,
     /// When it last changed, in epoch milliseconds.
     pub updated_ms: i64,
+}
+
+/// One entry that left a memory block (ADR `memory-makes-room`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftEntry {
+    /// The label of the block, such as `memory`.
+    pub block: String,
+    /// The whole text of the entry.
+    pub entry: String,
+    /// The flow labels of the entry.
+    pub labels: Vec<String>,
+    /// The new text of a replace. `None` for a remove.
+    pub replaced_by: Option<String>,
+    /// When it left, in epoch milliseconds.
+    pub at_ms: i64,
 }
 
 /// One hit of a `recall` (ADR 0061). It is the row of the `recall` tool.
@@ -1020,6 +1038,11 @@ pub enum Response {
     Notes {
         /// Each note.
         notes: Vec<NoteEntry>,
+    },
+    /// The entries that left a memory block, newest first.
+    MemoryLeft {
+        /// Each entry.
+        entries: Vec<LeftEntry>,
     },
     /// The SQL profile of this process (ADR sql-profiling).
     SqlProfile {

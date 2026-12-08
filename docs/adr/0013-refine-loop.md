@@ -97,6 +97,14 @@ one by replay and picks a winner. littleguy cannot use it as it stands:
 - **The owner can write a version too.** `lg refine put <file>` stores an
   overlay JSON file. `{}` is the config profile with no change, so an owner
   turns every overlay off by putting and activating it.
+- **A rollback undoes the last move only** (amended 2026-12-08, issue
+  #126). The engine store moves back to the version before the last
+  move. So a second rollback undoes the first, and v1, v2, v3 then
+  rollback, rollback gives v3 again, not v1. An undo stack would change
+  what a retried rollback does (see above), so the toggle stays. With
+  no earlier activation, the error tells the owner to put and activate
+  `{}`. The daemon also puts each engine error that says "the kind" in
+  the words of an owner.
 - **Every command goes through the daemon.** The daemon holds the store,
   so the socket checks that the owner sends each request, as it does for
   approvals.

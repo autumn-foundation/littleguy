@@ -3397,7 +3397,7 @@ async fn serve_connection(
         .context("reading the request")?;
     let response = if line.len() > MAX_REQUEST_BYTES {
         Response::Error {
-            message: format!("the request is longer than {MAX_REQUEST_BYTES} bytes"),
+            message: crate::protocol::too_long(),
         }
     } else {
         match serde_json::from_str::<Request>(&line) {
@@ -4302,10 +4302,13 @@ mod tests {
                 .unwrap();
             let bad_json = raw(&socket, b"not json\n").await;
             let too_long = raw(&socket, &vec![b'x'; MAX_REQUEST_BYTES + 2]).await;
+            // Issue #126: the daemon answers and closes before it reads a
+            // large line. The client still gets the reason.
+            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20]).await;
             stop_tx.send(()).unwrap();
-            (reply, bad_json, too_long)
+            (reply, bad_json, (too_long, huge))
         };
-        let (served, (reply, bad_json, too_long)) = tokio::join!(
+        let (served, (reply, bad_json, (too_long, huge))) = tokio::join!(
             run(daemon, listener, Links::default(), None, jobs(UID).1, stop),
             client
         );
@@ -4318,6 +4321,11 @@ mod tests {
         assert!(
             matches!(&too_long, Response::Error { message } if message.contains("longer than")),
             "{too_long:?}"
+        );
+        assert_eq!(
+            huge.map_err(|error| format!("{error:#}")),
+            Ok(too_long),
+            "a huge line gets the same answer"
         );
     }
 

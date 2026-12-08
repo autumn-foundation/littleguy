@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, OverlayEntry, PairEntry, Request,
-    Response, Speaker, Turn, WorkspaceEntry,
+    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES, OverlayEntry,
+    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -32,10 +32,33 @@ pub fn fresh_message_id() -> String {
 
 /// Sends `request` to the daemon on `socket` and returns its answer.
 ///
+/// A request line above [`MAX_REQUEST_BYTES`] does not go. The answer is
+/// then the error that the daemon gives for it (issue #126).
+///
 /// # Errors
 ///
 /// Returns an error when no daemon answers, or the answer is not valid.
 pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    if line.len() > MAX_REQUEST_BYTES {
+        return Ok(Response::Error {
+            message: too_long(),
+        });
+    }
+    exchange(socket, &line).await
+}
+
+/// Sends one request `line` to the daemon on `socket` and reads the answer.
+///
+/// The daemon can answer and close before it reads the whole line. Then
+/// the write fails, but the answer is already here. So the answer comes
+/// first, and a failed write is the error only when no answer came.
+///
+/// # Errors
+///
+/// Returns an error when no daemon answers, or the answer is not valid.
+pub async fn exchange(socket: &Path, line: &[u8]) -> Result<Response> {
     let stream = UnixStream::connect(socket).await.with_context(|| {
         format!(
             "no daemon answers on {}. Start one with `lg serve`",
@@ -43,19 +66,20 @@ pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
         )
     })?;
     let (read, mut write) = stream.into_split();
-    let mut line = serde_json::to_vec(request)?;
-    line.push(b'\n');
-    write
-        .write_all(&line)
-        .await
-        .context("sending the message")?;
+    let sent = write.write_all(line).await;
+    if sent.is_err() {
+        // The drop closes the write side. A daemon that still reads gets
+        // the end of the line and answers, so the read cannot wait forever.
+        drop(write);
+    }
     let mut answer = String::new();
-    BufReader::new(read)
-        .read_line(&mut answer)
-        .await
-        .context("reading the answer")?;
-    if answer.is_empty() {
-        bail!("the daemon closed the connection without an answer");
+    let read = BufReader::new(read).read_line(&mut answer).await;
+    if !answer.ends_with('\n') {
+        sent.context("sending the message")?;
+        read.context("reading the answer")?;
+        if answer.is_empty() {
+            bail!("the daemon closed the connection without an answer");
+        }
     }
     serde_json::from_str(&answer).context("the answer is not valid")
 }
@@ -1009,5 +1033,36 @@ mod tests {
         };
         let error = send(&socket, &request).await.unwrap_err().to_string();
         assert!(error.contains("none.sock"), "{error}");
+    }
+
+    /// A chat whose request line, with its newline, has `bytes` bytes.
+    fn chat_of(bytes: usize) -> Request {
+        let chat = |text: String| Request::Chat {
+            message_id: String::from("m"),
+            text,
+        };
+        let empty = serde_json::to_vec(&chat(String::new())).unwrap().len() + 1;
+        chat("x".repeat(bytes - empty))
+    }
+
+    /// Issue #126: the client refuses a line above the cap before it
+    /// connects, with the answer of the daemon. A line at the cap goes.
+    #[tokio::test]
+    async fn a_request_above_the_cap_is_refused_before_it_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("none.sock");
+        let above = send(&socket, &chat_of(MAX_REQUEST_BYTES + 1)).await;
+        assert_eq!(
+            above.unwrap(),
+            Response::Error {
+                message: too_long()
+            }
+        );
+        let at = send(&socket, &chat_of(MAX_REQUEST_BYTES)).await;
+        let error = at.unwrap_err().to_string();
+        assert!(
+            error.contains("none.sock"),
+            "a line at the cap goes: {error}"
+        );
     }
 }

@@ -63,6 +63,29 @@ pub const SKILLS_ID: &str = "lg-skills";
 /// fit the ceilings gets its reason back on the next attempt.
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// The error text of a rollback with no earlier activation. It tells the
+/// owner how to use the config profile again.
+pub const NOTHING_TO_ROLL_BACK: &str = "no version was active before the current one, so \
+     rollback cannot move. To use the config profile again, put the overlay {} and activate it";
+
+/// The error text for an unknown overlay `version`.
+#[must_use]
+pub fn unknown_version(version: u64) -> String {
+    format!("no overlay version {version}")
+}
+
+/// `error` in the words of an owner. The engine says "the kind" in two
+/// errors. An owner does not know that term (issue #126).
+fn for_owner(error: OverlayStoreError) -> anyhow::Error {
+    match error {
+        OverlayStoreError::UnknownVersion { version } => {
+            anyhow::anyhow!(unknown_version(version.get()))
+        }
+        OverlayStoreError::NoEarlierActivation => anyhow::anyhow!(NOTHING_TO_ROLL_BACK),
+        other => other.into(),
+    }
+}
+
 /// The path of the overlay store for the database `db`.
 #[must_use]
 pub fn path_for(db: &Path) -> PathBuf {
@@ -445,12 +468,13 @@ impl Refine {
                     head: now.head,
                 })
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(for_owner(error)),
         }
     }
 
     /// Activates the version that was active before the current one, by
-    /// `owner`.
+    /// `owner`. A second rollback undoes the first. It does not walk the
+    /// history.
     ///
     /// # Errors
     ///
@@ -462,7 +486,8 @@ impl Refine {
         let Rollback { from, to } = self
             .store
             .rollback(ASSISTANT_KIND, Provenance::operator(owner))
-            .await?;
+            .await
+            .map_err(for_owner)?;
         let from = from.get();
         let to = to.get();
         // The rollback moves from the last move that the store reads. It is

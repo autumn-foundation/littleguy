@@ -361,7 +361,8 @@ enum RefineCommand {
         /// The version, from `lg refine list`.
         version: u64,
     },
-    /// Activate the version that was active before the current one.
+    /// Activate the version that was active before the current one. A
+    /// second rollback undoes the first.
     Rollback,
 }
 

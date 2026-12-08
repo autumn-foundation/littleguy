@@ -1399,7 +1399,7 @@ section, talk to the assistant for a while, then ask for a proposal:
 
 ```toml
 [refine]
-messages = 40      # the transcript tail that a proposal reads, 1 to 500
+messages = 40      # the transcript tail that a proposal reads, 1 or more
 dimension = "inv"  # "inv": how it works; "dom": what it knows of your domain
 ```
 
@@ -1411,6 +1411,11 @@ lg refine activate 1   # the next message runs on it
 lg refine rollback     # back to the version before
 lg refine put base.json   # your own overlay; {} is the config profile
 ```
+
+A rollback undoes the last move only. A second rollback undoes the
+first, so it does not walk back through the history. To use a version
+from further back, activate it by its number. To use the config profile
+again, put `{}` and activate it.
 
 An overlay can change the system prompt, guardrails, tool guidance and
 skills, and narrow the bounds. It cannot raise a bound or pick another
@@ -1607,6 +1612,12 @@ assistant ends its run after each message, and after a reload or a start
 The socket has mode 0600. The daemon also reads the peer credentials of each
 connection. Only the user who runs the daemon reaches the assistant from the
 socket, and only that user may pair, list or unpair.
+
+A request is one JSON line of at most 64 KiB (65536 bytes), with its
+newline. The daemon refuses a longer line with an `error` and closes the
+connection before it reads the rest. So a client that gets a write error
+must still read the answer line: it gives the reason. `lg` refuses such a
+request before it sends it.
 
 A `reply` on the socket carries the `usage` of its op: the model calls that
 its drive recorded in the cost ledger, their tokens, the cost of the priced

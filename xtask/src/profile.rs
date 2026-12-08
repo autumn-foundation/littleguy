@@ -153,7 +153,7 @@ pub fn bench(root: &Path, args: &BenchArgs) -> Result<()> {
 }
 
 /// The directory of the daemon profiles.
-fn out_dir(root: &Path) -> PathBuf {
+pub fn out_dir(root: &Path) -> PathBuf {
     root.join("target").join("profile")
 }
 
@@ -188,7 +188,7 @@ pub const DAEMON_CONFIG: &str = "owner = \"profile\"\n\n\
      [ui]\nbind = \"127.0.0.1:0\"\n";
 
 /// Builds `lg` in the `profiling` profile and returns its path.
-fn build_lg(root: &Path) -> Result<PathBuf> {
+pub fn build_lg(root: &Path) -> Result<PathBuf> {
     sh::cargo()
         .args([
             "build",
@@ -206,16 +206,23 @@ fn build_lg(root: &Path) -> Result<PathBuf> {
     Ok(root.join("target").join("profiling").join("lg"))
 }
 
-/// A daemon under valgrind. Drop stops it, so a failed run leaves no
+/// A daemon, under valgrind or not. Drop stops it, so a failed run leaves no
 /// process behind.
-struct Daemon {
+pub struct Daemon {
     child: Child,
 }
 
 impl Daemon {
+    /// Starts `process` as the daemon.
+    pub fn spawn(process: &mut Process) -> Result<Self> {
+        Ok(Self {
+            child: process.spawn().context("starting the daemon")?,
+        })
+    }
+
     /// Stops the daemon with SIGTERM. Valgrind writes its output when the
     /// program ends on a signal, so the profile holds the whole run.
-    fn stop(mut self) -> Result<()> {
+    pub fn stop(mut self) -> Result<()> {
         sh::cmd("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .run()?;
@@ -240,14 +247,14 @@ impl Drop for Daemon {
 
 /// The search path of the shell, the one variable that the profiled
 /// processes keep.
-fn path_env() -> Vec<(&'static str, String)> {
+pub fn path_env() -> Vec<(&'static str, String)> {
     std::env::var("PATH")
         .map(|path| vec![("PATH", path)])
         .unwrap_or_default()
 }
 
 /// Waits until `socket` exists, or fails when the daemon exits first.
-fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<()> {
+pub fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<()> {
     let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         if socket.exists() {

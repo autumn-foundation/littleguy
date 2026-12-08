@@ -199,6 +199,71 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
     })
 }
 
+/// The op signals of `agent` that clear the transcript.
+///
+/// The signals lead and each looks up its run, so a walk by `signal_seq`
+/// stops at the first clear. `CROSS JOIN` keeps that order.
+const CLEARS: &str = "\
+    FROM harvest_signals AS s \
+    CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+    WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+    AND coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript'";
+
+/// One turn of a part: its `signal_seq`, its text, its run and its key.
+type PartTurn = (i64, String, String, Option<String>);
+
+/// The turns of the part that holds the op signal `id`, oldest first.
+/// `None` when `id` is not the first turn of its part.
+///
+/// A part is the stretch from the last clear at or before `id` up to the
+/// first clear after it. Each bound walks the signals from `id` and stops
+/// at the first clear, and the turns are a range of `signal_seq` in its
+/// order, with no sort. So the read grows with the conversation and not
+/// with the history. An earlier
+/// query numbered every op of the history to find the part, twice for
+/// each open (ADR sql-profiling).
+fn part_turns(
+    conn: &Connection,
+    agent: Agent<'_>,
+    id: i64,
+) -> Result<Option<Vec<PartTurn>>, AgentError> {
+    let sql = format!(
+        "SELECT s.signal_seq, coalesce(json_extract(s.payload_json, '$.op.text'), ''), \
+                s.exec_id, s.idempotency_key \
+         FROM harvest_signals AS s \
+         CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+         WHERE s.signal_seq >= coalesce( \
+             (SELECT s.signal_seq {CLEARS} AND s.signal_seq <= ?5 \
+              ORDER BY s.signal_seq DESC LIMIT 1), \
+             -9223372036854775808) \
+         AND s.signal_seq < coalesce( \
+             (SELECT s.signal_seq {CLEARS} AND s.signal_seq > ?5 \
+              ORDER BY s.signal_seq LIMIT 1), \
+             9223372036854775807) \
+         AND s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+         AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+         AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
+         ORDER BY s.signal_seq"
+    );
+    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
+    let turns = statement
+        .query_map(
+            params![
+                agent.workflow,
+                agent.id,
+                like(agent.key_prefix),
+                OP_SIGNAL,
+                id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .map_err(|e| read_error(&e))?
+        .collect::<Result<Vec<PartTurn>, _>>()
+        .map_err(|e| read_error(&e))?;
+    // The id must be the first turn of its part.
+    Ok((turns.first().map(|turn| turn.0) == Some(id)).then_some(turns))
+}
+
 /// The turns of conversation `id` of `agent` in `db`, oldest first, each
 /// with the state after its op. `None` when no conversation has the id.
 ///
@@ -220,61 +285,9 @@ pub fn conversation(
         return Ok(None);
     }
     let conn = open(db)?;
-    // The id must be the first turn of its part.
-    let sql = format!(
-        "{MARKED} \
-         SELECT signal_seq FROM marked \
-         WHERE turn AND part = (SELECT part FROM marked WHERE signal_seq = ?5) \
-         ORDER BY signal_seq LIMIT 1"
-    );
-    let first: Option<i64> = conn
-        .query_row(
-            &sql,
-            params![
-                agent.workflow,
-                agent.id,
-                like(agent.key_prefix),
-                OP_SIGNAL,
-                id
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| read_error(&e))?;
-    if first != Some(id) {
+    let Some(turns) = part_turns(&conn, agent, id)? else {
         return Ok(None);
-    }
-    let sql = format!(
-        "{MARKED} \
-         SELECT m.signal_seq, coalesce(json_extract(m.payload_json, '$.op.text'), ''), \
-                s.exec_id, s.idempotency_key \
-         FROM marked AS m JOIN harvest_signals AS s ON s.signal_seq = m.signal_seq \
-         WHERE m.turn AND m.part = (SELECT part FROM marked WHERE signal_seq = ?5) \
-         ORDER BY m.signal_seq"
-    );
-    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
-    let turns = statement
-        .query_map(
-            params![
-                agent.workflow,
-                agent.id,
-                like(agent.key_prefix),
-                OP_SIGNAL,
-                id
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                ))
-            },
-        )
-        .map_err(|e| read_error(&e))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| read_error(&e))?;
-    drop(statement);
+    };
     let mut runs: HashMap<String, Snapshots> = HashMap::new();
     let mut ops = Vec::with_capacity(turns.len());
     for (seq, text, exec, key) in turns {
@@ -581,5 +594,182 @@ mod tests {
     fn a_prefix_is_matched_literally() {
         assert_eq!(like("cli-"), "cli-%");
         assert_eq!(like("a_b%"), "a\\_b\\%%");
+    }
+
+    /// The read of a part before the bounded one: it numbers every op of
+    /// the history by the clears before it. The bounded read must answer
+    /// the same for every id.
+    fn reference(conn: &Connection, agent: Agent<'_>, id: i64) -> Option<Vec<PartTurn>> {
+        let args = params![
+            agent.workflow,
+            agent.id,
+            like(agent.key_prefix),
+            OP_SIGNAL,
+            id
+        ];
+        let sql = format!(
+            "{MARKED} \
+             SELECT signal_seq FROM marked \
+             WHERE turn AND part = (SELECT part FROM marked WHERE signal_seq = ?5) \
+             ORDER BY signal_seq LIMIT 1"
+        );
+        let first: Option<i64> = conn
+            .query_row(&sql, args, |row| row.get(0))
+            .optional()
+            .unwrap();
+        if first != Some(id) {
+            return None;
+        }
+        let sql = format!(
+            "{MARKED} \
+             SELECT m.signal_seq, coalesce(json_extract(m.payload_json, '$.op.text'), ''), \
+                    s.exec_id, s.idempotency_key \
+             FROM marked AS m JOIN harvest_signals AS s ON s.signal_seq = m.signal_seq \
+             WHERE m.turn AND m.part = (SELECT part FROM marked WHERE signal_seq = ?5) \
+             ORDER BY m.signal_seq"
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        let turns = statement
+            .query_map(args, |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<PartTurn>, _>>()
+            .unwrap();
+        Some(turns)
+    }
+
+    /// One signal of a generated history.
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        /// A turn of the agent.
+        Turn,
+        /// A user message of another source: an op, no turn.
+        OtherSource,
+        /// A user message with no key.
+        NoKey,
+        /// A clear of the agent.
+        Clear,
+        /// A control op that is no clear.
+        Control,
+        /// A user message that also names the clear action.
+        TurnAndClear,
+        /// A turn of another agent.
+        OtherAgentTurn,
+        /// A clear of another agent.
+        OtherAgentClear,
+        /// A signal of another name with the shape of a clear.
+        OtherName,
+    }
+
+    /// Writes `kinds` as signals, in order, from `signal_seq` 1 on.
+    fn generated(conn: &Connection, kinds: &[Kind]) {
+        conn.execute(
+            "INSERT INTO harvest_executions (exec_id, workflow_name, workflow_id, input_json, state) \
+             VALUES ('x1', 'agent', 'assistant/other', '{}', 'RUNNING')",
+            [],
+        )
+        .unwrap();
+        for (n, kind) in kinds.iter().enumerate() {
+            let key = format!("cli-{n}");
+            let text = format!("text {n}");
+            let message =
+                serde_json::json!({"type": "user_message", "text": text, "message_id": key});
+            let clear = serde_json::json!({"type": "control", "action": "clear_transcript"});
+            let (exec, name, op, key) = match kind {
+                Kind::Turn => ("r1", OP_SIGNAL, message, Some(key)),
+                Kind::OtherSource => ("r1", OP_SIGNAL, message, Some(format!("slack:{n}"))),
+                Kind::NoKey => ("r1", OP_SIGNAL, message, None),
+                Kind::Clear => ("r1", OP_SIGNAL, clear, Some(format!("new:{n}"))),
+                Kind::Control => (
+                    "r1",
+                    OP_SIGNAL,
+                    serde_json::json!({"type": "control", "action": "set_heartbeat"}),
+                    Some(format!("beat:{n}")),
+                ),
+                Kind::TurnAndClear => (
+                    "r1",
+                    OP_SIGNAL,
+                    serde_json::json!({"type": "user_message", "text": text, "action": "clear_transcript"}),
+                    Some(key),
+                ),
+                Kind::OtherAgentTurn => ("x1", OP_SIGNAL, message, Some(key)),
+                Kind::OtherAgentClear => ("x1", OP_SIGNAL, clear, Some(format!("new:{n}"))),
+                Kind::OtherName => ("r1", "harvest.other", clear, Some(format!("other:{n}"))),
+            };
+            let payload = serde_json::json!({"kind": "op", "op": op});
+            conn.execute(
+                "INSERT INTO harvest_signals \
+                 (exec_id, name, payload_json, delivered, received_at, idempotency_key) \
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                params![
+                    exec,
+                    name,
+                    payload.to_string(),
+                    i64::try_from(n).unwrap(),
+                    key
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    /// Checks the bounded read against the reference for every id, one
+    /// past each end too.
+    fn same_for_every_id(kinds: &[Kind]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = database(dir.path());
+        generated(&conn, kinds);
+        let last = i64::try_from(kinds.len()).unwrap();
+        for id in -1..=last + 1 {
+            assert_eq!(
+                part_turns(&conn, AGENT, id).unwrap(),
+                reference(&conn, AGENT, id),
+                "id {id} of {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bounded_part_matches_the_numbered_history_at_each_edge() {
+        use Kind::*;
+        // No signal, no clear, only clears, a clear first and last, two
+        // clears in a row, a turn that also clears, the clears of another
+        // agent and of another signal name inside a part.
+        for kinds in [
+            vec![],
+            vec![Turn, Turn],
+            vec![Clear, Clear],
+            vec![Clear, Turn, OtherSource, Turn, Clear],
+            vec![Turn, Clear, Clear, Turn, NoKey, Turn],
+            vec![Turn, TurnAndClear, Turn, Clear, TurnAndClear],
+            vec![Turn, OtherAgentClear, Turn, OtherName, Turn, OtherAgentTurn],
+            vec![
+                Control,
+                OtherSource,
+                Clear,
+                Control,
+                Turn,
+                Clear,
+                OtherSource,
+            ],
+        ] {
+            same_for_every_id(&kinds);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_bounded_part_matches_the_numbered_history(
+            picks in proptest::collection::vec(0_u8..9, 0..40)
+        ) {
+            use Kind::*;
+            let all = [
+                Turn, OtherSource, NoKey, Clear, Control, TurnAndClear,
+                OtherAgentTurn, OtherAgentClear, OtherName,
+            ];
+            let kinds: Vec<Kind> = picks.iter().map(|&i| all[usize::from(i)]).collect();
+            same_for_every_id(&kinds);
+        }
     }
 }

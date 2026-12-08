@@ -70,6 +70,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["memory", "consolidate"], json!(memory.consolidate)),
         (&["memory", "timezone"], json!(memory.timezone)),
         (&["memory", "reflect"], json!(memory.reflect)),
+        (&["memory", "cleanup"], json!(memory.cleanup)),
         (&["memory", "memory_chars"], json!(memory.memory_chars)),
         (&["memory", "user_chars"], json!(memory.user_chars)),
         (&["memory", "pass_episodes"], json!(memory.pass_episodes)),

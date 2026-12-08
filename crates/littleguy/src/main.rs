@@ -34,6 +34,8 @@ mod camel;
 #[path = "camel_off.rs"]
 mod camel;
 mod chats;
+#[cfg(feature = "memory-cleanup")]
+mod cleanup;
 mod client;
 mod clock;
 #[cfg(feature = "self-debug")]
@@ -518,7 +520,7 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
     }
     print!(
         "Accept script {}? A tick may then run it. [y/N] ",
-        found.name
+        littleguy_core::code_text::text(&found.name)
     );
     std::io::Write::flush(&mut std::io::stdout())?;
     let mut line = String::new();

@@ -24,7 +24,7 @@ dense graph, or they write:
 |---|---|---|
 | Muse | Lists the nodes nearest to the centroid of a set of nodes, with a coherence and a novelty score | Yes. It only reads, and it needs only embeddings |
 | Luna, Chimera, Alchemy | Write a new node, or new edges, from a set of nodes | No. A memory write goes through the engine rules (ADR 0047) |
-| Prophet, Oracle | Predict links, rank by random walks | Not yet. The memory graph has one edge kind, `replaces` |
+| Prophet, Oracle | Predict links, rank by random walks | Not yet. The memory graph has one edge kind, `replaces` (amended 2026-12-08: it now has `REPLACES`, `FROM` and `NEXT`, [ADR: the memory writes its edges](memory-writes-its-edges.md)) |
 | Omen, Dreamer | Extrapolate the drift of an embedding over time | Not yet. A fact never changes its embedding |
 | Hindsight | A what-if overlay on the graph | Not yet. No tool asks a what-if question |
 | Metaphor, Synergy | Align two subgraphs, score a group | Not yet. Both need structure |

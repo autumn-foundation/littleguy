@@ -225,8 +225,14 @@ pub fn harness(
     if let Some(reset) = notes {
         profile = profile.context_reset(reset);
     }
-    if keep_notes || writes {
-        profile = tick_base(profile, keep_notes, writes);
+    // A clean-up tick writes the memory blocks (ADR `memory-makes-room`).
+    // With no `[compaction]`, each other arm keeps the flag off.
+    #[cfg(feature = "reflection")]
+    let tidy = cleanup_on(config);
+    #[cfg(not(feature = "reflection"))]
+    let tidy = false;
+    if keep_notes || writes || tidy {
+        profile = tick_base(profile, keep_notes || tidy, writes);
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
@@ -296,8 +302,11 @@ pub fn harness(
 }
 
 /// `profile` with a heartbeat that carries the flags of a tick: `notes`
-/// lets a tick keep its progress notes (ADR 0043), and `actions` lets it
-/// change its workspace (ADR `a-tick-writes-its-workspace`).
+/// lets a tick write memory, for its progress notes (ADR 0043) and for a
+/// clean-up (ADR `memory-makes-room`), and `actions` lets it change its
+/// workspace (ADR `a-tick-writes-its-workspace`). Each arm sets its own
+/// flags ([`crate::wake::Wake::set_keep_notes`]). With no `[compaction]`,
+/// only the arm of a clean-up writes the blocks.
 ///
 /// The engine gives a tick a context reset only when the tick may write
 /// memory. A `Control::SetHeartbeat` keeps a flag only when the profile
@@ -374,6 +383,49 @@ fn sql_profile() -> Response {
 fn notes_listing(_config: &Config, _stores: Option<&SqliteStores>) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("notes", "notes"),
+    })
+}
+
+/// The most entries that left a block that the owner reads at once.
+#[cfg(feature = "memory-cleanup")]
+pub const MEMORY_LEFT_SHOWN: usize = 200;
+
+/// The entries that left a memory block, newest first, for the owner (ADR
+/// `memory-makes-room`).
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+#[cfg(feature = "memory-cleanup")]
+fn memory_left(config: &Config, stores: Option<&SqliteStores>) -> Result<Response> {
+    let Some(stores) = stores.filter(|_| config.memory.enabled) else {
+        return Ok(Response::Off {
+            message: String::from("the memory is off: turn it on under [memory]"),
+        });
+    };
+    let entries = stores
+        .memory_left(MEMORY_LEFT_SHOWN)?
+        .into_iter()
+        .map(|left| crate::protocol::LeftEntry {
+            block: left.block,
+            entry: left.entry,
+            labels: left.labels,
+            replaced_by: left.replaced_by,
+            at_ms: left.at_ms,
+        })
+        .collect();
+    Ok(Response::MemoryLeft { entries })
+}
+
+/// A build without the clean-up keeps no record.
+#[cfg(not(feature = "memory-cleanup"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with the clean-up reads the store"
+)]
+fn memory_left(_config: &Config, _stores: Option<&SqliteStores>) -> Result<Response> {
+    Ok(Response::Off {
+        message: crate::features::missing("the record of memory entries", "memory-cleanup"),
     })
 }
 
@@ -573,6 +625,43 @@ fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
         .and_then(|wake| crate::stamp::from_millis(wake.at_ms)))
 }
 
+/// A clean-up of the blocks that need room (ADR `memory-makes-room`).
+#[cfg(feature = "reflection")]
+#[derive(Debug, Clone)]
+struct Room {
+    /// Its key in `sent_reports`.
+    key: String,
+    /// The section inside a reflection prompt.
+    inside: String,
+    /// The prompt of a clean-up with no reflection.
+    alone: String,
+}
+
+/// The reflection that the daemon planned last. It waits while its pass is
+/// pending, so a new plan or a reload keeps it until its tick runs.
+#[cfg(feature = "reflection")]
+#[derive(Debug, Clone)]
+struct Planned {
+    /// The pass that the reflection names.
+    pass: String,
+    /// The prompt of the tick.
+    prompt: String,
+    /// The clean-up in the tick, if any.
+    room: Option<Room>,
+}
+
+/// Whether a tick keeps its progress notes: `[compaction]` is set (ADR
+/// 0043).
+const fn keeps_notes(config: &Config) -> bool {
+    cfg!(feature = "compaction") && config.compaction.is_some()
+}
+
+/// Whether `config` turns the clean-up of a full block on.
+#[cfg(feature = "reflection")]
+const fn cleanup_on(config: &Config) -> bool {
+    cfg!(feature = "memory-cleanup") && config.memory.enabled && config.memory.cleanup
+}
+
 /// How often the daemon looks for consolidation passes to reflect on.
 #[cfg(feature = "reflection")]
 const PASS_LOOK_EVERY: jiff::SignedDuration = jiff::SignedDuration::from_mins(1);
@@ -747,6 +836,9 @@ pub struct Daemon {
     /// When the daemon last looked for consolidation passes to reflect on.
     #[cfg(feature = "reflection")]
     passes_seen: Option<Timestamp>,
+    /// The reflection that the daemon planned last.
+    #[cfg(feature = "reflection")]
+    planned: Option<Planned>,
     /// The skills folder of a config with no `[skills] dir`.
     #[cfg(feature = "skills")]
     skills_default: Option<std::path::PathBuf>,
@@ -939,6 +1031,8 @@ impl Daemon {
             disarm: true,
             #[cfg(feature = "reflection")]
             passes_seen: None,
+            #[cfg(feature = "reflection")]
+            planned: None,
             #[cfg(feature = "skills")]
             skills_default: None,
             #[cfg(feature = "skills")]
@@ -1191,6 +1285,7 @@ impl Daemon {
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
+            | Request::MemoryLeft
             | Request::SqlProfile
             | Request::Spend { .. }
             | Request::Recall { .. }
@@ -1973,6 +2068,8 @@ impl Daemon {
         // A tick may change its workspace when the owner lets it (ADR
         // `a-tick-writes-its-workspace`).
         wake.set_actions(self.kit.config.tools.tick_writes.workspace());
+        // The same flag keeps the notes of a tick and writes the memory.
+        wake.set_keep_notes(keeps_notes(&self.kit.config));
         wake.set_unattended(unattended);
         let Some(arm) = wake.arm(now, ticks) else {
             return Ok(None);
@@ -2077,13 +2174,26 @@ impl Daemon {
     /// reflection saw yet (ADR 0022). It looks at most once a minute. Each
     /// pass counts once, also across a restart: `memory.db` keeps its key.
     ///
+    /// A full block plans a clean-up in the same tick (ADR
+    /// `memory-makes-room`). With a new pass, the clean-up goes into the
+    /// prompt of its reflection.
+    ///
     /// # Errors
     ///
     /// Returns an error when the runtime or the store cannot read.
     #[cfg(feature = "reflection")]
-    fn notice_passes(&mut self) -> Result<()> {
+    #[cfg_attr(
+        not(feature = "memory-cleanup"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the clean-up build loads the blocks"
+        )
+    )]
+    async fn notice_passes(&mut self) -> Result<()> {
         let config = &self.kit.config;
-        if !(config.memory.enabled && config.memory.reflect && config.tools.plans) {
+        let reflect = config.memory.enabled && config.memory.reflect && config.tools.plans;
+        if !(reflect || cleanup_on(config)) {
             return Ok(());
         }
         let now = (self.clock)();
@@ -2130,26 +2240,152 @@ impl Daemon {
             // The listing is newest first. One reflection covers them all.
             newest.get_or_insert(id);
         }
-        let Some(pass) = newest else {
-            return Ok(());
+        // A clean-up that waits for its tick stays in the next plan.
+        #[cfg(feature = "memory-cleanup")]
+        let fresh = self.room(&passes, &stores).await?;
+        #[cfg(feature = "memory-cleanup")]
+        let room = fresh.or_else(|| {
+            newest
+                .as_ref()
+                .and_then(|_| self.planned_waits().and_then(|planned| planned.room))
+        });
+        #[cfg(not(feature = "memory-cleanup"))]
+        let room: Option<Room> = None;
+        let reflection = if reflect {
+            crate::reflection::prompt_with(&passes, room.as_ref().map(|room| room.inside.as_str()))
+        } else {
+            None
         };
-        let Some(prompt) = crate::reflection::prompt(&passes) else {
-            // Nothing was learned. The tick log says so, with no model call.
-            #[cfg(feature = "self-debug")]
-            stores.record_tick(&littleguy_stores::tick_log::Tick {
-                kind: String::from("reflection"),
-                due_ms: now.as_millisecond(),
-                seen_ms: now.as_millisecond(),
-                outcome: crate::reflection::skipped(&passes),
-            })?;
-            return Ok(());
+        // Only a clean-up may write the memory blocks.
+        let (pass, prompt) = match (reflection, room.as_ref(), newest) {
+            (Some(prompt), _, Some(pass)) => (pass, prompt),
+            (_, Some(room), newest) => (
+                newest.unwrap_or_else(|| room.key.clone()),
+                room.alone.clone(),
+            ),
+            (_, None, Some(_)) if reflect => {
+                // Nothing was learned. The tick log says so, with no model call.
+                #[cfg(feature = "self-debug")]
+                stores.record_tick(&littleguy_stores::tick_log::Tick {
+                    kind: String::from("reflection"),
+                    due_ms: now.as_millisecond(),
+                    seen_ms: now.as_millisecond(),
+                    outcome: crate::reflection::skipped(&passes),
+                })?;
+                return Ok(());
+            }
+            _ => return Ok(()),
         };
-        tracing::info!(%pass, "a consolidation pass ended: the assistant reflects");
+        tracing::info!(%pass, "the assistant reflects on its memory");
+        self.plan(Planned { pass, prompt, room });
+        Ok(())
+    }
+
+    /// Plans `planned` as the next wake.
+    #[cfg(feature = "reflection")]
+    fn plan(&mut self, planned: Planned) {
         let brief_armed = Arc::clone(&self.kit.brief_armed);
         self.wake
             .get_or_insert_with(|| Wake::idle(brief_armed))
-            .reflect(&pass, &prompt, &self.kit.pending_pass);
-        Ok(())
+            .reflect_with(
+                &planned.pass,
+                &planned.prompt,
+                &self.kit.pending_pass,
+                planned.room.is_some(),
+            );
+        self.planned = Some(planned);
+    }
+
+    /// The reflection that the daemon planned and that did not run yet.
+    #[cfg(feature = "reflection")]
+    fn planned_waits(&self) -> Option<Planned> {
+        self.planned
+            .clone()
+            .filter(|planned| self.kit.pending_pass.is(&planned.pass))
+    }
+
+    /// The clean-up of each block that needs room after `passes`, once for
+    /// each state of the blocks (ADR `memory-makes-room`). `None` when no
+    /// block needs room, the clean-up is off, or it ran for this state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a store cannot read or write.
+    #[cfg(feature = "memory-cleanup")]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    async fn room(
+        &mut self,
+        passes: &[crate::reflection::Pass],
+        stores: &SqliteStores,
+    ) -> Result<Option<Room>> {
+        let config = &self.kit.config;
+        // A planned reflection takes the next tick. The clean-up waits.
+        if !cleanup_on(config) || (passes.is_empty() && self.kit.pending_pass.waits()) {
+            return Ok(None);
+        }
+        let Some(memory) = self.memory_store() else {
+            return Ok(None);
+        };
+        let scope = autumn_harvest_agent::memory::MemoryScope::new(format!(
+            "agent:{ASSISTANT_KIND}/{}",
+            config.owner.as_str()
+        ));
+        let context = crate::cleanup::context_of(config);
+        let notes = cfg!(feature = "notes") && config.tools.files;
+        let blocks = memory.load(&scope).await?;
+        let mut refusals = Vec::new();
+        let mut refused_by = Vec::new();
+        for pass in passes.iter().filter(|pass| pass.refused > 0) {
+            refused_by.push(pass.exec.clone());
+            refusals.extend(pass.refusals.iter().cloned());
+            // A pass writes its facts into the `memory` block.
+            if pass.refusals.is_empty() {
+                refusals.push(String::from("memory block \"memory\" is full"));
+            }
+        }
+        let due = crate::cleanup::due(&blocks, &refusals, context);
+        if due.is_empty() {
+            return Ok(None);
+        }
+        let key = crate::cleanup::key(&due, &blocks, &refused_by);
+        if stores.was_sent(&key)? {
+            return Ok(None);
+        }
+        stores.mark_sent(&key)?;
+        // A later look with no refused pass sees this state again. It
+        // plans no second clean-up.
+        let bare = crate::cleanup::due(&blocks, &[], context);
+        if !bare.is_empty() {
+            stores.mark_sent(&crate::cleanup::key(&bare, &blocks, &[]))?;
+        }
+        let labelled = crate::cleanup::labelled(&blocks);
+        let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
+        tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
+        Ok(Some(Room {
+            key,
+            inside: crate::cleanup::section(&due, notes, labelled, false),
+            alone: crate::cleanup::section(&due, notes, labelled, true),
+        }))
+    }
+
+    /// The store of the memory blocks, as the harness has it: AletheiaDB
+    /// when it opened, the SQLite stores when it is off. `None` when the
+    /// memory is down.
+    #[cfg(feature = "memory-cleanup")]
+    fn memory_store(&self) -> Option<Arc<dyn autumn_harvest_agent::memory::MemoryStore>> {
+        #[cfg(feature = "aletheia")]
+        {
+            if self.kit.memory_down.is_some() {
+                return None;
+            }
+            if let Some(aletheia) = &self.kit.aletheia {
+                return Some(Arc::clone(aletheia) as _);
+            }
+        }
+        self.kit.stores.clone().map(|stores| stores as _)
     }
 
     /// The time of the next wake of the runtime, in epoch milliseconds. A
@@ -2255,7 +2491,7 @@ impl Daemon {
         let first = sqlite::drive(&mut self.rt, self.routing.assistant()).await?;
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
-        self.notice_passes()?;
+        self.notice_passes().await?;
         // A change to the skills folder reaches the overlay.
         #[cfg(feature = "skills")]
         self.sync_skills().await;
@@ -4304,19 +4540,20 @@ mod tests {
                 .unwrap();
             let bad_json = raw(&socket, b"not json\n").await;
             let too_long = raw(&socket, &vec![b'x'; MAX_REQUEST_BYTES + 2]).await;
+            let wait = crate::client::DAEMON_START_WAIT;
             // Issue #126: the daemon answers and closes before it reads a
             // large line. The client still gets the reason.
-            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20]).await;
+            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20], wait).await;
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
-            let cut = crate::client::exchange(&socket, &cut).await;
+            let cut = crate::client::exchange(&socket, &cut, wait).await;
             let not_utf8 = raw(&socket, b"\xff\n").await;
             // The client and the daemon take a line at the cap.
             let at = crate::protocol::chat_of(MAX_REQUEST_BYTES, "m-at");
-            let at = crate::client::exchange(&socket, &line_of(&at)).await;
+            let at = crate::client::exchange(&socket, &line_of(&at), wait).await;
             let above = crate::protocol::chat_of(MAX_REQUEST_BYTES + 1, "m-above");
-            let above = crate::client::exchange(&socket, &line_of(&above)).await;
+            let above = crate::client::exchange(&socket, &line_of(&above), wait).await;
             stop_tx.send(()).unwrap();
             (
                 reply,
@@ -8404,6 +8641,11 @@ mod tests {
         any(feature = "discord", feature = "sandbox", feature = "clock")
     ))]
     mod batch;
+    #[cfg(all(
+        feature = "memory-cleanup",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    mod cleanup;
     #[cfg(feature = "clock")]
     mod clock;
     mod colleague;

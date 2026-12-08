@@ -148,9 +148,9 @@ fn marked(mark: &str, prompt: &str) -> String {
 /// A tick may keep its progress notes (ADR 0043). Without that flag the
 /// engine gives a tick no context reset, so a long tick stops at the
 /// request cap. The engine keeps the flag only when the profile heartbeat
-/// sets it too (`AgentHeartbeat::narrowed`). So the profile decides, and
-/// the flag here is inert without it. The flag grants no action: a tick
-/// stays read-only.
+/// sets it too (`AgentHeartbeat::narrowed`). The flag grants no action,
+/// but it gives the tick the `memory` tool. So a [`Wake`] sets it again
+/// on each arm, from its plan.
 #[must_use]
 pub fn heartbeat(prompt: &str, every: Duration) -> AgentHeartbeat {
     let mut beat = AgentHeartbeat::every(every).prompt(prompt);
@@ -299,6 +299,19 @@ impl PendingPass {
     pub fn get(&self) -> Option<String> {
         self.slot().clone()
     }
+
+    /// Whether `pass` waits for its reflection.
+    #[must_use]
+    pub fn is(&self, pass: &str) -> bool {
+        self.slot().as_deref() == Some(pass)
+    }
+
+    /// Whether a pass waits for its reflection.
+    #[cfg(feature = "memory-cleanup")]
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.slot().is_some()
+    }
 }
 
 /// What a wake is for.
@@ -429,6 +442,17 @@ struct Brief {
     prompt: String,
 }
 
+/// What each tick of a plan may do beside its read-only work.
+#[derive(Debug, Clone, Copy, Default)]
+struct Grants {
+    /// Whether a tick may change its workspace (ADR
+    /// `a-tick-writes-its-workspace`).
+    actions: bool,
+    /// Whether a tick keeps its progress notes (ADR 0043). The same engine
+    /// flag gives the tick the `memory` tool.
+    keep_notes: bool,
+}
+
 /// The plan of every wake.
 #[derive(Debug, Clone)]
 pub struct Wake {
@@ -439,6 +463,10 @@ pub struct Wake {
     /// what it did.
     #[cfg(feature = "reflection")]
     reflect: Option<(String, String)>,
+    /// Whether the planned reflection may write the memory blocks: it
+    /// cleans up a full block (ADR `memory-makes-room`).
+    #[cfg(feature = "reflection")]
+    reflect_writes: bool,
     /// The next wake that the assistant booked.
     #[cfg(feature = "followups")]
     followup: Option<Timestamp>,
@@ -453,9 +481,8 @@ pub struct Wake {
     /// Whether the zone changed since the last arm.
     #[cfg(feature = "clock")]
     rezone: bool,
-    /// Whether a tick may change its workspace (ADR
-    /// `a-tick-writes-its-workspace`).
-    actions: bool,
+    /// What each tick of this plan may do.
+    grants: Grants,
     /// The harness model of a heartbeat and a reflection, such as the batch
     /// model (ADR `unhurried-turns-go-by-batch`). `None` is the live model.
     unattended: Option<&'static str>,
@@ -533,6 +560,8 @@ impl Wake {
             beat,
             #[cfg(feature = "reflection")]
             reflect: None,
+            #[cfg(feature = "reflection")]
+            reflect_writes: false,
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
@@ -541,7 +570,10 @@ impl Wake {
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
             rezone: false,
-            actions: false,
+            grants: Grants {
+                actions: false,
+                keep_notes: false,
+            },
             unattended: None,
         }))
     }
@@ -557,6 +589,8 @@ impl Wake {
             beat: None,
             #[cfg(feature = "reflection")]
             reflect: None,
+            #[cfg(feature = "reflection")]
+            reflect_writes: false,
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
@@ -565,7 +599,10 @@ impl Wake {
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
             rezone: false,
-            actions: false,
+            grants: Grants {
+                actions: false,
+                keep_notes: false,
+            },
             unattended: None,
         }
     }
@@ -576,7 +613,15 @@ impl Wake {
     /// only with the tick rule on. A wake that is armed already keeps its
     /// flag. With the flag off in the profile, the engine drops it there.
     pub const fn set_actions(&mut self, on: bool) {
-        self.actions = on;
+        self.grants.actions = on;
+    }
+
+    /// Lets each tick that this plan arms from now on keep its progress
+    /// notes (ADR 0043). The engine flag also gives the tick the `memory`
+    /// tool, so the daemon sets it only with `[compaction]`. A clean-up arm
+    /// sets the flag also without it (ADR `memory-makes-room`).
+    pub const fn set_keep_notes(&mut self, on: bool) {
+        self.grants.keep_notes = on;
     }
 
     /// Runs each heartbeat and each reflection that this plan arms from
@@ -653,7 +698,7 @@ impl Wake {
 
     /// The pass whose reflection is planned but not armed yet, and its
     /// prompt.
-    #[cfg(feature = "reflection")]
+    #[cfg(all(test, feature = "reflection"))]
     #[must_use]
     pub fn pending_reflection(&self) -> Option<(String, String)> {
         self.reflect.clone()
@@ -662,9 +707,18 @@ impl Wake {
     /// Plans one reflection on the consolidation pass `pass` with `prompt`,
     /// as the next wake. It replaces the arm that waits, which the next arm
     /// books again. `pending` is what the reflection precheck reads.
-    #[cfg(feature = "reflection")]
+    #[cfg(all(test, feature = "reflection"))]
     pub fn reflect(&mut self, pass: &str, prompt: &str, pending: &PendingPass) {
+        self.reflect_with(pass, prompt, pending, false);
+    }
+
+    /// [`reflect`](Self::reflect), and with `writes` the tick may write the
+    /// memory blocks. Only a clean-up sets it (ADR `memory-makes-room`).
+    /// The engine keeps it only when the profile heartbeat allows it too.
+    #[cfg(feature = "reflection")]
+    pub fn reflect_with(&mut self, pass: &str, prompt: &str, pending: &PendingPass, writes: bool) {
         self.reflect = Some((pass.to_owned(), prompt.to_owned()));
+        self.reflect_writes = writes;
         pending.set(pass);
         self.armed = None;
     }
@@ -760,13 +814,16 @@ impl Wake {
             self.rezone = false;
         }
         let every = interval(now, at);
-        let (prefix, heartbeat) = match kind {
+        let (prefix, mut heartbeat) = match kind {
             Kind::Brief => {
                 let prompt = self
                     .brief
                     .as_ref()
                     .map_or("", |brief| brief.prompt.as_str());
-                (String::from(BRIEF_KEY), tick(prompt, every, self.actions))
+                (
+                    String::from(BRIEF_KEY),
+                    tick(prompt, every, self.grants.actions),
+                )
             }
             #[cfg(feature = "heartbeat")]
             Kind::Heartbeat => {
@@ -774,7 +831,7 @@ impl Wake {
                 (
                     String::from(HEARTBEAT_KEY),
                     unhurried(
-                        tick(prompt, every, self.actions).precheck(),
+                        tick(prompt, every, self.grants.actions).precheck(),
                         self.unattended,
                     ),
                 )
@@ -782,21 +839,30 @@ impl Wake {
             #[cfg(feature = "followups")]
             Kind::Followup => (
                 String::from(FOLLOWUP_KEY),
-                tick(&marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT), every, self.actions),
+                tick(
+                    &marked(FOLLOWUP_MARK, FOLLOWUP_PROMPT),
+                    every,
+                    self.grants.actions,
+                ),
             ),
             #[cfg(feature = "reflection")]
             Kind::Reflection => {
                 let (pass, prompt) = self.reflect.take().unwrap_or_default();
+                let beat = tick(&marked(REFLECT_MARK, &prompt), every, self.grants.actions);
                 // The precheck runs it only while its pass is pending.
                 (
                     format!("{REFLECT_KEY}{pass}@"),
-                    unhurried(
-                        tick(&marked(REFLECT_MARK, &prompt), every, self.actions).precheck(),
-                        self.unattended,
-                    ),
+                    unhurried(beat.precheck(), self.unattended),
                 )
             }
         };
+        // A tick writes the memory blocks only when it keeps its progress
+        // notes, or when it is a clean-up.
+        #[cfg(feature = "reflection")]
+        let cleans = kind == Kind::Reflection && std::mem::take(&mut self.reflect_writes);
+        #[cfg(not(feature = "reflection"))]
+        let cleans = false;
+        heartbeat.allow_memory_writes = self.grants.keep_notes || cleans;
         // The tick reads the time of its wake after its mark (ADR 0065).
         // The time is in the key already, so the stamp keeps one key per
         // wake.
@@ -1057,7 +1123,10 @@ mod tests {
         assert_eq!(set(&arm).every_secs, 30 * 60);
         assert!(set(&arm).precheck);
         assert!(!set(&arm).allow_actions, "a tick stays read-only");
-        assert!(set(&arm).allow_memory_writes, "a tick may keep notes");
+        assert!(
+            !set(&arm).allow_memory_writes,
+            "a tick writes no memory with no notes to keep"
+        );
         assert!(set(&arm).prompt.starts_with(HEARTBEAT_MARK));
         assert!(!flag.load(Ordering::SeqCst), "a heartbeat is not a brief");
         // The tick ran a little late. The next beat counts from the arm.
@@ -1171,6 +1240,42 @@ mod tests {
         let arm = wake.arm(now, 0).unwrap();
         assert!(arm.key.starts_with("reflect:pass-7@"));
         assert_eq!(set(&arm).model.as_deref(), Some(crate::batch::BATCH_MODEL));
+    }
+
+    #[test]
+    fn a_tick_writes_the_memory_only_when_it_keeps_its_notes() {
+        let now = at("2026-11-14T06:00:00Z");
+        let mut wake = Wake::new(
+            Some(&brief("0 7 * * *", "UTC")),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            now,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!set(&wake.arm(now, 0).unwrap()).allow_memory_writes);
+        wake.set_keep_notes(true);
+        wake.forget_arm();
+        assert!(set(&wake.arm(now, 0).unwrap()).allow_memory_writes);
+    }
+
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn only_a_clean_up_arm_writes_the_memory_blocks() {
+        let now = at("2026-11-14T03:05:00Z");
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.reflect("pass-7", "Two facts.", &PendingPass::default());
+        assert!(!set(&wake.arm(now, 0).unwrap()).allow_memory_writes);
+        wake.reflect_with("pass-8", "Make room.", &PendingPass::default(), true);
+        let arm = wake.arm(now, 1).unwrap();
+        assert!(set(&arm).allow_memory_writes);
+        // The flag goes with its arm. The next plan starts without it.
+        wake.reflect("pass-10", "No facts.", &PendingPass::default());
+        assert!(!set(&wake.arm(now, 2).unwrap()).allow_memory_writes);
+        // With progress notes, a reflection keeps them (ADR 0043).
+        wake.set_keep_notes(true);
+        wake.reflect("pass-9", "One fact.", &PendingPass::default());
+        assert!(set(&wake.arm(now, 3).unwrap()).allow_memory_writes);
     }
 
     #[cfg(feature = "reflection")]

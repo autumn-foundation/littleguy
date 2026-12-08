@@ -17,6 +17,7 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use autumn_web::sse::Sse;
+use littleguy_core::code_text::{self, Piece};
 use serde::Deserialize;
 
 use super::decisions::Poll;
@@ -460,6 +461,8 @@ enum Tab {
     Ideas,
     /// The notes of the assistant.
     Notes,
+    /// The entries that left a memory block (ADR `memory-makes-room`).
+    Memory,
     /// The skills, and the drafts that wait.
     Skills,
     /// The patches of the assistant (ADR 0042).
@@ -475,6 +478,7 @@ impl Tab {
             Some("goals") => Self::Goals,
             Some("ideas") => Self::Ideas,
             Some("notes") => Self::Notes,
+            Some("memory") => Self::Memory,
             Some("skills") => Self::Skills,
             Some("patches") => Self::Patches,
             Some("scripts") => Self::Scripts,
@@ -489,6 +493,7 @@ impl Tab {
             Self::Goals => "goals",
             Self::Ideas => "ideas",
             Self::Notes => "notes",
+            Self::Memory => "memory",
             Self::Skills => "skills",
             Self::Patches => "patches",
             Self::Scripts => "scripts",
@@ -575,6 +580,7 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
             }
             a href=(Tab::Ideas.url(None)) aria-current=[mark(Tab::Ideas)] { "Ideas" }
             a href=(Tab::Notes.url(None)) aria-current=[mark(Tab::Notes)] { "Notes" }
+            a href=(Tab::Memory.url(None)) aria-current=[mark(Tab::Memory)] { "Memory" }
             a href=(Tab::Skills.url(None)) aria-current=[mark(Tab::Skills)] {
                 "Skills"
                 @if drafts > 0 { span.count title="drafts wait for you" { (drafts) " waiting" } }
@@ -616,6 +622,7 @@ async fn workspace(
         Tab::Files => files_view(&web, open.path.as_deref()).await,
         Tab::Goals | Tab::Ideas => plans_view(tab, &counts.plans, open.id, None),
         Tab::Notes => notes_view(&ask(&web, Request::Notes).await, open.name.as_deref()),
+        Tab::Memory => memory_view(&ask(&web, Request::MemoryLeft).await),
         Tab::Skills if open.new.is_some() => {
             let form = SkillForm::of(&counts.skills, open.name.as_deref());
             skills_view(&counts.skills, None, None, None, Some(&form))
@@ -777,6 +784,27 @@ async fn past(
     page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
 }
 
+/// `text` with a mark in place of each code point that does not show
+/// (issue 119). A mark is a `span.hidden-char` with the text of
+/// `lg script show`. Its box makes it different from text that only looks
+/// like a mark.
+fn marked(text: &str) -> Markup {
+    html! {
+        @for piece in code_text::pieces(text) {
+            @match piece {
+                Piece::Plain(plain) => (plain),
+                Piece::Hidden(c) => {
+                    @let point = format!("U+{:04X}", u32::from(c));
+                    @let label = format!("hidden character {point}");
+                    span.hidden-char role="img" title=(label) aria-label=(label) {
+                        "<" (point) ">"
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One turn of a past conversation: as the chat shows it, with each tool
 /// call folded away. A tool result is outside text, so it shows as plain
 /// text, never as markdown.
@@ -788,9 +816,9 @@ fn past_turn(turn: &PastTurn) -> Markup {
             @for call in &turn.calls {
                 details.call {
                     summary { "Called " code { (call.tool) } }
-                    pre.arguments { (call.arguments) }
+                    pre.arguments { (marked(&call.arguments)) }
                     @if let Some(result) = &call.result {
-                        pre.result { (result) }
+                        pre.result { (marked(result)) }
                     }
                 }
             }
@@ -932,6 +960,40 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                     }
                 }
                 other => section #file.wide { (note(other)) },
+            }
+        }
+    }
+}
+
+/// The memory tab: each entry that left a memory block, newest first (ADR
+/// `memory-makes-room`). A clean-up merges and shortens entries, and the
+/// owner sees here what it took out.
+fn memory_view(left: &Answer) -> Markup {
+    html! {
+        section #plan-view.wide {
+            @match left {
+                Answer::MemoryLeft { entries } => {
+                    h2 { "Left the memory" }
+                    @if entries.is_empty() {
+                        p.note { "No entry left a memory block yet." }
+                    }
+                    ul.left {
+                        @for left in entries {
+                            li {
+                                p.meta { (when(left.at_ms)) " · block " code { (left.block) } }
+                                p.entry { (left.entry) }
+                                @match &left.replaced_by {
+                                    Some(new) => p.replaced { "Replaced by: " (new) },
+                                    None => p.removed { "Removed." },
+                                }
+                                @if !left.labels.is_empty() {
+                                    p.labels { "Labels: " (left.labels.join(", ")) }
+                                }
+                            }
+                        }
+                    }
+                }
+                other => (note(other)),
             }
         }
     }
@@ -2134,4 +2196,40 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
     render_section(&web, section, Some(note(&answer)))
         .await
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PastCall;
+
+    /// Issue 119: the History page marks each code point of a tool call
+    /// that does not show, such as the code of `propose_script`.
+    #[test]
+    fn a_past_tool_call_shows_its_marks() {
+        let turn = PastTurn {
+            from: Speaker::Assistant,
+            text: String::new(),
+            calls: vec![PastCall {
+                tool: String::from("propose_script"),
+                arguments: String::from("{\"code\": \"a\u{200b}b\"}"),
+                result: Some(String::from("x\u{202e}y")),
+            }],
+            failed: false,
+        };
+        let html = past_turn(&turn).into_string();
+        assert!(
+            html.contains(
+                "<pre class=\"arguments\">{&quot;code&quot;: &quot;a<span class=\"hidden-char\" \
+                 role=\"img\" title=\"hidden character U+200B\" aria-label=\"hidden character \
+                 U+200B\">&lt;U+200B&gt;</span>b&quot;}</pre>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("x<span class=\"hidden-char\""), "{html}");
+        assert!(
+            !html.contains('\u{200b}') && !html.contains('\u{202e}'),
+            "{html}"
+        );
+    }
 }

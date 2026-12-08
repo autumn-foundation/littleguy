@@ -357,8 +357,16 @@ fn tally(parts: &[(u64, &str)]) -> String {
 
 /// The prompt of the reflection on `passes`, or `None` when they sent no
 /// fact and no edit, so there is nothing to reflect on.
+#[cfg(test)]
 #[must_use]
 pub fn prompt(passes: &[Pass]) -> Option<String> {
+    prompt_with(passes, None)
+}
+
+/// [`prompt`], with `extra` before what to do, such as the clean-up of a
+/// full block (ADR `memory-makes-room`).
+#[must_use]
+pub fn prompt_with(passes: &[Pass], extra: Option<&str>) -> Option<String> {
     let facts: Vec<&String> = passes.iter().flat_map(|pass| &pass.facts).collect();
     let edits: Vec<&Edit> = passes.iter().flat_map(|pass| &pass.edits).collect();
     if facts.is_empty() && edits.is_empty() {
@@ -398,6 +406,10 @@ pub fn prompt(passes: &[Pass]) -> Option<String> {
     }
     text.push_str(MEMORY_NOTE);
     text.push('\n');
+    if let Some(extra) = extra {
+        text.push_str(extra);
+        text.push('\n');
+    }
     text.push_str(crate::wake::REFLECT_PROMPT);
     Some(text)
 }
@@ -570,6 +582,15 @@ mod tests {
             "after the passes"
         );
         assert!(note < text.find(crate::wake::REFLECT_PROMPT).unwrap());
+    }
+
+    #[test]
+    fn an_extra_section_comes_before_what_to_do() {
+        let done = pass("pass-a", &["r:s0"], &["mark likes tea"], "completed");
+        let text = prompt_with(&[done], Some("Make room.")).unwrap();
+        let extra = text.find("Make room.\n").expect("the extra section");
+        assert!(extra > text.find(MEMORY_NOTE).unwrap());
+        assert!(text.ends_with(crate::wake::REFLECT_PROMPT));
     }
 
     #[test]

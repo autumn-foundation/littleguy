@@ -1,10 +1,12 @@
 //! The client side of the socket: `lg chat`, `lg pair`, `lg pairs` and
 //! `lg unpair` send one request each and print the answer.
 
+use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use littleguy_core::code_text;
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -30,7 +32,16 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
-/// Sends `request` to the daemon on `socket` and returns its answer.
+/// How long a client waits for a daemon that is starting. `lg serve &`
+/// opens its socket a few hundred milliseconds after it starts, and a
+/// command right after it must not fail.
+pub const DAEMON_START_WAIT: Duration = Duration::from_secs(3);
+
+/// The pause between two tries to reach a daemon that is starting.
+const RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// Sends `request` to the daemon on `socket` and returns its answer. It
+/// waits up to [`DAEMON_START_WAIT`] for a daemon that is starting.
 ///
 /// The client does not send a request line above [`MAX_REQUEST_BYTES`].
 /// It returns the error that the daemon gives for that line (issue #126).
@@ -39,6 +50,49 @@ pub fn fresh_message_id() -> String {
 ///
 /// Returns an error when no daemon answers, or the answer is not valid.
 pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
+    send_within(socket, request, DAEMON_START_WAIT).await
+}
+
+/// A daemon may still be starting: its socket is missing, or a stale one
+/// from the last run is still there. Any other error stays.
+fn may_be_starting(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
+/// Connects to the daemon on `socket`. While the daemon may be starting,
+/// it tries again for up to `wait`.
+async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
+    let started = Instant::now();
+    loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if may_be_starting(&error) && started.elapsed() < wait => {
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "no daemon answers on {} (waited {:.1}s). Start one with `lg serve`, \
+                         or read its log if it stopped",
+                        socket.display(),
+                        started.elapsed().as_secs_f64()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// [`send`] with its own wait for a daemon that is starting.
+///
+/// # Errors
+///
+/// Returns an error when no daemon answers within `wait`, or the answer is
+/// not valid.
+pub async fn send_within(socket: &Path, request: &Request, wait: Duration) -> Result<Response> {
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     if line.len() > MAX_REQUEST_BYTES {
@@ -46,10 +100,11 @@ pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
             message: too_long(),
         });
     }
-    exchange(socket, &line).await
+    exchange(socket, &line, wait).await
 }
 
 /// Sends one request `line` to the daemon on `socket` and reads the answer.
+/// It waits up to `wait` for a daemon that is starting.
 ///
 /// The daemon can answer and close before it reads the whole line. Then
 /// the write fails, but the answer can still arrive. So the client reads
@@ -58,14 +113,10 @@ pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
 ///
 /// # Errors
 ///
-/// Returns an error when no daemon answers, or the answer is not valid.
-pub async fn exchange(socket: &Path, line: &[u8]) -> Result<Response> {
-    let stream = UnixStream::connect(socket).await.with_context(|| {
-        format!(
-            "no daemon answers on {}. Start one with `lg serve`",
-            socket.display()
-        )
-    })?;
+/// Returns an error when no daemon answers within `wait`, or the answer is
+/// not valid.
+pub async fn exchange(socket: &Path, line: &[u8], wait: Duration) -> Result<Response> {
+    let stream = connect(socket, wait).await?;
     let (read, mut write) = stream.into_split();
     let sent = write.write_all(line).await;
     // The drop closes the write side. The daemon then reads the end of
@@ -88,6 +139,27 @@ pub async fn exchange(socket: &Path, line: &[u8]) -> Result<Response> {
 #[must_use]
 pub fn show_version(version: Option<u64>) -> String {
     version.map_or_else(|| String::from("none"), |version| format!("v{version}"))
+}
+
+/// The entries that left a memory block, one per line, newest first.
+fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
+    if entries.is_empty() {
+        return String::from("no entry left a memory block");
+    }
+    entries
+        .iter()
+        .map(|left| {
+            let mut line = format!("[{}] {}", left.block, left.entry);
+            if let Some(new) = &left.replaced_by {
+                let _ = write!(line, " -> {new}");
+            }
+            if !left.labels.is_empty() {
+                let _ = write!(line, " (labels: {})", left.labels.join(", "));
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What `lg recall` prints: one line per hit, best first.
@@ -249,6 +321,7 @@ pub fn render(response: &Response) -> (String, bool) {
             },
             true,
         ),
+        Response::MemoryLeft { entries } => (render_left(entries), true),
         Response::Recalled { hits } => (render_recalled(hits), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {
@@ -331,7 +404,9 @@ fn render_scripts(
             };
             format!(
                 "{} [{}]: {}{drift}",
-                script.name, script.runtime, script.description
+                code_text::text(&script.name),
+                code_text::text(&script.runtime),
+                code_text::text(&script.description)
             )
         })
         .collect();
@@ -341,7 +416,11 @@ fn render_scripts(
         } else {
             ""
         };
-        format!("draft {}: {} waits for you{revises}", draft.id, draft.name)
+        format!(
+            "draft {}: {} waits for you{revises}",
+            draft.id,
+            code_text::text(&draft.name)
+        )
     }));
     if lines.is_empty() {
         lines.push(format!("no scripts in {dir} yet"));
@@ -368,6 +447,11 @@ fn render_scripts(
 
 /// One draft whole, for `lg script show` and `lg script accept`: the
 /// name, the runtime, the description and the code.
+///
+/// Each code point that does not show is a mark (issue 119). So no
+/// carriage return or escape sequence reaches the terminal. A warning
+/// counts the marks. The name and the runtime show marks too, because a
+/// row in `memory.db` can skip the checks of `propose_script`.
 #[must_use]
 pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     let revises = if draft.revises {
@@ -375,13 +459,17 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     } else {
         ""
     };
+    let description = draft.description.trim();
+    let warning = code_text::warning(&[&draft.name, &draft.runtime, description, &draft.code])
+        .map(|warning| format!("\nread with care: {warning}"))
+        .unwrap_or_default();
     format!(
-        "draft {}: {} [{}]{revises}\n{}\n\n{}",
+        "draft {}: {} [{}]{revises}{warning}\n{}\n\n{}",
         draft.id,
-        draft.name,
-        draft.runtime,
-        draft.description.trim(),
-        draft.code
+        code_text::text(&draft.name),
+        code_text::text(&draft.runtime),
+        code_text::text(description),
+        code_text::text(&draft.code)
     )
 }
 
@@ -709,6 +797,33 @@ mod tests {
     use crate::protocol::{ScriptFault, chat_of};
 
     #[test]
+    fn an_entry_that_left_shows_its_block_its_new_text_and_its_labels() {
+        use crate::protocol::LeftEntry;
+        assert_eq!(render_left(&[]), "no entry left a memory block");
+        let entries = [
+            LeftEntry {
+                block: String::from("memory"),
+                entry: String::from("mark likes tea"),
+                labels: vec![String::from("private")],
+                replaced_by: Some(String::from("mark likes green tea")),
+                at_ms: 2,
+            },
+            LeftEntry {
+                block: String::from("user"),
+                entry: String::from("mark lives in Ohio"),
+                labels: Vec::new(),
+                replaced_by: None,
+                at_ms: 1,
+            },
+        ];
+        assert_eq!(
+            render_left(&entries),
+            "[memory] mark likes tea -> mark likes green tea (labels: private)\n\
+             [user] mark lives in Ohio"
+        );
+    }
+
+    #[test]
     fn the_spend_lists_each_model_and_a_total() {
         assert_eq!(render_spend(&[]), "no model calls");
         let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
@@ -846,6 +961,76 @@ mod tests {
         assert!(
             text.contains(r#"s ["x", "", "a\u200b"]: exited 0"#),
             "{text}"
+        );
+    }
+
+    /// Issue 119: `lg script show` and `lg script accept` mark each code
+    /// point that does not show. So no carriage return or escape sequence
+    /// reaches the terminal, and a warning counts the marks.
+    #[test]
+    fn the_draft_marks_each_code_point_that_does_not_show() {
+        let draft = ScriptDraftEntry {
+            id: 4,
+            name: String::from("wipe"),
+            runtime: String::from("bash"),
+            description: String::from("Say \u{202e}ih."),
+            code: String::from("rm -rf ~ #\recho hi\n\u{1b}[2J"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+        };
+        let shown = render_script_draft(&draft);
+        assert_eq!(
+            shown,
+            "draft 4: wipe [bash]\n\
+             read with care: This script holds 3 characters that do not show: \
+             1 × U+000D, 1 × U+001B, 1 × U+202E. Each one has a <U+XXXX> mark. Such \
+             characters can make code do a thing that you do not see. Accept the script \
+             only if you expect them.\n\
+             Say <U+202E>ih.\n\n\
+             rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
+        );
+        let script = ScriptEntry {
+            name: String::from("wipe"),
+            runtime: String::from("bash"),
+            description: String::from("Say\u{1b}[2J hi."),
+            path: String::from("/s/wipe.sh"),
+            sha256: String::from("cd"),
+            code: None,
+            drifted: false,
+            fault: None,
+            accepted_ms: 0,
+        };
+        let line = render_scripts("/s", &[], std::slice::from_ref(&script), &[]);
+        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi.");
+        // A row in `memory.db` can skip the checks of `propose_script`. So
+        // the name and the runtime show marks too.
+        let hostile = ScriptDraftEntry {
+            name: String::from("wipe\u{1b}[8m"),
+            runtime: String::from("bash\u{1b}[8m"),
+            description: String::new(),
+            code: String::new(),
+            ..draft
+        };
+        let shown = render_script_draft(&hostile);
+        assert!(
+            shown.starts_with("draft 4: wipe<U+001B>[8m [bash<U+001B>[8m]\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("holds 2 characters"), "{shown}");
+        let listed = render_scripts(
+            "/s",
+            &[hostile],
+            &[ScriptEntry {
+                runtime: String::from("sh\r"),
+                ..script
+            }],
+            &[],
+        );
+        assert!(listed.starts_with("wipe [sh<U+000D>]"), "{listed}");
+        assert!(
+            listed.ends_with("draft 4: wipe<U+001B>[8m waits for you"),
+            "{listed}"
         );
     }
 
@@ -1043,7 +1228,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let line = vec![b'x'; 1 << 20];
         let close = async { drop(listener.accept().await.unwrap()) };
-        let (answer, ()) = tokio::join!(exchange(&socket, &line), close);
+        let (answer, ()) = tokio::join!(exchange(&socket, &line, Duration::ZERO), close);
         let error = format!("{:#}", answer.unwrap_err());
         assert!(error.starts_with("sending the message"), "{error}");
     }
@@ -1061,11 +1246,58 @@ mod tests {
                 message: too_long()
             }
         );
-        let at = send(&socket, &chat_of(MAX_REQUEST_BYTES, "m")).await;
+        let at = send_within(&socket, &chat_of(MAX_REQUEST_BYTES, "m"), Duration::ZERO).await;
         let error = at.unwrap_err().to_string();
         assert!(
             error.contains("none.sock"),
             "a line at the cap goes: {error}"
         );
+    }
+
+    /// The README starts `lg serve &` and runs `lg chat` at once. The
+    /// daemon opens its socket a few hundred milliseconds later, so chat
+    /// waits for it (`cargo xtask onramp`).
+    #[tokio::test]
+    async fn chat_waits_for_a_daemon_that_is_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let path = socket.clone();
+        let daemon = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let mut answer = serde_json::to_vec(&Response::Dropped).unwrap();
+            answer.push(b'\n');
+            write.write_all(&answer).await.unwrap();
+        });
+        let request = Request::Chat {
+            message_id: String::from("m"),
+            text: String::from("t"),
+        };
+        let answer = send(&socket, &request).await.unwrap();
+        assert!(matches!(answer, Response::Dropped), "{answer:?}");
+        daemon.await.unwrap();
+    }
+
+    /// With no daemon at all, chat gives up after the wait and says how
+    /// long it waited.
+    #[tokio::test]
+    async fn no_daemon_fails_after_the_wait_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("none.sock");
+        let request = Request::Pairs;
+        let wait = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let error = send_within(&socket, &request, wait)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() >= wait);
+        assert!(error.contains("none.sock"), "{error}");
+        assert!(error.contains("waited"), "{error}");
+        assert!(error.contains("lg serve"), "{error}");
     }
 }

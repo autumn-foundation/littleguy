@@ -17,10 +17,11 @@
 //! first, in writes of at most [`EDGES_PER_WRITE`], so a clear of a large
 //! scope stays below the operation cap of one transaction.
 //!
-//! A clear first marks the `Meta` node as not linked, and its own
-//! transaction puts back the layout that it found. So a clear that fails
-//! after its edges end leaves the mark, and the next open writes the edges
-//! again.
+//! A clear that ends edges first marks the `Meta` node as not linked, and
+//! its own transaction puts back the layout that it found. So a clear that
+//! fails after its edges end leaves the mark, and the next open writes the
+//! edges again. Each change of the `Meta` node writes a new node, as for
+//! the other nodes that change often.
 //!
 //! [`AletheiaStores::link_existing`] writes the edges that an older
 //! directory records in its nodes. It reads the nodes in pages, so a large
@@ -29,14 +30,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use autumn_harvest_agent::AgentError;
-use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, ReadTx, WriteTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, NodeView, ReadTx, WriteTx};
 use serde_json::{Map, Value};
 
 use super::graph::{
     EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL,
-    find_one, int, patch, text,
+    find_one, int, text,
 };
-use super::{AletheiaStores, agent, now, now_ms};
+use super::{AletheiaStores, agent, now, now_ms, put_version};
 
 /// The property of the `Meta` node that records the time of the last edge
 /// retract.
@@ -95,9 +96,20 @@ pub fn retract(tx: &mut WriteTx<'_>, ids: &[u64], at: AletheiaTime) -> Result<()
 /// next id past it.
 fn touch_meta(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
     if let Some(meta) = find_one(tx, META, "kind", META)? {
-        tx.update_node(meta.id, &patch(vec![(EDGES_ENDED, Value::from(now_ms()))]))?;
+        put_meta(tx, &meta, vec![(EDGES_ENDED, Value::from(now_ms()))])?;
     }
     Ok(())
+}
+
+/// Writes `changes` to the `Meta` node `meta` in a new node, and ends
+/// `meta`. A clear changes the node, and one node holds a limited number
+/// of versions. A new node per change keeps each node at two versions.
+fn put_meta(
+    tx: &mut WriteTx<'_>,
+    meta: &NodeView,
+    changes: Vec<(&str, Value)>,
+) -> Result<(), AletheiaDbError> {
+    put_version(tx, META, "", Some(meta), changes, now()?).map(drop)
 }
 
 /// The current episodes of the run `run`.
@@ -175,10 +187,13 @@ fn mark_linked(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
     set_layout(tx, EDGES_VERSION)
 }
 
-/// Records the edge layout `version` in the `Meta` node.
+/// Records the edge layout `version` in the `Meta` node. It writes
+/// nothing when the node records `version` already.
 pub fn set_layout(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
-    if let Some(meta) = find_one(tx, META, "kind", META)? {
-        tx.update_node(meta.id, &patch(vec![(EDGES, Value::from(version))]))?;
+    if let Some(meta) = find_one(tx, META, "kind", META)?
+        && int(&meta, EDGES) != version
+    {
+        put_meta(tx, &meta, vec![(EDGES, Value::from(version))])?;
     }
     Ok(())
 }
@@ -299,35 +314,34 @@ impl AletheiaStores {
     /// most [`EDGES_PER_WRITE`]. A clear calls it first, with the write
     /// lock held, so its own transaction stays small.
     ///
-    /// It first marks the `Meta` node as not linked, and returns the layout
-    /// that it found. The clear puts that layout back in its own
-    /// transaction. When the clear fails, the next open writes the edges
-    /// again.
+    /// It returns the layout that the `Meta` node records. The clear puts
+    /// that layout back in its own transaction. When there are edges to
+    /// end, it first marks the node as not linked. So when the clear fails,
+    /// the next open writes the edges again.
     pub(super) async fn end_edges(
         &self,
         label: &'static str,
         scope: &str,
     ) -> Result<i64, AgentError> {
-        let found = self
-            .db
-            .write(|tx| {
-                let found = find_one(tx, META, "kind", META)?.map_or(0, |meta| int(&meta, EDGES));
-                set_layout(tx, 0)?;
-                Ok(found)
-            })
-            .await
-            .map_err(|e| agent(&e))?;
         let scope = scope.to_owned();
-        let edges: Vec<u64> = self
+        let (found, edges): (i64, Vec<u64>) = self
             .db
             .read(move |tx| {
+                let found = find_one(tx, META, "kind", META)?.map_or(0, |meta| int(&meta, EDGES));
                 let mut edges = BTreeSet::new();
                 for id in tx.find(label, "scope", &Value::from(scope))? {
                     edges.extend(tx.outgoing(id, None)?.into_iter().map(|edge| edge.id));
                     edges.extend(tx.incoming(id, None)?.into_iter().map(|edge| edge.id));
                 }
-                Ok(edges.into_iter().collect())
+                Ok((found, edges.into_iter().collect()))
             })
+            .await
+            .map_err(|e| agent(&e))?;
+        if edges.is_empty() {
+            return Ok(found);
+        }
+        self.db
+            .write(|tx| set_layout(tx, 0))
             .await
             .map_err(|e| agent(&e))?;
         for chunk in edges.chunks(EDGES_PER_WRITE) {

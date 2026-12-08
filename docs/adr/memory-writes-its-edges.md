@@ -54,11 +54,16 @@ whole transaction.
   end the edges of each node that they retract. So the health counts only
   live edges, and no later write links a retracted node. A clear ends the
   edges in writes of at most 10 000 before its own transaction. So a clear
-  of a large scope stays below the cap of 50 000 operations. The clear
-  first sets `edges = 0` on the `Meta` node, and its own transaction puts
-  back the value that it found. So when the clear fails, the next open
-  writes the edges of its nodes again.
-- **A write that ends an edge also writes a version of the `Meta` node.**
+  of a large scope stays below the cap of 50 000 operations. A clear that
+  ends edges first sets `edges = 0` on the `Meta` node, and its own
+  transaction puts back the value that it found. So when the clear fails,
+  the next open writes the edges of its nodes again. A clear with no edge
+  to end writes no mark.
+- **Each change of the `Meta` node writes a new node.** One node holds a
+  limited number of versions, and the clears change the `Meta` node. So
+  the store writes it as it writes a scope node or a log node: a new node,
+  and the old one ends.
+- **A write that ends an edge also writes the `Meta` node.**
   AletheiaDB 0.4 replays a log with an edge retract and then gives a new
   edge version an id that the retract holds already. Its counters of the
   edge versions then disagree, and a debug build panics in `stats`. A node
@@ -69,8 +74,8 @@ whole transaction.
   that the `run` of a fact names, and the `NEXT` chain of each scope. It
   reads 512 nodes per transaction, writes at most
   10 000 edges per transaction, and skips an edge that exists. A backfill
-  that stops runs again at the next open. The `Meta` node then records `edges = 1`. A new
-  directory records it at once.
+  that stops runs again at the next open. The `Meta` node then records
+  `edges = 1`. A new directory records it at once.
 - **`memory_health` and `memory_node` need no change.** They read the edge
   counters and the edges of AletheiaDB.
 

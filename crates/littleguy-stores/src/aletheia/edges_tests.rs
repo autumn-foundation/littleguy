@@ -594,3 +594,57 @@ proptest! {
         })?;
     }
 }
+
+/// The current `Meta` node.
+async fn meta(store: &AletheiaStores) -> NodeView {
+    store
+        .db
+        .read(|tx| find_one(tx, META, "kind", META))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_clear_with_no_edge_to_end_writes_no_version() {
+    let store = store().await;
+    let before = store.health().await.unwrap().versions.node_versions;
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert_eq!(store.health().await.unwrap().versions.node_versions, before);
+}
+
+#[tokio::test]
+async fn a_clear_that_ends_edges_moves_the_meta_node_to_a_new_node() {
+    // A node that changes at each clear would fill the version cap of one
+    // node. So each change of the `Meta` node writes a new node.
+    let store = store().await;
+    store
+        .apply(&scope(), add("Mark likes tea"), &EditKey::new("r1:0:c"))
+        .await
+        .unwrap();
+    store
+        .apply(
+            &scope(),
+            replace("tea", "Mark likes cake"),
+            &EditKey::new("r1:1:c"),
+        )
+        .await
+        .unwrap();
+    let old = meta(&store).await;
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    let new = meta(&store).await;
+    assert_ne!(new.id, old.id);
+    let id = old.id;
+    assert!(
+        store
+            .db
+            .read(move |tx| Ok(tx.get_node(id).is_err()))
+            .await
+            .unwrap()
+    );
+    // The new node keeps each property, and the layout of this build.
+    for key in ["embedder", "dimensions", "imported", "embedded_ms", EDGES] {
+        assert_eq!(new.properties.get(key), old.properties.get(key), "{key}");
+    }
+    assert!(!store.needs_links().await.unwrap());
+}

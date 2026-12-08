@@ -17,6 +17,7 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use autumn_web::sse::Sse;
+use littleguy_core::code_text::{self, Piece};
 use serde::Deserialize;
 
 use super::decisions::Poll;
@@ -777,6 +778,27 @@ async fn past(
     page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
 }
 
+/// `text` with a mark in place of each code point that does not show
+/// (issue 119). A mark is a `span.hidden-char` with the text of
+/// `lg script show`. Its box makes it different from text that only looks
+/// like a mark.
+fn marked(text: &str) -> Markup {
+    html! {
+        @for piece in code_text::pieces(text) {
+            @match piece {
+                Piece::Plain(plain) => (plain),
+                Piece::Hidden(c) => {
+                    @let point = format!("U+{:04X}", u32::from(c));
+                    @let label = format!("hidden character {point}");
+                    span.hidden-char role="img" title=(label) aria-label=(label) {
+                        "<" (point) ">"
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One turn of a past conversation: as the chat shows it, with each tool
 /// call folded away. A tool result is outside text, so it shows as plain
 /// text, never as markdown.
@@ -788,9 +810,9 @@ fn past_turn(turn: &PastTurn) -> Markup {
             @for call in &turn.calls {
                 details.call {
                     summary { "Called " code { (call.tool) } }
-                    pre.arguments { (call.arguments) }
+                    pre.arguments { (marked(&call.arguments)) }
                     @if let Some(result) = &call.result {
-                        pre.result { (result) }
+                        pre.result { (marked(result)) }
                     }
                 }
             }
@@ -2134,4 +2156,40 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
     render_section(&web, section, Some(note(&answer)))
         .await
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::PastCall;
+
+    /// Issue 119: the History page marks each code point of a tool call
+    /// that does not show, such as the code of `propose_script`.
+    #[test]
+    fn a_past_tool_call_shows_its_marks() {
+        let turn = PastTurn {
+            from: Speaker::Assistant,
+            text: String::new(),
+            calls: vec![PastCall {
+                tool: String::from("propose_script"),
+                arguments: String::from("{\"code\": \"a\u{200b}b\"}"),
+                result: Some(String::from("x\u{202e}y")),
+            }],
+            failed: false,
+        };
+        let html = past_turn(&turn).into_string();
+        assert!(
+            html.contains(
+                "<pre class=\"arguments\">{&quot;code&quot;: &quot;a<span class=\"hidden-char\" \
+                 role=\"img\" title=\"hidden character U+200B\" aria-label=\"hidden character \
+                 U+200B\">&lt;U+200B&gt;</span>b&quot;}</pre>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("x<span class=\"hidden-char\""), "{html}");
+        assert!(
+            !html.contains('\u{200b}') && !html.contains('\u{202e}'),
+            "{html}"
+        );
+    }
 }

@@ -808,6 +808,34 @@ details.call pre {
   overflow-x: auto;
 }
 
+/* A code point of a script that does not show (issue 119). The box makes
+   a real mark different from code that only looks like one. */
+.hidden-char {
+  color: var(--error);
+  background: var(--error-bg);
+  border: 1px solid var(--error);
+  border-radius: 3px;
+  padding: 0 1px;
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+/* The warning that counts the marks. The box makes it different from the
+   warning that each draft shows. */
+.workspace p.error.marks {
+  background: var(--error-bg);
+  border: 1px solid var(--error);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+}
+
+/* Script code and stdin show each code point in the order of its bytes.
+   So right-to-left letters cannot change the order of the code. */
+.workspace .bytes {
+  direction: ltr;
+  unicode-bidi: bidi-override;
+}
+
 /* The run log of the saved scripts, under the list and the open script. */
 .workspace .split > .runs {
   grid-column: 1 / -1;

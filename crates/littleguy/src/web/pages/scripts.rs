@@ -7,9 +7,10 @@
 //! script has Retire. The run log under both shows what ran and with what
 //! arguments, so the one way a tick changes something stays visible.
 
+use littleguy_core::code_text;
 use maud::{Markup, html};
 
-use super::{Answer, Tab, note, when};
+use super::{Answer, Tab, marked, note, when};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptFault, ScriptRunEntry};
 
 /// One item of the scripts tab.
@@ -52,6 +53,11 @@ fn posts(url: &str, label: &str) -> Markup {
     }
 }
 
+/// The warning for the marks in the shown `texts`, if any.
+fn marks_warning(texts: &[&str]) -> Option<Markup> {
+    code_text::warning(texts).map(|warning| html! { p.error.marks { (warning) } })
+}
+
 /// The document of one item.
 fn doc(item: &Item<'_>, network: bool) -> Markup {
     let reach = if network {
@@ -79,10 +85,13 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                     "Once accepted, a heartbeat may run this code with any arguments, and what it "
                     "changes stays changed. It " (reach) "."
                 }
+                @if let Some(warning) = marks_warning(&[&draft.description, &draft.code]) {
+                    (warning)
+                }
                 h3 { "Description" }
-                p { (draft.description) }
+                p { (marked(&draft.description)) }
                 h3 { "Code" }
-                pre.diff { code { (draft.code) } }
+                pre.diff { code.bytes { (marked(&draft.code)) } }
             }
         },
         Item::Script(script) => html! {
@@ -105,13 +114,17 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                     Some(fault) => p.error { "It does not run: " (fault) "." },
                     None => {},
                 }
+                @let code = script.code.as_deref().unwrap_or_default();
+                @if let Some(warning) = marks_warning(&[&script.description, code]) {
+                    (warning)
+                }
                 h3 { "Description" }
-                p { (script.description) }
+                p { (marked(&script.description)) }
                 h3 { "SHA-256" }
                 p { code { (script.sha256) } }
                 h3 { "Code" }
                 @match &script.code {
-                    Some(code) => pre.diff { code { (code) } },
+                    Some(code) => pre.diff { code.bytes { (marked(code)) } },
                     None => p.note { "The file does not read." },
                 }
             }
@@ -153,7 +166,14 @@ fn run_log(runs: &[ScriptRunEntry]) -> Markup {
                                 td { (argv(&run.args)) }
                                 td {
                                     @match &run.stdin {
-                                        Some(stdin) => details { summary { (stdin.chars().count()) " chars" } pre { (stdin) } },
+                                        Some(stdin) => details {
+                                            summary {
+                                                (stdin.chars().count()) " chars"
+                                                @let hidden = code_text::hidden(stdin);
+                                                @if hidden > 0 { " · " (hidden) " hidden" }
+                                            }
+                                            pre { code.bytes { (marked(stdin)) } }
+                                        },
                                         None => span.note { "none" },
                                     }
                                 }

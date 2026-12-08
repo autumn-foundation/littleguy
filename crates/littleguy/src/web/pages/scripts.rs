@@ -7,10 +7,10 @@
 //! script has Retire. The run log under both shows what ran and with what
 //! arguments, so the one way a tick changes something stays visible.
 
-use littleguy_core::code_text::{self, Piece};
+use littleguy_core::code_text;
 use maud::{Markup, html};
 
-use super::{Answer, Tab, note, when};
+use super::{Answer, Tab, marked, note, when};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptFault, ScriptRunEntry};
 
 /// One item of the scripts tab.
@@ -53,27 +53,9 @@ fn posts(url: &str, label: &str) -> Markup {
     }
 }
 
-/// `text` with each code point that does not show as a mark (issue 119).
-/// A mark is a `span.hidden-char` with the text of `lg script show`. Its
-/// style tells it from code that only looks like a mark.
-fn marked(text: &str) -> Markup {
-    html! {
-        @for piece in code_text::pieces(text) {
-            @match piece {
-                Piece::Plain(plain) => (plain),
-                Piece::Hidden(c) => {
-                    @let point = format!("U+{:04X}", u32::from(c));
-                    span.hidden-char title=(point) { "<" (point) ">" }
-                }
-            }
-        }
-    }
-}
-
-/// The warning for the marks in `description` and `code`, if any.
-fn marks_warning(description: &str, code: &str) -> Option<Markup> {
-    let count = code_text::hidden(description) + code_text::hidden(code);
-    code_text::warning(count).map(|warning| html! { p.error.marks { (warning) } })
+/// The warning for the marks in the shown `texts`, if any.
+fn marks_warning(texts: &[&str]) -> Option<Markup> {
+    code_text::warning(texts).map(|warning| html! { p.error.marks { (warning) } })
 }
 
 /// The document of one item.
@@ -103,11 +85,13 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                     "Once accepted, a heartbeat may run this code with any arguments, and what it "
                     "changes stays changed. It " (reach) "."
                 }
-                @if let Some(warning) = marks_warning(&draft.description, &draft.code) { (warning) }
+                @if let Some(warning) = marks_warning(&[&draft.description, &draft.code]) {
+                    (warning)
+                }
                 h3 { "Description" }
                 p { (marked(&draft.description)) }
                 h3 { "Code" }
-                pre.diff { code { (marked(&draft.code)) } }
+                pre.diff { code.bytes { (marked(&draft.code)) } }
             }
         },
         Item::Script(script) => html! {
@@ -130,7 +114,8 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                     Some(fault) => p.error { "It does not run: " (fault) "." },
                     None => {},
                 }
-                @if let Some(warning) = marks_warning(&script.description, script.code.as_deref().unwrap_or_default()) {
+                @let code = script.code.as_deref().unwrap_or_default();
+                @if let Some(warning) = marks_warning(&[&script.description, code]) {
                     (warning)
                 }
                 h3 { "Description" }
@@ -139,7 +124,7 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                 p { code { (script.sha256) } }
                 h3 { "Code" }
                 @match &script.code {
-                    Some(code) => pre.diff { code { (marked(code)) } },
+                    Some(code) => pre.diff { code.bytes { (marked(code)) } },
                     None => p.note { "The file does not read." },
                 }
             }
@@ -181,7 +166,14 @@ fn run_log(runs: &[ScriptRunEntry]) -> Markup {
                                 td { (argv(&run.args)) }
                                 td {
                                     @match &run.stdin {
-                                        Some(stdin) => details { summary { (stdin.chars().count()) " chars" } pre { (marked(stdin)) } },
+                                        Some(stdin) => details {
+                                            summary {
+                                                (stdin.chars().count()) " chars"
+                                                @let hidden = code_text::hidden(stdin);
+                                                @if hidden > 0 { " · " (hidden) " hidden" }
+                                            }
+                                            pre { code.bytes { (marked(stdin)) } }
+                                        },
                                         None => span.note { "none" },
                                     }
                                 }

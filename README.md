@@ -839,10 +839,11 @@ Three things to know:
   a log of each run with its arguments and its stdin, so you can see it.
   It shows the arguments as a JSON array, as `lg scripts` does. So
   `["a b"]` and `["a", "b"]` look different, and an empty argument shows.
-- **You see each character of the code.** A character that does not
+- **You see each character of a script.** A character that does not
   show, such as a carriage return, a zero-width space or a bidi control,
-  shows as a red `<U+XXXX>` mark. A warning above the code counts the
-  marks. `lg script show` and `lg script accept` show the same marks.
+  shows as a `<U+XXXX>` mark in a red box. A warning above the
+  description counts the marks. `lg script show` and `lg script accept`
+  show the same marks.
 - **The arguments are data.** `run_script` passes them as argv and stdin.
   It never builds a shell command from them, so a page that littleguy read
   cannot turn an argument into a command. Write your scripts the same way.

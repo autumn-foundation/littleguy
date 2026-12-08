@@ -1887,15 +1887,21 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let page = rig.client.get("/workspace?tab=scripts").send().await;
     let marks = page.selector_text("#file .doc .hidden-char");
     assert_eq!(marks, ["<U+200B>", "<U+000D>"]);
-    let titles = page.selector_attr("#file .doc .hidden-char", "title");
+    let labels = page.selector_attr("#file .doc .hidden-char[role='img']", "aria-label");
     assert_eq!(
-        titles,
-        [Some(String::from("U+200B")), Some(String::from("U+000D"))]
+        labels,
+        [
+            Some(String::from("hidden character U+200B")),
+            Some(String::from("hidden character U+000D"))
+        ]
     );
     page.assert_text_contains(
         "#file .doc .error.marks",
-        "This script holds 2 characters that do not show.",
+        "This script holds 2 characters that do not show: 1 × U+000D, 1 × U+200B.",
     );
+    // The code shows in the order of its bytes, so right-to-left letters
+    // do not change its order.
+    page.assert_selector_count("#file .doc pre code.bytes", 1);
     page.assert_text(
         "#file .doc pre code",
         "print(\"x\")\n\tindented<U+000D>\nend   ",
@@ -1929,8 +1935,9 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     )
     .await;
     let page = rig.client.get("/workspace?tab=scripts").send().await;
+    page.assert_text("#plan-view .runs summary", "3 chars · 1 hidden");
     assert_eq!(
-        page.selector_text("#plan-view .runs pre .hidden-char"),
+        page.selector_text("#plan-view .runs pre code.bytes .hidden-char"),
         ["<U+000D>"]
     );
 }

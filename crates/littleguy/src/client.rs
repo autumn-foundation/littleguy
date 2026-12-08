@@ -308,8 +308,8 @@ fn render_scripts(
             };
             format!(
                 "{} [{}]: {}{drift}",
-                script.name,
-                script.runtime,
+                code_text::text(&script.name),
+                code_text::text(&script.runtime),
                 code_text::text(&script.description)
             )
         })
@@ -320,7 +320,11 @@ fn render_scripts(
         } else {
             ""
         };
-        format!("draft {}: {} waits for you{revises}", draft.id, draft.name)
+        format!(
+            "draft {}: {} waits for you{revises}",
+            draft.id,
+            code_text::text(&draft.name)
+        )
     }));
     if lines.is_empty() {
         lines.push(format!("no scripts in {dir} yet"));
@@ -350,7 +354,8 @@ fn render_scripts(
 ///
 /// Each code point that does not show is a mark (issue 119). So no
 /// carriage return or escape sequence reaches the terminal. A warning
-/// counts the marks.
+/// counts the marks. The name and the runtime show marks too, because a
+/// row in `memory.db` can skip the checks of `propose_script`.
 #[must_use]
 pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     let revises = if draft.revises {
@@ -359,15 +364,14 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
         ""
     };
     let description = draft.description.trim();
-    let count = code_text::hidden(description) + code_text::hidden(&draft.code);
-    let warning = code_text::warning(count)
+    let warning = code_text::warning(&[&draft.name, &draft.runtime, description, &draft.code])
         .map(|warning| format!("\nread with care: {warning}"))
         .unwrap_or_default();
     format!(
         "draft {}: {} [{}]{revises}{warning}\n{}\n\n{}",
         draft.id,
-        draft.name,
-        draft.runtime,
+        code_text::text(&draft.name),
+        code_text::text(&draft.runtime),
         code_text::text(description),
         code_text::text(&draft.code)
     )
@@ -856,8 +860,10 @@ mod tests {
         assert_eq!(
             shown,
             "draft 4: wipe [bash]\n\
-             read with care: This script holds 3 characters that do not show. \
-             Each one shows as <U+XXXX>.\n\
+             read with care: This script holds 3 characters that do not show: \
+             1 × U+000D, 1 × U+001B, 1 × U+202E. Each one has a <U+XXXX> mark. Such \
+             characters can make code do a thing that you do not see. Accept the script \
+             only if you expect them.\n\
              Say <U+202E>ih.\n\n\
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
@@ -872,8 +878,37 @@ mod tests {
             fault: None,
             accepted_ms: 0,
         };
-        let line = render_scripts("/s", &[], &[script], &[]);
+        let line = render_scripts("/s", &[], std::slice::from_ref(&script), &[]);
         assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi.");
+        // A row in `memory.db` can skip the checks of `propose_script`. So
+        // the name and the runtime show marks too.
+        let hostile = ScriptDraftEntry {
+            name: String::from("wipe\u{1b}[8m"),
+            runtime: String::from("bash\u{1b}[8m"),
+            description: String::new(),
+            code: String::new(),
+            ..draft
+        };
+        let shown = render_script_draft(&hostile);
+        assert!(
+            shown.starts_with("draft 4: wipe<U+001B>[8m [bash<U+001B>[8m]\n"),
+            "{shown}"
+        );
+        assert!(shown.contains("holds 2 characters"), "{shown}");
+        let listed = render_scripts(
+            "/s",
+            &[hostile],
+            &[ScriptEntry {
+                runtime: String::from("sh\r"),
+                ..script
+            }],
+            &[],
+        );
+        assert!(listed.starts_with("wipe [sh<U+000D>]"), "{listed}");
+        assert!(
+            listed.ends_with("draft 4: wipe<U+001B>[8m waits for you"),
+            "{listed}"
+        );
     }
 
     #[test]

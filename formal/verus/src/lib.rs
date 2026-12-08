@@ -8,15 +8,15 @@ use vstd::prelude::*;
 
 pub mod addr;
 pub mod argv;
-pub mod code_text;
 pub mod batch_wait;
+pub mod code_text;
 pub mod colleague;
 pub mod compaction;
 pub mod house_keys;
 pub mod latency;
 pub mod pairing;
-pub mod reembed;
 pub mod patch_path;
+pub mod reembed;
 pub mod route;
 pub mod script_name;
 pub mod tenant_name;

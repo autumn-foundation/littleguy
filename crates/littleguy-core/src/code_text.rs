@@ -1,11 +1,15 @@
 //! The shown text of script code (ADR 0046, issue 119).
 //!
 //! The owner accepts exactly what the owner read. So each view of a
-//! script marks each code point that does not show, such as a carriage
-//! return, a zero-width space or a bidi override. A mark is the code point
-//! as `<U+XXXX>`. Tab and line feed stay as they are.
+//! script shows a mark for each code point that does not show, such as a
+//! carriage return, a zero-width space or a bidi override. A mark is the
+//! code point as `<U+XXXX>`. Tab and line feed stay as they are. The UI
+//! calls such a code point a hidden character.
 //!
 //! [`marks`] is the kernel. `formal/verus/src/code_text.rs` proves it.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::argv::{is_hidden, shows};
 
@@ -68,7 +72,7 @@ pub fn mark(c: char) -> String {
     format!("<U+{:04X}>", u32::from(c))
 }
 
-/// `code` with each code point that does not show as its [`mark`].
+/// `code`, with a [`mark`] in place of each code point that does not show.
 #[must_use]
 pub fn text(code: &str) -> String {
     let mut out = String::with_capacity(code.len());
@@ -90,21 +94,55 @@ pub fn hidden(code: &str) -> usize {
         .count()
 }
 
-/// The warning for `count` code points that do not show, or nothing for
-/// none. The count lets the owner tell a real mark from text that only
-/// looks like one.
+/// How many code points the warning names. A hostile draft can hold
+/// thousands, and the warning stays short.
+const NAMED: usize = 8;
+
+/// The warning for the code points of `texts` that do not show. It is
+/// `None` when each code point shows.
+///
+/// The warning names each code point with its count. So one bidi control
+/// cannot hide among many carriage returns.
 #[must_use]
-pub fn warning(count: usize) -> Option<String> {
-    match count {
-        0 => None,
-        1 => Some(String::from(
-            "This script holds 1 character that does not show. It shows as <U+XXXX>.",
-        )),
-        _ => Some(format!(
-            "This script holds {count} characters that do not show. Each one shows as \
-             <U+XXXX>."
-        )),
+pub fn warning(texts: &[&str]) -> Option<String> {
+    let mut counts = BTreeMap::new();
+    for text in texts {
+        for piece in pieces(text) {
+            if let Piece::Hidden(c) = piece {
+                *counts.entry(c).or_insert(0_usize) += 1;
+            }
+        }
     }
+    let total: usize = counts.values().sum();
+    let mut out = format!("This script holds {total} ");
+    match counts.iter().next() {
+        None => return None,
+        Some((c, _)) if total == 1 => {
+            let _ = write!(
+                out,
+                "character that does not show: U+{:04X}. It has a <U+XXXX> mark. Such a \
+                 character can make code do a thing that you do not see. Accept the script \
+                 only if you expect it.",
+                u32::from(*c)
+            );
+            return Some(out);
+        }
+        Some(_) => out.push_str("characters that do not show: "),
+    }
+    for (index, (c, count)) in counts.iter().take(NAMED).enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{count} × U+{:04X}", u32::from(*c));
+    }
+    if counts.len() > NAMED {
+        let _ = write!(out, ", and {} more", counts.len() - NAMED);
+    }
+    out.push_str(
+        ". Each one has a <U+XXXX> mark. Such characters can make code do a thing that you do \
+         not see. Accept the script only if you expect them.",
+    );
+    Some(out)
 }
 
 #[cfg(test)]
@@ -198,39 +236,72 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_counts_the_marks() {
-        assert_eq!(warning(0), None);
+    fn the_warning_counts_each_code_point() {
+        assert_eq!(warning(&["", "echo hi\n"]), None);
         assert_eq!(
-            warning(1).as_deref(),
-            Some("This script holds 1 character that does not show. It shows as <U+XXXX>.")
+            warning(&["a\rb"]).as_deref(),
+            Some(
+                "This script holds 1 character that does not show: U+000D. It has a <U+XXXX> \
+                 mark. Such a character can make code do a thing that you do not see. Accept \
+                 the script only if you expect it."
+            )
         );
         assert_eq!(
-            warning(3).as_deref(),
-            Some("This script holds 3 characters that do not show. Each one shows as <U+XXXX>.")
+            warning(&["Say \u{202e}ih.", "a\r\nb\r\n\u{1b}"]).as_deref(),
+            Some(
+                "This script holds 4 characters that do not show: 2 × U+000D, 1 × U+001B, \
+                 1 × U+202E. Each one has a <U+XXXX> mark. Such characters can make code do \
+                 a thing that you do not see. Accept the script only if you expect them."
+            )
         );
+    }
+
+    #[test]
+    fn the_warning_names_at_most_eight_code_points() {
+        let code: String = ('\u{e0001}'..='\u{e000a}').collect();
+        let shown = warning(&[&code]).unwrap_or_default();
+        assert!(
+            shown.contains("1 × U+E0008, and 2 more. Each one"),
+            "{shown}"
+        );
+        assert!(!shown.contains("U+E0009"), "{shown}");
+    }
+
+    /// A seed that proptest found once: a variation selector with no base.
+    #[test]
+    fn a_variation_selector_alone_shows_as_a_mark() {
+        assert_eq!(text("\u{fe00}"), "<U+FE00>");
+        assert_eq!(hidden("\u{fe00}"), 1);
     }
 
     proptest! {
         /// The pieces hold `code` whole, in order. A plain piece is never
-        /// empty, and it holds no code point that the kernel marks.
+        /// empty. Each code point of a plain piece is one that the kernel
+        /// keeps, and each hidden piece is one that it marks.
         #[test]
         fn the_pieces_hold_the_code(code in any::<String>()) {
             let mut back = String::new();
-            let mut count = 0;
+            let mut after_plain = false;
             for piece in pieces(&code) {
                 match piece {
                     Piece::Plain(plain) => {
                         prop_assert!(!plain.is_empty());
+                        for c in plain.chars() {
+                            let shows = visible(c, after_plain);
+                            prop_assert!(!marks(u32::from(c), shows), "{c:?} stays plain");
+                            after_plain = c != '\t' && c != '\n';
+                        }
                         back.push_str(plain);
                     }
                     Piece::Hidden(c) => {
+                        let shows = visible(c, after_plain);
+                        prop_assert!(marks(u32::from(c), shows), "{c:?} is marked");
+                        after_plain = false;
                         back.push(c);
-                        count += 1;
                     }
                 }
             }
-            prop_assert_eq!(back, code.clone());
-            prop_assert_eq!(count, hidden(&code));
+            prop_assert_eq!(back, code);
         }
 
         /// The text holds no control other than tab and line feed, and no

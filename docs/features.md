@@ -65,6 +65,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing` |
+| `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `notes` | yes | `write_note` and the other note tools: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On a fleet, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `tracing` |
@@ -118,6 +119,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |
 | `followups` | no | The wakes that the assistant books (`wakes`). | none |
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |
+| `memory-cleanup` | no | The entries that left a memory block (`memory_left`, ADR `memory-makes-room`). | none |
 | `notes` | no | The notes of the assistant (`notes`, ADR 0029). | none |
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |

@@ -56,6 +56,8 @@ pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod memory_health;
+#[cfg(feature = "memory-cleanup")]
+pub mod memory_left;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -85,7 +87,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -307,6 +309,17 @@ CREATE TABLE IF NOT EXISTS camel_runs (
     held       INTEGER NOT NULL,
     at_ms      INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS memory_left (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       TEXT NOT NULL,
+    block       TEXT NOT NULL,
+    entry       TEXT NOT NULL,
+    labels      TEXT NOT NULL,
+    replaced_by TEXT,
+    edit_key    TEXT NOT NULL,
+    at_ms       INTEGER NOT NULL,
+    UNIQUE (scope, edit_key)
+);
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
@@ -349,7 +362,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 23] = [
+const TABLES: [&str; 24] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -373,6 +386,7 @@ const TABLES: [&str; 23] = [
     "seen_marks",
     "camel_replies",
     "camel_runs",
+    "memory_left",
 ];
 
 /// Where the stores get a connection.

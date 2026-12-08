@@ -604,7 +604,7 @@ impl Kit {
                 #[cfg(feature = "aletheia")]
                 if let Some(aletheia) = aletheia {
                     return (
-                        crate::memory::Stores::Aletheia(aletheia),
+                        crate::memory::Stores::Aletheia(aletheia, stores),
                         self.runtime.as_path(),
                     );
                 }
@@ -801,16 +801,14 @@ impl Daemon {
         // A plan that did not change keeps its arm, so a wake that went out
         // does not go out again. A plan that went away turns the timer off.
         if config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat {
-            // A reflection that waits for its arm survives the new plan.
+            // A reflection that did not run yet survives the new plan, also
+            // when it is armed.
             #[cfg(feature = "reflection")]
-            let pending = self.wake.as_ref().and_then(Wake::pending_reflection);
+            let pending = self.planned_waits();
             self.wake = built.wake;
             #[cfg(feature = "reflection")]
-            if let Some((pass, prompt)) = pending {
-                let brief_armed = Arc::clone(&self.kit.brief_armed);
-                self.wake
-                    .get_or_insert_with(|| Wake::idle(brief_armed))
-                    .reflect(&pass, &prompt, &self.kit.pending_pass);
+            if let Some(planned) = pending {
+                self.plan(planned);
             }
             self.disarm = self.wake.is_none();
             // The new plan reads the booked wakes again.

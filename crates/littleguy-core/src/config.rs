@@ -52,6 +52,7 @@
 //! consolidate = "0 3 * * *"
 //! timezone = "Europe/London"
 //! reflect = true
+//! cleanup = true
 //! memory_chars = 16000
 //! user_chars = 4000
 //! pass_episodes = 8
@@ -1287,6 +1288,9 @@ pub struct MemoryConfig {
     /// After a consolidation pass, wake the assistant once to file ideas
     /// from what it learned. It needs the goals and ideas of `[tools]`.
     pub reflect: bool,
+    /// Make room in a full memory block with a clean-up tick (ADR
+    /// `memory-makes-room`).
+    pub cleanup: bool,
     /// The size of the `memory` block, in characters. It goes into every
     /// model call, so it costs about a token for each four characters.
     pub memory_chars: usize,
@@ -1370,6 +1374,7 @@ impl Default for MemoryConfig {
             enabled: true,
             consolidate: String::from(DEFAULT_CONSOLIDATE),
             reflect: true,
+            cleanup: true,
             timezone: String::from(DEFAULT_TIMEZONE),
             memory_chars: DEFAULT_MEMORY_CHARS,
             user_chars: DEFAULT_USER_CHARS,
@@ -1395,6 +1400,9 @@ struct RawMemory {
     /// After a consolidation pass, wake the assistant once to file ideas
     /// from what it learned. It needs the goals and ideas of `[tools]`.
     reflect: Option<bool>,
+    /// Make room in a full memory block with a clean-up tick (ADR
+    /// `memory-makes-room`).
+    cleanup: Option<bool>,
     /// The size of the `memory` block, in characters. It goes into every
     /// model call, so it costs about a token for each four characters.
     memory_chars: Option<usize>,
@@ -1492,6 +1500,7 @@ fn memory(raw: RawMemory) -> Result<MemoryConfig, ConfigError> {
         consolidate,
         timezone,
         reflect: raw.reflect.unwrap_or(defaults.reflect),
+        cleanup: raw.cleanup.unwrap_or(defaults.cleanup),
         memory_chars: block_size("memory_chars", raw.memory_chars, defaults.memory_chars)?,
         user_chars: block_size("user_chars", raw.user_chars, defaults.user_chars)?,
         // Only zero cannot work: a pass would read nothing.
@@ -4550,6 +4559,7 @@ mod tests {
                 consolidate: String::from("30 2 * * 1-5"),
                 timezone: String::from("Europe/London"),
                 reflect: false,
+                cleanup: true,
                 memory_chars: DEFAULT_MEMORY_CHARS,
                 user_chars: DEFAULT_USER_CHARS,
                 pass_episodes: DEFAULT_PASS_EPISODES,
@@ -4574,6 +4584,9 @@ mod tests {
         assert_eq!(roomy.memory.pass_tokens, Some(64_000));
         assert!(Config::parse("owner = \"mark\"\n[memory]\npass_tokens = 0").is_err());
         assert!(Config::parse("owner = \"mark\"").unwrap().memory.reflect);
+        assert!(Config::parse("owner = \"mark\"").unwrap().memory.cleanup);
+        let kept = Config::parse("owner = \"mark\"\n[memory]\ncleanup = false").unwrap();
+        assert!(!kept.memory.cleanup, "the owner can turn the clean-up off");
         let sized =
             Config::parse("owner = \"mark\"\n[memory]\nmemory_chars = 50000\nuser_chars = 8000")
                 .unwrap()

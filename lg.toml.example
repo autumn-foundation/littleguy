@@ -87,6 +87,9 @@ consolidate = "0 3 * * *"
 timezone = "UTC"
 ## After a pass, the assistant reflects on what it learned.
 reflect = true
+## A full block makes room: a clean-up tick merges and shortens entries.
+## The Memory tab of the Workspace page shows each entry that left.
+cleanup = true
 ## The sizes of the memory blocks, in characters.
 memory_chars = 16000
 user_chars = 4000

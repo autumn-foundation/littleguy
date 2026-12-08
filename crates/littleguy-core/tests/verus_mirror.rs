@@ -185,6 +185,14 @@ fn the_recall_window_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/memory_room.rs",
+        "formal/verus/src/memory_room.rs",
+    )
+}
+
+#[test]
 fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/run_key.rs",

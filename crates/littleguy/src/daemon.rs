@@ -2555,7 +2555,13 @@ impl Daemon {
         // the council decides one that is clean.
         #[cfg(feature = "council")]
         {
-            let state = sqlite::state(&self.rt, self.routing.assistant()).await?;
+            // A load decodes the whole transcript, and each tick would pay
+            // for it. So the tick loads the state only when a mark reads it.
+            let state = if self.marks_need_state() {
+                sqlite::state(&self.rt, self.routing.assistant()).await?
+            } else {
+                None
+            };
             self.mark_proposals(started, state.as_ref())?;
             self.council_turn().await?;
         }

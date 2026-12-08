@@ -69,6 +69,11 @@ pub struct DaemonArgs {
     /// How many messages `lg chat` sends before the daemon stops.
     #[arg(long, default_value_t = 5)]
     pub messages: u32,
+    /// How many seconds the daemon idles after the messages. An always-on
+    /// daemon spends its life in the one-second tick, so this phase
+    /// measures the tick. The summary prints the cost of one tick.
+    #[arg(long, default_value_t = 0)]
+    pub idle: u64,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -332,8 +337,33 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         args.messages,
         started.elapsed().as_secs_f64()
     );
+    if args.idle > 0 {
+        std::thread::sleep(Duration::from_secs(args.idle));
+        println!("idle for {}s", args.idle);
+    }
     daemon.stop()?;
     summarize(&out, args.tool)
+}
+
+/// The function of the daemon tick in a callgrind summary.
+const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
+
+/// The inclusive cost and the call count of the function `name` in a
+/// `callgrind_annotate --inclusive=yes` summary. A line reads
+/// `1,234 (0.5%)  file:name (7x) [object]`.
+pub fn per_call(summary: &str, name: &str) -> Option<(u64, u64)> {
+    summary.lines().find_map(|line| {
+        let (_, rest) = line.split_once(name)?;
+        let calls = rest.strip_prefix('(')?.split_once("x)")?.0;
+        let calls: u64 = calls.replace(',', "").parse().ok()?;
+        let cost: u64 = line
+            .split_whitespace()
+            .next()?
+            .replace(',', "")
+            .parse()
+            .ok()?;
+        (calls > 0).then_some((cost, calls))
+    })
 }
 
 /// Prints where the profile is, and for callgrind writes the top functions
@@ -351,6 +381,15 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
             let mut head = String::new();
             for line in summary.lines().take(60) {
                 let _ = writeln!(head, "{line}");
+            }
+            // The tick count follows the wall clock, so the cost of one
+            // tick is the number to compare across runs.
+            if let Some((cost, calls)) = per_call(&summary, TICK_FN) {
+                let _ = writeln!(
+                    head,
+                    "tick: {calls} calls, {} instructions each",
+                    cost / calls
+                );
             }
             println!(
                 "{head}\nprofile: {}\nsummary: {}",
@@ -478,6 +517,24 @@ mod tests {
             fail_over: None,
             filter: None,
         }
+    }
+
+    #[test]
+    fn per_call_reads_the_cost_and_the_calls_of_one_function() {
+        let summary = "\
+355,459,434 (100.0%)  PROGRAM TOTALS
+213,082,439 ( 8.42%)  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} (26x) [/lg]
+ 1,350 ( 0.00%)  /src/gate.rs:<lg::daemon::Daemon>::settle::{closure#0} (25x) [/lg]
+";
+        assert_eq!(per_call(summary, TICK_FN), Some((213_082_439, 26)));
+        assert_eq!(per_call(summary, "nothing::here "), None);
+    }
+
+    #[test]
+    fn per_call_skips_a_function_without_calls() {
+        let summary =
+            "12 ( 0.00%)  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} (0x) [/lg]\n";
+        assert_eq!(per_call(summary, TICK_FN), None);
     }
 
     #[test]

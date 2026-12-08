@@ -2199,6 +2199,8 @@ impl Daemon {
         if !(reflect || cleanup_on(config)) {
             return Ok(());
         }
+        // A tick that ran in the drive before this look marks its keys now.
+        self.mark_ran()?;
         let now = (self.clock)();
         if self
             .passes_seen
@@ -2210,7 +2212,6 @@ impl Daemon {
         let Some(stores) = self.kit.stores.clone() else {
             return Ok(());
         };
-        self.mark_ran(&stores)?;
         let filter = autumn_harvest_sqlite::ExecutionFilter {
             workflow_name: Some(String::from(
                 autumn_harvest_agent::consolidate::CONSOLIDATE_WORKFLOW_NAME,
@@ -2301,14 +2302,19 @@ impl Daemon {
     }
 
     /// Marks the keys of the clean-up that the daemon planned, once its
-    /// tick ran. A restart before the tick forgets the plan, so the next
-    /// look plans the clean-up again.
+    /// tick ran. The daemon calls it in the same tick as the drive that
+    /// ran it, so a restart never plans a clean-up that ran. A restart
+    /// before the tick forgets the plan, so the next look plans the
+    /// clean-up again.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot write.
     #[cfg(feature = "reflection")]
-    fn mark_ran(&mut self, stores: &SqliteStores) -> Result<()> {
+    fn mark_ran(&mut self) -> Result<()> {
+        let Some(stores) = self.kit.stores.as_ref() else {
+            return Ok(());
+        };
         let pending = &self.kit.pending_pass;
         let Some(planned) = self.planned.take_if(|planned| !pending.is(&planned.pass)) else {
             return Ok(());
@@ -2526,6 +2532,10 @@ impl Daemon {
         } else {
             first
         };
+        // A clean-up that this drive ran marks its keys before a restart
+        // can forget it.
+        #[cfg(feature = "reflection")]
+        self.mark_ran()?;
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;

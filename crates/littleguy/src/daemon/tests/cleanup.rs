@@ -511,3 +511,34 @@ async fn a_restart_before_the_clean_up_plans_it_again() {
     tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
     assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_after_the_clean_up_plans_no_second_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        idle: true,
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    {
+        let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        fill(&stores, "memory").await;
+        daemon.tick().await.unwrap();
+        // A later look, as after a reload, holds the next look back while
+        // the tick runs.
+        daemon.passes_seen = Some(utc("2026-11-14T12:00:30Z"));
+        clock.set("2026-11-14T12:01:01Z");
+        tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 1).await;
+        assert_eq!(model.tidies.load(Ordering::SeqCst), 1);
+    }
+
+    // The daemon stops right after the tick, before the next look.
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:01:10Z");
+    for minute in 1..6 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 1, "no second clean-up");
+}

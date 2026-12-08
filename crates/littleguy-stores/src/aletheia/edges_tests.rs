@@ -373,9 +373,9 @@ async fn a_reopen_links_the_nodes_of_an_old_directory_once() {
         assert_eq!(edges(&store).await, 0);
     }
     let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
-    // The links that the nodes record come back. FROM does not: an old
-    // fact keeps no key.
-    assert_eq!(edges(&store).await, 4);
+    // The links that the nodes record come back. A fact keeps its run, so
+    // its FROM comes back too.
+    assert_eq!(edges(&store).await, 6);
     let old = id(&store, FACT, "text", "Mark likes tea").await;
     let new = id(&store, FACT, "text", "Mark likes cake").await;
     assert_eq!(out(&store, new, REPLACES).await, vec![old]);
@@ -387,17 +387,98 @@ async fn a_reopen_links_the_nodes_of_an_old_directory_once() {
     let one = id(&store, NOTE, "text", "one").await;
     let two = id(&store, NOTE, "text", "two").await;
     assert_eq!(out(&store, two, REPLACES).await, vec![one]);
-    assert_eq!(out(&store, new, FROM).await, Vec::<u64>::new());
+    assert_eq!(out(&store, new, FROM).await, vec![r1]);
     // A store that holds each edge writes none again.
     assert_eq!(store.link_existing().await.unwrap(), 0);
     drop(store);
     // The backfill runs once.
     let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
-    assert_eq!(edges(&store).await, 4);
+    assert_eq!(edges(&store).await, 6);
     // A log from before finds its last episode, so the chain goes on.
     append(&store, &log_scope(), "e4", 2).await;
     let e4 = id(&store, EPISODE, "episode_id", "e4").await;
     assert_eq!(out(&store, e3, NEXT).await, vec![e4]);
+}
+
+#[tokio::test]
+async fn a_fact_from_before_the_edges_gets_no_from() {
+    let store = store().await;
+    store
+        .apply(&scope(), add("Mark likes tea"), &EditKey::new("r1:0:c"))
+        .await
+        .unwrap();
+    append(&store, &log_scope(), "r1", 10).await;
+    forget_edges(&store).await;
+    // A fact from before keeps no run.
+    let tea = id(&store, FACT, "text", "Mark likes tea").await;
+    store
+        .db
+        .write(move |tx| tx.update_node(tea, &patch(vec![("run", Value::Null)])))
+        .await
+        .unwrap();
+    assert_eq!(store.link_existing().await.unwrap(), 0);
+    assert_eq!(out(&store, tea, FROM).await, Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn a_clear_that_stops_after_its_edges_end_is_linked_again_at_the_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    {
+        let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+        store
+            .apply(&scope(), add("Mark likes tea"), &EditKey::new("e1:0:c"))
+            .await
+            .unwrap();
+        append(&store, &log_scope(), "e1", 10).await;
+        append(&store, &log_scope(), "e2", 10).await;
+        assert_eq!(edges(&store).await, 2);
+        // The first step of a clear runs, and the clear stops there.
+        assert_eq!(
+            store
+                .end_edges(EPISODE, log_scope().as_str())
+                .await
+                .unwrap(),
+            edges::EDGES_VERSION
+        );
+        assert_eq!(edges(&store).await, 0);
+        assert!(store.needs_links().await.unwrap());
+    }
+    let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+    assert_eq!(edges(&store).await, 2);
+    assert!(!store.needs_links().await.unwrap());
+    // A clear that ends well puts the layout back.
+    EpisodeStore::clear(&store, &log_scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert!(!store.needs_links().await.unwrap());
+    assert_eq!(edges(&store).await, 0);
+}
+
+#[tokio::test]
+async fn a_log_that_names_a_retracted_episode_still_appends() {
+    let store = store().await;
+    append(&store, &log_scope(), "e1", 10).await;
+    append(&store, &log_scope(), "e2", 10).await;
+    let e1 = id(&store, EPISODE, "episode_id", "e1").await;
+    let e2 = id(&store, EPISODE, "episode_id", "e2").await;
+    EpisodeStore::clear(&store, &log_scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    // An older build keeps `last` through a clear, on a retracted episode.
+    store
+        .db
+        .write(move |tx| {
+            let log = tx.find_nodes(LOG, "kind", &Value::from(LOG))?;
+            tx.update_node(log[0], &patch(vec![("last", Value::from(e2))]))
+        })
+        .await
+        .unwrap();
+    append(&store, &log_scope(), "e3", 10).await;
+    let e3 = id(&store, EPISODE, "episode_id", "e3").await;
+    assert_eq!(into(&store, e3, NEXT).await, Vec::<u64>::new());
+    assert!(store.node_detail(e1).await.unwrap().is_none());
 }
 
 #[tokio::test]

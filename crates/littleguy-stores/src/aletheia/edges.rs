@@ -17,6 +17,11 @@
 //! first, in writes of at most [`EDGES_PER_WRITE`], so a clear of a large
 //! scope stays below the operation cap of one transaction.
 //!
+//! A clear first marks the `Meta` node as not linked, and its own
+//! transaction puts back the layout that it found. So a clear that fails
+//! after its edges end leaves the mark, and the next open writes the edges
+//! again.
+//!
 //! [`AletheiaStores::link_existing`] writes the edges that an older
 //! directory records in its nodes. It reads the nodes in pages, so a large
 //! directory does not fill the memory. The `Meta` node records that it ran.
@@ -31,7 +36,11 @@ use super::graph::{
     EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL,
     find_one, int, patch, text,
 };
-use super::{AletheiaStores, agent, now};
+use super::{AletheiaStores, agent, now, now_ms};
+
+/// The property of the `Meta` node that records the time of the last edge
+/// retract.
+const EDGES_ENDED: &str = "edges_ended_ms";
 
 /// The edge layout that this build writes. A directory that records an
 /// older layout gets [`AletheiaStores::link_existing`] at its open.
@@ -65,11 +74,28 @@ pub fn retract(tx: &mut WriteTx<'_>, ids: &[u64], at: AletheiaTime) -> Result<()
         edges.extend(tx.outgoing(*id, None)?.into_iter().map(|edge| edge.id));
         edges.extend(tx.incoming(*id, None)?.into_iter().map(|edge| edge.id));
     }
+    let ended = !edges.is_empty();
     for edge in edges {
         tx.retract_edge(edge, at)?;
     }
     for id in ids {
         tx.retract_node(*id, at)?;
+    }
+    if ended {
+        touch_meta(tx)?;
+    }
+    Ok(())
+}
+
+/// Writes a new version of the `Meta` node after an edge retract.
+///
+/// AletheiaDB 0.4 replays a log with an edge retract and gives the next
+/// edge version an id that a retract holds already. Then its counters of
+/// the edge versions disagree. A node version after the retract moves the
+/// next id past it.
+fn touch_meta(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
+    if let Some(meta) = find_one(tx, META, "kind", META)? {
+        tx.update_node(meta.id, &patch(vec![(EDGES_ENDED, Value::from(now_ms()))]))?;
     }
     Ok(())
 }
@@ -96,11 +122,15 @@ pub fn last_episode(tx: &impl Reads, scope: &str) -> Result<Option<u64>, Alethei
         .max())
 }
 
+/// One read of the backfill: it reads the nodes of one page and adds what
+/// it finds.
+type PageRead<T> = fn(&ReadTx<'_>, &[u64], &mut Vec<T>) -> Result<(), AletheiaDbError>;
+
 /// Runs `read` on each page of `ids`, one read transaction per page.
 async fn paged<T: Send + 'static>(
     store: &AletheiaStores,
     ids: &[u64],
-    read: fn(&ReadTx<'_>, &[u64], &mut Vec<T>) -> Result<(), AletheiaDbError>,
+    read: PageRead<T>,
 ) -> Result<Vec<T>, AgentError> {
     let mut out = Vec::new();
     for page in ids.chunks(NODES_PER_READ) {
@@ -117,6 +147,40 @@ async fn paged<T: Send + 'static>(
         out.append(&mut found);
     }
     Ok(out)
+}
+
+/// Each `FROM` from a fact of `ids` to an episode of its run that the store
+/// does not hold. A fact from before the edges has no `run`.
+fn missing_from(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    out: &mut Vec<(u64, u64, &'static str)>,
+) -> Result<(), AletheiaDbError> {
+    for id in ids {
+        let Some(run) = text(&tx.node(*id)?, "run") else {
+            continue;
+        };
+        let held: BTreeSet<u64> = tx.out(*id, FROM)?.iter().map(|e| e.target).collect();
+        for episode in episodes_of(tx, &run)? {
+            if !held.contains(&episode) {
+                out.push((*id, episode, FROM));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records the edge layout of this build in the `Meta` node.
+fn mark_linked(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
+    set_layout(tx, EDGES_VERSION)
+}
+
+/// Records the edge layout `version` in the `Meta` node.
+pub fn set_layout(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
+    if let Some(meta) = find_one(tx, META, "kind", META)? {
+        tx.update_node(meta.id, &patch(vec![(EDGES, Value::from(version))]))?;
+    }
+    Ok(())
 }
 
 /// Each `REPLACES` that a node of `ids` records and the store does not
@@ -174,25 +238,32 @@ impl AletheiaStores {
     /// records the edge layout in the `Meta` node. A second call writes no
     /// edge. Returns how many it wrote.
     ///
-    /// A fact from before keeps no edit key, so it gets no `FROM` edge.
+    /// A fact keeps its run, so its `FROM` edge comes back. A fact from
+    /// before the edges keeps no run, so it gets no `FROM` edge.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot read or write.
     pub async fn link_existing(&self) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
-        let (versioned, episodes) = self
+        let (versioned, facts, episodes) = self
             .db
             .read(|tx| {
                 let mut versioned = Vec::new();
                 for label in VERSIONED {
                     versioned.extend(tx.find(label, "kind", &Value::from(label))?);
                 }
-                Ok((versioned, tx.find(EPISODE, "kind", &Value::from(EPISODE))?))
+                let facts = tx.find(FACT, "kind", &Value::from(FACT))?;
+                Ok((
+                    versioned,
+                    facts,
+                    tx.find(EPISODE, "kind", &Value::from(EPISODE))?,
+                ))
             })
             .await
             .map_err(|e| agent(&e))?;
         let mut links = paged(self, &versioned, missing_replaces).await?;
+        links.extend(paged(self, &facts, missing_from).await?);
         let mut scopes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (scope, id) in paged(self, &episodes, scopes_of).await? {
             scopes.entry(scope).or_default().push(id);
@@ -220,15 +291,7 @@ impl AletheiaStores {
                 .await
                 .map_err(|e| agent(&e))?;
         }
-        self.db
-            .write(|tx| {
-                if let Some(meta) = find_one(tx, META, "kind", META)? {
-                    tx.update_node(meta.id, &patch(vec![(EDGES, Value::from(EDGES_VERSION))]))?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| agent(&e))?;
+        self.db.write(mark_linked).await.map_err(|e| agent(&e))?;
         Ok(links.len())
     }
 
@@ -236,13 +299,24 @@ impl AletheiaStores {
     /// most [`EDGES_PER_WRITE`]. A clear calls it first, with the write
     /// lock held, so its own transaction stays small.
     ///
-    /// When the clear then fails, the nodes stay without their edges. A
-    /// retry of the clear removes the nodes.
+    /// It first marks the `Meta` node as not linked, and returns the layout
+    /// that it found. The clear puts that layout back in its own
+    /// transaction. When the clear fails, the next open writes the edges
+    /// again.
     pub(super) async fn end_edges(
         &self,
         label: &'static str,
         scope: &str,
-    ) -> Result<(), AgentError> {
+    ) -> Result<i64, AgentError> {
+        let found = self
+            .db
+            .write(|tx| {
+                let found = find_one(tx, META, "kind", META)?.map_or(0, |meta| int(&meta, EDGES));
+                set_layout(tx, 0)?;
+                Ok(found)
+            })
+            .await
+            .map_err(|e| agent(&e))?;
         let scope = scope.to_owned();
         let edges: Vec<u64> = self
             .db
@@ -264,11 +338,11 @@ impl AletheiaStores {
                     for edge in chunk {
                         tx.retract_edge(edge, at)?;
                     }
-                    Ok(())
+                    touch_meta(tx)
                 })
                 .await
                 .map_err(|e| agent(&e))?;
         }
-        Ok(())
+        Ok(found)
     }
 }

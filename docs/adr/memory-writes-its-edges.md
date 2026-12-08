@@ -47,16 +47,27 @@ whole transaction.
   design said "from an episode to the one before it", which reads
   backwards. The current episodes of a scope make one chain in the order
   of their node ids. The `EpisodeLog` node keeps the newest episode in
-  `last`, so an append does not read every episode.
+  `last`, so an append does not read every episode. A `last` that is not
+  current reads the ids again, because a new edge to a retracted node fails
+  the write.
 - **A retract ends the edges first.** A memory clear and an episode clear
   end the edges of each node that they retract. So the health counts only
   live edges, and no later write links a retracted node. A clear ends the
   edges in writes of at most 10 000 before its own transaction. So a clear
-  of a large scope stays below the cap of 50 000 operations. When the clear
-  then fails, its nodes stay without edges, and a retry removes them.
+  of a large scope stays below the cap of 50 000 operations. The clear
+  first sets `edges = 0` on the `Meta` node, and its own transaction puts
+  back the value that it found. So when the clear fails, the next open
+  writes the edges of its nodes again.
+- **A write that ends an edge also writes a version of the `Meta` node.**
+  AletheiaDB 0.4 replays a log with an edge retract and then gives a new
+  edge version an id that the retract holds already. Its counters of the
+  edge versions then disagree, and a debug build panics in `stats`. A node
+  version after the retract moves the next id past it. Remove this at the
+  engine upgrade that fixes the replay.
 - **The backfill.** At the first open of an older directory, the store
-  writes each `REPLACES` that a `replaces` property records, and the `NEXT`
-  chain of each scope. It reads 512 nodes per transaction, writes at most
+  writes each `REPLACES` that a `replaces` property records, each `FROM`
+  that the `run` of a fact names, and the `NEXT` chain of each scope. It
+  reads 512 nodes per transaction, writes at most
   10 000 edges per transaction, and skips an edge that exists. A backfill
   that stops runs again at the next open. The `Meta` node then records `edges = 1`. A new
   directory records it at once.
@@ -66,7 +77,7 @@ whole transaction.
 ### What the store does not link
 
 - **No `FROM` for an older fact.** A fact from before this change keeps no
-  edit key. So the backfill cannot find its run.
+  edit key and no run. So the backfill cannot find its run.
 - **No `FROM` for a fact of consolidation.** The pass mark names the
   episodes that the pass read, not the episode of each fact. An edge to each
   episode of the pass would claim links that can be false.

@@ -997,9 +997,11 @@ fn write_log(
     // A log from before keeps no `last`, so it reads the ids once.
     let mut last = if cleared {
         None
-    } else if old.last.is_some() {
-        old.last
+    } else if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
+        Some(last)
     } else {
+        // A log from before keeps no `last`, and an older build can keep a
+        // retracted one. A new edge to a retracted node fails the write.
         edges::last_episode(tx, scope)?
     };
     for (n, entry) in new.entries[kept..].iter().enumerate() {
@@ -1130,14 +1132,14 @@ impl MemoryStore for AletheiaStores {
         Box::pin(async move {
             let _writer = self.writer.lock().await;
             let scope = scope.as_str().to_owned();
-            self.end_edges(FACT, &scope).await?;
+            let layout = self.end_edges(FACT, &scope).await?;
             self.db
                 .write(move |tx| {
                     let at = now()?;
                     for label in [FACT, EDIT_KEY, SCOPE] {
                         retract_all(tx, &find_all(tx, label, "scope", &scope)?, at)?;
                     }
-                    Ok(())
+                    edges::set_layout(tx, layout)
                 })
                 .await
                 .map_err(|e| agent(&e))
@@ -1195,7 +1197,7 @@ impl EpisodeStore for AletheiaStores {
                 let cleared = text(last, "cleared").unwrap_or_default();
                 return serde_json::from_str(&cleared).map_err(undecodable);
             }
-            self.end_edges(EPISODE, &name).await?;
+            let layout = self.end_edges(EPISODE, &name).await?;
             let old = self.read_log(&name).await?;
             let mut log = old.parts.log().map_err(undecodable)?;
             let cleared = log.clear();
@@ -1209,7 +1211,8 @@ impl EpisodeStore for AletheiaStores {
                     let fields = vec![("key", Value::from(key)), ("cleared", Value::from(encoded))];
                     let at = now()?;
                     let node = last.map(|id| tx.get_node(id)).transpose()?;
-                    put_version(tx, CLEAR, &name, node.as_ref(), fields, at).map(drop)
+                    put_version(tx, CLEAR, &name, node.as_ref(), fields, at)?;
+                    edges::set_layout(tx, layout)
                 })
                 .await
                 .map_err(|e| agent(&e))?;

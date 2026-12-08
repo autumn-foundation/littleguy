@@ -631,6 +631,9 @@ fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
 struct Room {
     /// Its key in `sent_reports`.
     key: String,
+    /// The key of the same blocks with no refused pass, when they need
+    /// room with none.
+    bare: Option<String>,
     /// The section inside a reflection prompt.
     inside: String,
     /// The prompt of a clean-up with no reflection.
@@ -2189,6 +2192,8 @@ impl Daemon {
         if !(reflect || cleanup_on(config)) {
             return Ok(());
         }
+        // A tick that ran in the drive before this look marks its keys now.
+        self.mark_ran()?;
         let now = (self.clock)();
         if self
             .passes_seen
@@ -2289,6 +2294,33 @@ impl Daemon {
         self.planned = Some(planned);
     }
 
+    /// Marks the keys of the clean-up that the daemon planned, once its
+    /// tick ran. The daemon calls it in the same tick as the drive that
+    /// ran it, so a restart never plans a clean-up that ran. A restart
+    /// before the tick forgets the plan, so the next look plans the
+    /// clean-up again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    #[cfg(feature = "reflection")]
+    fn mark_ran(&mut self) -> Result<()> {
+        let Some(stores) = self.kit.stores.as_ref() else {
+            return Ok(());
+        };
+        let pending = &self.kit.pending_pass;
+        let Some(planned) = self.planned.take_if(|planned| !pending.is(&planned.pass)) else {
+            return Ok(());
+        };
+        if let Some(room) = planned.room {
+            stores.mark_sent(&room.key)?;
+            if let Some(bare) = &room.bare {
+                stores.mark_sent(bare)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reflection that the daemon planned and that did not run yet.
     #[cfg(feature = "reflection")]
     fn planned_waits(&self) -> Option<Planned> {
@@ -2347,18 +2379,16 @@ impl Daemon {
         if stores.was_sent(&key)? {
             return Ok(None);
         }
-        stores.mark_sent(&key)?;
-        // A later look with no refused pass sees this state again. It
-        // plans no second clean-up.
+        // A later look with no refused pass sees this state again. Once
+        // the clean-up ran, that look plans no second one.
         let bare = crate::cleanup::due(&blocks, &[], context);
-        if !bare.is_empty() {
-            stores.mark_sent(&crate::cleanup::key(&bare, &blocks, &[]))?;
-        }
+        let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[]));
         let labelled = crate::cleanup::labelled(&blocks);
         let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
         tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
         Ok(Some(Room {
             key,
+            bare,
             inside: crate::cleanup::section(&due, notes, labelled, false),
             alone: crate::cleanup::section(&due, notes, labelled, true),
         }))
@@ -2513,6 +2543,10 @@ impl Daemon {
         } else {
             first
         };
+        // A clean-up that this drive ran marks its keys before a restart
+        // can forget it.
+        #[cfg(feature = "reflection")]
+        self.mark_ran()?;
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;

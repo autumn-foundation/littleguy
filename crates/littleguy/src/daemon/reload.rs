@@ -37,7 +37,7 @@ pub(super) struct Kit {
     /// The database path of the owner. Its folder holds the other files of
     /// the owner, such as `memory.db` and the workspace.
     pub(super) db: PathBuf,
-    /// The runtime database: `db`, or the runtime file of a fleet tenant
+    /// The runtime database: `db`, or the durable runtime file
     /// (ADR 0048).
     pub(super) runtime: PathBuf,
     /// The model of the assistant.
@@ -88,7 +88,7 @@ pub(super) struct Kit {
     /// The scripts folder of a config with no `[scripts] dir`.
     #[cfg(feature = "scripts")]
     pub(super) scripts_default: Option<PathBuf>,
-    /// The tenant database of a fleet, which holds the stores.
+    /// The durable tenant database, which holds the stores.
     pub(super) tenant: Option<PathBuf>,
     /// The secrets by variable name, opened at start (ADR 0040).
     pub(super) keys: Arc<crate::house_keys::HouseKeys>,
@@ -109,10 +109,6 @@ pub(super) struct Kit {
     pub(super) config: Config,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
-    /// The fleet of the host, when this daemon serves a tenant. A reload
-    /// then reads the file as a tenant config (ADR 0048).
-    #[cfg(feature = "fleet")]
-    pub(super) host_fleet: Option<littleguy_core::FleetConfig>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -739,15 +735,6 @@ impl Daemon {
         self
     }
 
-    /// Serves a tenant of `fleet`: a reload reads the config file as a
-    /// tenant config, with the fleet of the host (ADR 0048).
-    #[cfg(feature = "fleet")]
-    #[must_use]
-    pub fn with_host_fleet(mut self, fleet: littleguy_core::FleetConfig) -> Self {
-        self.kit.host_fleet = Some(fleet);
-        self
-    }
-
     /// The config file that a reload reads, if any.
     #[must_use]
     pub fn config_file(&self) -> Option<&Path> {
@@ -768,11 +755,6 @@ impl Daemon {
             .clone()
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let next = Config::load(&file).with_context(|| format!("reading {}", file.display()))?;
-        #[cfg(feature = "fleet")]
-        let next = match &self.kit.host_fleet {
-            Some(fleet) => crate::tenants::as_tenant(next, fleet)?,
-            None => next,
-        };
         self.reload(next)
     }
 

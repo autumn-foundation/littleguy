@@ -542,6 +542,60 @@
       },
       "type": "object"
     },
+    "RawDurability": {
+      "additionalProperties": false,
+      "description": "The tenant database of the owner and its replica (ADR `durability`).\n\nThe memory, the episode log, the approvals, the refine overlays and the\nOAuth connections live in it. Its WAL and the WAL of the runtime ship\nto the replica. A new volume restores both files from the replica when\n`restore_missing` is on.",
+      "properties": {
+        "ownership": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawOwnership"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The slot ownership store in zerg (ADR 0053). When unset, it fences\nnothing."
+        },
+        "replica": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawReplica"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the tenant database ships."
+        },
+        "restore_missing": {
+          "default": false,
+          "description": "Whether a missing tenant file comes back from the replica at start.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "root": {
+          "description": "The directory of the tenant database. When unset, it is `fleet`\nbeside the database, the name it had before ADR `durability`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rpo_secs": {
+          "default": 30,
+          "description": "How much time of writes a lost volume can lose, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawEmbeddings": {
       "additionalProperties": false,
       "description": "An endpoint that speaks the OpenAI `/v1/embeddings` API.",
@@ -623,68 +677,6 @@
         "uid",
         "gid"
       ],
-      "type": "object"
-    },
-    "RawFleet": {
-      "additionalProperties": false,
-      "description": "The tenant database of the owner on an autumn-web fleet (ADR 0017).\n\nThe memory, the episode log, the approvals, the refine overlays and the\nOAuth connections live in it, and the fleet ships its WAL to the\nreplica. A new volume restores the file from the replica when\n`restore_missing` is on.",
-      "properties": {
-        "ownership": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RawOwnership"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The slot ownership store of the fleet, in zerg (ADR 0053). When unset, it\nfences nothing, as before."
-        },
-        "replica": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RawReplica"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Where the fleet ships the tenant database."
-        },
-        "restore_missing": {
-          "default": false,
-          "description": "Whether a missing tenant file comes back from the replica at start.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "root": {
-          "description": "The directory of the fleet. When unset, it puts it in `fleet` beside the\ndatabase.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "rpo_secs": {
-          "default": 30,
-          "description": "How much time of writes a lost volume can lose, in seconds.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "tenants": {
-          "default": [],
-          "description": "The config file of each other owner on this host (ADR 0048). A\nrelative path starts at the folder of this config.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
       "type": "object"
     },
     "RawFlow": {
@@ -1108,7 +1100,7 @@
     },
     "RawOwnership": {
       "additionalProperties": false,
-      "description": "The slot ownership store of a fleet on zerg (ADR 0053).",
+      "description": "The slot ownership store in zerg (ADR 0053).",
       "properties": {
         "host": {
           "description": "The id of this host: its Sprite name.",
@@ -1126,7 +1118,7 @@
         },
         "token_env": {
           "default": "ZERG_FLEET_TOKEN",
-          "description": "The variable that holds the fleet token of this host.",
+          "description": "The variable that holds the fleet token that zerg gave this host.",
           "type": [
             "string",
             "null"
@@ -1284,10 +1276,18 @@
     },
     "RawReplica": {
       "additionalProperties": false,
-      "description": "Where the fleet ships the tenant database. Set one of the keys.",
+      "description": "Where the tenant database ships. Set `path` or `s3`.",
       "properties": {
         "path": {
           "description": "A directory, such as a mounted volume. Good for a test.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefix": {
+          "default": "littleguy",
+          "description": "The first part of each replica key: words of a-z, 0-9, - and _,\njoined by `/`. Two agents that share a bucket need two prefixes.",
           "type": [
             "string",
             "null"
@@ -1885,16 +1885,16 @@
       "$ref": "#/$defs/RawDiscord",
       "description": "The Discord settings."
     },
-    "fleet": {
+    "durability": {
       "anyOf": [
         {
-          "$ref": "#/$defs/RawFleet"
+          "$ref": "#/$defs/RawDurability"
         },
         {
           "type": "null"
         }
       ],
-      "description": "The tenant database on a fleet, when the config has the section."
+      "description": "The tenant database and its replica, when the config has the\nsection (ADR `durability`)."
     },
     "flow": {
       "$ref": "#/$defs/RawFlow",

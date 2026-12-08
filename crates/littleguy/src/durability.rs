@@ -1,30 +1,32 @@
-//! The tenant databases of a host, on the autumn-web `DatabaseFleet`
-//! (ADR 0017, ADR 0048). Feature `fleet`.
+//! The tenant database of the owner and its replica (ADR `durability`,
+//! ADR 0017). Feature `durability`.
 //!
-//! Each owner has a tenant: `<root>/<owner>.db` holds the memory, the
+//! The owner has a tenant: `<root>/<owner>.db` holds the memory, the
 //! episode log, the approvals, the refine overlays and the OAuth
-//! connections (ADR 0052). The fleet replication ships the WAL of each
-//! file to the replica, and it is the one checkpointer of the file. So the
-//! stores open a short connection per call with the checkpoint off
+//! connections (ADR 0052). It lives on the `DatabaseFleet` of autumn-web,
+//! the engine name of a set of tenant files. Its replication ships the WAL
+//! of the file to the replica, and it is the one checkpointer of the file.
+//! So the stores open a short connection per call with the checkpoint off
 //! (`littleguy_stores::connect_shared`).
 //!
-//! The runtime of an owner is `<root>/<owner>.harvest.db`, the file name of
-//! `HarvestPlugin::sqlite_per_tenant`. It ships beside its tenant, under
+//! The runtime of the owner is `<root>/<owner>.harvest.db`, the file name
+//! of `HarvestPlugin::sqlite_per_tenant`. It ships beside its tenant, under
 //! `<tenant key>/harvest`, the layout of the plugin (ADR 0053). The runtime
 //! opens with its checkpoint off, and its replicator is its one
 //! checkpointer.
 //!
-//! The fleet names the replica of a tenant `<base>/fleet/tenant/<owner>`.
-//! [`F1Keys`] maps that key to the F1 key `littleguy/tenants/<owner>`, so
-//! an F1 replica stays the replica of its owner.
+//! The engine names the replica of a tenant `<prefix>/fleet/tenant/<owner>`.
+//! [`F1Keys`] maps that key to the F1 key `<prefix>/tenants/<owner>`, so an
+//! F1 replica stays the replica of its owner. The prefix is `littleguy`
+//! unless the config names another.
 //!
 //! A new volume has no tenant file. With `restore_missing`, the file and
 //! its runtime come back from the replica before they open.
 //!
-//! With `[fleet.ownership]`, the fleet claims every slot in zerg before the
-//! first open, and renews the lease (ADR 0053). Each file then ships under
-//! the epoch of the claim, and a replicator stops at a newer epoch. A host
-//! that loses its slots, or whose replicator meets a newer epoch, is
+//! With `[durability.ownership]`, the host claims every slot in zerg before
+//! the first open, and renews the lease (ADR 0053). Each file then ships
+//! under the epoch of the claim, and a replicator stops at a newer epoch. A
+//! host that loses its slots, or whose replicator meets a newer epoch, is
 //! fenced: `lg serve` stops, and its next start claims again.
 
 mod ownership;
@@ -49,46 +51,44 @@ use autumn_web::replication::{
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::tenant_name::is_tenant_name;
-use littleguy_core::{FleetConfig, OwnerName, Replica};
+use littleguy_core::{DurabilityConfig, OwnerName, Replica};
 use tokio_util::sync::CancellationToken;
 
 use littleguy_stores::SqliteStores;
 pub use ownership::ZergOwnership;
 
-/// The directory of the tenant databases when the config names none,
-/// beside the database.
-pub const FLEET_DIR: &str = "fleet";
+/// The directory of the tenant database when the config names none,
+/// beside the database. It keeps the name from before ADR `durability`, so
+/// a disk of an earlier release opens as it is.
+pub const ROOT_DIR: &str = "fleet";
 
-/// The base of the replica keys. A tenant ships under
-/// `littleguy/fleet/tenant/<owner>`.
-const REPLICA_BASE: &str = "littleguy";
+/// The part of a tenant key after the prefix, in the engine layout.
+const ENGINE_TENANTS: &str = "fleet/tenant/";
 
-/// The key prefix of a tenant replica in the fleet layout.
-const FLEET_PREFIX: &str = "littleguy/fleet/tenant/";
+/// The part of a tenant key after the prefix, in the F1 layout. The owner
+/// name follows it.
+const F1_TENANTS: &str = "tenants/";
 
-/// The key prefix of each F1 replica. The owner name follows it.
-const F1_PREFIX: &str = "littleguy/tenants/";
-
-/// The path of each tenant database in the fleet root. F1 used it too.
+/// The path of the tenant database in the root. F1 used it too.
 const TENANT_PATH: &str = "{tenant}.db";
 
-/// How long the close of a tenant may ship its last frames.
+/// How long the close of the tenant may ship its last frames.
 const FINAL_FLUSH: Duration = Duration::from_secs(30);
 
-/// The lag at which the fleet replication reports itself down.
+/// The lag at which the replication reports itself down.
 const LAG_ALERT: Duration = Duration::from_secs(300);
 
 /// The engine name of the runtime under its tenant key, as the plugin of
 /// autumn-harvest names it.
 const RUNTIME_ENGINE: &str = "harvest";
 
-/// How often the fence watch reads the epochs of the tenants.
+/// How often the fence watch reads the epoch of the tenant.
 const FENCE_POLL: Duration = Duration::from_secs(5);
 
 /// The pause of a runtime shipper between two checks of its stop flag.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// The open tenant database of one owner.
+/// The open tenant database of the owner.
 pub struct Tenant {
     owner: OwnerName,
     key: FleetDbKey,
@@ -110,12 +110,6 @@ impl std::fmt::Debug for Tenant {
 }
 
 impl Tenant {
-    /// The owner of the tenant.
-    #[must_use]
-    pub const fn owner(&self) -> &OwnerName {
-        &self.owner
-    }
-
     /// The tenant database: `<root>/<owner>.db`.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -142,7 +136,7 @@ struct OwnershipLoop {
     task: tokio::task::JoinHandle<()>,
 }
 
-/// Why a fleet stopped serving: it lost its slots, or a newer epoch took
+/// Why a host stopped serving: it lost its slots, or a newer epoch took
 /// its replica. Clones share one signal.
 #[derive(Clone, Default)]
 pub struct Fence {
@@ -159,7 +153,7 @@ impl std::fmt::Debug for Fence {
 }
 
 impl Fence {
-    /// Marks the fleet fenced, for `why`. The first reason stays.
+    /// Marks the host fenced, for `why`. The first reason stays.
     pub fn raise(&self, why: String) {
         let first = {
             let mut slot = self.why.lock().unwrap_or_else(PoisonError::into_inner);
@@ -175,7 +169,7 @@ impl Fence {
         }
     }
 
-    /// Why the fleet is fenced, if it is.
+    /// Why the host is fenced, if it is.
     #[must_use]
     pub fn reason(&self) -> Option<String> {
         self.why
@@ -184,7 +178,7 @@ impl Fence {
             .clone()
     }
 
-    /// Waits until the fleet is fenced, and says why.
+    /// Waits until the host is fenced, and says why.
     pub async fn wait(&self) -> String {
         loop {
             let told = self.told.notified();
@@ -196,45 +190,48 @@ impl Fence {
     }
 }
 
-/// The fleet of a host: one tenant per owner, and the threads that ship
-/// them.
-pub struct Fleet {
+/// The durable files of the owner: its tenant, and the threads that ship
+/// the tenant and the runtime.
+pub struct Durability {
     databases: DatabaseFleet,
     replication: Arc<FleetReplication>,
     shipper: Option<std::thread::JoinHandle<()>>,
-    tenants: Vec<Tenant>,
+    /// The tenant. It is `None` only while it opens and after the close.
+    tenant: Option<Tenant>,
     destination: Arc<dyn ReplicaDestination>,
     settings: ReplicationSettings,
-    runtimes: Mutex<Vec<RuntimeShipper>>,
+    /// The first part of each replica key.
+    prefix: String,
+    runtime: Mutex<Option<RuntimeShipper>>,
     ownership: Option<OwnershipLoop>,
     watch: Option<tokio::task::JoinHandle<()>>,
     fence: Fence,
 }
 
-impl std::fmt::Debug for Fleet {
+impl std::fmt::Debug for Durability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Fleet")
+        f.debug_struct("Durability")
             .field("root", &self.databases.root())
-            .field("tenants", &self.tenants)
+            .field("tenant", &self.tenant)
             .finish_non_exhaustive()
     }
 }
 
-impl Fleet {
-    /// Opens a tenant for each of `owners`. The fleet lives in
-    /// `config.root`, or in `fleet` beside `db`. With `[fleet.ownership]`,
-    /// it first claims its slots in zerg with `fleet_token`.
+impl Durability {
+    /// Opens the tenant of `owner`. It lives in `config.root`, or in
+    /// `fleet` beside `db`. With `[durability.ownership]`, the host first
+    /// claims its slots in zerg with `fleet_token`.
     ///
     /// # Errors
     ///
-    /// Returns an error when an owner name is no tenant name or comes twice,
-    /// the replica is not usable, for example a missing key variable, the
-    /// fleet token is missing, zerg refuses the claim, or a file does not
-    /// restore or open.
+    /// Returns an error when the owner name is no tenant name, the replica
+    /// is not usable, for example a missing key variable, the fleet token
+    /// is missing, zerg refuses the claim, or a file does not restore or
+    /// open.
     pub async fn open(
-        config: &FleetConfig,
+        config: &DurabilityConfig,
         db: &Path,
-        owners: &[OwnerName],
+        owner: &OwnerName,
         fleet_token: Option<String>,
     ) -> Result<Self> {
         let store: Option<Arc<dyn SlotOwnershipStore>> = match &config.ownership {
@@ -243,7 +240,7 @@ impl Fleet {
                     .filter(|token| !token.trim().is_empty())
                     .with_context(|| {
                         format!(
-                            "[fleet.ownership] needs the fleet token in {}",
+                            "[durability.ownership] needs the fleet token in {}",
                             section.token_env
                         )
                     })?;
@@ -251,44 +248,45 @@ impl Fleet {
             }
             None => None,
         };
-        Self::open_with(config, db, owners, store).await
+        Self::open_with(config, db, owner, store).await
     }
 
     /// As [`open`](Self::open), with the ownership store `store` in place
     /// of zerg. Tests hold the table in memory.
     async fn open_with(
-        config: &FleetConfig,
+        config: &DurabilityConfig,
         db: &Path,
-        owners: &[OwnerName],
+        owner: &OwnerName,
         store: Option<Arc<dyn SlotOwnershipStore>>,
     ) -> Result<Self> {
-        for (index, owner) in owners.iter().enumerate() {
-            let name = owner.as_str();
-            if !is_tenant_name(name) {
-                bail!("owner `{name}` {}", littleguy_core::tenant_name::RULE);
-            }
-            if owners[..index].contains(owner) {
-                bail!("two tenants have the owner `{name}`");
-            }
+        let name = owner.as_str();
+        if !is_tenant_name(name) {
+            bail!("owner `{name}` {}", littleguy_core::tenant_name::RULE);
         }
         let root = root_of(config, db);
         std::fs::create_dir_all(&root)
-            .with_context(|| format!("creating the fleet {}", root.display()))?;
+            .with_context(|| format!("creating the tenant folder {}", root.display()))?;
         check_root(&root, db)?;
         let fleet = DatabaseFleet::builder(fleet_config(&root)?)
             .build()
-            .map_err(|error| anyhow!("the fleet in {} does not open: {error}", root.display()))?;
+            .map_err(|error| {
+                anyhow!(
+                    "the tenant folder {} does not open: {error}",
+                    root.display()
+                )
+            })?;
         let settings = replication_config(config);
         // The S3 destination uses a blocking client, so it starts off the
         // async threads.
         let destination = tokio::task::spawn_blocking(move || {
             autumn_web::replication::build_destination(&settings, None)
-                .map_err(|error| anyhow!("the fleet replica is not usable: {error}"))
+                .map_err(|error| anyhow!("the replica is not usable: {error}"))
         })
         .await
-        .context("building the fleet replica")??;
-        // Each tenant keeps its F1 replica key.
-        let destination: Arc<dyn ReplicaDestination> = Arc::new(F1Keys::new(destination));
+        .context("building the replica")??;
+        // The tenant keeps its F1 replica key.
+        let destination: Arc<dyn ReplicaDestination> =
+            Arc::new(F1Keys::new(destination, &config.prefix));
         let clock: Arc<dyn ClockSource> = Arc::new(SystemClock);
         let replication = Arc::new(
             FleetReplication::new(
@@ -304,7 +302,7 @@ impl Fleet {
         // opens with its checkpoint off.
         fleet
             .install_replication(Arc::clone(&replication))
-            .map_err(|_| anyhow!("the fleet replicates already"))?;
+            .map_err(|_| anyhow!("the tenant folder replicates already"))?;
         // The claim comes before the first open, so each file opens under
         // the epoch of this host.
         let ownership = match (&config.ownership, store) {
@@ -313,66 +311,70 @@ impl Fleet {
         };
         let shipper = replication
             .spawn_loop()
-            .context("starting the fleet replication")?;
+            .context("starting the replication")?;
         let mut opened = Self {
             databases: fleet,
             replication,
             shipper: Some(shipper),
-            tenants: Vec::new(),
+            tenant: None,
             destination: Arc::clone(&destination),
             settings: replication_settings(config, &root),
-            runtimes: Mutex::new(Vec::new()),
+            prefix: config.prefix.clone(),
+            runtime: Mutex::new(None),
             ownership,
             watch: None,
             fence: Fence::default(),
         };
-        for owner in owners {
-            match opened
-                .open_tenant(owner, config.restore_missing, &destination)
-                .await
-            {
-                Ok(tenant) => opened.tenants.push(tenant),
-                Err(error) => {
-                    opened.close().await;
-                    return Err(error);
-                }
+        match opened
+            .open_tenant(owner, config.restore_missing, &destination)
+            .await
+        {
+            Ok(tenant) => opened.tenant = Some(tenant),
+            Err(error) => {
+                opened.close().await;
+                return Err(error);
             }
         }
-        if opened.ownership.is_some() {
-            opened.watch = Some(tokio::spawn(watch_epochs(
+        if opened.ownership.is_some()
+            && let Some(tenant) = &opened.tenant
+        {
+            opened.watch = Some(tokio::spawn(watch_epoch(
                 opened.databases.clone(),
-                opened
-                    .tenants
-                    .iter()
-                    .map(|tenant| (tenant.key.clone(), tenant.epoch))
-                    .collect(),
+                tenant.key.clone(),
+                tenant.epoch,
                 opened.fence.clone(),
             )));
         }
         Ok(opened)
     }
 
-    /// The fence of the fleet. It rises when the fleet loses its slots, or
+    /// The fence of the host. It rises when the host loses its slots, or
     /// when a newer epoch takes a replica.
     #[must_use]
     pub fn fence(&self) -> Fence {
         self.fence.clone()
     }
 
-    /// Starts to ship the runtime of `owner`. Call it once the daemon of
-    /// the owner opened its runtime with `SqliteRuntime::open_replicated`.
+    /// Starts to ship the runtime of the owner. Call it once the daemon
+    /// opened its runtime with `SqliteRuntime::open_replicated`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the fleet has no tenant of `owner`, or the
-    /// thread does not start.
-    pub fn ship_runtime(&self, owner: &OwnerName) -> Result<()> {
-        let tenant = self
-            .tenant(owner)
-            .with_context(|| format!("the fleet has no tenant of {owner}"))?;
+    /// Returns an error when the tenant closed, the runtime ships already,
+    /// or the thread does not start.
+    pub fn ship_runtime(&self) -> Result<()> {
+        let tenant = self.tenant().context("the tenant database is closed")?;
+        if self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            bail!("the runtime of {} ships already", tenant.owner);
+        }
         let settings = ReplicationSettings {
             database_path: tenant.runtime.clone(),
-            root: runtime_root(&tenant.key),
+            root: runtime_root(&self.prefix, &tenant.key),
             // A verification restores the whole file. An operator starts
             // it. No timer starts it.
             verify_interval: None,
@@ -386,20 +388,17 @@ impl Fleet {
             let stop = Arc::clone(&stop);
             let fence = self.fence.clone();
             let interval = self.settings.sync_interval;
-            let owner = owner.clone();
+            let owner = tenant.owner.clone();
             std::thread::Builder::new()
                 .name(format!("lg-runtime-{owner}"))
                 .spawn(move || ship_runtime_loop(replicator, &stop, interval, &fence, &owner))
                 .context("starting the runtime shipper")?
         };
-        self.runtimes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(RuntimeShipper {
-                owner: owner.clone(),
-                stop,
-                thread,
-            });
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(RuntimeShipper {
+            owner: tenant.owner.clone(),
+            stop,
+            thread,
+        });
         Ok(())
     }
 
@@ -417,7 +416,7 @@ impl Fleet {
             .map_err(|error| anyhow!("owner `{owner}` has no tenant key: {error}"))?;
         let path = self.databases.path_of(&key);
         if restore_missing && !path.exists() {
-            let root = replica_root(REPLICA_BASE, &key);
+            let root = replica_root(&self.prefix, &key);
             let (file, destination) = (path.clone(), Arc::clone(destination));
             let restored = tokio::task::spawn_blocking(move || {
                 restore_missing_file(&destination, &root, &file)
@@ -449,7 +448,11 @@ impl Fleet {
             .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
             .map(autumn_web::lock::FencingToken::get);
         let runtime = runtime_of(&path);
-        let (root, file, replica) = (runtime_root(&key), runtime.clone(), Arc::clone(destination));
+        let (root, file, replica) = (
+            runtime_root(&self.prefix, &key),
+            runtime.clone(),
+            Arc::clone(destination),
+        );
         tokio::task::spawn_blocking(move || {
             settle_runtime(&replica, &root, &file, epoch, restore_missing)
         })
@@ -465,30 +468,33 @@ impl Fleet {
         })
     }
 
-    /// The tenant of `owner`, if this fleet holds one.
+    /// The tenant of the owner. It is `None` only after the close.
     #[must_use]
-    pub fn tenant(&self, owner: &OwnerName) -> Option<&Tenant> {
-        self.tenants.iter().find(|tenant| tenant.owner() == owner)
+    pub const fn tenant(&self) -> Option<&Tenant> {
+        self.tenant.as_ref()
     }
 
-    /// The directory of the fleet.
+    /// The directory of the tenant database.
     #[must_use]
     pub fn root(&self) -> &Path {
         self.databases.root()
     }
 
-    /// Closes each tenant. Each close ships the last frames. A ship that
-    /// fails at close gets more tries until [`FINAL_FLUSH`] ends. Then the
-    /// replication stops.
+    /// Closes the tenant and the runtime. Each close ships the last frames.
+    /// A ship that fails at close gets more tries until [`FINAL_FLUSH`]
+    /// ends. Then the replication stops.
     pub async fn close(mut self) {
         if let Some(watch) = self.watch.take() {
             watch.abort();
         }
-        // The daemons closed their runtimes, so each shipper ships the last
-        // frames and stops.
-        let runtimes =
-            std::mem::take(&mut *self.runtimes.lock().unwrap_or_else(PoisonError::into_inner));
-        for runtime in runtimes {
+        // The daemon closed its runtime, so the shipper ships the last frames
+        // and stops.
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(runtime) = runtime {
             runtime.stop.store(true, Ordering::Release);
             let owner = runtime.owner;
             if tokio::task::spawn_blocking(move || runtime.thread.join())
@@ -500,9 +506,8 @@ impl Fleet {
         }
         let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
-        // The leases go first, or the close waits for them.
-        let tenants = std::mem::take(&mut self.tenants);
-        drop(tenants);
+        // The lease goes first, or the close waits for it.
+        drop(self.tenant.take());
         self.databases.close_all().await;
         let replication = Arc::clone(&self.replication);
         // The flush gets what is left of the one window.
@@ -510,8 +515,8 @@ impl Fleet {
         let unshipped = tokio::task::spawn_blocking(move || replication.flush_closing(left)).await;
         match unshipped {
             Ok(names) if names.is_empty() => {}
-            Ok(names) => tracing::error!(?names, "the last writes of these tenants did not ship"),
-            Err(error) => tracing::error!(%error, "the final flush of the fleet did not run"),
+            Ok(names) => tracing::error!(?names, "the last writes of the tenant did not ship"),
+            Err(error) => tracing::error!(%error, "the final flush of the tenant did not run"),
         }
         self.replication.stop();
         if let Some(shipper) = self.shipper.take() {
@@ -523,26 +528,26 @@ impl Fleet {
             ownership.stop.cancel();
             let _ = ownership.task.await;
             if self.fence.reason().is_none() && self.databases.release_ownership().await {
-                tracing::info!("the fleet released its slots");
+                tracing::info!("the host released its slots");
             }
         }
     }
 }
 
-/// The replica root of the runtime of the tenant `key`: the layout of the
-/// plugin of autumn-harvest (`tenant_harvest_replica_root`).
-fn runtime_root(key: &FleetDbKey) -> String {
-    format!("{}/{RUNTIME_ENGINE}", replica_root(REPLICA_BASE, key))
+/// The replica root of the runtime of the tenant `key` under `prefix`: the
+/// layout of the plugin of autumn-harvest (`tenant_harvest_replica_root`).
+fn runtime_root(prefix: &str, key: &FleetDbKey) -> String {
+    format!("{}/{RUNTIME_ENGINE}", replica_root(prefix, key))
 }
 
 /// Claims every slot for this host in zerg, and starts the renew loop.
 async fn claim_slots(
     fleet: &DatabaseFleet,
-    section: &littleguy_core::FleetOwnership,
+    section: &littleguy_core::DurabilityOwnership,
     store: Arc<dyn SlotOwnershipStore>,
 ) -> Result<OwnershipLoop> {
     let owner = OwnerId::new(section.host.clone())
-        .map_err(|error| anyhow!("[fleet.ownership] host: {error}"))?;
+        .map_err(|error| anyhow!("[durability.ownership] host: {error}"))?;
     let ownership = Arc::new(
         FleetOwnership::new(
             store,
@@ -550,29 +555,29 @@ async fn claim_slots(
             vec![SlotRange::ALL],
             Duration::from_secs(section.lease_secs),
         )
-        .map_err(|error| anyhow!("[fleet.ownership]: {error}"))?,
+        .map_err(|error| anyhow!("[durability.ownership]: {error}"))?,
     );
     let report = fleet
         .start_ownership(Arc::clone(&ownership))
         .await
-        .map_err(|error| anyhow!("the fleet ownership did not start: {error}"))?;
+        .map_err(|error| anyhow!("the slot ownership did not start: {error}"))?;
     if let Some((_, error)) = report.failed.first() {
         bail!("zerg did not grant the slots of this host: {error}");
     }
     if !report.waiting.is_empty() {
         bail!(
-            "another host holds the slots of this fleet in zerg; move the tenant there, or wait for its lease"
+            "another host holds the slots of this owner in zerg; move the tenant there, or wait for its lease"
         );
     }
-    tracing::info!(host = %section.host, "the fleet claimed its slots in zerg");
+    tracing::info!(host = %section.host, "the host claimed its slots in zerg");
     let stop = CancellationToken::new();
     let task = fleet.spawn_ownership(stop.clone());
     Ok(OwnershipLoop { stop, task })
 }
 
-/// Raises `fence` when a tenant can no longer serve under the epoch that it
-/// opened under: the fleet lost the slot, or its local lease ran out.
-async fn watch_epochs(fleet: DatabaseFleet, tenants: Vec<(FleetDbKey, Option<u64>)>, fence: Fence) {
+/// Raises `fence` when the tenant `key` can no longer serve under the epoch
+/// `opened`: the host lost the slot, or its local lease ran out.
+async fn watch_epoch(fleet: DatabaseFleet, key: FleetDbKey, opened: Option<u64>, fence: Fence) {
     let mut every = tokio::time::interval(FENCE_POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -580,16 +585,14 @@ async fn watch_epochs(fleet: DatabaseFleet, tenants: Vec<(FleetDbKey, Option<u64
         let Some(ownership) = fleet.ownership() else {
             return;
         };
-        for (key, opened) in &tenants {
-            let now = ownership
-                .epoch_for(key.routing_slot())
-                .map(autumn_web::lock::FencingToken::get);
-            if now != *opened {
-                fence.raise(format!(
-                    "the tenant {key} opened under epoch {opened:?} and holds {now:?} now"
-                ));
-                return;
-            }
+        let now = ownership
+            .epoch_for(key.routing_slot())
+            .map(autumn_web::lock::FencingToken::get);
+        if now != opened {
+            fence.raise(format!(
+                "the tenant {key} opened under epoch {opened:?} and holds {now:?} now"
+            ));
+            return;
         }
     }
 }
@@ -743,31 +746,38 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// A replica destination that keeps the F1 key of each tenant.
 ///
-/// The fleet writes a tenant under `littleguy/fleet/tenant/<owner>/`. This
-/// destination writes it under `littleguy/tenants/<owner>/`, the F1 key,
-/// and gives the fleet key back in each list. Every other key stays as it
-/// is.
+/// The engine writes a tenant under `<prefix>/fleet/tenant/<owner>/`. This
+/// destination writes it under `<prefix>/tenants/<owner>/`, the F1 key, and
+/// gives the engine key back in each list. Every other key stays as it is.
 pub struct F1Keys {
     inner: Arc<dyn ReplicaDestination>,
+    /// `<prefix>/fleet/tenant/`.
+    engine: String,
+    /// `<prefix>/tenants/`.
+    f1: String,
 }
 
 impl F1Keys {
-    /// The keys of `inner`, with each tenant on its F1 key.
+    /// The keys of `inner` under `prefix`, with each tenant on its F1 key.
     #[must_use]
-    pub fn new(inner: Arc<dyn ReplicaDestination>) -> Self {
-        Self { inner }
+    pub fn new(inner: Arc<dyn ReplicaDestination>, prefix: &str) -> Self {
+        Self {
+            inner,
+            engine: format!("{prefix}/{ENGINE_TENANTS}"),
+            f1: format!("{prefix}/{F1_TENANTS}"),
+        }
     }
 
-    /// The key in `inner` of the fleet key `key`.
-    fn to_f1(key: &str) -> String {
-        key.strip_prefix(FLEET_PREFIX)
-            .map_or_else(|| key.to_owned(), |rest| format!("{F1_PREFIX}{rest}"))
+    /// The key in `inner` of the engine key `key`.
+    fn to_f1(&self, key: &str) -> String {
+        key.strip_prefix(self.engine.as_str())
+            .map_or_else(|| key.to_owned(), |rest| format!("{}{rest}", self.f1))
     }
 
-    /// The fleet key of the key `key` in `inner`.
-    fn to_fleet(key: &str) -> String {
-        key.strip_prefix(F1_PREFIX)
-            .map_or_else(|| key.to_owned(), |rest| format!("{FLEET_PREFIX}{rest}"))
+    /// The engine key of the key `key` in `inner`.
+    fn to_engine(&self, key: &str) -> String {
+        key.strip_prefix(self.f1.as_str())
+            .map_or_else(|| key.to_owned(), |rest| format!("{}{rest}", self.engine))
     }
 }
 
@@ -777,32 +787,32 @@ impl ReplicaDestination for F1Keys {
     }
 
     fn put(&self, key: &str, body: &[u8]) -> Result<(), DestinationError> {
-        self.inner.put(&Self::to_f1(key), body)
+        self.inner.put(&self.to_f1(key), body)
     }
 
     fn put_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
-        self.inner.put_file(&Self::to_f1(key), path)
+        self.inner.put_file(&self.to_f1(key), path)
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>, DestinationError> {
-        self.inner.get(&Self::to_f1(key))
+        self.inner.get(&self.to_f1(key))
     }
 
     fn get_to_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
-        self.inner.get_to_file(&Self::to_f1(key), path)
+        self.inner.get_to_file(&self.to_f1(key), path)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, DestinationError> {
         let mut found = std::collections::BTreeSet::new();
-        found.extend(self.inner.list(&Self::to_f1(prefix))?);
+        found.extend(self.inner.list(&self.to_f1(prefix))?);
         // A prefix above the tenants, such as `littleguy/fleet/`, also
         // covers each tenant on its F1 key.
-        if FLEET_PREFIX.starts_with(prefix) {
-            found.extend(self.inner.list(F1_PREFIX)?);
+        if self.engine.starts_with(prefix) {
+            found.extend(self.inner.list(&self.f1)?);
         }
         Ok(found
             .iter()
-            .map(|key| Self::to_fleet(key))
+            .map(|key| self.to_engine(key))
             .filter(|key| key.starts_with(prefix))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -810,28 +820,28 @@ impl ReplicaDestination for F1Keys {
     }
 
     fn delete(&self, key: &str) -> Result<(), DestinationError> {
-        self.inner.delete(&Self::to_f1(key))
+        self.inner.delete(&self.to_f1(key))
     }
 }
 
-/// The runtime file of `owner` in the fleet of `config`, with `db` the
-/// database of the host owner. A fleet opens the tenant at the same place.
+/// The runtime file of `owner` under `config`, with `db` the database of
+/// the owner. [`Durability::open`] opens the tenant at the same place.
 ///
 /// # Errors
 ///
-/// Returns an error when the fleet root is the folder of `db`.
-pub fn runtime_path(config: &FleetConfig, db: &Path, owner: &OwnerName) -> Result<PathBuf> {
+/// Returns an error when the root is the folder of `db`.
+pub fn runtime_path(config: &DurabilityConfig, db: &Path, owner: &OwnerName) -> Result<PathBuf> {
     let root = root_of(config, db);
     check_root(&root, db)?;
     Ok(runtime_of(&root.join(format!("{owner}.db"))))
 }
 
-/// Refuses a fleet root that is the folder of `db`. A tenant file there
-/// could be a file of the host, such as `lg.db` or `memory.db`.
+/// Refuses a root that is the folder of `db`. A tenant file there could be
+/// a file of the host, such as `lg.db` or `memory.db`.
 fn check_root(root: &Path, db: &Path) -> Result<()> {
     if db.parent().is_some_and(|home| same_dir(home, root)) {
         bail!(
-            "[fleet] root {} is the folder of {}: give the fleet its own folder",
+            "[durability] root {} is the folder of {}: give the tenant database its own folder",
             root.display(),
             db.display()
         );
@@ -849,7 +859,7 @@ pub fn runtime_of(path: &Path) -> PathBuf {
 /// The lock of the home folder of an owner, held while its daemon runs.
 ///
 /// It is the lock that a runtime in `lg.db` takes, so a daemon that runs
-/// without the fleet cannot open the home at the same time.
+/// without durability cannot open the home at the same time.
 #[derive(Debug)]
 pub struct HomeLock {
     _file: std::fs::File,
@@ -876,7 +886,7 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
             old.display()
         );
     }
-    let marker = crate::tenants::moved_marker(old);
+    let marker = crate::daemon::moved_marker(old);
     let found = old.exists() && !new.exists();
     if found {
         let held = autumn_harvest_sqlite::SqliteRuntime::open(old)
@@ -889,7 +899,7 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
             tracing::warn!(
                 old = %old.display(),
                 new = %new.display(),
-                "the runtime of the fleet runs; the old runtime stays unused"
+                "the durable runtime runs; the old runtime stays unused"
             );
         } else if new.exists() && !marker.exists() {
             // A crash after an earlier move can leave no marker.
@@ -920,7 +930,7 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
     write_marker(&marker, new)?;
     std::fs::rename(old, new).with_context(|| {
         format!(
-            "moving {} to {}: keep the fleet root on the file system of the database",
+            "moving {} to {}: keep the durability root on the file system of the database",
             old.display(),
             new.display()
         )
@@ -928,7 +938,7 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(with_suffix(old, suffix));
     }
-    tracing::info!(old = %old.display(), new = %new.display(), "the runtime moved into the fleet");
+    tracing::info!(old = %old.display(), new = %new.display(), "the runtime moved into the durability root");
     Ok(lock)
 }
 
@@ -986,13 +996,12 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The directory of the tenant databases.
-fn root_of(config: &FleetConfig, db: &Path) -> PathBuf {
-    config.root.clone().unwrap_or_else(|| {
-        db.parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(FLEET_DIR)
-    })
+/// The directory of the tenant database.
+fn root_of(config: &DurabilityConfig, db: &Path) -> PathBuf {
+    config
+        .root
+        .clone()
+        .unwrap_or_else(|| db.parent().unwrap_or_else(|| Path::new(".")).join(ROOT_DIR))
 }
 
 /// The settings of the `DatabaseFleet` in `root`: tenant mode, the F1 path,
@@ -1000,7 +1009,7 @@ fn root_of(config: &FleetConfig, db: &Path) -> PathBuf {
 fn fleet_config(root: &Path) -> Result<DatabaseFleetConfig> {
     let root = root
         .to_str()
-        .with_context(|| format!("the fleet root {} is not UTF-8", root.display()))?;
+        .with_context(|| format!("the durability root {} is not UTF-8", root.display()))?;
     serde_json::from_value(serde_json::json!({
         "mode": "tenant",
         "root": root,
@@ -1008,16 +1017,16 @@ fn fleet_config(root: &Path) -> Result<DatabaseFleetConfig> {
         "create_on_demand": true,
         "idle_close_secs": 0,
     }))
-    .context("the fleet settings")
+    .context("the settings of the tenant folder")
 }
 
 /// The `[replication]` settings of autumn-web for `config`. Only the
 /// destination is read from them.
-fn replication_config(config: &FleetConfig) -> ReplicationConfig {
+fn replication_config(config: &DurabilityConfig) -> ReplicationConfig {
     let mut settings = ReplicationConfig {
         enabled: true,
         rpo_secs: config.rpo_secs,
-        prefix: Some(String::from(REPLICA_BASE)),
+        prefix: Some(config.prefix.clone()),
         ..ReplicationConfig::default()
     };
     match &config.replica {
@@ -1036,13 +1045,13 @@ fn replication_config(config: &FleetConfig) -> ReplicationConfig {
     settings
 }
 
-/// The settings of the fleet replication. Each database replaces the path.
-/// The RPO is `rpo_secs`, so the loop ships every half of it.
-fn replication_settings(config: &FleetConfig, root: &Path) -> ReplicationSettings {
+/// The settings of the replication. Each database replaces the path. The
+/// RPO is `rpo_secs`, so the loop ships every half of it.
+fn replication_settings(config: &DurabilityConfig, root: &Path) -> ReplicationSettings {
     let defaults = replication_config(config);
     ReplicationSettings {
         database_path: root.to_path_buf(),
-        root: String::from(REPLICA_BASE),
+        root: config.prefix.clone(),
         sync_interval: defaults.sync_interval(),
         snapshot_interval: Duration::from_secs(defaults.snapshot_interval_secs.max(1)),
         max_wal_bytes: defaults.max_wal_bytes,

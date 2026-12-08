@@ -143,11 +143,7 @@ async fn rig_extras(
         }
     });
     let web = Web {
-        owners: vec![Owner::new(
-            config.owner.as_str(),
-            handle.clone(),
-            logins.clone(),
-        )],
+        owner: Owner::new(config.owner.as_str(), handle.clone(), logins.clone()),
         hooks,
         owner_hook,
         handoff,
@@ -1010,18 +1006,22 @@ async fn without_an_owner_token_the_fleet_wake_does_not_serve() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_owner_hook_reaches_only_the_named_owner() {
-    let pair = pair().await;
+async fn the_owner_hook_reaches_only_the_owner_of_this_host() {
+    let mut config = hooked("0.0.0.0:0");
+    if let Some(hooks) = config.hooks.as_mut() {
+        hooks.owner_token_env = Some(String::from("LG_OWNER_HOOK_TOKEN"));
+    }
+    let rig = rig(&config).await;
     let call = |owner: &str| {
         format!(
             r#"{{"owner":"{owner}","request":{{"kind":"chat","message_id":"zerg-1","text":"hi"}}}}"#
         )
     };
-    let first = owner_call(&pair.client, Some(OWNER_TOKEN), &call("mark")).await;
+    let first = owner_call(&rig.client, Some(OWNER_TOKEN), &call("mark")).await;
     assert!(matches!(answer_of(&first), Response::Reply { .. }));
-    // The same id is new to ana, so her daemon runs it.
-    let other = owner_call(&pair.client, Some(OWNER_TOKEN), &call("ana")).await;
-    assert!(matches!(answer_of(&other), Response::Reply { .. }));
+    let other = owner_call(&rig.client, Some(OWNER_TOKEN), &call("ana")).await;
+    other.assert_status(404);
+    other.assert_body_contains("no such owner on this host");
 }
 
 #[tokio::test]
@@ -2367,197 +2367,38 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
     missing.assert_body_contains("no past conversation has the id 99999");
 }
 
-/// Two owners on one app: the host `mark` and the tenant `ana`, each with
-/// its own daemon.
-struct Pair {
-    client: TestClient,
-    mark: (Handle, Logins),
-    ana: (Handle, Logins),
-    /// The stop of each daemon: `mark`, then `ana`.
-    stops: [Arc<Notify>; 2],
-    _dir: tempfile::TempDir,
-}
-
-impl Drop for Pair {
-    fn drop(&mut self) {
-        for stop in &self.stops {
-            stop.notify_one();
-        }
-    }
-}
-
-async fn pair() -> Pair {
-    let dir = tempfile::tempdir().unwrap();
-    let mut host = config(false);
-    host.hooks = Some(HooksConfig {
-        bind: "127.0.0.1:0".parse().unwrap(),
-        ..HooksConfig::default()
-    });
-    let plan = Plan::of(&host);
-    let stops = [Arc::new(Notify::new()), Arc::new(Notify::new())];
-    let mut owners = Vec::new();
-    for (name, stop) in ["mark", "ana"].into_iter().zip(&stops) {
-        let config = Config {
-            owner: OwnerName::new(name).unwrap(),
-            ..host.clone()
-        };
-        let logins = Logins::new(base_url(plan.bind));
-        let db = dir.path().join(name).join("lg.db");
-        let daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false)
-            .unwrap()
-            .with_logins(logins.clone());
-        let listener = daemon::bind(&dir.path().join(format!("{name}.sock")))
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tick_hook_ticks_the_owner_and_says_when_it_stopped() {
+    let rig = rig(&hooked("127.0.0.1:0")).await;
+    let tick = || async {
+        rig.client
+            .post("/hooks/tick")
+            .header("Authorization", &format!("Bearer {TOKEN}"))
+            .send()
             .await
-            .unwrap();
-        let (handle, jobs) = daemon::jobs(UID);
-        let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
-        let stopped = Arc::clone(stop);
-        tokio::spawn(async move {
-            let until = async move { stopped.notified().await };
-            daemon::run(daemon, listener, Links::default(), None, jobs, until).await
-        });
-        owners.push((name, handle, logins));
-    }
-    let web = Web {
-        owners: owners
-            .iter()
-            .map(|(name, handle, logins)| Owner::new(*name, handle.clone(), logins.clone()))
-            .collect(),
-        hooks: Some(HookToken::new("T", Some(TOKEN.to_owned())).unwrap()),
-        owner_hook: Some(HookToken::new("O", Some(OWNER_TOKEN.to_owned())).unwrap()),
-        handoff: None,
-        #[cfg(feature = "slack")]
-        slack: None,
-        #[cfg(feature = "chat-relay")]
-        relay: None,
     };
-    let client = TestApp::new()
-        .config(settings(&plan))
-        .routes(routes(&plan))
-        .plugin(pages::Assets)
-        .state_initializer(move |state| state.insert_extension(web))
-        .build();
-    let mut owners = owners
-        .into_iter()
-        .map(|(_, handle, logins)| (handle, logins));
-    Pair {
-        client,
-        mark: owners.next().unwrap(),
-        ana: owners.next().unwrap(),
-        stops,
-        _dir: dir,
-    }
-}
-
-/// The first text of each past conversation of the daemon behind `handle`.
-#[cfg(feature = "history")]
-async fn first_texts(handle: &Handle) -> Vec<String> {
-    match handle.ask(Request::Conversations).await.unwrap() {
-        Response::Conversations { entries, .. } => {
-            entries.into_iter().map(|entry| entry.first_text).collect()
-        }
-        other => panic!("not a listing: {}", reply_text(&other)),
-    }
-}
-
-#[cfg(feature = "history")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sign_in_link_names_its_owner_and_the_pages_ask_only_that_daemon() {
-    let pair = pair().await;
-    // The link of `ana` signs the browser in as `ana`.
-    let link = pair.ana.1.link();
-    let path = &link[link.find("/login").unwrap()..];
-    pair.client.get(path).send().await.assert_status(303);
-    let home = pair.client.get("/").send().await;
-    home.assert_status(200);
-    let token = home
-        .selector_attr("input[name=_csrf]", "value")
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap();
-    let reply = pair
-        .client
-        .post("/chat")
-        .header("X-CSRF-Token", &token)
-        .form("text=tea")
-        .send()
-        .await;
-    reply.assert_status(200);
-    let stream = pair.client.get(&stream_src(&reply)).send().await;
-    assert_eq!(
-        shown(&events(&stream.text())),
-        "littleguy (offline): you said 'tea'"
-    );
-    assert_eq!(first_texts(&pair.ana.0).await, ["tea"]);
-    assert!(
-        first_texts(&pair.mark.0).await.is_empty(),
-        "mark saw a chat of ana"
-    );
-    // The link of `mark` signs the same browser in as `mark`, and a chat
-    // then lands on the daemon of `mark`.
-    let link = pair.mark.1.link();
-    let path = &link[link.find("/login").unwrap()..];
-    pair.client.get(path).send().await.assert_status(303);
-    let home = pair.client.get("/").send().await;
-    let token = home
-        .selector_attr("input[name=_csrf]", "value")
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap();
-    let reply = pair
-        .client
-        .post("/chat")
-        .header("X-CSRF-Token", &token)
-        .form("text=milk")
-        .send()
-        .await;
-    pair.client
-        .get(&stream_src(&reply))
-        .send()
+    tick().await.assert_status(200);
+    // The daemon still answers after its tick.
+    let answer = rig
+        .handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-1-1"),
+            text: String::from("hi"),
+        })
         .await
-        .assert_status(200);
-    assert_eq!(first_texts(&pair.mark.0).await, ["milk"]);
-    assert_eq!(first_texts(&pair.ana.0).await, ["tea"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tick_hook_ticks_each_owner() {
-    let pair = pair().await;
-    pair.client
-        .post("/hooks/tick")
-        .header("Authorization", &format!("Bearer {TOKEN}"))
-        .send()
-        .await
-        .assert_status(200);
-    // Each daemon still answers after its tick.
-    for handle in [&pair.mark.0, &pair.ana.0] {
-        let answer = handle
-            .ask(Request::Chat {
-                message_id: String::from("cli-1-1"),
-                text: String::from("hi"),
-            })
-            .await
-            .unwrap();
-        assert_eq!(reply_text(&answer), "littleguy (offline): you said 'hi'");
-    }
-    // With the daemon of `ana` stopped, the hook asks it too, and says so.
-    pair.stops[1].notify_one();
+        .unwrap();
+    assert_eq!(reply_text(&answer), "littleguy (offline): you said 'hi'");
+    // With the daemon stopped, the hook says so.
+    rig.stop.notify_one();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while pair.ana.0.tick().await.is_ok() {
+    while rig.handle.tick().await.is_ok() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the daemon of ana did not stop"
+            "the daemon did not stop"
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    pair.client
-        .post("/hooks/tick")
-        .header("Authorization", &format!("Bearer {TOKEN}"))
-        .send()
-        .await
-        .assert_status(503);
+    tick().await.assert_status(503);
 }
 
 #[test]

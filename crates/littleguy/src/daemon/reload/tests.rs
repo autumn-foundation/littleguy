@@ -295,15 +295,14 @@ mod camel {
     }
 }
 
-#[cfg(feature = "fleet")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tenant_reload_keeps_the_fleet_of_the_host_and_its_rules() {
+async fn a_reload_keeps_the_durability_that_runs_until_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("ana.toml");
-    std::fs::write(&file, "owner = \"ana\"\nsystem = \"Old.\"").unwrap();
-    let host = Config::parse("owner = \"mark\"\n[fleet.replica]\npath = \"/r\"").unwrap();
-    let fleet = host.fleet.unwrap();
-    let config = crate::tenants::as_tenant(Config::load(&file).unwrap(), &fleet).unwrap();
+    let file = dir.path().join("lg.toml");
+    let first = "owner = \"mark\"\nsystem = \"Old.\"\n[durability.replica]\npath = \"/r\"";
+    std::fs::write(&file, first).unwrap();
+    let config = Config::load(&file).unwrap();
+    let running = config.durability.clone().unwrap();
     let mut daemon = Daemon::open(
         &dir.path().join("lg.db"),
         &config,
@@ -312,24 +311,24 @@ async fn a_tenant_reload_keeps_the_fleet_of_the_host_and_its_rules() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone())
-    .with_host_fleet(fleet.clone());
-    std::fs::write(&file, "owner = \"ana\"\nsystem = \"New.\"").unwrap();
+    .with_config_file(file.clone());
+    std::fs::write(
+        &file,
+        "owner = \"mark\"\nsystem = \"New.\"\n[durability.replica]\npath = \"/elsewhere\"",
+    )
+    .unwrap();
     let merge = daemon.reload_file().unwrap();
-    assert!(merge.restart.is_empty(), "{:?}", merge.restart);
+    assert_eq!(merge.restart, ["durability"]);
     assert_eq!(daemon.config().system, "New.");
-    assert_eq!(
-        daemon.config().fleet.as_ref().map(|f| &f.replica),
-        Some(&fleet.replica)
-    );
-    // A part of the host stays out, also at a reload.
-    std::fs::write(&file, "owner = \"ana\"\n[hooks]").unwrap();
+    assert_eq!(daemon.config().durability.as_ref(), Some(&running));
+    // An old `[fleet]` changes nothing, and names the new section.
+    std::fs::write(&file, "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"").unwrap();
     let error = daemon.reload_file().unwrap_err();
     assert!(
-        format!("{error:#}").contains("binds a part of the host"),
+        format!("{error:#}").contains("[fleet] is now [durability]"),
         "{error:#}"
     );
-    assert_eq!(daemon.config().system, "New.");
+    assert_eq!(daemon.config().durability.as_ref(), Some(&running));
 }
 
 #[tokio::test(flavor = "multi_thread")]

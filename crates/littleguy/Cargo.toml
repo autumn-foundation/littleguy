@@ -65,7 +65,7 @@ reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default
 [features]
 default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel"]
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "fleet"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -185,7 +185,7 @@ camel = [
 # house-keys.json, so the environment holds one secret (ADR 0040).
 sealed-keys = ["dep:san-mateo"]
 # `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
-# a fleet, the connections live in the tenant database (ADR 0052).
+# `[durability]`, the connections live in the tenant database (ADR 0052).
 oauth = ["sealed-keys", "dep:san-mateo", "littleguy-stores/oauth", "dep:axum"]
 # `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API
 # through San Mateo, with the stored credential (ADR 0055). Needs `camel`
@@ -205,15 +205,14 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # pushes `lg/<agent>/` branches and opens draft PRs (ADR
 # `coding-in-a-project`). Needs `patches` for its edit kernel.
 projects = ["patches"]
-# `[fleet]`: a tenant per owner on the database fleet of autumn-web. The
-# tenant holds the memory, the episodes, the approvals, the refine
-# overlays and the OAuth connections. The fleet ships each tenant to a
-# directory or an S3-compatible store. One `lg serve` serves each owner of
-# `tenants` (ADR 0048). The runtime ships beside each tenant. With
-# `[fleet.ownership]`, the fleet claims its slots in zerg and ships under
-# the epoch (ADR 0053). The fleet needs the `sqlite` backend of
-# autumn-web. The plugin of `camel` then needs it too.
-fleet = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "dep:tokio-util"]
+# `[durability]`: the memory, the episodes, the approvals, the refine
+# overlays and the OAuth connections live in a tenant database. It ships
+# with the runtime to a directory or an S3-compatible store, and comes
+# back on a new disk (ADR `durability`). With `[durability.ownership]`,
+# the host claims its slots in zerg and ships under the epoch (ADR 0053).
+# It needs the `sqlite` backend of autumn-web. The plugin of `camel` then
+# needs it too.
+durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plugin?/sqlite", "dep:tokio-util"]
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }

@@ -111,23 +111,6 @@ impl Default for HouseKeys {
 }
 
 impl HouseKeys {
-    /// These keys, with the environment cut to `names`. A sealed key still
-    /// wins. A fleet tenant reads the host environment only this way
-    /// (ADR 0048).
-    #[cfg(feature = "fleet")]
-    #[must_use]
-    pub fn env_limited_to(mut self, names: &'static [&'static str]) -> Self {
-        let env = self.env;
-        self.env = Arc::new(move |name: &str| {
-            if names.contains(&name) {
-                env(name)
-            } else {
-                None
-            }
-        });
-        self
-    }
-
     /// A lookup with no sealed key: each secret comes from `env`.
     #[must_use]
     pub fn env_only(env: Env) -> Self {
@@ -255,9 +238,9 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
         names.extend(hooks.owner_token_env.iter().cloned());
     }
     if let Some(ownership) = config
-        .fleet
+        .durability
         .as_ref()
-        .and_then(|fleet| fleet.ownership.as_ref())
+        .and_then(|durability| durability.ownership.as_ref())
     {
         names.push(ownership.token_env.clone());
     }

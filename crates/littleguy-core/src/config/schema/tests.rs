@@ -60,12 +60,12 @@ url = "https://docs.example.com/mcp"
 
 [hooks]
 
-[fleet]
+[durability]
 
-[fleet.replica.s3]
+[durability.replica.s3]
 bucket = "lg"
 
-[fleet.ownership]
+[durability.ownership]
 url = "https://zerg.example.com/fleet/ownership"
 host = "lg-mark"
 

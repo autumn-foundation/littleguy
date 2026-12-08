@@ -8,8 +8,9 @@
 //! The engine runtime stays in the job loop. `HarvestPlugin` cannot run a
 //! harness per tenant yet, so the app does not mount it (ADR 0048).
 //!
-//! One app serves the pages of each owner of a fleet. A sign-in link names
-//! its owner, and the session keeps that owner.
+//! The app serves the pages of the one owner of `lg serve` (ADR
+//! `durability`). A sign-in link names its owner, and the session keeps
+//! that owner.
 
 pub mod decisions;
 pub mod hooks;
@@ -179,14 +180,14 @@ pub fn starting(state: &autumn_web::AppState) -> autumn_web::reexports::axum::re
 /// What the routes need from the daemons.
 #[derive(Debug, Clone)]
 pub struct Web {
-    /// The owners, the host owner first (ADR 0048).
-    pub owners: Vec<Owner>,
+    /// The owner of `lg serve`.
+    pub owner: Owner,
     /// The bearer token of the hooks, when the hooks serve.
     pub hooks: Option<HookToken>,
     /// The bearer token of the owner request hook, when it serves (M5.6).
     pub owner_hook: Option<HookToken>,
-    /// How the host hands off for a move, when its fleet claims its slots
-    /// in zerg (M5.9).
+    /// How the host hands off for a move, when it claims its slots in zerg
+    /// (M5.9).
     pub handoff: Option<hooks::Handoff>,
     /// The Slack hooks, when Slack runs over the Events API.
     #[cfg(feature = "slack")]
@@ -198,10 +199,11 @@ pub struct Web {
 }
 
 impl Web {
-    /// The pages of the owner `name`.
+    /// The pages of the owner `name`, when `name` is the owner of this
+    /// host.
     #[must_use]
     pub fn owner(&self, name: &str) -> Option<&Owner> {
-        self.owners.iter().find(|owner| owner.name == name)
+        (self.owner.name == name).then_some(&self.owner)
     }
 }
 

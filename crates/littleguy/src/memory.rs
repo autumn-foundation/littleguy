@@ -798,7 +798,7 @@ mod tests {
     }
 
     /// The durable files of `mark` on `volume`, which ship to `replica`.
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     async fn durable(volume: &Path, replica: &Path) -> crate::durability::Durability {
         let config = littleguy_core::DurabilityConfig {
             root: Some(volume.join("fleet")),
@@ -814,13 +814,13 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     fn hashing(dimensions: u32) -> Arc<dyn littleguy_core::embed::Embedder> {
         Arc::new(littleguy_core::embed::HashingEmbedder::new(dimensions))
     }
 
     /// The entries of the `memory` block of `mark` in `stores`.
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     async fn mark_entries(stores: &dyn autumn_harvest_agent::memory::MemoryStore) -> Vec<String> {
         let scope = autumn_harvest_agent::memory::MemoryScope::new("agent:assistant/mark");
         stores
@@ -833,7 +833,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     async fn add_fact(stores: &dyn autumn_harvest_agent::memory::MemoryStore, fact: &str) {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
         let add = MemoryOp::Add {
@@ -850,7 +850,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_durable_start_moves_memory_aletheia_into_the_fleet() {
         let dir = tempfile::tempdir().unwrap();
@@ -908,7 +908,7 @@ mod tests {
         durability.close().await;
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_first_durable_start_imports_the_memory_of_the_tenant_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -946,7 +946,7 @@ mod tests {
         durability.close().await;
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_durable_memory_moves_to_new_dimensions_and_ships_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -990,7 +990,7 @@ mod tests {
         durability.close().await;
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_first_durable_start_moves_memory_db_before_the_import() {
         let dir = tempfile::tempdir().unwrap();
@@ -1016,7 +1016,7 @@ mod tests {
         durability.close().await;
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_durable_start_finishes_a_move_that_stopped_before_its_promote() {
         use littleguy_stores::aletheia::reembed;
@@ -1066,7 +1066,7 @@ mod tests {
         durability.close().await;
     }
 
-    #[cfg(feature = "durability")]
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_durable_start_finishes_a_legacy_move_before_it_moves_the_memory() {
         use littleguy_stores::aletheia::{AletheiaStores, reembed};

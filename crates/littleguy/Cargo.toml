@@ -151,8 +151,9 @@ self-debug = ["littleguy-stores/self-debug"]
 # and the CLI, read from the runtime database (ADR 0039).
 history = ["littleguy-stores/history"]
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
-# assistant finds an old fact or episode by meaning, now or as of a past
-# time (ADR 0047). `[memory.embeddings]` also needs `openai`.
+# assistant finds an old fact or episode by meaning, at every time, now
+# or as of a past time (ADR 0047). `[memory.embeddings]` also needs
+# `openai`.
 aletheia = ["littleguy-stores/aletheia"]
 # `connect`: the assistant finds the facts and episodes that link two or
 # more topics, through the Muse engine of AletheiaDB (ADR 0049).

@@ -5,7 +5,9 @@
 Accepted, 2026-11-27. Amended 2026-12-01: AletheiaDB 0.3 keeps the
 temporal vector index over a reopen, and `[memory] history` turns it on
 for `recall` (see "The temporal vector index" below). Amended
-2026-12-08: a fact that the move from `memory.db` writes is undated
+2026-12-08: a recall with no time finds the ended facts too (see "A recall
+with no time" below). Amended 2026-12-08: a fact that the move from
+`memory.db` writes is undated
 ([ADR: a moved fact has no add time](a-moved-fact-has-no-add-time.md)).
 
 ## Context
@@ -127,7 +129,9 @@ durable workflow continues as new. The temporal vector index waited for
 - **The `recall` tool.** It embeds a query and returns the closest facts
   and episodes, with their scores, their times and whether each is still
   current. The facts live in the scope `agent:<id>` and the episodes in
-  `agent:<id>:episodes`, as the engine names them. An `as_of` time keeps
+  `agent:<id>:episodes`, as the engine names them. With no `as_of`, the
+  recall keeps every fact, the ended ones too (amended 2026-12-08,
+  below). An `as_of` time keeps
   the facts that were added before it and had not ended, and the episodes
   before it. So the assistant can find an entry that it replaced in March.
   The filter reads `added_ms`, `ended_ms` and `at_ms`. With `[memory]
@@ -252,6 +256,34 @@ dimensions:
 
 0.4 also fixes an open that failed with "a temporal rule was violated"
 after a retract (AletheiaDB#3950).
+
+### A recall with no time (amended 2026-12-08)
+
+Issue 128: a recall with no `as_of` kept only the current facts. The tool
+text promised the facts that the assistant replaced or removed. The
+assistant does not always know when it changed a fact, so it found
+nothing and answered "I have no record".
+
+- **A recall with no `as_of` searches every time.** It keeps the current
+  nodes and the ended nodes. Each hit says if it is current. The tool
+  text tells the model never to give a hit that is not current as true,
+  and never to follow the steps of an old skill or script.
+- **`as_of` "now" searches only the current nodes.** A reader that shows
+  only what is true now, such as agent-mud (ADR 0061), uses it.
+- **Two versions of each named item at most.** A note, idea, goal, skill
+  or script gets a new node for each version. A goal changes at each
+  progress note. So a recall shows the closest version and the current
+  version of each one. Old versions cannot fill the limit, and an old
+  version cannot hide a goal that is still active.
+- **`connect` searches now.** An ended node is no seed and no bridge.
+- **Only a clear forgets.** A remove, a delete, a drop or a retire keeps
+  the text, and a plain recall finds it. A clear retracts its nodes, so
+  only an `as_of` time before the clear finds them, as before.
+- `littleguy_core::recall_window::fits` holds the three windows (every
+  time, now, a past time). A past time uses the one as-of rule,
+  `littleguy_core::as_of::held`, so an undated fact keeps its reach back
+  ([ADR: a moved fact has no add time](a-moved-fact-has-no-add-time.md)).
+  `formal/verus/src/recall_window.rs` proves each window.
 
 ## Consequences
 

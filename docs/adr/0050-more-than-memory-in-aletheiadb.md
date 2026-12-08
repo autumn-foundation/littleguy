@@ -54,7 +54,8 @@ stays the system of record. The tools, tabs and CLI do not change.
 
 - A changed note gets a new node, and the old node gets `ended_ms`, as a
   replaced fact does. So a note gains a history, and `recall` with
-  `as_of` finds the old text.
+  `as_of` finds the old text. With no `as_of`, `recall` shows the closest
+  version of each note (ADR 0047, amended 2026-12-08).
 - A start pass compares the two stores and writes what the mirror lacks,
   as the embedding pass of ADR 0047 does. A crash between the two writes
   costs a stale hit until the next start, never a lost note.

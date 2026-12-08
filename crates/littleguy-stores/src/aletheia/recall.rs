@@ -1,10 +1,16 @@
-//! Recall: find facts and episodes by meaning, now or as of a time.
+//! Recall: find facts and episodes by meaning, at every time, now or as
+//! of a time.
 //!
 //! [`AletheiaStores::recall`] embeds the query and asks the vector index
 //! for the closest nodes. The index holds every fact and episode that has
 //! an embedding, the ended facts too. The search asks for more hits than
 //! it needs, then keeps those of the right scope, kind and time. When the
 //! filter leaves too few, it asks again for twice as many.
+//!
+//! A recall with no time keeps the ended nodes too, and each hit says if
+//! it is current (issue 128). Of each note, idea, goal, skill and script,
+//! it shows the closest version and the current version. `connect` keeps
+//! only the current nodes ([`Window`]).
 //!
 //! A recall as of a past time joins two searches:
 //!
@@ -20,14 +26,13 @@
 //!
 //! A node that both searches find counts once, with the higher score.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView, SemanticQuery};
+use littleguy_core::recall_window::{Window, fits};
 use serde_json::Value;
-
-use littleguy_core::as_of::held;
 
 use super::graph::{
     EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, flag, int, text,
@@ -38,7 +43,7 @@ use super::{AletheiaStores, agent};
 pub const MAX_RECALL: usize = 50;
 
 /// What a recall looks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecallKind {
     /// Memory entries, the ones that the blocks hold now and the ones
     /// that an edit replaced or removed.
@@ -86,6 +91,15 @@ impl RecallKind {
         }
     }
 
+    /// Whether the kind keeps a new node for each version of one named
+    /// item. Each fact, finding and page is its own item.
+    const fn versioned(self) -> bool {
+        matches!(
+            self,
+            Self::Note | Self::Idea | Self::Goal | Self::Skill | Self::Script
+        )
+    }
+
     /// The kind of a node label.
     fn of(label: &str) -> Option<Self> {
         match label {
@@ -124,8 +138,9 @@ pub struct Recall {
     pub limit: usize,
     /// The kinds to return. Empty means all.
     pub kinds: Vec<RecallKind>,
-    /// Search the memory as it was at this time, in epoch milliseconds.
-    pub as_of_ms: Option<i64>,
+    /// The time to search: every time (the ended nodes too), now, or the
+    /// memory as it was at a past time.
+    pub window: Window,
 }
 
 /// One hit of a recall.
@@ -146,7 +161,8 @@ pub struct Recalled {
     /// epoch milliseconds.
     pub at_ms: i64,
     /// Whether the hit is still in the memory now. A fact that an edit
-    /// replaced or removed, or an episode that a clear removed, is not.
+    /// replaced or removed is not. An old version of a note, idea, goal,
+    /// skill or script is not. An episode that a clear removed is not.
     pub current: bool,
     /// Whether the add time of a fact is not known. The move from
     /// `memory.db` writes an undated fact: it was added at or before
@@ -187,9 +203,13 @@ impl AletheiaStores {
             [kind] => Some(kind.label()),
             _ => None,
         };
-        let past = recall
-            .as_of_ms
-            .filter(|then| self.history_from_ms().is_some_and(|from| *then >= from));
+        let window = recall.window;
+        let past = match window {
+            Window::Then(then) if self.history_from_ms().is_some_and(|from| then >= from) => {
+                Some(then)
+            }
+            _ => None,
+        };
         // Other scopes, kinds and times share the index, so ask for more.
         let mut want = limit * 4 + 16;
         loop {
@@ -206,7 +226,8 @@ impl AletheiaStores {
             let mut found: Vec<(u64, Recalled)> = hits
                 .into_iter()
                 .filter_map(|hit| {
-                    keep(&hit.node, hit.score, recall, &kinds).map(|kept| (hit.node.id, kept))
+                    keep(&hit.node, hit.score, window, recall, &kinds)
+                        .map(|kept| (hit.node.id, kept))
                 })
                 .collect();
             if let Some(then) = past {
@@ -216,6 +237,7 @@ impl AletheiaStores {
                 exhausted &= then_exhausted;
                 found = merge(found, then_found);
             }
+            let mut found = closest_versions(found);
             if found.len() >= limit || exhausted || want >= MAX_SEARCH {
                 found.truncate(limit);
                 return Ok(found.into_iter().map(|(_, hit)| hit).collect());
@@ -254,7 +276,8 @@ impl AletheiaStores {
         let kept: Vec<(u64, Recalled)> = hits
             .into_iter()
             .filter_map(|hit| {
-                keep(&hit.node, hit.score, recall, kinds).map(|kept| (hit.node.id, kept))
+                keep(&hit.node, hit.score, Window::Then(then), recall, kinds)
+                    .map(|kept| (hit.node.id, kept))
             })
             .collect();
         // The node as it was then does not say whether it is still here.
@@ -285,7 +308,7 @@ impl AletheiaStores {
 
     /// The node ids and hits of the `limit` current nodes closest to
     /// `embedding` that fit the scopes of `recall` and one of `kinds`.
-    /// It reads the live index only, so it ignores `recall.as_of_ms`.
+    /// It searches now, so it ignores `recall.window`.
     #[cfg(feature = "semantic-reasoning")]
     pub(super) async fn nearest(
         &self,
@@ -294,10 +317,6 @@ impl AletheiaStores {
         kinds: &[RecallKind],
         limit: usize,
     ) -> Result<Vec<(u64, Recalled)>, AgentError> {
-        let now = Recall {
-            as_of_ms: None,
-            ..recall.clone()
-        };
         let label = match kinds {
             [kind] => Some(kind.label()),
             _ => None,
@@ -317,7 +336,9 @@ impl AletheiaStores {
             let exhausted = hits.len() < want;
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
-                .filter_map(|hit| keep(&hit.node, hit.score, &now, kinds).map(|r| (hit.node.id, r)))
+                .filter_map(|hit| {
+                    keep(&hit.node, hit.score, Window::Now, recall, kinds).map(|r| (hit.node.id, r))
+                })
                 .take(limit)
                 .collect();
             if found.len() == limit || exhausted || want >= MAX_SEARCH {
@@ -352,11 +373,27 @@ fn merge(live: Vec<(u64, Recalled)>, then: Vec<(u64, Recalled)>) -> Vec<(u64, Re
     all
 }
 
-/// The hit that `node` gives `recall`, or `None` when its scope, its kind
-/// or its time does not fit.
+/// `hits`, closest first. Of each versioned item, it keeps the closest
+/// version and the current version. Without this, the old versions of one
+/// goal can fill the limit of a recall with no time. The current version
+/// stays, so an old version cannot hide a goal that is still active.
+fn closest_versions(mut hits: Vec<(u64, Recalled)>) -> Vec<(u64, Recalled)> {
+    hits.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
+    let mut seen = HashSet::new();
+    hits.retain(|(_, hit)| match &hit.name {
+        Some(name) if hit.kind.versioned() => seen.insert((hit.kind, name.clone())) || hit.current,
+        _ => true,
+    });
+    hits
+}
+
+/// The hit that `node` gives `recall` in `window`, or `None` when its
+/// scope, its kind or its time does not fit. The scopes come from
+/// `recall`, the time from `window` only.
 pub(super) fn keep(
     node: &NodeView,
     score: f32,
+    window: Window,
     recall: &Recall,
     kinds: &[RecallKind],
 ) -> Option<Recalled> {
@@ -378,10 +415,7 @@ pub(super) fn keep(
         _ => int(node, "added_ms"),
     };
     let undated = flag(node, "undated");
-    let fits = recall
-        .as_of_ms
-        .map_or_else(|| ended.is_none(), |then| held(then, at_ms, undated, ended));
-    fits.then(|| Recalled {
+    fits(window, at_ms, undated, ended).then(|| Recalled {
         kind,
         text: excerpt(kind, text(node, "text").unwrap_or_default()),
         block: text(node, "block"),
@@ -435,6 +469,38 @@ mod tests {
         assert_eq!(ids, vec![1, 3, 2], "closest first");
         assert!((merged[0].1.score - 0.9).abs() < f32::EPSILON);
         assert!(!merged[0].1.current, "the live read decides");
+    }
+
+    fn named(kind: RecallKind, name: &str, score: f32) -> Recalled {
+        Recalled {
+            kind,
+            name: Some(name.to_owned()),
+            ..hit(name, score, false)
+        }
+    }
+
+    #[test]
+    fn a_versioned_item_shows_its_closest_and_its_current_version() {
+        let current = Recalled {
+            current: true,
+            ..named(RecallKind::Note, "dentist", 0.1)
+        };
+        let hits = vec![
+            (1, named(RecallKind::Note, "dentist", 0.3)),
+            (8, current),
+            (2, named(RecallKind::Note, "dentist", 0.8)),
+            (3, named(RecallKind::Goal, "dentist", 0.5)),
+            (4, named(RecallKind::Finding, "cove", 0.4)),
+            (5, named(RecallKind::Finding, "cove", 0.6)),
+            (6, hit("tea", 0.7, true)),
+            (7, hit("tea", 0.2, false)),
+        ];
+        let ids: Vec<u64> = closest_versions(hits).iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            ids,
+            vec![2, 6, 5, 3, 4, 7, 8],
+            "closest first; two versions of the note, each finding and each fact"
+        );
     }
 
     #[test]

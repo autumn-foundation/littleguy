@@ -359,8 +359,13 @@ leaves the prompt, and so does an episode that the log evicted. AletheiaDB
 keeps them all: each version of each entry is a fact, with the time it was
 added and the time it ended. The same goes for each version of each
 note, each open idea, each proposed or active goal, each skill and each
-accepted script. The `recall` tool finds them by meaning, now or as of a past time,
-and says whether each hit is still current:
+accepted script. The `recall` tool finds them by meaning. With no time, it
+searches every version, and shows the closest and the current version of
+each note, idea, goal, skill and script. With `as_of`, it searches the
+memory as it was then, and `as_of` "now" searches only what is current.
+Each hit says whether it is still current. A remove or a delete keeps
+the text for `recall`. A clear hides it, except from an `as_of` time
+before the clear. To see what you knew on a past day:
 
 ```text
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}

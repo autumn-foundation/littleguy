@@ -238,6 +238,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u64>,
         /// Search the memory as it was then: an RFC 3339 time or a date.
+        /// `now` searches only what is current. `None` searches every
+        /// time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         as_of: Option<String>,
     },

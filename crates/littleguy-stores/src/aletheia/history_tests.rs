@@ -40,7 +40,7 @@ async fn append_then_clear(store: &AletheiaStores) -> i64 {
 /// The dentist episodes that a recall finds, as of `as_of_ms`.
 async fn dentist(store: &AletheiaStores, as_of_ms: Option<i64>) -> Vec<Recalled> {
     let mut query = recall("dentist Tuesday", vec![RecallKind::Episode]);
-    query.as_of_ms = as_of_ms;
+    query.window = Window::of(as_of_ms);
     store
         .recall(&query)
         .await
@@ -81,7 +81,7 @@ async fn a_memory_clear_keeps_the_facts_for_an_as_of_recall() {
     MemoryStore::clear(&store, &scope()).await.unwrap();
     let mut query = recall("where does the owner live Lisbon", vec![RecallKind::Fact]);
     assert_eq!(store.recall(&query).await.unwrap(), Vec::new());
-    query.as_of_ms = Some(then);
+    query.window = Window::Then(then);
     let past = store.recall(&query).await.unwrap();
     assert_eq!(past.len(), 1, "{past:?}");
     assert_eq!(past[0].text, "The owner lives in Lisbon");
@@ -146,7 +146,7 @@ async fn a_history_of_zero_turns_the_index_off() {
         "only the index finds a retracted node"
     );
     let mut tea = recall("tea", vec![RecallKind::Fact]);
-    tea.as_of_ms = Some(now_ms());
+    tea.window = Window::Then(now_ms());
     assert_eq!(
         store.recall(&tea).await.unwrap().len(),
         1,

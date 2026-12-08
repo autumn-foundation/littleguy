@@ -17,7 +17,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_stores::aletheia::{
-    AletheiaStores, Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Recall,
+    AletheiaStores, Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Recall, Window,
 };
 use serde_json::{Value, json};
 
@@ -65,7 +65,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
             query: String::new(),
             limit: 1,
             kinds: Vec::new(),
-            as_of_ms: None,
+            window: Window::Now,
         },
         topics,
         limit,

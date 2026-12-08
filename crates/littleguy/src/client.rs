@@ -1,8 +1,9 @@
 //! The client side of the socket: `lg chat`, `lg pair`, `lg pairs` and
 //! `lg unpair` send one request each and print the answer.
 
+use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use std::fmt::Write as _;
@@ -30,18 +31,65 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
-/// Sends `request` to the daemon on `socket` and returns its answer.
+/// How long a client waits for a daemon that is starting. `lg serve &`
+/// opens its socket a few hundred milliseconds after it starts, and a
+/// command right after it must not fail.
+pub const DAEMON_START_WAIT: Duration = Duration::from_secs(3);
+
+/// The pause between two tries to reach a daemon that is starting.
+const RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// Sends `request` to the daemon on `socket` and returns its answer. It
+/// waits up to [`DAEMON_START_WAIT`] for a daemon that is starting.
 ///
 /// # Errors
 ///
 /// Returns an error when no daemon answers, or the answer is not valid.
 pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
-    let stream = UnixStream::connect(socket).await.with_context(|| {
-        format!(
-            "no daemon answers on {}. Start one with `lg serve`",
-            socket.display()
-        )
-    })?;
+    send_within(socket, request, DAEMON_START_WAIT).await
+}
+
+/// A daemon may still be starting: its socket is missing, or a stale one
+/// from the last run is still there. Any other error stays.
+fn may_be_starting(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    )
+}
+
+/// Connects to the daemon on `socket`. While the daemon may be starting,
+/// it tries again for up to `wait`.
+async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
+    let started = Instant::now();
+    loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if may_be_starting(&error) && started.elapsed() < wait => {
+                tokio::time::sleep(RETRY_PAUSE).await;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "no daemon answers on {} (waited {:.1}s). Start one with `lg serve`, \
+                         or read its log if it stopped",
+                        socket.display(),
+                        started.elapsed().as_secs_f64()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// [`send`] with its own wait for a daemon that is starting.
+///
+/// # Errors
+///
+/// Returns an error when no daemon answers within `wait`, or the answer is
+/// not valid.
+pub async fn send_within(socket: &Path, request: &Request, wait: Duration) -> Result<Response> {
+    let stream = connect(socket, wait).await?;
     let (read, mut write) = stream.into_split();
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
@@ -1009,5 +1057,52 @@ mod tests {
         };
         let error = send(&socket, &request).await.unwrap_err().to_string();
         assert!(error.contains("none.sock"), "{error}");
+    }
+
+    /// The README starts `lg serve &` and runs `lg chat` at once. The
+    /// daemon opens its socket a few hundred milliseconds later, so chat
+    /// waits for it (`cargo xtask onramp`).
+    #[tokio::test]
+    async fn chat_waits_for_a_daemon_that_is_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lg.sock");
+        let path = socket.clone();
+        let daemon = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let mut answer = serde_json::to_vec(&Response::Dropped).unwrap();
+            answer.push(b'\n');
+            write.write_all(&answer).await.unwrap();
+        });
+        let request = Request::Chat {
+            message_id: String::from("m"),
+            text: String::from("t"),
+        };
+        let answer = send(&socket, &request).await.unwrap();
+        assert!(matches!(answer, Response::Dropped), "{answer:?}");
+        daemon.await.unwrap();
+    }
+
+    /// With no daemon at all, chat gives up after the wait and says how
+    /// long it waited.
+    #[tokio::test]
+    async fn no_daemon_fails_after_the_wait_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("none.sock");
+        let request = Request::Pairs;
+        let wait = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let error = send_within(&socket, &request, wait)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() >= wait);
+        assert!(error.contains("none.sock"), "{error}");
+        assert!(error.contains("waited"), "{error}");
+        assert!(error.contains("lg serve"), "{error}");
     }
 }

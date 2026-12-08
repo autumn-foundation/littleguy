@@ -12,11 +12,11 @@ fn owner(name: &str) -> OwnerName {
     OwnerName::new(String::from(name)).unwrap()
 }
 
-fn mark() -> OwnerName {
+pub(super) fn mark() -> OwnerName {
     owner("mark")
 }
 
-fn config(volume: &Path, replica: &Path, restore_missing: bool) -> DurabilityConfig {
+pub(super) fn config(volume: &Path, replica: &Path, restore_missing: bool) -> DurabilityConfig {
     DurabilityConfig {
         root: Some(volume.join("fleet")),
         restore_missing,
@@ -58,7 +58,7 @@ async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
 }
 
 /// The files under `dir`, as paths relative to it, sorted.
-fn files_under(dir: &Path) -> Vec<String> {
+pub(super) fn files_under(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -553,7 +553,7 @@ async fn a_bad_replica_fails_the_restore() {
     assert!(format!("{error:#}").contains("failed"), "{error:#}");
 }
 
-fn keys_in(dir: &Path) -> (Arc<dyn ReplicaDestination>, F1Keys) {
+pub(super) fn keys_in(dir: &Path) -> (Arc<dyn ReplicaDestination>, F1Keys) {
     let raw: Arc<dyn ReplicaDestination> =
         Arc::new(autumn_web::replication::FileDestination::new(dir.display().to_string()).unwrap());
     (Arc::clone(&raw), F1Keys::new(raw, "littleguy"))
@@ -713,7 +713,7 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
 
 /// The ownership table of zerg, in memory, at the time of the system clock.
 #[derive(Default)]
-struct Table(Mutex<OwnershipTable>);
+pub(super) struct Table(Mutex<OwnershipTable>);
 
 type Decided<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -734,7 +734,7 @@ impl Table {
 
     /// Ends every lease, and gives every slot to `host`: a move that
     /// skipped this host.
-    fn give_to(&self, host: &str) {
+    pub(super) fn give_to(&self, host: &str) {
         let mut table = self.0.lock().unwrap();
         let rows = table
             .rows()
@@ -822,7 +822,7 @@ fn owned(volume: &Path, replica: &Path, host: &str) -> DurabilityConfig {
     }
 }
 
-async fn open_owned(
+pub(super) async fn open_owned(
     volume: &Path,
     replica: &Path,
     host: &str,

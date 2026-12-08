@@ -9,7 +9,9 @@
 //! The notes and the log live in the AletheiaDB directory
 //! `memory.aletheia` beside `lg.db`, with the `aletheia` feature (ADR
 //! 0047). The first start there moves the memory rows of `memory.db` into
-//! it. `[memory] backend = "sqlite"` keeps them in `memory.db`
+//! it. With `[durability]`, the directory lives on the memory fleet of the
+//! tenant and ships with it (ADR `aletheiadb-memory-is-durable`).
+//! `[memory] backend = "sqlite"` keeps the rows in `memory.db`
 //! (`littleguy-stores`), so the runtime stays the one writer of `lg.db`.
 //! With `[durability]`, they live in the tenant database of the owner
 //! instead (ADR 0017). The first start with durability moves the rows of
@@ -113,17 +115,35 @@ pub enum Stores {
 }
 
 /// The store that `config` asks for. With no `backend`, a build with the
-/// `aletheia` feature takes AletheiaDB, unless `[durability]` keeps the memory
-/// in its tenant database (ADR 0017). A build without it takes SQLite.
+/// `aletheia` feature takes AletheiaDB, with or without `[durability]`
+/// (ADR `aletheiadb-memory-is-durable`). A build without it takes SQLite.
 #[must_use]
 pub fn backend(config: &Config) -> MemoryBackend {
-    config.memory.backend.unwrap_or_else(|| {
-        if cfg!(feature = "aletheia") && config.durability.is_none() {
+    config
+        .memory
+        .backend
+        .unwrap_or(if cfg!(feature = "aletheia") {
             MemoryBackend::Aletheia
         } else {
             MemoryBackend::Sqlite
-        }
-    })
+        })
+}
+
+/// The AletheiaDB data directory of the owner of `db`: `memory.aletheia`
+/// beside it, or the data directory of the durable memory when `config`
+/// has a `[durability]` (ADR `aletheiadb-memory-is-durable`).
+#[cfg(feature = "aletheia")]
+#[must_use]
+pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
+    #[cfg(feature = "durability")]
+    if let Some(config) = config
+        && let Some(section) = &config.durability
+    {
+        return crate::durability::memory_path(section, db, &config.owner)
+            .join(crate::durability::DATA_DIR);
+    }
+    let _ = config;
+    littleguy_stores::aletheia::path_for(db)
 }
 
 /// Gives the harness the stores, and the agents of `db` a directory, so the
@@ -218,20 +238,169 @@ pub async fn open_aletheia(
     let stores = AletheiaStores::open(&dir, embedder(config, key)?, config.history)
         .await
         .with_context(|| format!("opening {}", dir.display()))?;
-    if !stores.imported().await? {
-        let old = path_for(db);
-        if old.exists() {
-            let rows = SqliteStores::open(&old)
-                .with_context(|| format!("opening {}", old.display()))?
-                .memory_rows()?;
-            if stores.import(rows).await? {
-                tracing::info!(from = %old.display(), to = %dir.display(), "the memory moved into AletheiaDB");
-            }
-        } else {
-            stores.mark_imported().await?;
+    let old = path_for(db);
+    let rows = if old.exists() {
+        Some(SqliteStores::open(&old).with_context(|| format!("opening {}", old.display()))?)
+    } else {
+        None
+    };
+    import_once(&stores, rows.as_ref(), &old, &dir).await?;
+    Ok(Arc::new(stores))
+}
+
+/// Moves the memory rows of `source` into `stores` the first time, and
+/// marks the store imported. With no `source`, it only marks it. `from` and
+/// `to` name the two places for the log.
+#[cfg(feature = "aletheia")]
+async fn import_once(
+    stores: &littleguy_stores::aletheia::AletheiaStores,
+    source: Option<&SqliteStores>,
+    from: &Path,
+    to: &Path,
+) -> Result<()> {
+    if stores.imported().await? {
+        return Ok(());
+    }
+    let Some(source) = source else {
+        stores.mark_imported().await?;
+        return Ok(());
+    };
+    if stores.import(source.memory_rows()?).await? {
+        tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
+    }
+    Ok(())
+}
+
+/// Opens the AletheiaDB store of the owner on the memory fleet of
+/// `durability` (ADR `aletheiadb-memory-is-durable`).
+///
+/// - A `memory.aletheia` beside `db` moves into the fleet the first time,
+///   when the fleet holds no memory of the owner yet.
+/// - A move to new embeddings in flight settles before the open.
+/// - A missing directory comes back from the replica, when the config asks.
+/// - Other dimensions close the memory, move it to the new length, and open
+///   it again.
+/// - The first open imports the memory rows of the tenant database, where
+///   a durable owner kept them before. The rows stay there.
+///
+/// # Errors
+///
+/// Returns an error when the tenant closed, the embedder is not usable, a
+/// move fails, or the directory does not restore or open.
+#[cfg(all(feature = "aletheia", feature = "durability"))]
+pub async fn open_aletheia_durable(
+    durability: &crate::durability::Durability,
+    db: &Path,
+    config: &MemoryConfig,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+    open_durable_with(durability, db, config.history, embedder(config, key)?).await
+}
+
+/// [`open_aletheia_durable`] with `embedder`, and `history` snapshots of the
+/// temporal vector index.
+#[cfg(all(feature = "aletheia", feature = "durability"))]
+async fn open_durable_with(
+    durability: &crate::durability::Durability,
+    db: &Path,
+    history: usize,
+    embedder: Arc<dyn littleguy_core::embed::Embedder>,
+) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+    use littleguy_stores::aletheia::{self, AletheiaStores, OpenError};
+    let dir = durability.memory_path()?;
+    let data = dir.join(crate::durability::DATA_DIR);
+    move_into_fleet(&aletheia::path_for(db), &dir, &data, &embedder).await?;
+    if data.exists() {
+        AletheiaStores::settle(&data, &embedder).await?;
+        if history == 0 {
+            AletheiaStores::forget_history(&data)?;
         }
     }
+    let stores = match open_on_fleet(durability, &embedder, history, &data).await? {
+        Err(OpenError::Dimensions { stored, .. }) => {
+            durability.close_memory().await;
+            AletheiaStores::move_dimensions(&data, &embedder, stored).await?;
+            crate::durability::forget_backup(&dir)?;
+            open_on_fleet(durability, &embedder, history, &data).await??
+        }
+        opened => opened?,
+    };
+    let tenant = durability
+        .tenant()
+        .context("the tenant database is closed")?
+        .path()
+        .to_path_buf();
+    let rows = SqliteStores::open_shared(&tenant)
+        .with_context(|| format!("opening the stores in {}", tenant.display()))?;
+    import_once(&stores, Some(&rows), &tenant, &dir).await?;
     Ok(Arc::new(stores))
+}
+
+/// Opens the memory on the fleet of `durability`, and runs the store on
+/// it. The outer error is a failed open. The inner one is a failed check
+/// of the store, such as other dimensions.
+#[cfg(all(feature = "aletheia", feature = "durability"))]
+async fn open_on_fleet(
+    durability: &crate::durability::Durability,
+    embedder: &Arc<dyn littleguy_core::embed::Embedder>,
+    history: usize,
+    data: &Path,
+) -> Result<Result<littleguy_stores::aletheia::AletheiaStores, littleguy_stores::aletheia::OpenError>>
+{
+    use littleguy_stores::aletheia::{self, AletheiaStores};
+    let template = aletheia::fleet_template(embedder.dimensions(), history);
+    let opened = match durability.open_memory(template.clone()).await {
+        Ok(opened) => opened,
+        // A directory that records other settings of the temporal vector
+        // index fails the open. The index is derived data, so the open
+        // forgets it once and tries again.
+        Err(error) if data.exists() => {
+            tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
+            AletheiaStores::forget_history(data)?;
+            durability.open_memory(template).await?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(AletheiaStores::on_fleet(
+        opened.db,
+        &opened.data,
+        Arc::clone(embedder),
+        history,
+        opened.open_millis,
+    )
+    .await)
+}
+
+/// Moves the memory directory `old` beside `lg.db` into `data`, the data
+/// directory of the durable memory `dir`, the first time: when the fleet
+/// holds neither a directory nor a backup of the owner. A move to new
+/// embeddings in flight settles first. Returns whether it moved.
+///
+/// # Errors
+///
+/// Returns an error when the move to new embeddings stops, or the rename
+/// fails, for example across two disks.
+#[cfg(all(feature = "aletheia", feature = "durability"))]
+async fn move_into_fleet(
+    old: &Path,
+    dir: &Path,
+    data: &Path,
+    embedder: &Arc<dyn littleguy_core::embed::Embedder>,
+) -> Result<bool> {
+    if !old.is_dir() || crate::durability::memory_exists(dir) {
+        return Ok(false);
+    }
+    littleguy_stores::aletheia::AletheiaStores::settle(old, embedder).await?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::rename(old, data).with_context(|| {
+        format!(
+            "moving {} to {}. Put the durability root on the disk of the database, or move the folder by hand",
+            old.display(),
+            data.display()
+        )
+    })?;
+    tracing::info!(from = %old.display(), to = %data.display(), "the memory directory moved into the durable memory");
+    Ok(true)
 }
 
 /// How often the background fill looks for nodes that wait for a vector.
@@ -611,5 +780,198 @@ mod tests {
         journal.rolled_back = true;
         write(&journal);
         assert!(move_status(&dir, false).unwrap().contains("rolled back"));
+    }
+
+    /// The durable files of `mark` on `volume`, which ship to `replica`.
+    #[cfg(feature = "durability")]
+    async fn durable(volume: &Path, replica: &Path) -> crate::durability::Durability {
+        let config = littleguy_core::DurabilityConfig {
+            root: Some(volume.join("fleet")),
+            restore_missing: true,
+            rpo_secs: 2,
+            replica: littleguy_core::Replica::Path(replica.to_path_buf()),
+            prefix: String::from("littleguy"),
+            ownership: None,
+        };
+        let owner = littleguy_core::OwnerName::new(String::from("mark")).unwrap();
+        crate::durability::Durability::open(&config, &volume.join("lg.db"), &owner, None)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(feature = "durability")]
+    fn hashing(dimensions: u32) -> Arc<dyn littleguy_core::embed::Embedder> {
+        Arc::new(littleguy_core::embed::HashingEmbedder::new(dimensions))
+    }
+
+    /// The entries of the `memory` block of `mark` in `stores`.
+    #[cfg(feature = "durability")]
+    async fn mark_entries(stores: &dyn autumn_harvest_agent::memory::MemoryStore) -> Vec<String> {
+        let scope = autumn_harvest_agent::memory::MemoryScope::new("agent:assistant/mark");
+        stores
+            .load(&scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|block| block.label == "memory")
+            .map(|block| block.entries)
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "durability")]
+    async fn add_fact(stores: &dyn autumn_harvest_agent::memory::MemoryStore, fact: &str) {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
+        let add = MemoryOp::Add {
+            block: "memory".into(),
+            text: fact.into(),
+        };
+        stores
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add,
+                &EditKey::new(fact),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_start_moves_memory_aletheia_into_the_fleet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        {
+            let old = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+                .await
+                .unwrap();
+            add_fact(&*old, "Mark drinks tea").await;
+        }
+        let old = littleguy_stores::aletheia::path_for(&db);
+        assert!(old.is_dir());
+        let durability = durable(&volume, &replica).await;
+        let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(!old.exists());
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        assert!(data.is_dir());
+        // The config names the same directory for the hooks and `lg embeddings`.
+        let mut config = Config::for_owner(littleguy_core::OwnerName::new("mark").unwrap());
+        config.durability = Some(littleguy_core::DurabilityConfig {
+            root: Some(volume.join("fleet")),
+            restore_missing: true,
+            rpo_secs: 2,
+            replica: littleguy_core::Replica::Path(replica.clone()),
+            prefix: String::from("littleguy"),
+            ownership: None,
+        });
+        assert_eq!(directory(Some(&config), &db), data);
+        assert_eq!(directory(None, &db), old);
+        drop(stores);
+        durability.close().await;
+        // A directory that comes back beside lg.db later stays there: the
+        // fleet holds the memory.
+        std::fs::create_dir_all(&old).unwrap();
+        let durability = durable(&volume, &replica).await;
+        let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(old.is_dir());
+        drop(stores);
+        durability.close().await;
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_durable_start_imports_the_memory_of_the_tenant_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let tenant = durability.tenant().unwrap().path().to_path_buf();
+        // A durable owner kept its memory in the tenant database.
+        let rows = open(&db, Some(&tenant)).unwrap();
+        add_fact(&*rows, "Mark drinks tea").await;
+        let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        drop(stores);
+        durability.close_memory().await;
+        // A row that the tenant gains later does not move: the import ran
+        // once. The rows stay in the tenant database.
+        add_fact(&*rows, "stale").await;
+        let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert_eq!(
+            mark_entries(&*rows).await,
+            vec![String::from("Mark drinks tea"), String::from("stale")]
+        );
+        drop((stores, rows));
+        durability.close().await;
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_moves_to_new_dimensions_and_ships_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        drop(stores);
+        durability.close_memory().await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        let journal = littleguy_stores::aletheia::reembed::status(&data)
+            .unwrap()
+            .expect("the move keeps its journal");
+        assert_eq!(journal.to.dimensions, 32);
+        drop(stores);
+        durability.close().await;
+        // A new volume restores the moved memory, at the new length.
+        let fresh = dir.path().join("fresh");
+        let durability = durable(&fresh, &replica).await;
+        let stores = open_durable_with(&durability, &fresh.join("lg.db"), 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        drop(stores);
+        durability.close().await;
     }
 }

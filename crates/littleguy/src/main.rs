@@ -263,9 +263,13 @@ enum Command {
 #[cfg(feature = "aletheia")]
 #[derive(Debug, clap::Args)]
 struct EmbeddingsArgs {
-    /// The database. The memory directory lives beside it.
+    /// The database. The memory directory lives beside it, or on the
+    /// durable memory when the config has a `[durability]`.
     #[arg(long, env = "LG_DB")]
     db: Option<PathBuf>,
+    /// The config of `lg serve`. It says where the durable memory lives.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Print the journal as JSON.
     #[arg(long)]
     json: bool,
@@ -278,7 +282,9 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         Some(db) => db.clone(),
         None => env.db()?,
     };
-    let dir = littleguy_stores::aletheia::path_for(&db);
+    // A home with no config keeps its memory beside the database.
+    let config = load_config(args.config.as_deref(), env).ok();
+    let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
     Ok(true)
 }
@@ -1234,6 +1240,7 @@ async fn open_memory(
     config: &littleguy_core::Config,
     db: &Path,
     keys: &house_keys::HouseKeys,
+    durable: Option<&HostDurability>,
 ) -> (
     Option<Arc<littleguy_stores::aletheia::AletheiaStores>>,
     Option<String>,
@@ -1242,7 +1249,7 @@ async fn open_memory(
     {
         return (None, None);
     }
-    let stores = match memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await {
+    let stores = match open_aletheia(config, db, keys, durable).await {
         Ok(stores) => stores,
         Err(error) => {
             let why = format!("{error:#}");
@@ -1258,6 +1265,36 @@ async fn open_memory(
         reconcile_notes(&stores, config, db).await;
     }
     (Some(stores), None)
+}
+
+/// Opens the AletheiaDB store: on the memory fleet of the durable files,
+/// or beside `db` (ADR `aletheiadb-memory-is-durable`).
+#[cfg(all(feature = "aletheia", feature = "durability"))]
+async fn open_aletheia(
+    config: &littleguy_core::Config,
+    db: &Path,
+    keys: &house_keys::HouseKeys,
+    durable: Option<&HostDurability>,
+) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+    let key = |name: &str| keys.get(name);
+    match durable {
+        Some(host) => {
+            memory::open_aletheia_durable(&host.durability, db, &config.memory, key).await
+        }
+        None => memory::open_aletheia(db, &config.memory, key).await,
+    }
+}
+
+/// Opens the AletheiaDB store beside `db`. A build without `durability`
+/// has no durable files.
+#[cfg(all(feature = "aletheia", not(feature = "durability")))]
+async fn open_aletheia(
+    config: &littleguy_core::Config,
+    db: &Path,
+    keys: &house_keys::HouseKeys,
+    _durable: Option<&HostDurability>,
+) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+    memory::open_aletheia(db, &config.memory, |name| keys.get(name)).await
 }
 
 /// Brings the note mirror level with `memory.db` (ADR 0050). It runs before
@@ -1342,13 +1379,13 @@ fn check_free(db: &Path) -> Result<()> {
 /// The memory directory of the owner of `db`, whose move to new embeddings
 /// the hooks report while lg starts.
 #[cfg(feature = "aletheia")]
-fn memory_dirs(db: &Path) -> Vec<PathBuf> {
-    vec![littleguy_stores::aletheia::path_for(db)]
+fn memory_dirs(config: &Config, db: &Path) -> Vec<PathBuf> {
+    vec![memory::directory(Some(config), db)]
 }
 
 /// A build without `aletheia` has no memory directory.
 #[cfg(not(feature = "aletheia"))]
-const fn memory_dirs(_db: &Path) -> Vec<PathBuf> {
+const fn memory_dirs(_config: &Config, _db: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
@@ -1604,7 +1641,7 @@ async fn start_owner(
         let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
         let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
         #[cfg(feature = "aletheia")]
-        let (aletheia, memory_down) = open_memory(&config, &db, &keys).await;
+        let (aletheia, memory_down) = open_memory(&config, &db, &keys, durable).await;
         let extras = daemon::Extras {
             sandbox,
             #[cfg(feature = "scripts")]
@@ -1763,7 +1800,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let durable = open_durability(&config, &db).await?;
     let fence = watch_fence(durable.as_ref());
     let plan = web::Plan::of(&config);
-    let starting = web::Starting::new(memory_dirs(&db));
+    let starting = web::Starting::new(memory_dirs(&config, &db));
     // The handoff serves only beside the owner hook, which the start makes.
     let claims_handoff = handoff_of(&config, &db, true);
     let owner = Owner {

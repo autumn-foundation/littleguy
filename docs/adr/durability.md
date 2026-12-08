@@ -104,4 +104,5 @@ flowchart LR
 - AletheiaDB stays out of durability for now, as ADR 0047 says.
   `autumn-plugin-aletheiadb` 0.4 has `AletheiaDbEngine` for the same
   `DatabaseFleet`, which ships a directory as snapshot generations. A
-  later entry wires it in.
+  later entry wires it in. ADR `aletheiadb-memory-is-durable` does
+  (amended 2026-12-08).

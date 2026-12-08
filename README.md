@@ -347,8 +347,9 @@ explains the design. The reflection comes with the `reflection` feature,
 which is on by default and needs `plans`.
 
 The notes and the log live in the AletheiaDB directory `memory.aletheia`,
-next to `lg.db`. With `backend = "sqlite"` they live in `memory.db`, and
-with [durability](#durability) in its tenant database. The pass runs only while
+next to `lg.db`, or on the durable memory with [durability](#durability).
+With `backend = "sqlite"` they live in `memory.db`, and with durability in
+its tenant database. The pass runs only while
 `lg serve` runs. After a night off it runs once, at the next start.
 [ADR 0005](docs/adr/0005-memory-and-consolidation.md) explains the design.
 
@@ -443,8 +444,9 @@ as far back as the snapshots reach. Each write that changes a vector takes a
 snapshot, and the store keeps the newest `history` of them. The default is
 10 000. Since AletheiaDB 0.4 the newest 64 snapshots stay in memory and the
 older ones go to a spill file on disk, so the count does not slow a start or
-a write. `history = 0` turns the index off. It applies at the next start. Durability ships SQLite files only, so `lg serve`
-refuses `backend = "aletheia"` with `[durability]`.
+a write. `history = 0` turns the index off. It applies at the next start.
+With `[durability]`, the directory ships with the tenant (see
+[Durability](#durability)).
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.
 
@@ -1354,9 +1356,21 @@ force_path_style = true
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
 
+With the `aletheia` feature, the AletheiaDB memory lives in
+`<root>/memory/<owner>.aletheia/`. It ships a generation, a whole backup,
+every `rpo_secs` when it changed and at close, and comes back on a new
+disk too. AletheiaDB is the default memory with durability, as without
+it. The first start moves a `memory.aletheia` beside the database into
+the root. The first AletheiaDB start of a durable owner imports the
+memory rows of the tenant database, which stay there, so
+`backend = "sqlite"` goes back to them.
+[ADR aletheiadb-memory-is-durable](docs/adr/aletheiadb-memory-is-durable.md)
+explains the design.
+
 Any S3-compatible store fits: R2, S3 or Tigris. The tenant ships under
-`<prefix>/tenants/<owner>`, and the runtime under
-`<prefix>/tenants/<owner>/harvest`. The prefix is `littleguy`, the key of
+`<prefix>/tenants/<owner>`, the runtime under
+`<prefix>/tenants/<owner>/harvest`, and the AletheiaDB memory under
+`<prefix>/tenants/<owner>/memory`. The prefix is `littleguy`, the key of
 F1, so an F1 replica restores. Two agents that share a bucket each set
 their own `prefix` under `[durability.replica]`, such as
 `prefix = "agents/scout"`. The first start moves the rows of `memory.db`

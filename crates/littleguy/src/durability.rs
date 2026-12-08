@@ -28,7 +28,13 @@
 //! under the epoch of the claim, and a replicator stops at a newer epoch. A
 //! host that loses its slots, or whose replicator meets a newer epoch, is
 //! fenced: `lg serve` stops, and its next start claims again.
+//!
+//! With `aletheia`, the AletheiaDB memory lives on a second fleet in
+//! `<root>/memory`, and ships as generations under `<tenant key>/memory`
+//! (ADR `aletheiadb-memory-is-durable`).
 
+#[cfg(feature = "aletheia")]
+mod memory;
 mod ownership;
 
 use std::path::{Path, PathBuf};
@@ -55,6 +61,8 @@ use littleguy_core::{DurabilityConfig, OwnerName, Replica};
 use tokio_util::sync::CancellationToken;
 
 use littleguy_stores::SqliteStores;
+#[cfg(feature = "aletheia")]
+pub use memory::{DATA_DIR, MEMORY_DIR, forget_backup, memory_exists, memory_path};
 pub use ownership::ZergOwnership;
 
 /// The directory of the tenant database when the config names none,
@@ -206,6 +214,25 @@ pub struct Durability {
     ownership: Option<OwnershipLoop>,
     watch: Option<tokio::task::JoinHandle<()>>,
     fence: Fence,
+    /// The section that opened the files. The memory fleet reads it.
+    #[cfg(feature = "aletheia")]
+    config: DurabilityConfig,
+    /// The memory fleet, once the memory opens.
+    #[cfg(feature = "aletheia")]
+    memory: tokio::sync::Mutex<Option<memory::MemoryFleet>>,
+}
+
+/// The memory that [`Durability::open_memory`] opened.
+#[cfg(feature = "aletheia")]
+#[derive(Debug)]
+pub struct OpenMemory {
+    /// The database. The fleet keeps it open until
+    /// [`Durability::close_memory`] or the close.
+    pub db: autumn_plugin_aletheiadb::AletheiaDb,
+    /// The AletheiaDB data directory of the memory.
+    pub data: PathBuf,
+    /// How long the open took, in milliseconds.
+    pub open_millis: u64,
 }
 
 impl std::fmt::Debug for Durability {
@@ -324,6 +351,10 @@ impl Durability {
             ownership,
             watch: None,
             fence: Fence::default(),
+            #[cfg(feature = "aletheia")]
+            config: config.clone(),
+            #[cfg(feature = "aletheia")]
+            memory: tokio::sync::Mutex::new(None),
         };
         match opened
             .open_tenant(owner, config.restore_missing, &destination)
@@ -468,6 +499,67 @@ impl Durability {
         })
     }
 
+    /// The memory directory of the owner: `<root>/memory/<owner>.aletheia`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant closed.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_path(&self) -> Result<PathBuf> {
+        let tenant = self.tenant().context("the tenant database is closed")?;
+        Ok(self
+            .root()
+            .join(MEMORY_DIR)
+            .join(format!("{}.aletheia", tenant.owner)))
+    }
+
+    /// Opens the AletheiaDB memory of the owner on the memory fleet, with
+    /// the engine settings `template` (ADR `aletheiadb-memory-is-durable`).
+    /// A missing directory comes back from the replica first, when the
+    /// config asks. The first call builds the fleet, and later calls keep
+    /// its settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant closed, the memory is open already,
+    /// the fleet does not build, or the directory does not restore or open.
+    #[cfg(feature = "aletheia")]
+    pub async fn open_memory(
+        &self,
+        template: autumn_plugin_aletheiadb::AletheiaDbConfig,
+    ) -> Result<OpenMemory> {
+        let tenant = self.tenant().context("the tenant database is closed")?;
+        let mut slot = self.memory.lock().await;
+        if slot.is_none() {
+            *slot = Some(memory::MemoryFleet::build(
+                &self.config,
+                self.root(),
+                &tenant.owner,
+                template,
+                &self.destination,
+                &self.databases,
+            )?);
+        }
+        let fleet = slot.as_mut().context("the memory fleet did not build")?;
+        let started = std::time::Instant::now();
+        let db = fleet.open().await?;
+        let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(OpenMemory {
+            db,
+            data: fleet.path().join(DATA_DIR),
+            open_millis,
+        })
+    }
+
+    /// Closes the memory, which ships its last generation. A later
+    /// [`open_memory`](Self::open_memory) opens it again.
+    #[cfg(feature = "aletheia")]
+    pub async fn close_memory(&self) {
+        if let Some(fleet) = self.memory.lock().await.as_mut() {
+            fleet.close_memory().await;
+        }
+    }
+
     /// The tenant of the owner. It is `None` only after the close.
     #[must_use]
     pub const fn tenant(&self) -> Option<&Tenant> {
@@ -503,6 +595,13 @@ impl Durability {
             {
                 tracing::error!(%owner, "the runtime shipper did not end cleanly");
             }
+        }
+        // The memory closes first, with its own window, so its last
+        // generation ships before the slots go. The tenant then gets a
+        // whole window of its own.
+        #[cfg(feature = "aletheia")]
+        if let Some(memory) = self.memory.get_mut().take() {
+            memory.close(FINAL_FLUSH).await;
         }
         let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);

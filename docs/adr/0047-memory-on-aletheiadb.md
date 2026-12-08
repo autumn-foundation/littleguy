@@ -64,7 +64,8 @@ durable workflow continues as new. The temporal vector index waited for
   other tables: approvals, sent reports, goals and ideas, notes and the
   rest.
 - **`[memory] backend` picks the store.** `aletheia` is the default when
-  the `aletheia` feature is in the build and no `[fleet]` is set. `sqlite`
+  the `aletheia` feature is in the build, with `[durability]` too since
+  ADR `aletheiadb-memory-is-durable` (it was no `[fleet]` before). `sqlite`
   keeps the old store. A config that asks for `aletheia` in a build
   without the feature fails `lg serve` at start.
 - **The engine owns the rules.** A memory edit calls `memory::apply_to`
@@ -155,7 +156,9 @@ durable workflow continues as new. The temporal vector index waited for
   autumn-web database fleet, which F2 brings. F2 (ADR 0048) ships SQLite
   files only, so a later step adds the directory. Until then `backend =
   "aletheia"` with a `[fleet]` fails `lg serve` at start, and names
-  `memory.backend`.
+  `memory.backend`. Amended 2026-12-08: ADR
+  `aletheiadb-memory-is-durable` ships the directory with `[durability]`,
+  and AletheiaDB is the default memory there too.
 
 ```mermaid
 sequenceDiagram

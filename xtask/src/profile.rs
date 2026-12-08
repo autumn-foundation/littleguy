@@ -309,7 +309,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
 
     for n in 0..args.messages {
         let text = format!("Message {n}: remember that the Lisbon trip is in May.");
-        // A clean environment here too: `LG_TENANT` would send the
+        // A clean environment here too: `LG_SOCKET` would send the
         // message to another socket.
         let sent = Process::new(&lg)
             .arg("--socket")

@@ -752,11 +752,11 @@ pub struct Extras {
     pub camel: crate::camel::Links,
     /// The Slack channel takes messages.
     pub slack: bool,
-    /// The tenant database of a fleet, which holds the stores instead of
-    /// `memory.db` (ADR 0017).
+    /// The durable tenant database, which holds the stores instead of
+    /// `memory.db` (ADR 0017, ADR `durability`).
     pub tenant: Option<std::path::PathBuf>,
-    /// The runtime database of a fleet tenant. `None` keeps the runtime in
-    /// `db` (ADR 0048).
+    /// The durable runtime database. `None` keeps the runtime in `db` (ADR
+    /// 0048).
     pub runtime: Option<std::path::PathBuf>,
     /// The model of the reviewer of `approve = "auto"`. `None` takes the
     /// model of the assistant (ADR 0037).
@@ -783,19 +783,29 @@ pub struct Extras {
     pub memory_down: Option<String>,
 }
 
+/// The marker that a runtime leaves at `db` when it moves into the
+/// durability root. It holds the new path. A daemon without durability
+/// refuses to start on `db`, so it never starts an empty runtime there.
+#[must_use]
+pub fn moved_marker(db: &Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(".moved");
+    std::path::PathBuf::from(name)
+}
+
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
-/// folders of both first. A runtime in a fleet ships, so it opens with its
+/// folders of both first. A durable runtime ships, so it opens with its
 /// checkpoint off.
 fn open_runtime(
     db: &Path,
     runtime: Option<std::path::PathBuf>,
 ) -> Result<(std::path::PathBuf, SqliteRuntime)> {
     let replicated = runtime.is_some();
-    let marker = crate::tenants::moved_marker(db);
+    let marker = moved_marker(db);
     if runtime.is_none() && marker.exists() {
         let moved = std::fs::read_to_string(&marker).unwrap_or_default();
         bail!(
-            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [fleet]",
+            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [durability]",
             db.display(),
             moved.trim()
         );
@@ -807,8 +817,8 @@ fn open_runtime(
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
     }
-    // A runtime in the fleet ships, so its replicator is its one
-    // checkpointer (ADR 0053).
+    // A durable runtime ships, so its replicator is its one checkpointer
+    // (ADR 0053).
     let rt = if replicated {
         SqliteRuntime::open_replicated(&runtime)
     } else {
@@ -991,8 +1001,6 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
-            #[cfg(feature = "fleet")]
-            host_fleet: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),
@@ -1015,7 +1023,7 @@ impl Daemon {
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
         // The runtime lock is held now, so this daemon is the store's one
-        // writer. On a fleet, `lg serve` also holds the lock of the home.
+        // writer. With durability, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         let waiting = first_open(built.approvals.as_deref())?;
         Ok(Self {
@@ -1075,24 +1083,6 @@ impl Daemon {
     pub fn with_connections(mut self, connections: Connections) -> Self {
         self.connections = Some(connections);
         self
-    }
-
-    /// Stops the parts of a daemon that never ran: the refresh loop and
-    /// the pages of San Mateo.
-    #[cfg_attr(
-        not(feature = "oauth"),
-        expect(
-            clippy::unused_async,
-            reason = "only San Mateo needs an await, and this build has none"
-        )
-    )]
-    pub async fn stop_unrun(self) {
-        #[cfg(feature = "oauth")]
-        if let Some(connections) = self.connections {
-            connections.stop().await;
-        }
-        #[cfg(not(feature = "oauth"))]
-        drop(self);
     }
 
     /// Hands out sign-in links of the web pages with `logins`.
@@ -3952,6 +3942,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_moved_marker_sits_beside_the_database() {
+        assert_eq!(
+            moved_marker(Path::new("/d/lg.db")),
+            Path::new("/d/lg.db.moved")
+        );
+    }
+
     #[cfg(feature = "history")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_runtime_apart_from_the_home_holds_the_runs() {
@@ -3999,11 +3997,7 @@ mod tests {
         assert!(error.contains("harvest.db"), "{error}");
         drop(daemon);
         // A home whose runtime moved never starts an empty one.
-        std::fs::write(
-            crate::tenants::moved_marker(&home),
-            runtime.display().to_string(),
-        )
-        .unwrap();
+        std::fs::write(moved_marker(&home), runtime.display().to_string()).unwrap();
         let error = Daemon::open(&home, &config(), Arc::new(OfflineModel::new()), UID, false)
             .unwrap_err()
             .to_string();

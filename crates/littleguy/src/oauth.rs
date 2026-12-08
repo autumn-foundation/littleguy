@@ -2,7 +2,7 @@
 //!
 //! San Mateo seals each token with AES-256-GCM and refreshes it before it
 //! expires. Its data lives in `san-mateo.db` next to `lg.db`, or in the
-//! tenant database of a fleet (ADR 0052). The sealing key comes from
+//! durable tenant database (ADR 0052). The sealing key comes from
 //! `LG_SAN_MATEO_KEY` only, so the file alone opens nothing.
 //! The same ring seals the house keys ([`crate::house_keys`], ADR 0040), and
 //! its retired keys open the tokens that they sealed.
@@ -167,8 +167,8 @@ pub const NO_CONNECTIONS: &str =
 
 impl Connections {
     /// Opens the store, puts each integration of `config`, and serves the
-    /// connect pages on `config.bind`. The store is in the `tenant`
-    /// database of a fleet, or in `san-mateo.db` next to `db`
+    /// connect pages on `config.bind`. The store is in the durable
+    /// `tenant` database, or in `san-mateo.db` next to `db`
     /// ([`open_store`]).
     ///
     /// `keys` is the ring of `LG_SAN_MATEO_KEY` ([`crate::house_keys::ring`]).
@@ -505,10 +505,10 @@ async fn add_remote(
     Ok(())
 }
 
-/// Opens the San Mateo store: in the `tenant` database of a fleet, or in
+/// Opens the San Mateo store: in the durable `tenant` database, or in
 /// `san-mateo.db` next to `db`.
 ///
-/// The replicator of the fleet is the one checkpointer of the tenant file.
+/// The replicator of the tenant is the one checkpointer of the file.
 /// So the store opens a connection per call with the checkpoint off.
 ///
 /// When the tenant holds no San Mateo row, the rows of `san-mateo.db` move
@@ -983,7 +983,7 @@ widgets:
         start_full(db, None, config, fake, keys).await
     }
 
-    /// [`start`] with the store in the `tenant` database of a fleet.
+    /// [`start`] with the store in the durable `tenant` database.
     pub async fn start_in(
         db: &Path,
         tenant: &Path,
@@ -1243,7 +1243,7 @@ widgets:
     }
 
     /// A tenant file in WAL mode, and the connection of its keeper. The
-    /// keeper stands for the replicator of the fleet.
+    /// keeper stands for the replicator of the tenant.
     pub fn tenant(dir: &Path) -> (PathBuf, rusqlite::Connection) {
         let path = dir.join("fleet").join("mark.db");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

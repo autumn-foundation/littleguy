@@ -201,6 +201,22 @@ fn a_second_daemon_on_the_same_database_refuses_to_start() -> TestResult {
     kill(first)
 }
 
+#[test]
+fn a_second_daemon_on_the_same_socket_leaves_the_first_one_its_socket() -> TestResult {
+    let mine = paths()?;
+    let first = serve(&mine)?;
+    // Another database and another port, on the socket of the first.
+    let other = paths()?;
+    let output = serve_command(&other, &mine.socket).output()?;
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("already answers"), "{stderr}");
+    assert!(mine.socket.exists(), "the failed start removed the socket");
+    let reply = chat(&mine.socket, "m-1", "hello")?;
+    assert!(reply.status.success(), "the first daemon answers");
+    kill(first)
+}
+
 /// One HTTP/1.1 GET to the pages, with `cookie`. Returns the head and the
 /// body.
 fn get(port: u16, path: &str, cookie: Option<&str>) -> TestResult<(String, String)> {

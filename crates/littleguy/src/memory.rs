@@ -11,9 +11,9 @@
 //! 0047). The first start there moves the memory rows of `memory.db` into
 //! it. `[memory] backend = "sqlite"` keeps them in `memory.db`
 //! (`littleguy-stores`), so the runtime stays the one writer of `lg.db`.
-//! With a `[fleet]`, they live in the tenant database of the owner instead
-//! (ADR 0017). The first start on a fleet moves the rows of `memory.db`
-//! into it. An
+//! With `[durability]`, they live in the tenant database of the owner
+//! instead (ADR 0017). The first start with durability moves the rows of
+//! `memory.db` into it. An
 //! engine schedule in `lg.db` starts the pass each night. The daemon tick
 //! fires it, so a pass runs only while the daemon runs. After a gap the
 //! schedule fires once, then counts on from then.
@@ -47,10 +47,10 @@ pub fn path_for(db: &Path) -> PathBuf {
 /// database. The file stays, so an owner can go back.
 pub const IMPORTED_FILE: &str = "memory.db.imported";
 
-/// Opens the memory store: in the `tenant` database of a fleet, or beside
+/// Opens the memory store: in the durable `tenant` database, or beside
 /// `db`.
 ///
-/// On a fleet, the rows of `memory.db` move into an empty tenant database
+/// With durability, the rows of `memory.db` move into an empty tenant database
 /// once. The old file then takes the name [`IMPORTED_FILE`]. When a crash
 /// stopped a move after the copy, the next open finds the rows in the
 /// tenant database and renames the old file then.
@@ -100,7 +100,7 @@ pub fn open(db: &Path, tenant: Option<&Path>) -> Result<Arc<SqliteStores>> {
 /// The store of the memory blocks and the episode log.
 #[derive(Debug, Clone)]
 pub enum Stores {
-    /// `memory.db`, or the tenant database of a fleet.
+    /// `memory.db`, or the durable tenant database.
     Sqlite(Arc<SqliteStores>),
     /// The AletheiaDB directory `memory.aletheia` (ADR 0047), and the
     /// SQLite stores that keep the record of each entry that leaves a
@@ -113,12 +113,12 @@ pub enum Stores {
 }
 
 /// The store that `config` asks for. With no `backend`, a build with the
-/// `aletheia` feature takes AletheiaDB, unless a `[fleet]` keeps the memory
+/// `aletheia` feature takes AletheiaDB, unless `[durability]` keeps the memory
 /// in its tenant database (ADR 0017). A build without it takes SQLite.
 #[must_use]
 pub fn backend(config: &Config) -> MemoryBackend {
     config.memory.backend.unwrap_or_else(|| {
-        if cfg!(feature = "aletheia") && config.fleet.is_none() {
+        if cfg!(feature = "aletheia") && config.durability.is_none() {
             MemoryBackend::Aletheia
         } else {
             MemoryBackend::Sqlite
@@ -352,7 +352,7 @@ mod tests {
     use super::*;
 
     /// A tenant file in WAL mode that another connection keeps open, as
-    /// the fleet does.
+    /// the replicator does.
     fn tenant(path: &Path) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.query_row("PRAGMA journal_mode = wal", [], |_| Ok(()))
@@ -513,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_open_on_a_fleet_moves_memory_db_into_the_tenant() {
+    fn the_first_durable_open_moves_memory_db_into_the_tenant() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
         open(&db, None).unwrap().mark_sent("brief:1").unwrap();

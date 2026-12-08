@@ -254,12 +254,13 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "public": !hooks.bind.ip().is_loopback(),
             "token_set": is_set(&hooks.token_env),
         })),
-        "fleet": config.fleet.as_ref().map(|fleet| json!({
-            "replica": match fleet.replica {
+        "durability": config.durability.as_ref().map(|durability| json!({
+            "replica": match durability.replica {
                 Replica::Path(_) => "folder",
                 Replica::S3(_) => "s3",
             },
-            "rpo_secs": fleet.rpo_secs,
+            "rpo_secs": durability.rpo_secs,
+            "fenced_by_zerg": durability.ownership.is_some(),
         })),
         "pages_serve": config.ui.bind.ip().is_loopback(),
     })

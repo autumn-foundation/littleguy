@@ -348,7 +348,7 @@ which is on by default and needs `plans`.
 
 The notes and the log live in the AletheiaDB directory `memory.aletheia`,
 next to `lg.db`. With `backend = "sqlite"` they live in `memory.db`, and
-with a [fleet](#fleet) in its tenant database. The pass runs only while
+with [durability](#durability) in its tenant database. The pass runs only while
 `lg serve` runs. After a night off it runs once, at the next start.
 [ADR 0005](docs/adr/0005-memory-and-consolidation.md) explains the design.
 
@@ -443,8 +443,8 @@ as far back as the snapshots reach. Each write that changes a vector takes a
 snapshot, and the store keeps the newest `history` of them. The default is
 10 000. Since AletheiaDB 0.4 the newest 64 snapshots stay in memory and the
 older ones go to a spill file on disk, so the count does not slow a start or
-a write. `history = 0` turns the index off. It applies at the next start. The fleet ships SQLite files only, so `lg serve`
-refuses `backend = "aletheia"` with a `[fleet]`.
+a write. `history = 0` turns the index off. It applies at the next start. Durability ships SQLite files only, so `lg serve`
+refuses `backend = "aletheia"` with `[durability]`.
 [ADR 0047](docs/adr/0047-memory-on-aletheiadb.md) explains the design. The
 `aletheia` feature holds it, and `[memory.embeddings]` also needs `openai`.
 
@@ -1008,7 +1008,7 @@ Feature `oauth`, off by default.
 littleguy embeds [San Mateo](https://github.com/autumn-foundation/san-mateo)
 to keep OAuth tokens for later tools, such as mail and calendar. San Mateo
 seals each token with AES-256-GCM in `san-mateo.db`, next to `lg.db`, and
-refreshes it before it expires. On a fleet, the tokens live in the tenant
+refreshes it before it expires. With durability, the tokens live in the tenant
 database. Name each integration in `lg.toml`:
 
 ```toml
@@ -1331,22 +1331,21 @@ the Slack signature guard each hook. A pause drops each open connection, so a ru
 that outlasts the idle window can be cut until M5.5 holds a Sprite task.
 [ADR 0051](docs/adr/0051-littleguy-on-a-sprite.md) has the Sprite facts.
 
-## Fleet
+## Durability
 
-A host can lose its volume. With the `fleet` feature and a `[fleet]`
-section, the memory, the episode log, the approvals, the refine overlays
-and the OAuth connections live in a tenant database, `<owner>.db`, on the
-database fleet of autumn-web. The fleet ships the WAL of each file to a
-replica. The runtime of the owner moves to `<owner>.harvest.db` beside it:
+A host can lose its volume. With the `durability` feature and a
+`[durability]` section, the memory, the episode log, the approvals, the
+refine overlays and the OAuth connections live in a tenant database,
+`<owner>.db`. The runtime of the owner moves to `<owner>.harvest.db`
+beside it. Both ship their WAL to a replica, and come back on a new disk:
 
 ```toml
-[fleet]
+[durability]
 root = "/data/fleet"       # the default is `fleet` next to the database
-tenants = ["ana.toml"]     # the config of each other owner on this host
-restore_missing = true     # a new volume restores the file from the replica
+restore_missing = true     # a new volume restores the files from the replica
 rpo_secs = 30              # the default; it ships every 15 s
 
-[fleet.replica.s3]         # or: [fleet.replica] path = "/mnt/replica"
+[durability.replica.s3]    # or: [durability.replica] path = "/mnt/replica"
 bucket = "littleguy"
 region = "auto"
 endpoint = "https://<account>.r2.cloudflarestorage.com"
@@ -1355,26 +1354,28 @@ force_path_style = true
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
 
-Any S3-compatible store fits: R2, S3 or Tigris. Each tenant ships under
-`littleguy/tenants/<owner>`, the key of F1, so an F1 replica restores. The
-first start moves the rows of `memory.db` into the tenant database. With a
-`[refine]` section, it also moves the rows of `overlays.db`. With a
-`[san_mateo]` section, it also moves the rows of `san-mateo.db`, still
-sealed under `LG_SAN_MATEO_KEY`. Each old file then gets the suffix
-`.imported`. The start also moves `lg.db` to
-`<owner>.harvest.db`, and `lg.db.moved` names the new place. The runtime
-ships beside its tenant, under `<tenant key>/harvest`.
+Any S3-compatible store fits: R2, S3 or Tigris. The tenant ships under
+`<prefix>/tenants/<owner>`, and the runtime under
+`<prefix>/tenants/<owner>/harvest`. The prefix is `littleguy`, the key of
+F1, so an F1 replica restores. Two agents that share a bucket each set
+their own `prefix` under `[durability.replica]`, such as
+`prefix = "agents/scout"`. The first start moves the rows of `memory.db`
+into the tenant database. With a `[refine]` section, it also moves the
+rows of `overlays.db`. With a `[san_mateo]` section, it also moves the
+rows of `san-mateo.db`, still sealed under `LG_SAN_MATEO_KEY`. Each old
+file then gets the suffix `.imported`. The start also moves `lg.db` to
+`<owner>.harvest.db`, and `lg.db.moved` names the new place.
 
-Without `[fleet.ownership]`, serve an owner from one host only: nothing
-fences a second host. With it, the fleet claims its slots in the zerg
-control plane before it opens a file, and each file ships under the epoch
-of the claim:
+Without `[durability.ownership]`, serve an owner from one host only:
+nothing fences a second host. With it, the host claims its slots in the
+zerg control plane before it opens a file, and each file ships under the
+epoch of the claim:
 
 ```toml
-[fleet.replica]
+[durability.replica]
 path = "/mnt/replica"           # as above
 
-[fleet.ownership]
+[durability.ownership]
 url = "https://zerg.example/fleet/ownership"
 host = "lg-mark"                # the Sprite name
 # token_env = "ZERG_FLEET_TOKEN"  # the default; a house key name
@@ -1387,24 +1388,12 @@ frames, releases its slots and does not serve that home again until an
 operator removes `<db>.handed-off`.
 [ADR 0053](docs/adr/0053-slot-ownership-in-zerg.md) explains the design.
 
-One `lg serve` serves each owner of `tenants`. A relative path starts at
-the folder of the host config. Each owner gets its own daemon, its own
-tenant, its own house keys, and a home folder `tenants/<owner>/` beside
-`lg.db`. A tenant config cannot set `[fleet]`, `[hooks]`, `[ui]` or
-`[san_mateo]`: the host binds them. A tenant reads its own sealed keys,
-and from the environment only the model and search keys. The chat channels
-of the environment serve the host owner only. The host operator writes
-each tenant config: it can run code as the user of `lg serve`. Talk to a
-tenant with `--tenant`:
-
-```sh
-lg --tenant ana chat "hi"
-lg --tenant ana ui                       # a sign-in link of ana
-lg --tenant ana keys set OPENAI_API_KEY < key.txt  # a house key of ana
-```
-
-[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md),
-[ADR 0048](docs/adr/0048-an-agent-per-tenant-on-a-database-fleet.md) and
+`lg serve` serves the one owner of its config. The section was `[fleet]`
+before, with a `tenants` key that served more owners from one host. zerg
+runs one agent on each Sprite instead, so `lg serve` refuses `[fleet]`
+and names the new section.
+[ADR durability](docs/adr/durability.md),
+[ADR 0017](docs/adr/0017-the-tenant-database-on-a-fleet.md) and
 [ADR 0052](docs/adr/0052-san-mateo-in-the-tenant-database.md)
 explain the design.
 
@@ -1432,7 +1421,7 @@ An overlay can change the system prompt, guardrails, tool guidance and
 skills, and narrow the bounds. It cannot raise a bound or pick another
 model. Nothing activates without you, and no restart is needed. The
 versions live in `overlays.db` next to the database, or in the tenant
-database of a [fleet](#fleet).
+database with [durability](#durability).
 [ADR 0013](docs/adr/0013-refine-loop.md) explains the design.
 
 ## Config
@@ -1549,7 +1538,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `LG_SAN_MATEO_KEY` | required with `[san_mateo]` or a `house-keys.json` |
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
-| none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[fleet.replica.s3]` |
+| none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
 
 `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share`. `<config home>` is
 `$XDG_CONFIG_HOME`, or `~/.config`.
@@ -1608,7 +1597,7 @@ lg reload
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules and the
 refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
-`mcp`, `ui`, `hooks` and `fleet` wait for the next start. A file that does
+`mcp`, `ui`, `hooks` and `durability` wait for the next start. A file that does
 not parse, or a route that does not build, changes nothing.
 
 `system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and

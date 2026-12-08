@@ -501,9 +501,9 @@ pub enum ConfigError {
     /// The council section is not valid.
     #[error("the council section is not valid: {0}")]
     Council(String),
-    /// The fleet section is not valid.
-    #[error("the fleet section is not valid: {0}")]
-    Fleet(String),
+    /// The durability section is not valid.
+    #[error("the durability section is not valid: {0}")]
+    Durability(String),
     /// A camel route reads from a component that littleguy does not run.
     #[error("camel route `{id}` reads from `{from}`: use one of {}", CAMEL_SCHEMES.join(", "))]
     CamelScheme {
@@ -734,7 +734,14 @@ pub(super) fn hooks(raw: RawHooks) -> Result<HooksConfig, ConfigError> {
 }
 
 /// The RPO of the tenant database when the config names none, in seconds.
-pub const DEFAULT_FLEET_RPO_SECS: u64 = 30;
+pub const DEFAULT_DURABILITY_RPO_SECS: u64 = 30;
+
+/// The first part of each replica key when the config names none. A
+/// tenant ships under `<prefix>/tenants/<owner>`.
+pub const DEFAULT_REPLICA_PREFIX: &str = "littleguy";
+
+/// The longest replica prefix, in bytes.
+pub const MAX_REPLICA_PREFIX: usize = 128;
 
 /// The variable of the replica key id when the config names none.
 pub const DEFAULT_REPLICA_KEY_ID_ENV: &str = "LG_REPLICA_ACCESS_KEY_ID";
@@ -742,44 +749,43 @@ pub const DEFAULT_REPLICA_KEY_ID_ENV: &str = "LG_REPLICA_ACCESS_KEY_ID";
 /// The variable of the replica secret key when the config names none.
 pub const DEFAULT_REPLICA_SECRET_ENV: &str = "LG_REPLICA_SECRET_ACCESS_KEY";
 
-/// The tenant database of the owner on an autumn-web fleet (ADR 0017).
+/// The tenant database of the owner and its replica (ADR `durability`).
 ///
 /// The memory, the episode log, the approvals, the refine overlays and the
-/// OAuth connections live in it, and the fleet ships its WAL to the
-/// replica. A new volume restores the file from the replica when
+/// OAuth connections live in it. Its WAL and the WAL of the runtime ship
+/// to the replica. A new volume restores both files from the replica when
 /// `restore_missing` is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FleetConfig {
-    /// The directory of the fleet. `None` puts it in `fleet` beside the
-    /// database.
+pub struct DurabilityConfig {
+    /// The directory of the tenant database. `None` puts it in `fleet`
+    /// beside the database, the name it had before ADR `durability`.
     pub root: Option<std::path::PathBuf>,
     /// Whether a missing tenant file comes back from the replica at start.
     pub restore_missing: bool,
     /// How much time of writes a lost volume can lose, in seconds.
     pub rpo_secs: u64,
-    /// Where the fleet ships the tenant database.
+    /// Where the tenant database ships.
     pub replica: Replica,
-    /// The config file of each other owner on this host (ADR 0048). A
-    /// relative path starts at the folder of this config.
-    pub tenants: Vec<std::path::PathBuf>,
-    /// The slot ownership store of the fleet, in zerg (ADR 0053). `None`
-    /// fences nothing, as before.
-    pub ownership: Option<FleetOwnership>,
+    /// The first part of each replica key, such as `littleguy`. Two agents
+    /// that share a bucket need two prefixes.
+    pub prefix: String,
+    /// The slot ownership store in zerg (ADR 0053). `None` fences nothing.
+    pub ownership: Option<DurabilityOwnership>,
 }
 
-/// The variable of the fleet token, when the config names none.
+/// The variable of the fleet token of zerg, when the config names none.
 pub const DEFAULT_FLEET_TOKEN_ENV: &str = "ZERG_FLEET_TOKEN";
 
 /// The slot lease, when the config names none: the longest that
 /// autumn-web takes. A Sprite sleeps, so a long lease renews less often.
-pub const DEFAULT_FLEET_LEASE_SECS: u64 = 3_600;
+pub const DEFAULT_DURABILITY_LEASE_SECS: u64 = 3_600;
 
-/// The slot ownership store of a fleet on zerg (ADR 0053).
+/// The slot ownership store in zerg (ADR 0053).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FleetOwnership {
+pub struct DurabilityOwnership {
     /// The URL of the store, such as `https://zerg.fly.dev/fleet/ownership`.
     pub url: String,
-    /// The variable that holds the fleet token of this host.
+    /// The variable that holds the fleet token that zerg gave this host.
     pub token_env: String,
     /// The id of this host: its Sprite name.
     pub host: String,
@@ -787,7 +793,7 @@ pub struct FleetOwnership {
     pub lease_secs: u64,
 }
 
-/// Where the fleet ships the tenant database.
+/// Where the tenant database ships.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Replica {
     /// A directory, such as a mounted volume. Good for a test.
@@ -813,40 +819,36 @@ pub struct S3Replica {
     pub force_path_style: bool,
 }
 
-/// The tenant database of the owner on an autumn-web fleet (ADR 0017).
+/// The tenant database of the owner and its replica (ADR `durability`).
 ///
 /// The memory, the episode log, the approvals, the refine overlays and the
-/// OAuth connections live in it, and the fleet ships its WAL to the
-/// replica. A new volume restores the file from the replica when
+/// OAuth connections live in it. Its WAL and the WAL of the runtime ship
+/// to the replica. A new volume restores both files from the replica when
 /// `restore_missing` is on.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RawFleet {
-    /// The directory of the fleet. When unset, it puts it in `fleet` beside the
-    /// database.
+struct RawDurability {
+    /// The directory of the tenant database. When unset, it is `fleet`
+    /// beside the database, the name it had before ADR `durability`.
     root: Option<String>,
     /// Whether a missing tenant file comes back from the replica at start.
     restore_missing: Option<bool>,
     /// How much time of writes a lost volume can lose, in seconds.
     rpo_secs: Option<u64>,
-    /// Where the fleet ships the tenant database.
+    /// Where the tenant database ships.
     replica: Option<RawReplica>,
-    /// The config file of each other owner on this host (ADR 0048). A
-    /// relative path starts at the folder of this config.
-    #[serde(default)]
-    tenants: Vec<String>,
-    /// The slot ownership store of the fleet, in zerg (ADR 0053). When unset, it
-    /// fences nothing, as before.
+    /// The slot ownership store in zerg (ADR 0053). When unset, it fences
+    /// nothing.
     ownership: Option<RawOwnership>,
 }
 
-/// The slot ownership store of a fleet on zerg (ADR 0053).
+/// The slot ownership store in zerg (ADR 0053).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawOwnership {
     /// The URL of the store, such as `https://zerg.fly.dev/fleet/ownership`.
     url: String,
-    /// The variable that holds the fleet token of this host.
+    /// The variable that holds the fleet token that zerg gave this host.
     token_env: Option<String>,
     /// The id of this host: its Sprite name.
     host: String,
@@ -854,7 +856,7 @@ struct RawOwnership {
     lease_secs: Option<u64>,
 }
 
-/// Where the fleet ships the tenant database. Set one of the keys.
+/// Where the tenant database ships. Set `path` or `s3`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawReplica {
@@ -862,6 +864,9 @@ struct RawReplica {
     path: Option<String>,
     /// A bucket of an S3-compatible store, such as R2, S3 or Tigris.
     s3: Option<RawS3>,
+    /// The first part of each replica key: words of a-z, 0-9, - and _,
+    /// joined by `/`. Two agents that share a bucket need two prefixes.
+    prefix: Option<String>,
 }
 
 /// A bucket of an S3-compatible store. The keys come from the environment.
@@ -882,41 +887,23 @@ struct RawS3 {
     force_path_style: Option<bool>,
 }
 
-/// Checks the fleet section.
-fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
-    let bad = |text: &str| Err(ConfigError::Fleet(text.to_owned()));
-    let replica = match raw.replica {
-        None => return bad("it needs a [fleet.replica] with a path or an s3 table"),
-        Some(RawReplica {
-            path: Some(path),
-            s3: None,
-        }) if !path.trim().is_empty() => Replica::Path(path.trim().into()),
-        Some(RawReplica {
-            path: None,
-            s3: Some(s3),
-        }) => Replica::S3(s3_replica(s3)?),
-        Some(_) => return bad("[fleet.replica] takes a path or an s3 table, not both"),
+/// Checks the durability section.
+fn durability(raw: RawDurability) -> Result<DurabilityConfig, ConfigError> {
+    let bad = |text: &str| Err(ConfigError::Durability(text.to_owned()));
+    let Some(raw_replica) = raw.replica else {
+        return bad("it needs a [durability.replica] with a path or an s3 table");
     };
-    let rpo_secs = raw.rpo_secs.unwrap_or(DEFAULT_FLEET_RPO_SECS);
+    let prefix = replica_prefix(raw_replica.prefix)?;
+    let replica = match (raw_replica.path, raw_replica.s3) {
+        (Some(path), None) if !path.trim().is_empty() => Replica::Path(path.trim().into()),
+        (None, Some(s3)) => Replica::S3(s3_replica(s3)?),
+        _ => return bad("[durability.replica] takes a path or an s3 table, not both"),
+    };
+    let rpo_secs = raw.rpo_secs.unwrap_or(DEFAULT_DURABILITY_RPO_SECS);
     if rpo_secs == 0 {
         return bad("rpo_secs must be 1 or more");
     }
-    let mut tenants: Vec<std::path::PathBuf> = Vec::new();
-    for tenant in raw.tenants {
-        let tenant = tenant.trim();
-        if tenant.is_empty() {
-            return bad("a name in tenants is empty");
-        }
-        let tenant = std::path::PathBuf::from(tenant);
-        if tenants.contains(&tenant) {
-            return Err(ConfigError::Fleet(format!(
-                "tenants names {} twice",
-                tenant.display()
-            )));
-        }
-        tenants.push(tenant);
-    }
-    Ok(FleetConfig {
+    Ok(DurabilityConfig {
         root: raw
             .root
             .filter(|root| !root.trim().is_empty())
@@ -924,26 +911,47 @@ fn fleet(raw: RawFleet) -> Result<FleetConfig, ConfigError> {
         restore_missing: raw.restore_missing.unwrap_or(false),
         rpo_secs,
         replica,
-        tenants,
-        ownership: raw.ownership.map(fleet_ownership).transpose()?,
+        prefix,
+        ownership: raw.ownership.map(durability_ownership).transpose()?,
     })
 }
 
-/// Checks the `[fleet.ownership]` table.
-fn fleet_ownership(raw: RawOwnership) -> Result<FleetOwnership, ConfigError> {
-    let bad = |text: String| Err(ConfigError::Fleet(text));
+/// Checks the prefix of the replica keys. Each word is a-z, 0-9, - and
+/// _, so a key never climbs out of its prefix.
+fn replica_prefix(raw: Option<String>) -> Result<String, ConfigError> {
+    let Some(prefix) = raw else {
+        return Ok(String::from(DEFAULT_REPLICA_PREFIX));
+    };
+    let word = |word: &str| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    };
+    if prefix.len() > MAX_REPLICA_PREFIX || !prefix.split('/').all(word) {
+        return Err(ConfigError::Durability(format!(
+            "[durability.replica] prefix `{prefix}` must be words of a-z, 0-9, - and _ joined by /, \
+             at most {MAX_REPLICA_PREFIX} bytes"
+        )));
+    }
+    Ok(prefix)
+}
+
+/// Checks the `[durability.ownership]` table.
+fn durability_ownership(raw: RawOwnership) -> Result<DurabilityOwnership, ConfigError> {
+    let bad = |text: String| Err(ConfigError::Durability(text));
     let url = raw.url.trim().to_owned();
     let loopback = url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:");
     if !url.starts_with("https://") && !loopback {
         return bad(String::from(
-            "[fleet.ownership] url must be https, so the fleet token stays private",
+            "[durability.ownership] url must be https, so the fleet token stays private",
         ));
     }
     let host = raw.host.trim().to_owned();
     let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
     if host.is_empty() || host.len() > 63 || !host.chars().all(plain) {
         return bad(format!(
-            "[fleet.ownership] host `{host}` must be a Sprite name: 1 to 63 of a-z, 0-9, - and _"
+            "[durability.ownership] host `{host}` must be a Sprite name: 1 to 63 of a-z, 0-9, - and _"
         ));
     }
     let token_env = raw
@@ -952,13 +960,13 @@ fn fleet_ownership(raw: RawOwnership) -> Result<FleetOwnership, ConfigError> {
     if !is_variable(&token_env) {
         return bad(format!("`{token_env}` is not an environment variable name"));
     }
-    let lease_secs = raw.lease_secs.unwrap_or(DEFAULT_FLEET_LEASE_SECS);
+    let lease_secs = raw.lease_secs.unwrap_or(DEFAULT_DURABILITY_LEASE_SECS);
     if !(3..=3_600).contains(&lease_secs) {
         return bad(String::from(
-            "[fleet.ownership] lease_secs must be 3 to 3600",
+            "[durability.ownership] lease_secs must be 3 to 3600",
         ));
     }
-    Ok(FleetOwnership {
+    Ok(DurabilityOwnership {
         url,
         token_env,
         host,
@@ -966,10 +974,11 @@ fn fleet_ownership(raw: RawOwnership) -> Result<FleetOwnership, ConfigError> {
     })
 }
 
-/// Checks that `owner` names a tenant, when the config has a fleet.
-fn fleet_owner(owner: OwnerName, fleet: bool) -> Result<OwnerName, ConfigError> {
-    if fleet && !crate::tenant_name::is_tenant_name(owner.as_str()) {
-        return Err(ConfigError::Fleet(format!(
+/// Checks that `owner` names a tenant, when the config has durability.
+/// The owner names the files of the tenant database.
+fn durable_owner(owner: OwnerName, durable: bool) -> Result<OwnerName, ConfigError> {
+    if durable && !crate::tenant_name::is_tenant_name(owner.as_str()) {
+        return Err(ConfigError::Durability(format!(
             "owner `{owner}` {}",
             crate::tenant_name::RULE
         )));
@@ -980,14 +989,16 @@ fn fleet_owner(owner: OwnerName, fleet: bool) -> Result<OwnerName, ConfigError> 
 /// Checks the s3 table of the replica.
 fn s3_replica(raw: RawS3) -> Result<S3Replica, ConfigError> {
     if raw.bucket.trim().is_empty() {
-        return Err(ConfigError::Fleet(String::from("the s3 bucket is empty")));
+        return Err(ConfigError::Durability(String::from(
+            "the s3 bucket is empty",
+        )));
     }
     let variable = |name: Option<String>, default: &str| {
         let name = name.unwrap_or_else(|| default.to_owned());
         if is_variable(&name) {
             Ok(name)
         } else {
-            Err(ConfigError::Fleet(format!(
+            Err(ConfigError::Durability(format!(
                 "`{name}` is not an environment variable name"
             )))
         }
@@ -2991,8 +3002,13 @@ struct Raw {
     ui: RawUi,
     /// The inbound hooks, when the config has the section.
     hooks: Option<RawHooks>,
-    /// The tenant database on a fleet, when the config has the section.
-    fleet: Option<RawFleet>,
+    /// The tenant database and its replica, when the config has the
+    /// section (ADR `durability`).
+    durability: Option<RawDurability>,
+    /// The name of `durability` before ADR `durability`. It only fails the
+    /// parse with the new name, so it stays out of the schema.
+    #[schemars(skip)]
+    fleet: Option<toml::Value>,
     /// Traces, metrics and logs over OTLP, when the config has the section
     /// (ADR `opentelemetry`).
     telemetry: Option<telemetry::RawTelemetry>,
@@ -3683,8 +3699,9 @@ pub struct Config {
     pub ui: UiConfig,
     /// The inbound hooks, when the config has the section.
     pub hooks: Option<HooksConfig>,
-    /// The tenant database on a fleet, when the config has the section.
-    pub fleet: Option<FleetConfig>,
+    /// The tenant database and its replica, when the config has the
+    /// section (ADR `durability`).
+    pub durability: Option<DurabilityConfig>,
     /// Traces, metrics and logs over OTLP, when the config has the section
     /// (ADR `opentelemetry`).
     pub telemetry: Option<TelemetryConfig>,
@@ -3750,7 +3767,7 @@ impl Config {
             runs: RunsConfig::default(),
             ui: UiConfig::default(),
             hooks: None,
-            fleet: None,
+            durability: None,
             telemetry: None,
         }
     }
@@ -3804,7 +3821,12 @@ impl Config {
             .map(|raw| heartbeat(raw, &memory.timezone))
             .transpose()?;
         let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
-        let owner = fleet_owner(OwnerName::new(raw.owner)?, raw.fleet.is_some())?;
+        if raw.fleet.is_some() {
+            return Err(ConfigError::Durability(String::from(
+                "[fleet] is now [durability], with the same keys less tenants. Rename the section",
+            )));
+        }
+        let owner = durable_owner(OwnerName::new(raw.owner)?, raw.durability.is_some())?;
         let (hooks_section, chat_relay_section) =
             chat_relay::with_hooks(raw.hooks, raw.chat_relay)?;
         Ok(Self {
@@ -3855,7 +3877,7 @@ impl Config {
             },
             ui: ui(raw.ui)?,
             hooks: hooks_section,
-            fleet: raw.fleet.map(fleet).transpose()?,
+            durability: raw.durability.map(durability).transpose()?,
             telemetry: raw.telemetry.map(telemetry::telemetry).transpose()?,
         })
     }
@@ -4026,23 +4048,23 @@ mod tests {
     }
 
     #[test]
-    fn the_fleet_section_needs_one_replica() {
+    fn the_durability_section_needs_one_replica() {
         let path = Config::parse(
-            "owner = \"mark\"\n[fleet]\nroot = \"/data/fleet\"\n[fleet.replica]\npath = \"/mnt/replica\"",
+            "owner = \"mark\"\n[durability]\nroot = \"/data/fleet\"\n[durability.replica]\npath = \"/mnt/replica\"",
         )
         .unwrap()
-        .fleet
+        .durability
         .unwrap();
         assert_eq!(path.root, Some("/data/fleet".into()));
         assert_eq!(path.replica, Replica::Path("/mnt/replica".into()));
-        assert_eq!(path.rpo_secs, DEFAULT_FLEET_RPO_SECS);
+        assert_eq!(path.rpo_secs, DEFAULT_DURABILITY_RPO_SECS);
         assert!(!path.restore_missing);
 
         let s3 = Config::parse(
-            "owner = \"mark\"\n[fleet]\nrestore_missing = true\nrpo_secs = 10\n[fleet.replica.s3]\nbucket = \"lg\"\nregion = \"auto\"\nendpoint = \"https://r2.example\"\nforce_path_style = true",
+            "owner = \"mark\"\n[durability]\nrestore_missing = true\nrpo_secs = 10\n[durability.replica.s3]\nbucket = \"lg\"\nregion = \"auto\"\nendpoint = \"https://r2.example\"\nforce_path_style = true",
         )
         .unwrap()
-        .fleet
+        .durability
         .unwrap();
         assert!(s3.restore_missing);
         assert_eq!(s3.rpo_secs, 10);
@@ -4057,13 +4079,13 @@ mod tests {
         assert!(bucket.force_path_style);
 
         for bad in [
-            "[fleet]",
-            "[fleet]\nrpo_secs = 0\n[fleet.replica]\npath = \"/r\"",
-            "[fleet.replica]\npath = \" \"",
-            "[fleet.replica]\npath = \"/r\"\n[fleet.replica.s3]\nbucket = \"b\"",
-            "[fleet.replica.s3]\nbucket = \" \"",
-            "[fleet.replica.s3]\nbucket = \"b\"\naccess_key_id_env = \"not a name\"",
-            "[fleet]\nnope = 1\n[fleet.replica]\npath = \"/r\"",
+            "[durability]",
+            "[durability]\nrpo_secs = 0\n[durability.replica]\npath = \"/r\"",
+            "[durability.replica]\npath = \" \"",
+            "[durability.replica]\npath = \"/r\"\n[durability.replica.s3]\nbucket = \"b\"",
+            "[durability.replica.s3]\nbucket = \" \"",
+            "[durability.replica.s3]\nbucket = \"b\"\naccess_key_id_env = \"not a name\"",
+            "[durability]\nnope = 1\n[durability.replica]\npath = \"/r\"",
         ] {
             let text = format!("owner = \"mark\"\n{bad}");
             assert!(Config::parse(&text).is_err(), "{bad} parsed");
@@ -4071,27 +4093,27 @@ mod tests {
     }
 
     #[test]
-    fn the_fleet_ownership_names_zerg_and_this_sprite() {
-        let fleet = Config::parse(
-            "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\nurl = \"https://zerg.fly.dev/fleet/ownership\"\nhost = \"lg-mark\"",
+    fn the_durability_ownership_names_zerg_and_this_sprite() {
+        let durability = Config::parse(
+            "owner = \"mark\"\n[durability.replica]\npath = \"/r\"\n[durability.ownership]\nurl = \"https://zerg.fly.dev/fleet/ownership\"\nhost = \"lg-mark\"",
         )
         .unwrap()
-        .fleet
+        .durability
         .unwrap();
         assert_eq!(
-            fleet.ownership,
-            Some(FleetOwnership {
+            durability.ownership,
+            Some(DurabilityOwnership {
                 url: String::from("https://zerg.fly.dev/fleet/ownership"),
                 token_env: String::from(DEFAULT_FLEET_TOKEN_ENV),
                 host: String::from("lg-mark"),
-                lease_secs: DEFAULT_FLEET_LEASE_SECS,
+                lease_secs: DEFAULT_DURABILITY_LEASE_SECS,
             })
         );
         let local = Config::parse(
-            "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\nurl = \"http://127.0.0.1:9/fleet/ownership\"\nhost = \"a\"\ntoken_env = \"T\"\nlease_secs = 3",
+            "owner = \"mark\"\n[durability.replica]\npath = \"/r\"\n[durability.ownership]\nurl = \"http://127.0.0.1:9/fleet/ownership\"\nhost = \"a\"\ntoken_env = \"T\"\nlease_secs = 3",
         )
         .unwrap();
-        assert!(local.fleet.unwrap().ownership.is_some());
+        assert!(local.durability.unwrap().ownership.is_some());
         for bad in [
             "url = \"http://zerg.example/fleet/ownership\"\nhost = \"a\"",
             "url = \"https://z\"\nhost = \"Lg.Mark\"",
@@ -4102,47 +4124,76 @@ mod tests {
             "url = \"https://z\"",
         ] {
             let text = format!(
-                "owner = \"mark\"\n[fleet.replica]\npath = \"/r\"\n[fleet.ownership]\n{bad}"
+                "owner = \"mark\"\n[durability.replica]\npath = \"/r\"\n[durability.ownership]\n{bad}"
             );
             assert!(Config::parse(&text).is_err(), "{bad} parsed");
         }
     }
 
     #[test]
-    fn the_fleet_section_names_the_config_of_each_other_tenant() {
-        let fleet = Config::parse(
-            "owner = \"mark\"\n[fleet]\ntenants = [\"ana.toml\", \"/etc/lg/bo.toml\"]\n[fleet.replica]\npath = \"/r\"",
+    fn the_replica_prefix_keeps_the_keys_of_each_agent_apart() {
+        let plain = Config::parse("owner = \"mark\"\n[durability.replica]\npath = \"/r\"")
+            .unwrap()
+            .durability
+            .unwrap();
+        assert_eq!(plain.prefix, DEFAULT_REPLICA_PREFIX);
+        let set = Config::parse(
+            "owner = \"mark\"\n[durability.replica]\nprefix = \"agents/scout-2\"\n[durability.replica.s3]\nbucket = \"b\"",
         )
         .unwrap()
-        .fleet
+        .durability
         .unwrap();
-        assert_eq!(
-            fleet.tenants,
-            vec![
-                std::path::PathBuf::from("ana.toml"),
-                std::path::PathBuf::from("/etc/lg/bo.toml")
-            ]
-        );
-        let alone = Config::parse("owner = \"mark\"\n[fleet.replica]\npath = \"/r\"")
-            .unwrap()
-            .fleet
-            .unwrap();
-        assert!(alone.tenants.is_empty(), "a fleet of one owner");
+        assert_eq!(set.prefix, "agents/scout-2");
         for bad in [
-            "[fleet]\ntenants = [\" \"]\n[fleet.replica]\npath = \"/r\"",
-            "[fleet]\ntenants = [\"a.toml\", \"a.toml\"]\n[fleet.replica]\npath = \"/r\"",
+            "",
+            "/agents",
+            "agents/",
+            "agents//a",
+            "Agents",
+            "a b",
+            "../a",
+            "a/./b",
         ] {
-            let text = format!("owner = \"mark\"\n{bad}");
-            assert!(Config::parse(&text).is_err(), "{bad} parsed");
+            let text = format!(
+                "owner = \"mark\"\n[durability.replica]\npath = \"/r\"\nprefix = \"{bad}\""
+            );
+            assert!(Config::parse(&text).is_err(), "`{bad}` parsed");
+        }
+        let long = "a".repeat(129);
+        let text =
+            format!("owner = \"mark\"\n[durability.replica]\npath = \"/r\"\nprefix = \"{long}\"");
+        assert!(Config::parse(&text).is_err(), "a long prefix parsed");
+    }
+
+    #[test]
+    fn an_old_fleet_section_names_its_new_name() {
+        for old in [
+            "[fleet.replica]\npath = \"/r\"",
+            "[fleet]\nrestore_missing = true",
+            "[fleet]\ntenants = [\"ana.toml\"]\n[fleet.replica]\npath = \"/r\"",
+        ] {
+            let error = Config::parse(&format!("owner = \"mark\"\n{old}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("[fleet] is now [durability]"),
+                "{old}: {error}"
+            );
         }
     }
 
     #[test]
-    fn the_owner_of_a_fleet_is_a_tenant_name() {
-        let text = "owner = \"Mark\"\n[fleet.replica]\npath = \"/r\"";
+    fn the_durability_section_serves_one_owner() {
+        let text = "owner = \"mark\"\n[durability]\ntenants = [\"ana.toml\"]\n[durability.replica]\npath = \"/r\"";
+        assert!(Config::parse(text).is_err(), "tenants parsed");
+    }
+
+    #[test]
+    fn the_owner_of_a_durable_config_is_a_tenant_name() {
+        let text = "owner = \"Mark\"\n[durability.replica]\npath = \"/r\"";
         let error = Config::parse(text).unwrap_err().to_string();
         assert!(error.contains("not a tenant name"), "{error}");
-        // Without a fleet, the owner name keeps its own rule.
+        // Without durability, the owner name keeps its own rule.
         assert!(Config::parse("owner = \"Mark\"").is_ok());
     }
 
@@ -4853,7 +4904,10 @@ mod tests {
         assert!(all.google.is_some() && all.api.is_some() && all.patches.is_some());
         assert!(!all.camel.is_empty() && all.hooks.is_some());
         assert!(all.camel.iter().any(|route| route.reply.is_some()));
-        assert!(all.fleet.is_some_and(|fleet| fleet.tenants.len() == 1));
+        assert!(
+            all.durability
+                .is_some_and(|durability| durability.ownership.is_some())
+        );
         assert_eq!(all.max_request_bytes, Some(600_000));
         assert!(all.compaction.is_some_and(|c| c.max_resets == Some(20)));
         assert!(

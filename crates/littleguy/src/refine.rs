@@ -71,9 +71,9 @@ pub fn path_for(db: &Path) -> PathBuf {
         .join(FILE_NAME)
 }
 
-/// Opens the overlay store in the `tenant` database of a fleet (ADR 0017).
+/// Opens the overlay store in the durable `tenant` database (ADR 0017).
 ///
-/// The replicator of the fleet is the one checkpointer of the file. So
+/// The replicator of the tenant is the one checkpointer of the file. So
 /// each call of the store opens its own connection with the checkpoint off,
 /// and closes it before it returns. The store keeps the guards of its
 /// tables.
@@ -222,8 +222,8 @@ pub struct Refine {
 }
 
 impl Refine {
-    /// Opens the store for the database `db`: in the `tenant` database of
-    /// a fleet, or in `overlays.db` beside `db`. `base` is the harness of
+    /// Opens the store for the database `db`: in the durable `tenant`
+    /// database, or in `overlays.db` beside `db`. `base` is the harness of
     /// the assistant with no overlay store. It validates each overlay, and
     /// it gives the base profile.
     ///
@@ -919,7 +919,7 @@ pub mod tests {
     }
 
     /// A tenant file in WAL mode with the checkpoint off. The connection
-    /// stays open, as the replicator of a fleet does.
+    /// stays open, as the replicator of the tenant does.
     fn keeper(path: &Path) -> rusqlite::Connection {
         let conn = rusqlite::Connection::open(path).unwrap();
         let mode: String = conn
@@ -964,7 +964,7 @@ pub mod tests {
         );
         assert!(
             !dir.path().join(FILE_NAME).exists(),
-            "no overlays.db on a fleet"
+            "no overlays.db with durability"
         );
         let again = opened(&dir.path().join("lg.db"), Some(&tenant)).unwrap();
         assert_eq!(again.pointer().await.unwrap().active, Some(600));

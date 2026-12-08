@@ -364,7 +364,8 @@ searches every version, and shows the closest and the current version of
 each note, idea, goal, skill and script. With `as_of`, it searches the
 memory as it was then, and `as_of` "now" searches only what is current.
 Each hit says whether it is still current. A remove or a delete keeps
-the text for `recall`. Only a clear hides it:
+the text for `recall`. A clear hides it, except from an `as_of` time
+before the clear. To see what you knew on a past day:
 
 ```text
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}

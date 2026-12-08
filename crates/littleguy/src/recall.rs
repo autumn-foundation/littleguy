@@ -76,7 +76,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
     };
     let window = match input["as_of"].as_str().map(str::trim) {
         None => Window::Ever,
-        Some("now") => Window::Now,
+        Some(text) if text.eq_ignore_ascii_case("now") => Window::Now,
         Some(text) => Window::Then(as_of(text)?),
     };
     Ok(Recall {
@@ -368,8 +368,10 @@ mod tests {
         assert_eq!(facts.window, Window::Then(1_772_323_200_000));
         let day = parse(&json!({"query": "tea", "as_of": "2026-03-01"}), &scope()).unwrap();
         assert_eq!(day.window, Window::Then(1_772_409_599_999));
-        let now = parse(&json!({"query": "tea", "as_of": "now"}), &scope()).unwrap();
-        assert_eq!(now.window, Window::Now);
+        for now in ["now", " Now "] {
+            let recall = parse(&json!({"query": "tea", "as_of": now}), &scope()).unwrap();
+            assert_eq!(recall.window, Window::Now, "{now:?}");
+        }
     }
 
     #[test]

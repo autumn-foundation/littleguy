@@ -1,4 +1,5 @@
-//! Recall: find facts and episodes by meaning, now or as of a time.
+//! Recall: find facts and episodes by meaning, at every time, now or as
+//! of a time.
 //!
 //! [`AletheiaStores::recall`] embeds the query and asks the vector index
 //! for the closest nodes. The index holds every fact and episode that has
@@ -157,7 +158,7 @@ pub struct Recalled {
     pub at_ms: i64,
     /// Whether the hit is still in the memory now. A fact that an edit
     /// replaced or removed is not. An old version of a note, idea, goal,
-    /// skill or script is not.
+    /// skill or script is not. An episode that a clear removed is not.
     pub current: bool,
 }
 

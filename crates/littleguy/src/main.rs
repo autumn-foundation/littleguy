@@ -1763,6 +1763,10 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     };
     let durable = Arc::new(durable);
     let task_durable = Arc::clone(&durable);
+    // The socket is this daemon's only once its start binds it. A start
+    // that fails on a socket that another daemon holds leaves it alone.
+    let bound = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_bound = Arc::clone(&bound);
     let served = web::serve(starting, &plan, move |stop, ready| {
         tokio::spawn(async move {
             // A Sprite pauses when no request comes, and a long start
@@ -1777,7 +1781,10 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
             .await;
             drop(hold);
             let (started, page, host) = match started {
-                Ok(started) => started,
+                Ok(started) => {
+                    task_bound.store(true, std::sync::atomic::Ordering::Release);
+                    started
+                }
                 Err(error) => {
                     tracing::error!(error = %format!("{error:#}"), "lg serve did not start");
                     ready.fail(format!("{error:#}"));
@@ -1817,8 +1824,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         tracing::warn!("the durable files are still in use, so they do not close here");
     }
     // The socket file goes with the daemon. A crash leaves it, and the next
-    // start replaces it.
-    let _ = std::fs::remove_file(&socket);
+    // start replaces it. A start that failed may not own the socket, so
+    // the file stays.
+    if bound.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = std::fs::remove_file(&socket);
+    }
     // A fenced host ends with an error, so the service starts it again, and
     // the start claims again.
     if let Some(why) = fence.and_then(|fence| fence.reason()) {

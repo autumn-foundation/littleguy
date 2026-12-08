@@ -29,12 +29,17 @@
 //! write at a time (ADR `embeddings-fill-in-the-background`). The engine
 //! saves its indexes on its own thread.
 //!
+//! The store links what it knows as it writes: `REPLACES` between two
+//! versions, `FROM` from a fact to the episode of its run, and `NEXT`
+//! between the episodes of a scope (ADR `memory-writes-its-edges`).
+//!
 //! Each call to AletheiaDB goes through `health::Db`, which counts it,
 //! so [`AletheiaStores::health`] reports latency and errors (ADR
 //! `memory-health`).
 
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
+mod edges;
 mod fill;
 mod graph;
 pub mod health;
@@ -68,13 +73,15 @@ use serde_json::Value;
 #[cfg(feature = "semantic-reasoning")]
 pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
 use self::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META, Reads,
-    SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint, vector,
+    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META,
+    Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
+    vector,
 };
+pub use self::graph::{FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
-pub use self::research::{FROM, Learned};
+pub use self::research::Learned;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
 pub const MAX_EDIT_KEYS: u64 = 4_096;
@@ -365,6 +372,13 @@ impl AletheiaStores {
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
+        if store.needs_links().await? {
+            let wrote = store.link_existing().await?;
+            tracing::info!(
+                wrote,
+                "the memory store wrote the edges that its nodes record"
+            );
+        }
         Ok(store)
     }
 
@@ -412,6 +426,8 @@ impl AletheiaStores {
                                 ("dimensions", Value::from(dims)),
                                 ("imported", Value::Bool(false)),
                                 ("embedded_ms", Value::from(0)),
+                                // A new directory holds no node to link.
+                                (EDGES, Value::from(edges::EDGES_VERSION)),
                             ],
                         ),
                     )
@@ -623,6 +639,7 @@ impl AletheiaStores {
         };
         let key = key.as_str().to_owned();
         let replace = matches!(op, MemoryOp::Replace { .. });
+        let fact_key = key.clone();
         self.db
             .write(move |tx| {
                 let at = now()?;
@@ -653,7 +670,7 @@ impl AletheiaStores {
                     update.push(("blocks", Value::from(blocks)));
                 }
                 put_version(tx, SCOPE, &scope, node.as_ref(), update, at)?;
-                write_facts(tx, &scope, &changes, &vectors, replace)
+                write_facts(tx, &scope, &changes, &vectors, replace, Some(&fact_key))
             })
             .await
             .map_err(|e| agent(&e))?;
@@ -794,7 +811,8 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 }
 
 /// Ends the fact of each removed entry and creates one for each added
-/// entry. A replace links its new fact to the old one.
+/// entry. A replace links its new fact to the old one. Each new fact keeps
+/// the edit `key`, and links to the episode of the run that the key names.
 ///
 /// An ended fact keeps its node, with the time it ended in `ended_ms`. So
 /// the vector index keeps it, and a recall as of a past time finds it. Its
@@ -805,6 +823,7 @@ fn write_facts(
     changes: &Changes,
     vectors: &[Option<Vec<f32>>],
     replace: bool,
+    key: Option<&str>,
 ) -> Result<(), AletheiaDbError> {
     let mut gone = Vec::new();
     let ended_ms = now_ms();
@@ -821,9 +840,8 @@ fn write_facts(
             gone.push(node.id);
         }
     }
-    let replaces = (replace && gone.len() == 1 && changes.added.len() == 1)
-        .then(|| gone[0])
-        .map_or(Value::Null, Value::from);
+    let replaces = (replace && gone.len() == 1 && changes.added.len() == 1).then(|| gone[0]);
+    let run = key.and_then(littleguy_core::run_key::run_of);
     let added_ms = now_ms();
     for (n, entry) in changes.added.iter().enumerate() {
         let mut more = vec![
@@ -839,12 +857,20 @@ fn write_facts(
             ),
             ("added_ms", Value::from(added_ms)),
             ("ended_ms", Value::Null),
-            ("replaces", replaces.clone()),
+            ("replaces", replaces.map_or(Value::Null, Value::from)),
+            ("key", key.map_or(Value::Null, Value::from)),
+            ("run", run.map_or(Value::Null, Value::from)),
         ];
         if let Some(Some(v)) = vectors.get(n) {
             more.push((EMBEDDING, vector(v)));
         }
-        tx.create_node(FACT, &props(FACT, scope, more))?;
+        let fact = tx.create_node(FACT, &props(FACT, scope, more))?;
+        if let Some(old) = replaces {
+            edges::link(tx, fact, old, REPLACES)?;
+        }
+        if let Some(run) = run {
+            edges::link_fact(tx, fact, run)?;
+        }
     }
     Ok(())
 }
@@ -958,8 +984,21 @@ fn write_log(
             )?;
         }
     }
+    // A clear retracts the episodes, so the next one starts a new chain.
+    let mut last = if cleared {
+        None
+    } else {
+        edges::last_episode(tx, scope)?
+    };
     for (n, entry) in new.entries[kept..].iter().enumerate() {
-        let episode = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
+        let (episode, created) = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
+        if created {
+            if let Some(last) = last {
+                edges::link(tx, last, episode, NEXT)?;
+            }
+            edges::link_run(tx, episode, &entry.episode.id)?;
+            last = Some(episode);
+        }
         tx.create_node(
             LOG_ENTRY,
             &props(
@@ -1011,15 +1050,16 @@ fn write_log(
 }
 
 /// The node of `episode` in `scope`: the one that exists, or a new one.
+/// The flag is `true` for a new node.
 fn episode_node(
     tx: &mut WriteTx<'_>,
     scope: &str,
     episode: &Episode,
     embedding: Option<&Option<Vec<f32>>>,
-) -> Result<u64, AletheiaDbError> {
+) -> Result<(u64, bool), AletheiaDbError> {
     let id = join(&[scope, &episode.id]);
     if let Some(node) = find_one(tx, EPISODE, "eid", &id)? {
-        return Ok(node.id);
+        return Ok((node.id, false));
     }
     let body = serde_json::to_string(episode).map_err(decode_in_tx)?;
     let mut more = vec![
@@ -1032,7 +1072,7 @@ fn episode_node(
     if let Some(Some(v)) = embedding {
         more.push((EMBEDDING, vector(v)));
     }
-    tx.create_node(EPISODE, &props(EPISODE, scope, more))
+    Ok((tx.create_node(EPISODE, &props(EPISODE, scope, more))?, true))
 }
 
 impl MemoryStore for AletheiaStores {
@@ -1267,7 +1307,7 @@ impl AletheiaStores {
                         removed: Vec::new(),
                         added: entries(blocks),
                     };
-                    write_facts(tx, scope, &added, &[], false)?;
+                    write_facts(tx, scope, &added, &[], false, None)?;
                 }
                 for (scope, blocks) in stored {
                     let seq = next.get(&scope).copied().unwrap_or(0);
@@ -1327,6 +1367,8 @@ impl AletheiaStores {
     }
 }
 
+#[cfg(test)]
+mod edges_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

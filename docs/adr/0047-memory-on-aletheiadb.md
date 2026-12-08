@@ -95,7 +95,8 @@ durable workflow continues as new. The temporal vector index waited for
     appears gets a `Fact` node. An entry that goes away keeps its node: the
     store sets `ended_ms` and takes away its `live` key, so no later edit
     finds it as an entry. A replace links the new `Fact` to the old one in
-    `replaces`.
+    `replaces`, and with a `REPLACES` edge (amended 2026-12-08, [ADR: the
+    memory writes its edges](memory-writes-its-edges.md)).
   - The episode log is split up, so a change writes only what changed. The
     log grows by one episode per op, and a node keeps every version. One
     value would write the whole log again for each op.

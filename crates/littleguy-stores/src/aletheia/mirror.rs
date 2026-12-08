@@ -17,11 +17,12 @@ use autumn_harvest_agent::memory::MemoryScope;
 use autumn_plugin_aletheiadb::NodeView;
 use serde_json::Value;
 
+use super::edges::link;
 use super::graph::{
     EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, find_all, find_one, join, patch, props, text,
     vector,
 };
-use super::{AletheiaStores, agent, now_ms};
+use super::{AletheiaStores, REPLACES, agent, now_ms};
 
 /// The most characters of a note that its embedding reads. Embedding
 /// endpoints refuse a long input, and the start of a note says what it is
@@ -175,7 +176,10 @@ impl AletheiaStores {
                         if let Some(v) = embedding {
                             more.push((EMBEDDING, vector(v)));
                         }
-                        tx.create_node(label, &props(label, &scope, more))?;
+                        let new = tx.create_node(label, &props(label, &scope, more))?;
+                        if let Some(old) = &old {
+                            link(tx, new, old.id, REPLACES)?;
+                        }
                     }
                     wrote += 1;
                 }

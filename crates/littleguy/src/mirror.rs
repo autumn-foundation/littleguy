@@ -306,7 +306,8 @@ mod tests {
             .recall(&recall("tide cove", "ideas").unwrap())
             .await
             .unwrap();
-        assert_eq!(hits.len(), 0);
+        assert_eq!(hits.len(), 1, "one version of the idea: {hits:?}");
+        assert!(!hits[0].current, "the drop ended it");
     }
 
     #[cfg(feature = "plans")]
@@ -367,14 +368,12 @@ mod tests {
         assert_eq!(hits[0].name.as_deref(), Some("weekly-digest"));
         crate::skills::retire(dir.path(), "weekly-digest").unwrap();
         mirror.refresh().await;
-        assert_eq!(
-            stores
-                .recall(&recall("Friday digest", "skills").unwrap())
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
+        let hits = stores
+            .recall(&recall("Friday digest", "skills").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(!hits[0].current, "the retire ended it");
     }
 
     #[cfg(feature = "scripts")]
@@ -412,13 +411,11 @@ mod tests {
         assert!(!hits[0].text.contains("import os"));
         record.retire_script("walk-repo").unwrap();
         mirror.refresh().await;
-        assert_eq!(
-            stores
-                .recall(&recall("files of a repository by size", "scripts").unwrap())
-                .await
-                .unwrap()
-                .len(),
-            0
-        );
+        let hits = stores
+            .recall(&recall("files of a repository by size", "scripts").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(!hits[0].current, "the retire ended it");
     }
 }

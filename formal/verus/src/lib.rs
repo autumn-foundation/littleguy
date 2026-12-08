@@ -16,6 +16,7 @@ pub mod latency;
 pub mod pairing;
 pub mod reembed;
 pub mod patch_path;
+pub mod recall_window;
 pub mod route;
 pub mod script_name;
 pub mod tenant_name;

@@ -364,7 +364,12 @@ mod tests {
             .await
             .unwrap();
         let now = stores.recall(&recall("dentist Silva", None)).await.unwrap();
-        assert!(now.iter().all(|hit| hit.text != "Dr Silva on Fridays"));
+        assert!(
+            now.iter()
+                .filter(|hit| hit.text == "Dr Silva on Fridays")
+                .all(|hit| !hit.current),
+            "a search with no time says the old text is not current"
+        );
         let then = stores
             .recall(&recall("dentist Silva", Some(between)))
             .await
@@ -391,7 +396,37 @@ mod tests {
             .unwrap();
         assert_eq!(stores.mirrored_notes(&scope()).await.unwrap().len(), 0);
         let hits = stores.recall(&recall("one", None)).await.unwrap();
-        assert_eq!(hits.len(), 0);
+        assert_eq!(hits.len(), 1, "a search with no time finds it");
+        assert!(!hits[0].current, "the delete ended it");
+    }
+
+    #[tokio::test]
+    async fn a_search_shows_one_version_of_a_note() {
+        let stores = stores().await;
+        for text in [
+            "Dr Silva on Fridays",
+            "Dr Silva on Mondays",
+            "Dr Costa on Mondays",
+        ] {
+            stores
+                .put_notes(&scope(), vec![put("dentist", Some(text))])
+                .await
+                .unwrap();
+        }
+        let old = stores
+            .recall(&recall("dentist Silva Fridays", None))
+            .await
+            .unwrap();
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert_eq!(old[0].text, "Dr Silva on Fridays", "the closest version");
+        assert!(!old[0].current);
+        let new = stores
+            .recall(&recall("dentist Costa Mondays", None))
+            .await
+            .unwrap();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].text, "Dr Costa on Mondays");
+        assert!(new[0].current);
     }
 
     #[tokio::test]

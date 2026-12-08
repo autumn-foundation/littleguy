@@ -305,12 +305,19 @@ async fn a_replaced_entry_stays_as_a_fact_that_recall_finds() {
         .recall(&recall("green tea morning", vec![RecallKind::Fact]))
         .await
         .unwrap();
-    assert_ne!(hits, Vec::new());
-    // The search runs on now, so the old fact is gone and the new one
-    // answers.
-    assert!(hits.iter().all(|hit| hit.current));
-    assert!(hits[0].text.contains("coffee"));
-    assert_eq!(hits[0].block.as_deref(), Some("memory"));
+    // A search with no time finds both facts. Each hit says if it is
+    // current (issue 128).
+    let tea = hits
+        .iter()
+        .find(|hit| hit.text.contains("green tea"))
+        .expect("the replaced fact");
+    assert!(!tea.current, "the replace ended it");
+    let coffee = hits
+        .iter()
+        .find(|hit| hit.text.contains("coffee"))
+        .expect("the new fact");
+    assert!(coffee.current);
+    assert_eq!(coffee.block.as_deref(), Some("memory"));
 
     // The old fact keeps its versions, linked from the new one.
     let (old, new) = store
@@ -340,6 +347,33 @@ async fn a_replaced_entry_stays_as_a_fact_that_recall_finds() {
     assert!(history.len() >= 2, "the old fact keeps its versions");
 }
 
+/// Issue 128: a search with no time finds a removed fact. The hit says
+/// that the fact is not current.
+#[tokio::test]
+async fn a_recall_with_no_time_finds_a_removed_fact() {
+    let store = store().await;
+    store
+        .apply(
+            &scope(),
+            add("my allergy is penicillin"),
+            &EditKey::new("k1"),
+        )
+        .await
+        .unwrap();
+    store
+        .apply(&scope(), remove("penicillin"), &EditKey::new("k2"))
+        .await
+        .unwrap();
+    let hits = store
+        .recall(&recall("allergy penicillin", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].text, "my allergy is penicillin");
+    assert_eq!(hits[0].block.as_deref(), Some("memory"));
+    assert!(!hits[0].current, "the remove ended it");
+}
+
 #[tokio::test]
 async fn recall_as_of_a_past_time_finds_the_old_fact() {
     let store = store().await;
@@ -365,7 +399,13 @@ async fn recall_as_of_a_past_time_finds_the_old_fact() {
         ))
         .await
         .unwrap();
-    assert!(now_hits.iter().all(|hit| !hit.text.contains("Lisbon")));
+    assert!(
+        now_hits
+            .iter()
+            .filter(|hit| hit.text.contains("Lisbon"))
+            .all(|hit| !hit.current),
+        "a search with no time finds the removed fact as not current"
+    );
     let mut past = recall("where does the owner live Lisbon", vec![RecallKind::Fact]);
     past.as_of_ms = Some(then);
     let past_hits = store.recall(&past).await.unwrap();

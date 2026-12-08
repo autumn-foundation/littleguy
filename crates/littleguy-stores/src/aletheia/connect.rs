@@ -15,6 +15,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::aletheiadb;
 use autumn_plugin_aletheiadb::aletheiadb::core::id::NodeId;
 use autumn_plugin_aletheiadb::aletheiadb::experimental::muse::Muse;
+use littleguy_core::recall_window::Window;
 
 use super::graph::EMBEDDING;
 use super::recall::{MAX_SEARCH, keep};
@@ -112,16 +113,14 @@ impl AletheiaStores {
                 "the embedder answered the wrong number of vectors",
             ));
         }
-        let now = Recall {
-            as_of_ms: None,
-            ..connect.scopes.clone()
-        };
+        // Connect searches now: an ended node is no seed and no bridge.
+        let now = &connect.scopes;
         let both = RecallKind::ALL;
         let mut seeds = Vec::with_capacity(topics.len());
         let mut ids = Vec::new();
         for vector in &vectors {
             let seed = self
-                .nearest(vector, &now, &both, 1)
+                .nearest(vector, now, &both, 1)
                 .await?
                 .into_iter()
                 .next();
@@ -145,7 +144,7 @@ impl AletheiaStores {
             let mut closest: Option<f32> = None;
             let mut bridges = Vec::new();
             for (id, node, score) in &nodes {
-                let Some(hit) = keep(node, *score, &now, &both) else {
+                let Some(hit) = keep(node, *score, Window::Now, now, &both) else {
                     continue;
                 };
                 closest.get_or_insert(*score);
@@ -327,6 +326,36 @@ mod tests {
                 .bridges
                 .iter()
                 .all(|b| !b.text.contains("before he cycles"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_fact_is_no_seed() {
+        let stores = stores(&["Mark drinks green tea", "Mark cycles to work"]).await;
+        stores
+            .apply(
+                &scopes().facts,
+                MemoryOp::Remove {
+                    block: "memory".into(),
+                    old: "green tea".into(),
+                },
+                &EditKey::new("gone"),
+            )
+            .await
+            .unwrap();
+        let found = stores
+            .connect(&connect(&["Mark drinks green tea", "cycles to work"], 5))
+            .await
+            .unwrap();
+        assert!(found.seeds.iter().flatten().all(|seed| seed.current));
+        assert!(found.bridges.iter().all(|bridge| bridge.current));
+        assert!(
+            found
+                .seeds
+                .iter()
+                .flatten()
+                .chain(&found.bridges)
+                .all(|hit| !hit.text.contains("green tea"))
         );
     }
 

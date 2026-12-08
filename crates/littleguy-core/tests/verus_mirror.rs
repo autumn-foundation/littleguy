@@ -167,3 +167,11 @@ fn the_batch_wait_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/batch_wait.rs",
     )
 }
+
+#[test]
+fn the_recall_window_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/recall_window.rs",
+        "formal/verus/src/recall_window.rs",
+    )
+}

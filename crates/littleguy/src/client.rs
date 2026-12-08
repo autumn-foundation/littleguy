@@ -76,10 +76,10 @@ fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
         .map(|left| {
             let mut line = format!("[{}] {}", left.block, left.entry);
             if let Some(new) = &left.replaced_by {
-                line.push_str(&format!(" -> {new}"));
+                let _ = write!(line, " -> {new}");
             }
             if !left.labels.is_empty() {
-                line.push_str(&format!(" (labels: {})", left.labels.join(", ")));
+                let _ = write!(line, " (labels: {})", left.labels.join(", "));
             }
             line
         })

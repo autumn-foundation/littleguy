@@ -2,7 +2,7 @@
 //!
 //! A remove or a replace takes one entry out of a block. The daemon
 //! records that entry here before the edit applies, with its flow labels.
-//! The owner reads the record on the Workspace page. No tool of the model
+//! The owner reads the record on the Memory tab of the Workspace page. No tool of the model
 //! reads it, so a labelled entry never reaches a run without its labels.
 
 use autumn_harvest_agent::AgentError;
@@ -90,7 +90,8 @@ impl SqliteStores {
                     scope: row.get(0)?,
                     block: row.get(1)?,
                     entry: row.get(2)?,
-                    labels: serde_json::from_str(&labels).unwrap_or_default(),
+                    // A label list that does not parse shows as one label.
+                    labels: serde_json::from_str(&labels).unwrap_or_else(|_| vec![labels]),
                     replaced_by: row.get(4)?,
                     key: row.get(5)?,
                     at_ms: row.get(6)?,

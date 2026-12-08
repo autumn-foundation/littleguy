@@ -229,8 +229,18 @@ impl Recorded {
         }))
     }
 
-    /// Records the entry that `op` takes out, applies `op`, and forgets the
-    /// record when the edit fails.
+    /// Whether the block of `left` holds its entry now.
+    async fn holds(&self, scope: &MemoryScope, left: &Left) -> Result<bool, AgentError> {
+        Ok(self
+            .inner
+            .load(scope)
+            .await?
+            .iter()
+            .any(|block| block.label == left.block && block.entries.contains(&left.entry)))
+    }
+
+    /// Records the entry that `op` takes out, applies `op`, and forgets a
+    /// record that is not true.
     async fn apply_recorded(
         &self,
         scope: &MemoryScope,
@@ -246,9 +256,15 @@ impl Recorded {
             None => false,
         };
         let applied = self.inner.apply_labelled(scope, op, key, labels).await;
-        // A failed edit takes nothing out, so its record goes. A retry
-        // keeps the record of its first attempt.
-        if applied.is_err() && fresh {
+        // A failed edit takes nothing out, so its record goes, also the
+        // record of an earlier attempt. A new record of an entry that is
+        // still in the block goes too: a replay took nothing out.
+        let false_record = match (&applied, &left) {
+            (Err(_), _) => true,
+            (Ok(_), Some(left)) if fresh => self.holds(scope, left).await?,
+            (Ok(_), _) => false,
+        };
+        if false_record {
             self.log.forget_left(scope.as_str(), key.as_str())?;
         }
         applied
@@ -569,6 +585,82 @@ mod tests {
         assert_eq!(kept[0].entry, "tea a");
         let blocks = store.load(&scope).await.unwrap();
         assert_eq!(blocks[0].entries, vec![String::from("tea b")]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_retry_forgets_the_record_of_its_first_attempt() {
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        for (key, text) in [("k1", "tea a"), ("k2", "tea b")] {
+            store
+                .apply(&scope, add(text), &EditKey::new(key))
+                .await
+                .unwrap();
+        }
+        // The first attempt recorded, then stopped before its edit.
+        let first = Left {
+            scope: String::from("s"),
+            block: String::from("memory"),
+            entry: String::from("tea a"),
+            labels: Vec::new(),
+            replaced_by: None,
+            key: String::from("k3"),
+            at_ms: 1,
+        };
+        assert!(log.record_left(&first).unwrap());
+        // The retry matches two entries now, and fails.
+        assert!(
+            store
+                .apply(&scope, remove("tea"), &EditKey::new("k3"))
+                .await
+                .is_err()
+        );
+        assert_eq!(log.memory_left(10).unwrap(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_replay_that_takes_nothing_out_keeps_no_record() {
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        let same = MemoryOp::Replace {
+            block: String::from("memory"),
+            old: String::from("tea"),
+            text: String::from("mark likes tea"),
+        };
+        store
+            .apply(&scope, add("mark likes tea"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        store
+            .apply(&scope, same.clone(), &EditKey::new("k2"))
+            .await
+            .unwrap();
+        let green = MemoryOp::Replace {
+            block: String::from("memory"),
+            old: String::from("tea"),
+            text: String::from("mark likes green tea"),
+        };
+        store
+            .apply(&scope, green, &EditKey::new("k3"))
+            .await
+            .unwrap();
+        // A replay of k2 matches the new entry. The store answers from its
+        // first run and changes nothing, so no record is made.
+        store
+            .apply(&scope, same, &EditKey::new("k2"))
+            .await
+            .unwrap();
+        let left: Vec<String> = log
+            .memory_left(10)
+            .unwrap()
+            .into_iter()
+            .map(|left| left.entry)
+            .collect();
+        assert_eq!(left, vec![String::from("mark likes tea")]);
+        assert_eq!(
+            store.load(&scope).await.unwrap()[0].entries,
+            vec![String::from("mark likes green tea")]
+        );
     }
 
     #[tokio::test]

@@ -106,6 +106,17 @@ for the count of batches in flight.
   lg marks the model refused, as for a refused submit. An expired or
   cancelled batch and an upstream fault can pass, so they count for
   nothing. A batch that answers clears the last refusal.
+- **A Google batch carries one tool at most** (issue 231). The batch
+  path of OpenRouter to Google files the fields of one tool under
+  another. So Google refuses every line with two or more tools, on each
+  endpoint, with "function 'default_api:alpha': schema at properties.b
+  must be a boolean or an object", where `b` belongs to the second tool.
+  The same body runs live, and a line with one tool or none runs by
+  batch. Anthropic takes three tools in one line. So a call of a
+  `google/` model with more than one tool goes live with no batch, and
+  lg says so once at start. A heartbeat tick has tools, so it runs live
+  on Gemini. A memory pass and a reflection keep the batch price. Drop
+  the rule when OpenRouter fixes the conversion.
 - **The kernel is proved.** `littleguy_core::batch_wait::next` decides
   each step: take the answer, wait, yield or go live. `wait_minutes`
   picks the budget. `formal/verus/src/batch_wait.rs` proves that a call

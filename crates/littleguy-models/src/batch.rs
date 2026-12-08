@@ -353,6 +353,12 @@ impl BatchModel {
             return Err(BatchError::Provider);
         }
         let id = format!("openrouter-batch:{}", live.model_name());
+        if !batches_tools(live.model_name(), 2) {
+            tracing::info!(
+                model = live.model_name(),
+                "Google refuses a batch with more than one tool, so such a call of this model goes live"
+            );
+        }
         Ok(Self {
             live,
             book,
@@ -404,6 +410,7 @@ impl BatchModel {
     async fn call(&self, request: &ChatRequest) -> Result<ChatResponse, AgentError> {
         let spell = spell(request);
         if self.refused.load(Ordering::SeqCst)
+            || !batches_tools(self.live.model_name(), request.tools.len())
             || self.pace.hurried()
             || self.pace.left(&spell, self.budget_ms) == 0
         {
@@ -661,6 +668,19 @@ impl Refusal {
             permanent: true,
         }
     }
+}
+
+/// Whether a batch line of model `model` can carry `tools` tools.
+///
+/// The batch path of OpenRouter to Google files the fields of one tool
+/// under another, so Google refuses every line with more than one tool.
+/// It names the first tool and a field of the second: "schema at
+/// `properties.b` must be a boolean or an object". It does so on
+/// each endpoint, and the same body runs live (issue 231). A call of such
+/// a line goes live with no batch. The other calls of the model, and the
+/// models of other vendors, still go by batch.
+fn batches_tools(model: &str, tools: usize) -> bool {
+    tools <= 1 || !model.starts_with("google/")
 }
 
 /// Whether an HTTP status `code` refuses the request itself. A resend of
@@ -1068,6 +1088,16 @@ mod tests {
                 .is_some_and(|kind| kind.ends_with("(qos=SHEDDABLE)")),
             "{one:?}"
         );
+    }
+
+    #[test]
+    fn only_a_google_line_with_many_tools_goes_live() {
+        assert!(batches_tools("google/gemini-4-neon", 0));
+        assert!(batches_tools("google/gemini-4-neon", 1));
+        assert!(!batches_tools("google/gemini-4-neon", 2));
+        assert!(!batches_tools("google/gemini-4-neon", 29));
+        assert!(batches_tools("anthropic/claude-haiku-5.5", 3));
+        assert!(batches_tools("vendor/google-like", 3));
     }
 
     #[test]

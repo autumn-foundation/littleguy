@@ -614,3 +614,76 @@ async fn a_retry_that_polls_the_same_refused_batch_counts_it_once() -> TestResul
     );
     Ok(())
 }
+
+/// A request with `count` tools of one string field each.
+fn with_tools(text: &str, count: usize) -> ChatRequest {
+    let mut request = ask(text);
+    request.tools = (0..count)
+        .map(|n| autumn_harvest_agent::ToolDefinition {
+            name: format!("tool_{n}"),
+            description: "A tool.".into(),
+            input_schema: json!({"type": "object", "properties": {format!("f{n}"): {"type": "string"}}}),
+        })
+        .collect();
+    request
+}
+
+/// A batch model of `name` against `base`.
+fn named(base: &str, name: &str) -> TestResult<BatchModel> {
+    let live = OpenAiModel::new(Provider::OpenRouter, "sk-test", name).base_url(base);
+    Ok(BatchModel::new(live, Arc::new(Book::default()), Pace::shared(), 1)?.timing(200, 10, 10))
+}
+
+// Google refuses every batch line with more than one tool: its batch path
+// files the fields of one tool under another (issue 231). So such a call
+// goes live with no batch, and the other calls of the model still batch.
+#[tokio::test]
+async fn a_google_call_with_many_tools_goes_live_with_no_batch() -> TestResult {
+    let id = custom_id_of_request(&with_tools("one", 1), "google/gemini-4-neon").await?;
+    let (base, seen) = serve(vec![
+        (200, completion("live many")),
+        (202, created()),
+        (200, finished(&id, "batched one")),
+    ])
+    .await?;
+    let model = named(&base, "google/gemini-4-neon")?;
+    model.chat(&with_tools("many", 2)).await?;
+    let answer = model.chat(&with_tools("one", 1)).await?;
+    assert_eq!(
+        answer.content,
+        vec![autumn_harvest_agent::ContentPart::Text(
+            "batched one".into()
+        )]
+    );
+    assert_eq!(
+        lines(&seen)?,
+        [
+            "POST chat/completions",
+            "POST batches",
+            "GET batches/batch_1"
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_vendor_batches_a_call_with_many_tools() -> TestResult {
+    let (base, seen) = serve(vec![(500, json!({})), (200, completion("live"))]).await?;
+    named(&base, "anthropic/claude-haiku-5.5")?
+        .chat(&with_tools("many", 3))
+        .await?;
+    assert_eq!(lines(&seen)?, ["POST batches", "POST chat/completions"]);
+    Ok(())
+}
+
+/// The custom id that a model of `name` gives `request`.
+async fn custom_id_of_request(request: &ChatRequest, name: &str) -> TestResult<String> {
+    let (base, seen) = serve(vec![(500, json!({}))]).await?;
+    let model = named(&base, name)?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), model.chat(request)).await;
+    let body = seen.lock().map_err(|e| e.to_string())?[0].body.clone();
+    Ok(body["requests"][0]["custom_id"]
+        .as_str()
+        .ok_or("no custom id")?
+        .to_owned())
+}

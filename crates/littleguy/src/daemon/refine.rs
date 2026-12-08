@@ -635,8 +635,8 @@ mod tests {
     }
 
     /// A daemon on the tenant database `tenant`, and a connection that keeps
-    /// the file open, as the replicator of a fleet does.
-    fn on_a_fleet(db: &Path, tenant: &Path, config: &Config) -> (Daemon, rusqlite::Connection) {
+    /// the file open, as the replicator of the tenant does.
+    fn durable(db: &Path, tenant: &Path, config: &Config) -> (Daemon, rusqlite::Connection) {
         littleguy_stores::SqliteStores::create_shared(tenant).unwrap();
         let keeper = rusqlite::Connection::open(tenant).unwrap();
         keeper.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
@@ -661,13 +661,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn on_a_fleet_the_overlays_live_in_the_tenant_database() {
+    async fn with_durability_the_overlays_live_in_the_tenant_database() {
         let dir = tempfile::tempdir().unwrap();
         let tenant = dir.path().join("mark.db");
         let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
         config.refine = Some(RefineConfig::default());
         let db = dir.path().join("lg.db");
-        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
+        let (mut daemon, keeper) = durable(&db, &tenant, &config);
         let overlay = format!("{{\"system\": \"{PIRATE}\"}}");
         let stored = daemon
             .handle_request(UID, Request::OverlayPut { overlay })
@@ -705,7 +705,7 @@ mod tests {
         drop(local);
         let tenant = dir.path().join("mark.db");
         let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
-        let (mut daemon, keeper) = on_a_fleet(&db, &tenant, &config);
+        let (mut daemon, keeper) = durable(&db, &tenant, &config);
         assert!(dir.path().join(crate::refine::FILE_NAME).exists());
 
         config.refine = Some(RefineConfig::default());

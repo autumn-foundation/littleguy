@@ -42,7 +42,7 @@ Some facts bind the design:
   before. The prompt names each block that needs room, its size, and
   why. It tells the assistant to merge duplicates, shorten long entries
   to one line, and move detail into a note. It asks for 70% of the size
-  at most.
+  at most, and 70% of a tenth of a known context at most.
 - **A block needs room** when one of these is true:
   - a pass refused a fact because the block is full;
   - the block holds 90% of its size or more;
@@ -59,10 +59,12 @@ Some facts bind the design:
   the block has labels. Then the assistant only merges and shortens.
 - **A clean-up runs once for each state.** The daemon looks once a
   minute, as for a reflection. The key is a digest of the entries of the
-  blocks and of the passes that refused a fact. `memory.db` keeps it in
-  `sent_reports`, so a restart never cleans up twice. The daemon also
-  keeps the key of the same blocks with no refused pass. So a clean-up
-  that frees no room runs again only after the next refused pass.
+  blocks and of the passes that refused a fact. Once the tick ran,
+  `memory.db` keeps the key in `sent_reports`, so a restart never cleans
+  up twice. A restart before the tick plans the clean-up again. The
+  daemon also keeps the key of the same blocks with no refused pass. So
+  a clean-up that frees no room runs again only after the next refused
+  pass.
 - **A clean-up waits for a planned reflection.** When a pass is new,
   the reflection and the clean-up share one tick and one prompt. A
   clean-up that waits for its tick stays in the plan of a new pass and

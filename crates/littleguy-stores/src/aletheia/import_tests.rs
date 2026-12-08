@@ -33,7 +33,7 @@ async fn moved_in(facts: &[&str]) -> (AletheiaStores, i64) {
 /// The tea facts that a recall finds, as of `as_of_ms`.
 async fn tea(store: &AletheiaStores, as_of_ms: Option<i64>) -> Vec<Recalled> {
     let mut query = recall("green tea", vec![RecallKind::Fact]);
-    query.as_of_ms = as_of_ms;
+    query.window = Window::of(as_of_ms);
     store
         .recall(&query)
         .await
@@ -70,7 +70,15 @@ async fn a_moved_fact_ends_when_an_edit_removes_it() {
     assert_eq!(past.len(), 1, "held before the move");
     assert!(!past[0].current, "the edit removed it");
     assert_eq!(tea(&store, Some(now_ms() + HOUR)).await, Vec::new());
-    assert_eq!(tea(&store, None).await, Vec::new());
+    // A plain recall searches every time, so it finds the fact as not
+    // current (issue 128). A search of now does not find it.
+    let plain = tea(&store, None).await;
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert!(!plain[0].current);
+    assert!(plain[0].undated);
+    let mut now = recall("green tea", vec![RecallKind::Fact]);
+    now.window = Window::Now;
+    assert_eq!(store.recall(&now).await.unwrap(), Vec::new());
 }
 
 #[tokio::test]
@@ -89,7 +97,7 @@ async fn a_fact_added_after_the_move_keeps_its_add_time() {
     assert_eq!(now.len(), 1);
     assert!(!now[0].undated);
     let mut dawn = recall("walks at dawn", vec![RecallKind::Fact]);
-    dawn.as_of_ms = Some(before - HOUR);
+    dawn.window = Window::Then(before - HOUR);
     let past = store.recall(&dawn).await.unwrap();
     assert!(
         past.iter()

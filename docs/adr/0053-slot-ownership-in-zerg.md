@@ -3,7 +3,10 @@
 ## Status
 
 Accepted, 2026-12-03. It builds M5.9. It changes ADR 0048 and ADR 0051.
-zerg ADR 0004 holds the side of the control plane.
+zerg ADR 0004 holds the side of the control plane. Amended 2026-12-08:
+`[fleet.ownership]` is `[durability.ownership]`
+([ADR durability](durability.md)). The zerg URL and `ZERG_FLEET_TOKEN`
+keep their names.
 
 ## Context
 

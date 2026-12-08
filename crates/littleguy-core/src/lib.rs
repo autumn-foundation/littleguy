@@ -20,6 +20,7 @@ pub mod latency;
 pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
+pub mod recall_window;
 pub mod reembed;
 pub mod reload;
 pub mod route;
@@ -35,10 +36,10 @@ pub mod unread;
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
-    CouncilSplit, DiscordConfig, EmbeddingsConfig, FirecrackerConfig, FleetConfig, FleetOwnership,
-    FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery, HooksConfig,
-    Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelBatch, ModelConfig,
-    ModelProvider, ModelReasoning, PatchesConfig, Project, ProjectsConfig, QuietHours,
+    CouncilSplit, DiscordConfig, DurabilityConfig, DurabilityOwnership, EmbeddingsConfig,
+    FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery,
+    HooksConfig, Integration, McpServer, McpTransport, MemoryBackend, MemoryConfig, ModelBatch,
+    ModelConfig, ModelProvider, ModelReasoning, PatchesConfig, Project, ProjectsConfig, QuietHours,
     RefineConfig, RefineDimension, RemoteSanMateo, Replica, ResearchConfig, RunsConfig, S3Replica,
     SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
     ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, ToolsConfig, UiConfig,

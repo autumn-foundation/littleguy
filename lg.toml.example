@@ -102,7 +102,7 @@ pass_episodes = 8
 ## The store of the blocks and the episode log (ADR 0047). `aletheia`
 ## keeps every version of each fact and every episode, so `recall` finds
 ## them by meaning. `sqlite` keeps them in memory.db. The default is
-## aletheia, or sqlite with a [fleet].
+## aletheia, or sqlite with [durability].
 # backend = "aletheia"
 
 ## The endpoint that embeds facts, episodes and recall queries: any server
@@ -344,11 +344,13 @@ bind = "127.0.0.1:3004"
 ## the owner, so it needs a token of its own. Without this line it is off.
 # owner_token_env = "LG_OWNER_HOOK_TOKEN"
 
-## A tenant per owner on a database fleet, shipped to a replica (ADR 0048).
-## Needs the `fleet` feature. Each file of tenants is the config of one
-## more owner on this host. Talk to one with `lg --tenant <owner>`.
-# [fleet]
-# tenants = ["ana.toml"]
+## The tenant database and the runtime ship to a replica, and come back
+## on a new disk (ADR `durability`). Needs the `durability` feature.
+# [durability]
 # restore_missing = true
-# [fleet.replica]
+# [durability.replica]
 # path = "/mnt/replica"
+## The slot claims in zerg fence a move to another host (ADR 0053).
+# [durability.ownership]
+# url = "https://zerg.example.com/fleet/ownership"
+# host = "lg-mark"

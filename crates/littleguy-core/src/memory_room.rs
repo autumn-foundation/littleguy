@@ -64,6 +64,27 @@ pub const fn target_chars(limit: u64) -> u64 {
     // mirror-end target_chars
 }
 
+/// The most characters that a block holds after a clean-up.
+///
+/// The block holds `limit` characters at most. `context` is the context of
+/// the model in characters, or 0 when it is not known. The target is
+/// [`TARGET_PERCENT`] of the size, and of a tenth of a known context. So a
+/// block at the target needs no room for the context.
+#[must_use]
+pub const fn room_target(limit: u64, context: u64) -> u64 {
+    // mirror-begin room_target
+    let own = target_chars(limit);
+    if context == 0 {
+        own
+    } else {
+        let share =
+            context / 100 * CONTEXT_SHARE_PERCENT + context % 100 * CONTEXT_SHARE_PERCENT / 100;
+        let shared = target_chars(share);
+        if shared < own { shared } else { own }
+    }
+    // mirror-end room_target
+}
+
 /// The context window of the model `name`, in tokens, when lg knows it.
 /// A vendor prefix, such as `anthropic/` of OpenRouter, does not count.
 #[must_use]
@@ -109,6 +130,15 @@ mod tests {
         assert!(needs_room(80_001, 1_000_000, 800_000));
         assert!(!needs_room(80_000, 1_000_000, 800_000));
         assert!(!needs_room(80_001, 1_000_000, 0), "no context known");
+    }
+
+    #[test]
+    fn the_target_holds_a_tenth_of_the_context_at_most() {
+        // A block of 1 000 000 characters with 800 000 characters of
+        // context aims at 70% of 80 000.
+        assert_eq!(room_target(1_000_000, 800_000), 56_000);
+        assert_eq!(room_target(1_000_000, 0), 700_000, "no context known");
+        assert_eq!(room_target(2_200, 2_097_152), 1_540, "the size binds");
     }
 
     #[test]

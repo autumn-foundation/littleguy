@@ -143,7 +143,7 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     }
     hits.iter()
         .map(|hit| {
-            let old = if hit.current { "" } else { " (replaced)" };
+            let old = if hit.current { "" } else { " (not current)" };
             // An undated fact was added at or before its time.
             let before = if hit.undated { " at or before" } else { "" };
             let at = hit
@@ -845,6 +845,26 @@ mod tests {
     use crate::protocol::ScriptFault;
 
     #[test]
+    fn a_recall_marks_a_hit_that_is_not_current() {
+        assert_eq!(render_recalled(&[]), "nothing found");
+        let hit = |text: &str, current| crate::protocol::RecallHit {
+            kind: String::from("fact"),
+            text: text.to_owned(),
+            score_permille: 500,
+            current,
+            block: None,
+            name: None,
+            at: Some(String::from("2026-12-08T09:00:00Z")),
+            undated: false,
+        };
+        assert_eq!(
+            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
+            "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
+             [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
+
+    #[test]
     fn the_look_ahead_list_shows_the_beat_the_timer_and_each_wake() {
         use littleguy_core::ahead::{Entry, Reason};
         // 2026-11-09T06:00:00Z.
@@ -1081,7 +1101,7 @@ mod tests {
         };
         assert_eq!(
             render_recalled(&[dated]),
-            "[fact 2026-03-01T00:00:00Z (replaced)] I prefer green tea"
+            "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea"
         );
         assert_eq!(render_recalled(&[]), "nothing found");
     }

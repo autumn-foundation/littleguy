@@ -9,7 +9,10 @@ log moves into the tenant database. Amended 2026-12-01: the disk of a
 Sprite is durable ([ADR 0051](0051-littleguy-on-a-sprite.md)). The first
 line of the context is not true of a Sprite. Amended 2026-12-03: San Mateo
 moves into the tenant database
-([ADR 0052](0052-san-mateo-in-the-tenant-database.md)).
+([ADR 0052](0052-san-mateo-in-the-tenant-database.md)). Amended
+2026-12-08: the section and the feature are `durability`
+([ADR durability](durability.md)). The files and the replica keys keep
+their names.
 
 ## Context
 

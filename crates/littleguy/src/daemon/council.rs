@@ -219,7 +219,24 @@ fn tainted(state: Option<&AgentState>, tracked: bool) -> bool {
     !tracked || state.is_none_or(|state| state.flow_labels.contains(labels::UNTRUSTED_INPUT))
 }
 
+/// Whether the council marks read the state of the run. Without a
+/// council or a store, nothing is marked. Without the Rule of Two, each
+/// proposal is tainted whatever the state says.
+const fn marks_read_state(council: bool, stores: bool, tracked: bool) -> bool {
+    council && stores && tracked
+}
+
 impl Daemon {
+    /// Whether [`Self::mark_proposals`] reads the state it gets. The tick
+    /// loads the state only then: a load decodes the whole transcript.
+    pub(super) const fn marks_need_state(&self) -> bool {
+        marks_read_state(
+            self.kit.config.council.is_some(),
+            self.kit.stores.is_some(),
+            self.kit.config.flow.rule_of_two,
+        )
+    }
+
     /// The council of this daemon, when it has one.
     fn council(&self) -> Option<&CouncilConfig> {
         self.kit.config.council.as_ref()
@@ -442,6 +459,30 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_marks_read_the_state_only_with_a_council_a_store_and_the_rule_of_two() {
+        let mut untrusted = AgentState::default();
+        untrusted
+            .flow_labels
+            .insert(String::from(labels::UNTRUSTED_INPUT));
+        let clean = AgentState::default();
+        for council in [false, true] {
+            for stores in [false, true] {
+                for tracked in [false, true] {
+                    let reads = marks_read_state(council, stores, tracked);
+                    assert_eq!(reads, council && stores && tracked);
+                    // With a council and a store but no Rule of Two, the
+                    // marks run, and each state gives the taint of none.
+                    if council && stores && !tracked {
+                        assert!(tainted(None, tracked));
+                        assert!(tainted(Some(&clean), tracked));
+                        assert!(tainted(Some(&untrusted), tracked));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_vote_reads_the_first_object_and_a_bad_answer_declines() {

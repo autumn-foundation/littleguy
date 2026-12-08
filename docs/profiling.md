@@ -42,12 +42,16 @@ Profiles land in `target/gungraun/`. Open a `callgrind.*.out` file with
 cargo xtask profile daemon                         # callgrind, 5 messages
 cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
+cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
 tool with the offline model and no web tools, sends the messages through
 `lg chat`, and stops the daemon with SIGTERM. The results land in
-`target/profile/`: `daemon.callgrind.txt` lists the functions by
+`target/profile/`: with `--idle SECS` the daemon runs its one-second
+tick for that long before the stop, and the callgrind summary prints the
+cost of one tick. The tick count follows the wall clock, so compare the
+cost of one tick, not the total. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 
@@ -88,3 +92,22 @@ bytes definitely lost. DHAT counted 135,811 blocks and 41 MB allocated.
 | 18% | `sqlite3Prepare`: the engine prepares its statements again on each call (`visibility::list`, `load_history_sized`, `current_run`, `claim_next_ready_task_tx`). `prepare_cached` fits. | autumn-harvest-sqlite, passed to the SQL thread |
 | 9% | `autumn_web::router::try_build_router_with_static_pages`, with `paths_conflict_under_matchit` at 3% and 12,000 blocks: the route conflict check at start. | autumn-web |
 | 7% | `serde_json::Value` decode of workflow events and entity snapshots on replay. | autumn-harvest |
+
+### The daemon: one message and one idle tick
+
+The second pass, 2026-12-08, compared a run of 5 messages with a run of
+45, and added 60 seconds of idle tick. One message of the offline model
+costs about 54 million instructions. The engine takes 77% of it in
+`sqlite::drive`: statement prepares, the replay decode of workflow
+events, the SHA-256 chain of the transcript, and clones of `serde_json`
+maps. Two state loads per message, before and after the op, take 11%.
+Both feed the answer, so they stay.
+
+An idle daemon spends its life in the tick. One tick cost about 9.4
+million instructions, and 31% of that went to a state load for the
+council marks. The marks read the state only with a council, a store
+and the Rule of Two. The tick now loads it only then.
+
+| Path | Before | After | Fix |
+|---|---|---|---|
+| `Daemon::tick`, after 45 messages, no council | 9,303,243 and 9,420,101 | 6,486,049 and 6,467,137 (-31%) | No state load when no mark reads it. A load decodes the whole transcript, so the cost grew with the conversation. |

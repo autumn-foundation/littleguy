@@ -469,10 +469,9 @@ mod tests {
             .execute(json!({"name": "drinks"}), &ctx)
             .await
             .unwrap();
-        assert_eq!(
-            aletheia.recall(&recall("green tea")).await.unwrap().len(),
-            0
-        );
+        let hits = aletheia.recall(&recall("green tea")).await.unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(!hits[0].current, "the delete ended it");
         // A write that bypasses the tools, as a crash between the two
         // writes would leave it.
         stores.write_note("todo", "Fix the docs links.", 1).unwrap();

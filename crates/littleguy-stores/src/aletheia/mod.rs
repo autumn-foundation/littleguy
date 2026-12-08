@@ -10,8 +10,9 @@
 //! memory entry is a `Fact` node, and an entry that goes away has its valid
 //! time ended. Each episode is an `Episode` node that stays when the log
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
-//! them by meaning, now or as of a past time. With the `semantic-reasoning`
-//! feature, [`AletheiaStores::connect`] finds what lies between topics.
+//! them by meaning, at every time, now or as of a past time. With the
+//! `semantic-reasoning` feature, [`AletheiaStores::connect`] finds what
+//! lies between topics.
 //!
 //! The temporal vector index of AletheiaDB keeps the vectors as they were
 //! at each write (ADR 0047, amended). A recall as of a past time reads it,
@@ -82,6 +83,7 @@ use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
 pub use self::research::Learned;
+pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
 pub const MAX_EDIT_KEYS: u64 = 4_096;

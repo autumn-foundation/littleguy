@@ -1,7 +1,7 @@
-//! The name kernel of a fleet tenant (ADR 0048): which owner names may
-//! name a tenant.
+//! The name kernel of a durable tenant (ADR 0048, ADR `durability`): which
+//! owner names may name a tenant.
 //!
-//! A fleet keeps the files of a tenant as `<root>/<name>.db` and
+//! Durability keeps the files of a tenant as `<root>/<name>.db` and
 //! `<root>/<name>.harvest.db`. So a name must stay one path component. It
 //! must hold no `.`, or the database of one owner could be the runtime of
 //! another.
@@ -44,7 +44,7 @@ pub const fn is_tenant_name_bytes(p: &[u8]) -> bool {
     // mirror-end is_tenant_name_bytes
 }
 
-/// Whether `name` may name a fleet tenant.
+/// Whether `name` may name a durable tenant.
 #[must_use]
 pub const fn is_tenant_name(name: &str) -> bool {
     is_tenant_name_bytes(name.as_bytes())

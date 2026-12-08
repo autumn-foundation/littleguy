@@ -53,7 +53,9 @@ and each ADR name.
 ## Notes
 
 The fleet milestones F1 and F2 follow the Claude Doc "littleguy on a fleet:
-design". The rest moved to zerg. The refine overlay log is in the tenant database from
+design". The rest moved to zerg. The part that stays is durability, and
+one `lg serve` serves one owner
+([ADR durability](adr/durability.md)). The refine overlay log is in the tenant database from
 autumn-harvest 0.11 on. The San Mateo store is in the tenant database too,
 on a copy of the store that opens a connection per call. The published
 store keeps one connection open, which the replicator of the fleet cannot

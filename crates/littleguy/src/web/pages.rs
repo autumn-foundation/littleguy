@@ -1700,19 +1700,16 @@ async fn login(
     let Some(web) = web(&state) else {
         return broken();
     };
-    // Each owner has its own links. The token finds its owner.
-    let Some(owner) = web
-        .owners
-        .iter()
-        .find(|owner| owner.logins.redeem(&form.token))
-    else {
+    // The token is a link of the owner, or nothing.
+    let owner = &web.owner;
+    if !owner.logins.redeem(&form.token) {
         let body = page(
             "Sign in",
             None,
             &html! { h1 { "littleguy" } p { "This link was used or is too old. " (SIGN_IN) } },
         );
         return (StatusCode::FORBIDDEN, body).into_response();
-    };
+    }
     // A new id, so a session id that was set before sign-in is worth nothing.
     session.rotate_id().await;
     session.insert(OWNER_KEY, owner.name.as_str()).await;

@@ -1,5 +1,5 @@
-//! The name kernel of a fleet tenant (ADR 0048): which owner names may
-//! name a tenant.
+//! The name kernel of a durable tenant (ADR 0048, ADR `durability`): which
+//! owner names may name a tenant.
 //!
 //! Each function mirrors `littleguy-core/src/tenant_name.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.

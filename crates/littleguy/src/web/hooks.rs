@@ -42,7 +42,6 @@ use super::logins::same;
 use crate::daemon::live::Piece;
 use crate::daemon::{Handle, HookStatus, wire_piece};
 use crate::protocol::{Request, Response as Answer};
-use littleguy_stores::waiting::Waiting;
 
 /// The header that carries a hook token beside an `Authorization` header
 /// that the host proxy takes for itself.
@@ -241,7 +240,7 @@ fn streamed(handle: &Handle, message_id: String, text: String) -> Response {
         .into_response()
 }
 
-/// How this host hands off its owners for a move (M5.9).
+/// How this host hands off its owner for a move (M5.9).
 #[derive(Clone)]
 pub struct Handoff {
     /// The marker that stops the next start, beside the host database.
@@ -394,29 +393,6 @@ fn with_status(mut response: Response, status: HookStatus) -> Response {
     response
 }
 
-/// The status of a host of many owners: the first next wake, and the sum
-/// of the waiting counts.
-fn merged(a: HookStatus, b: HookStatus) -> HookStatus {
-    let next_wake_ms = match (a.next_wake_ms, b.next_wake_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let waiting = match (a.waiting, b.waiting) {
-        (Some(a), Some(b)) => Some(Waiting {
-            approvals: a.approvals.saturating_add(b.approvals),
-            goals: a.goals.saturating_add(b.goals),
-            skills: a.skills.saturating_add(b.skills),
-            scripts: a.scripts.saturating_add(b.scripts),
-            patches: a.patches.saturating_add(b.patches),
-        }),
-        (a, b) => a.or(b),
-    };
-    HookStatus {
-        next_wake_ms,
-        waiting,
-    }
-}
-
 /// The answer as a JSON body.
 fn json(answer: &Answer) -> Response {
     serde_json::to_string(answer).map_or_else(
@@ -432,8 +408,7 @@ fn json(answer: &Answer) -> Response {
     )
 }
 
-/// Ticks each daemon and answers once their runs block. It fails when one
-/// tick fails, after it ticks the others.
+/// Ticks the daemon and answers once its runs block.
 #[post("/hooks/tick")]
 async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(web) = state.extension::<Web>() else {
@@ -445,31 +420,22 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    let (mut failed, mut halted) = (false, false);
-    let mut status = HookStatus::default();
-    for owner in &web.owners {
-        match owner.handle.tick().await {
-            Ok(ticked) => {
-                failed |= !ticked.worked;
-                status = merged(status, ticked.status);
-            }
-            Err(_) => halted = true,
+    match web.owner.handle.tick().await {
+        Err(_) => stopping(),
+        Ok(ticked) if ticked.worked => {
+            with_status((StatusCode::OK, "ticked\n").into_response(), ticked.status)
         }
-    }
-    if halted {
-        stopping()
-    } else if failed {
-        with_status(
+        Ok(ticked) => with_status(
             (StatusCode::INTERNAL_SERVER_ERROR, "the tick failed\n").into_response(),
-            status,
-        )
-    } else {
-        with_status((StatusCode::OK, "ticked\n").into_response(), status)
+            ticked.status,
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use littleguy_stores::waiting::Waiting;
+
     use super::*;
 
     const GOOD: &str = "0123456789abcdef0123456789abcdef";
@@ -516,26 +482,18 @@ mod tests {
     }
 
     #[test]
-    fn the_waiting_counts_ride_in_their_header_and_add_up_over_owners() {
-        let one = HookStatus {
-            next_wake_ms: Some(30),
-            waiting: Some(Waiting {
-                approvals: 1,
-                skills: 2,
-                ..Waiting::default()
-            }),
-        };
-        let two = HookStatus {
+    fn the_waiting_counts_ride_in_their_header() {
+        let status = HookStatus {
             next_wake_ms: Some(20),
             waiting: Some(Waiting {
+                approvals: 1,
                 goals: 3,
-                skills: 1,
+                skills: 3,
                 ..Waiting::default()
             }),
         };
-        let both = merged(merged(HookStatus::default(), one), two);
-        assert_eq!(both.next_wake_ms, Some(20));
-        let answer = with_status(StatusCode::OK.into_response(), both);
+        let answer = with_status(StatusCode::OK.into_response(), status);
+        assert_eq!(answer.headers()[NEXT_WAKE_HEADER], "20");
         assert_eq!(
             answer.headers()[WAITING_HEADER],
             "approvals=1;goals=3;skills=3;scripts=0;patches=0"

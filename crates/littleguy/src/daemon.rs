@@ -631,6 +631,9 @@ fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
 struct Room {
     /// Its key in `sent_reports`.
     key: String,
+    /// The key of the same blocks with no refused pass, when they need
+    /// room with none.
+    bare: Option<String>,
     /// The section inside a reflection prompt.
     inside: String,
     /// The prompt of a clean-up with no reflection.
@@ -752,11 +755,11 @@ pub struct Extras {
     pub camel: crate::camel::Links,
     /// The Slack channel takes messages.
     pub slack: bool,
-    /// The tenant database of a fleet, which holds the stores instead of
-    /// `memory.db` (ADR 0017).
+    /// The durable tenant database, which holds the stores instead of
+    /// `memory.db` (ADR 0017, ADR `durability`).
     pub tenant: Option<std::path::PathBuf>,
-    /// The runtime database of a fleet tenant. `None` keeps the runtime in
-    /// `db` (ADR 0048).
+    /// The durable runtime database. `None` keeps the runtime in `db` (ADR
+    /// 0048).
     pub runtime: Option<std::path::PathBuf>,
     /// The model of the reviewer of `approve = "auto"`. `None` takes the
     /// model of the assistant (ADR 0037).
@@ -783,19 +786,29 @@ pub struct Extras {
     pub memory_down: Option<String>,
 }
 
+/// The marker that a runtime leaves at `db` when it moves into the
+/// durability root. It holds the new path. A daemon without durability
+/// refuses to start on `db`, so it never starts an empty runtime there.
+#[must_use]
+pub fn moved_marker(db: &Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(".moved");
+    std::path::PathBuf::from(name)
+}
+
 /// Opens the runtime: `runtime`, or `db` when it is `None`. It makes the
-/// folders of both first. A runtime in a fleet ships, so it opens with its
+/// folders of both first. A durable runtime ships, so it opens with its
 /// checkpoint off.
 fn open_runtime(
     db: &Path,
     runtime: Option<std::path::PathBuf>,
 ) -> Result<(std::path::PathBuf, SqliteRuntime)> {
     let replicated = runtime.is_some();
-    let marker = crate::tenants::moved_marker(db);
+    let marker = moved_marker(db);
     if runtime.is_none() && marker.exists() {
         let moved = std::fs::read_to_string(&marker).unwrap_or_default();
         bail!(
-            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [fleet]",
+            "the runtime of {} moved to {} (ADR 0048): start lg serve with its [durability]",
             db.display(),
             moved.trim()
         );
@@ -807,8 +820,8 @@ fn open_runtime(
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
     }
-    // A runtime in the fleet ships, so its replicator is its one
-    // checkpointer (ADR 0053).
+    // A durable runtime ships, so its replicator is its one checkpointer
+    // (ADR 0053).
     let rt = if replicated {
         SqliteRuntime::open_replicated(&runtime)
     } else {
@@ -991,8 +1004,6 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
-            #[cfg(feature = "fleet")]
-            host_fleet: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),
@@ -1015,7 +1026,7 @@ impl Daemon {
         sqlite::register(&mut rt, Arc::new(built.harness));
         crate::memory::schedule(&mut rt, &config.memory)?;
         // The runtime lock is held now, so this daemon is the store's one
-        // writer. On a fleet, `lg serve` also holds the lock of the home.
+        // writer. With durability, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         let waiting = first_open(built.approvals.as_deref())?;
         Ok(Self {
@@ -1075,24 +1086,6 @@ impl Daemon {
     pub fn with_connections(mut self, connections: Connections) -> Self {
         self.connections = Some(connections);
         self
-    }
-
-    /// Stops the parts of a daemon that never ran: the refresh loop and
-    /// the pages of San Mateo.
-    #[cfg_attr(
-        not(feature = "oauth"),
-        expect(
-            clippy::unused_async,
-            reason = "only San Mateo needs an await, and this build has none"
-        )
-    )]
-    pub async fn stop_unrun(self) {
-        #[cfg(feature = "oauth")]
-        if let Some(connections) = self.connections {
-            connections.stop().await;
-        }
-        #[cfg(not(feature = "oauth"))]
-        drop(self);
     }
 
     /// Hands out sign-in links of the web pages with `logins`.
@@ -2199,6 +2192,8 @@ impl Daemon {
         if !(reflect || cleanup_on(config)) {
             return Ok(());
         }
+        // A tick that ran in the drive before this look marks its keys now.
+        self.mark_ran()?;
         let now = (self.clock)();
         if self
             .passes_seen
@@ -2299,6 +2294,33 @@ impl Daemon {
         self.planned = Some(planned);
     }
 
+    /// Marks the keys of the clean-up that the daemon planned, once its
+    /// tick ran. The daemon calls it in the same tick as the drive that
+    /// ran it, so a restart never plans a clean-up that ran. A restart
+    /// before the tick forgets the plan, so the next look plans the
+    /// clean-up again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    #[cfg(feature = "reflection")]
+    fn mark_ran(&mut self) -> Result<()> {
+        let Some(stores) = self.kit.stores.as_ref() else {
+            return Ok(());
+        };
+        let pending = &self.kit.pending_pass;
+        let Some(planned) = self.planned.take_if(|planned| !pending.is(&planned.pass)) else {
+            return Ok(());
+        };
+        if let Some(room) = planned.room {
+            stores.mark_sent(&room.key)?;
+            if let Some(bare) = &room.bare {
+                stores.mark_sent(bare)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The reflection that the daemon planned and that did not run yet.
     #[cfg(feature = "reflection")]
     fn planned_waits(&self) -> Option<Planned> {
@@ -2357,18 +2379,16 @@ impl Daemon {
         if stores.was_sent(&key)? {
             return Ok(None);
         }
-        stores.mark_sent(&key)?;
-        // A later look with no refused pass sees this state again. It
-        // plans no second clean-up.
+        // A later look with no refused pass sees this state again. Once
+        // the clean-up ran, that look plans no second one.
         let bare = crate::cleanup::due(&blocks, &[], context);
-        if !bare.is_empty() {
-            stores.mark_sent(&crate::cleanup::key(&bare, &blocks, &[]))?;
-        }
+        let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[]));
         let labelled = crate::cleanup::labelled(&blocks);
         let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
         tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
         Ok(Some(Room {
             key,
+            bare,
             inside: crate::cleanup::section(&due, notes, labelled, false),
             alone: crate::cleanup::section(&due, notes, labelled, true),
         }))
@@ -2523,6 +2543,10 @@ impl Daemon {
         } else {
             first
         };
+        // A clean-up that this drive ran marks its keys before a restart
+        // can forget it.
+        #[cfg(feature = "reflection")]
+        self.mark_ran()?;
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
@@ -2531,7 +2555,13 @@ impl Daemon {
         // the council decides one that is clean.
         #[cfg(feature = "council")]
         {
-            let state = sqlite::state(&self.rt, self.routing.assistant()).await?;
+            // A load decodes the whole transcript, and each tick would pay
+            // for it. So the tick loads the state only when a mark reads it.
+            let state = if self.marks_need_state() {
+                sqlite::state(&self.rt, self.routing.assistant()).await?
+            } else {
+                None
+            };
             self.mark_proposals(started, state.as_ref())?;
             self.council_turn().await?;
         }
@@ -3952,6 +3982,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_moved_marker_sits_beside_the_database() {
+        assert_eq!(
+            moved_marker(Path::new("/d/lg.db")),
+            Path::new("/d/lg.db.moved")
+        );
+    }
+
     #[cfg(feature = "history")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_runtime_apart_from_the_home_holds_the_runs() {
@@ -3999,11 +4037,7 @@ mod tests {
         assert!(error.contains("harvest.db"), "{error}");
         drop(daemon);
         // A home whose runtime moved never starts an empty one.
-        std::fs::write(
-            crate::tenants::moved_marker(&home),
-            runtime.display().to_string(),
-        )
-        .unwrap();
+        std::fs::write(moved_marker(&home), runtime.display().to_string()).unwrap();
         let error = Daemon::open(&home, &config(), Arc::new(OfflineModel::new()), UID, false)
             .unwrap_err()
             .to_string();

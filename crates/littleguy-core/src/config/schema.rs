@@ -18,13 +18,13 @@ use serde_json::{Map, Value, json};
 use super::{
     CompactionConfig, CouncilAccepts, CouncilSplit, DEFAULT_APPROVAL_TIMEOUT_SECS,
     DEFAULT_BRIEF_PROMPT, DEFAULT_BRIEF_SCHEDULE, DEFAULT_CAMEL_REPLY_SECS,
-    DEFAULT_CAMEL_TOOL_SECS, DEFAULT_COUNCIL_MEMBERS, DEFAULT_FLEET_LEASE_SECS,
-    DEFAULT_FLEET_RPO_SECS, DEFAULT_FLEET_TOKEN_ENV, DEFAULT_HEARTBEAT_MINUTES,
+    DEFAULT_CAMEL_TOOL_SECS, DEFAULT_COUNCIL_MEMBERS, DEFAULT_DURABILITY_LEASE_SECS,
+    DEFAULT_DURABILITY_RPO_SECS, DEFAULT_FLEET_TOKEN_ENV, DEFAULT_HEARTBEAT_MINUTES,
     DEFAULT_HEARTBEAT_PROMPT, DEFAULT_HOOKS_BIND, DEFAULT_HOOKS_TOKEN_ENV, DEFAULT_KEEP_DAYS,
     DEFAULT_MCP_TIMEOUT_SECS, DEFAULT_PATCH_BASE, DEFAULT_REFINE_MESSAGES,
-    DEFAULT_REPLICA_KEY_ID_ENV, DEFAULT_REPLICA_SECRET_ENV, DEFAULT_SAN_MATEO_BIND, DEFAULT_SYSTEM,
-    DEFAULT_UI_BIND, DEFAULT_WINDOW, FlowRecheck, MemoryConfig, Raw, RefineDimension,
-    SandboxApprove, ToolsConfig,
+    DEFAULT_REPLICA_KEY_ID_ENV, DEFAULT_REPLICA_PREFIX, DEFAULT_REPLICA_SECRET_ENV,
+    DEFAULT_SAN_MATEO_BIND, DEFAULT_SYSTEM, DEFAULT_UI_BIND, DEFAULT_WINDOW, FlowRecheck,
+    MemoryConfig, Raw, RefineDimension, SandboxApprove, ToolsConfig,
 };
 
 /// The path of the committed schema, from the root of the repository.
@@ -123,33 +123,40 @@ fn defaults() -> Vec<KeyValue> {
 }
 
 /// The defaults of the sections that place the host: the pages, the hooks,
-/// the fleet and the camel routes.
+/// durability and the camel routes.
 fn host_defaults() -> Vec<KeyValue> {
     vec![
         (&["runs", "keep_days"], json!(DEFAULT_KEEP_DAYS)),
         (&["ui", "bind"], json!(DEFAULT_UI_BIND)),
         (&["hooks", "bind"], json!(DEFAULT_HOOKS_BIND)),
         (&["hooks", "token_env"], json!(DEFAULT_HOOKS_TOKEN_ENV)),
-        (&["fleet", "restore_missing"], json!(false)),
-        (&["fleet", "rpo_secs"], json!(DEFAULT_FLEET_RPO_SECS)),
+        (&["durability", "restore_missing"], json!(false)),
         (
-            &["fleet", "ownership", "token_env"],
+            &["durability", "rpo_secs"],
+            json!(DEFAULT_DURABILITY_RPO_SECS),
+        ),
+        (
+            &["durability", "ownership", "token_env"],
             json!(DEFAULT_FLEET_TOKEN_ENV),
         ),
         (
-            &["fleet", "ownership", "lease_secs"],
-            json!(DEFAULT_FLEET_LEASE_SECS),
+            &["durability", "ownership", "lease_secs"],
+            json!(DEFAULT_DURABILITY_LEASE_SECS),
         ),
         (
-            &["fleet", "replica", "s3", "access_key_id_env"],
+            &["durability", "replica", "prefix"],
+            json!(DEFAULT_REPLICA_PREFIX),
+        ),
+        (
+            &["durability", "replica", "s3", "access_key_id_env"],
             json!(DEFAULT_REPLICA_KEY_ID_ENV),
         ),
         (
-            &["fleet", "replica", "s3", "secret_access_key_env"],
+            &["durability", "replica", "s3", "secret_access_key_env"],
             json!(DEFAULT_REPLICA_SECRET_ENV),
         ),
         (
-            &["fleet", "replica", "s3", "force_path_style"],
+            &["durability", "replica", "s3", "force_path_style"],
             json!(false),
         ),
         (

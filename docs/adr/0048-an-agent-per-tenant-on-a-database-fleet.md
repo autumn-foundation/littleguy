@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted, 2026-11-30. It changes ADR 0017.
+Accepted, 2026-11-30. It changes ADR 0017. Superseded in part
+2026-12-08 by [ADR durability](durability.md): one `lg serve` serves one
+owner. `tenants`, the tenant homes and sockets and `lg --tenant` are gone.
+The tenant database, the runtime move and the F1 keys stay.
 
 ## Context
 

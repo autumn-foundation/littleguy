@@ -507,7 +507,7 @@ async fn a_move_keeps_the_mark_of_an_undated_fact() {
     assert_eq!(reembed::status(&path).unwrap().unwrap().phase, Phase::Done);
     store.fill(&quick(4)).await.unwrap();
     let mut past = recall("green tea", vec![RecallKind::Fact]);
-    past.as_of_ms = Some(1);
+    past.window = Window::Then(1);
     let hits = store.recall(&past).await.unwrap();
     assert_eq!(hits.len(), 1, "found as of a time long before the move");
     assert!(hits[0].undated);

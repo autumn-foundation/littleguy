@@ -800,8 +800,8 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// the vector index keeps it, and a recall as of a past time finds it. Its
 /// `live` key goes, so no later edit finds it as an entry of the block.
 ///
-/// An `undated` fact gets the property `undated`. Its `added_ms` is then
-/// only a bound: the fact was added at or before it (issue 129).
+/// When `undated` is true, each new fact gets `undated: true`. Its
+/// `added_ms` is then the latest possible add time (issue 129).
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,

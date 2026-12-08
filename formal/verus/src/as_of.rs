@@ -38,8 +38,8 @@ pub fn held(then: i64, added_ms: i64, undated: bool, ended_ms: Option<i64>) -> (
     // mirror-end held
 }
 
-/// An undated fact that the memory held at `then`, it held at each earlier
-/// time. So an as-of before the move never loses a moved fact.
+/// If the memory held an undated fact at `then`, it held it at each
+/// earlier time. So an as-of before the move does not lose a moved fact.
 pub proof fn lemma_an_undated_fact_reaches_back(
     then: i64,
     earlier: i64,
@@ -54,7 +54,8 @@ pub proof fn lemma_an_undated_fact_reaches_back(
 {
 }
 
-/// A fact that the memory held at two times, it held at each time between.
+/// If the memory held a fact at two times, it held it at each time between
+/// them.
 pub proof fn lemma_a_fact_is_held_without_gaps(
     first: i64,
     between: i64,
@@ -73,8 +74,8 @@ pub proof fn lemma_a_fact_is_held_without_gaps(
 {
 }
 
-/// The mark only reaches back. At or after the add time, a dated and an
-/// undated fact with the same times are held alike.
+/// The mark only reaches back. At or after the add time, a dated fact and
+/// an undated fact with the same times are held alike.
 pub proof fn lemma_the_mark_changes_only_the_past(
     then: i64,
     added_ms: i64,
@@ -84,6 +85,20 @@ pub proof fn lemma_the_mark_changes_only_the_past(
         added_ms <= then,
     ensures
         holds(then, added_ms, true, ended_ms) == holds(then, added_ms, false, ended_ms),
+{
+}
+
+/// The mark never hides a fact. If the memory held a dated fact at
+/// `then`, it held the same fact with the mark.
+pub proof fn lemma_the_mark_never_hides_a_fact(
+    then: i64,
+    added_ms: i64,
+    ended_ms: Option<i64>,
+)
+    requires
+        holds(then, added_ms, false, ended_ms),
+    ensures
+        holds(then, added_ms, true, ended_ms),
 {
 }
 

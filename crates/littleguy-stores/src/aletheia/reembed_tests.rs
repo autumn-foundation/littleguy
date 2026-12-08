@@ -488,8 +488,8 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
     assert_eq!(embedder.calls(), 3);
 }
 
-/// Issue 129: a fact of the move from `memory.db` stays undated in a move
-/// to new embeddings.
+/// Issue 129: a fact that the move from `memory.db` wrote keeps its
+/// `undated` mark when the memory moves to new embeddings.
 #[tokio::test]
 async fn a_move_keeps_the_mark_of_an_undated_fact() {
     use crate::tests::now as ready;

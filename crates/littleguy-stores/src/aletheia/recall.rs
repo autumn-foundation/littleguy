@@ -11,8 +11,8 @@
 //! - The live index, with a filter on the times that each node keeps:
 //!   `added_ms` and `ended_ms` of a fact, `at_ms` of an episode. An ended
 //!   fact keeps its node, so this search reaches back to the first fact.
-//!   [`held`] is the filter. It does not read the add time of an undated
-//!   fact, which the move from `memory.db` wrote.
+//!   The move from `memory.db` writes undated facts. [`held`] is the
+//!   filter, and it ignores the add time of an undated fact.
 //! - The temporal vector index, as of that time. It reads each hit as it
 //!   was then, so it also finds a node that a clear retracted since. It
 //!   holds the newest snapshots only, and none from before the last change

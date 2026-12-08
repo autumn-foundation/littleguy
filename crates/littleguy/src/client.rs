@@ -74,12 +74,12 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     hits.iter()
         .map(|hit| {
             let old = if hit.current { "" } else { " (replaced)" };
-            // The time of an undated fact is only a bound.
-            let bound = if hit.undated { " at or before" } else { "" };
+            // An undated fact was added at or before its time.
+            let before = if hit.undated { " at or before" } else { "" };
             let at = hit
                 .at
                 .as_deref()
-                .map_or_else(String::new, |at| format!("{bound} {at}"));
+                .map_or_else(String::new, |at| format!("{before} {at}"));
             format!("[{}{at}{old}] {}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
@@ -827,9 +827,9 @@ mod tests {
         );
     }
 
-    /// Issue 129: `lg recall` says when the time of a hit is only a bound.
+    /// Issue 129: `lg recall` says when a hit was added at or before its time.
     #[test]
-    fn a_recalled_hit_with_no_add_time_shows_its_bound() {
+    fn a_recalled_hit_with_no_add_time_shows_at_or_before() {
         let moved = crate::protocol::RecallHit {
             kind: String::from("fact"),
             text: String::from("I prefer green tea"),

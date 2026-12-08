@@ -88,6 +88,28 @@ async fn a_fact_added_after_the_move_keeps_its_add_time() {
     let now = tea(&store, None).await;
     assert_eq!(now.len(), 1);
     assert!(!now[0].undated);
+    let mut dawn = recall("walks at dawn", vec![RecallKind::Fact]);
+    dawn.as_of_ms = Some(before - HOUR);
+    let past = store.recall(&dawn).await.unwrap();
+    assert!(
+        past.iter()
+            .any(|hit| hit.text.contains("dawn") && hit.undated),
+        "the same store still finds the moved fact then: {past:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_history_index_finds_a_moved_fact_after_a_clear() {
+    let (store, _) = moved_in(&["I prefer green tea"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let then = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert_eq!(tea(&store, None).await, Vec::new(), "the clear removed it");
+    let past = tea(&store, Some(then)).await;
+    assert_eq!(past.len(), 1, "the snapshot of then holds it: {past:?}");
+    assert!(past[0].undated);
+    assert!(!past[0].current);
 }
 
 #[tokio::test]

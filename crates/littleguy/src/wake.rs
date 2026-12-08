@@ -729,8 +729,9 @@ impl Wake {
         self.armed = None;
     }
 
-    /// The wake that the engine timer aims at, once armed.
-    #[cfg(test)]
+    /// The wake that the engine timer aims at, once armed. The look-ahead
+    /// list reads it (ADR `the-owner-looks-ahead`).
+    #[cfg(any(test, all(feature = "ahead", feature = "heartbeat")))]
     #[must_use]
     pub fn armed_at(&self) -> Option<(Timestamp, Kind)> {
         self.armed.map(|armed| (armed.at, armed.kind))

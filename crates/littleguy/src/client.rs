@@ -283,6 +283,16 @@ pub fn render(response: &Response) -> (String, bool) {
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
         Response::Spend { models, .. } => (render_spend(models), true),
+        Response::Ahead {
+            now_ms,
+            hours,
+            timer_ms,
+            heartbeat,
+            entries,
+        } => (
+            render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -490,6 +500,68 @@ pub fn render_patch(patch: &PatchEntry) -> String {
     }
     let _ = write!(text, "\n\n{}\n\n{}", patch.body.trim(), patch.diff);
     text
+}
+
+/// A time of the look-ahead list, in UTC to the minute.
+fn ahead_time(at_ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(at_ms).map_or_else(
+        |_| at_ms.to_string(),
+        |at| at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+    )
+}
+
+/// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
+/// setting, then one line for each wake, the soonest first.
+fn render_ahead(
+    now_ms: i64,
+    hours: u32,
+    timer_ms: Option<i64>,
+    heartbeat: Option<&crate::protocol::AheadBeat>,
+    entries: &[littleguy_core::ahead::Entry],
+) -> String {
+    use std::fmt::Write as _;
+
+    use littleguy_core::ahead::until;
+
+    let mut lines = Vec::new();
+    if let Some(beat) = heartbeat {
+        let quiet = beat.quiet.as_ref().map_or_else(String::new, |quiet| {
+            format!(", quiet {quiet} {}", beat.timezone)
+        });
+        lines.push(format!(
+            "heartbeat: every {} min{quiet}",
+            beat.every_minutes
+        ));
+    }
+    if let Some(timer) = timer_ms {
+        lines.push(format!(
+            "engine timer: {} ({})",
+            ahead_time(timer),
+            until(timer, now_ms)
+        ));
+    }
+    if entries.is_empty() {
+        lines.push(format!("nothing wakes the assistant in the next {hours} h"));
+    }
+    for entry in entries {
+        let mut line = format!(
+            "{}  {:<14} {}",
+            ahead_time(entry.at_ms),
+            until(entry.at_ms, now_ms),
+            entry.reason.label()
+        );
+        if let Some(id) = entry.id {
+            let _ = write!(line, " {id}");
+        }
+        if !entry.about.is_empty() {
+            let _ = write!(line, ": {}", entry.about);
+        }
+        if let Some(forecast) = entry.forecast() {
+            let _ = write!(line, " ({forecast})");
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 /// One line per goal and per idea, with its number.
@@ -769,6 +841,47 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::ScriptFault;
+
+    #[test]
+    fn the_look_ahead_list_shows_the_beat_the_timer_and_each_wake() {
+        use littleguy_core::ahead::{Entry, Reason};
+        // 2026-11-09T06:00:00Z.
+        let now = 1_794_204_000_000;
+        let hour = 3_600_000;
+        assert_eq!(
+            render_ahead(now, 48, None, None, &[]),
+            "nothing wakes the assistant in the next 48 h"
+        );
+        let beat = crate::protocol::AheadBeat {
+            every_minutes: 60,
+            quiet: Some(String::from("22:00-08:00")),
+            timezone: String::from("UTC"),
+            research: true,
+        };
+        let entries = [
+            Entry {
+                at_ms: now + hour,
+                reason: Reason::Heartbeat,
+                id: None,
+                about: String::new(),
+                spends: Some(false),
+            },
+            Entry {
+                at_ms: now + 3 * hour,
+                reason: Reason::Booked,
+                id: Some(4),
+                about: String::from("the deploy"),
+                spends: None,
+            },
+        ];
+        assert_eq!(
+            render_ahead(now, 48, Some(now + hour), Some(&beat), &entries),
+            "heartbeat: every 60 min, quiet 22:00-08:00 UTC\n\
+             engine timer: 2026-11-09 07:00 UTC (in 1 h)\n\
+             2026-11-09 07:00 UTC  in 1 h         heartbeat (skips, with no model call)\n\
+             2026-11-09 09:00 UTC  in 3 h         booked wake 4: the deploy"
+        );
+    }
 
     #[test]
     fn an_entry_that_left_shows_its_block_its_new_text_and_its_labels() {

@@ -1096,6 +1096,33 @@ async fn the_pages_load_their_script_and_style_from_the_binary() {
     home.assert_selector_count("script[type=module][src*='markstream']", 1);
 }
 
+#[cfg(feature = "ahead")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
+    let mut config = config(false);
+    config.tools.plans = true;
+    config.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 8 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from(littleguy_core::config::DEFAULT_BRIEF_PROMPT),
+        to: None,
+    });
+    let rig = rig(&config).await;
+    rig.client.get("/ahead").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/ahead\"]", 1);
+    let page = rig.client.get("/ahead?hours=168").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#ahead", 1);
+    page.assert_selector_count("tr[data-reason=\"brief\"]", 7);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=168\"]", 1);
+    let page = rig.client.get("/ahead?hours=6").send().await;
+    page.assert_status(200);
+    // Six hours may hold the brief of 08:00 or not, but never two.
+    assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
     let rig = rig(&config(false)).await;

@@ -167,6 +167,14 @@ enum Command {
     },
     /// List the calls that wait for an approval.
     Approvals,
+    /// Show what wakes the assistant next: its booked wakes, the goal
+    /// checks, the brief slots and the armed heartbeat, and whether that
+    /// heartbeat spends a model call (ADR `the-owner-looks-ahead`).
+    Ahead {
+        /// The window in hours, up to 168.
+        #[arg(long, default_value_t = littleguy_core::ahead::DEFAULT_HOURS)]
+        hours: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -2030,6 +2038,7 @@ async fn run(cli: Cli) -> Result<bool> {
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
+        Command::Ahead { hours } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2174,6 +2183,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ahead_takes_a_window_in_hours() {
+        match Cli::try_parse_from(["lg", "ahead", "--hours", "6"])
+            .unwrap()
+            .command
+        {
+            Command::Ahead { hours } => assert_eq!(hours, 6),
+            _ => panic!("not ahead"),
+        }
+        match Cli::try_parse_from(["lg", "ahead"]).unwrap().command {
+            Command::Ahead { hours } => assert_eq!(hours, 48),
+            _ => panic!("not ahead"),
+        }
+    }
+
     #[test]
     fn spend_takes_a_window_in_days() {
         match Cli::try_parse_from(["lg", "spend", "--days", "7"])

@@ -32,6 +32,10 @@ pub struct View {
     pub(super) owner_uid: u32,
     /// The next wake of the runtime when the view was published.
     pub(super) next_wake_ms: Option<i64>,
+    /// The time of the armed heartbeat, when the engine timer aims at one
+    /// (ADR `the-owner-looks-ahead`).
+    #[cfg(feature = "ahead")]
+    pub(super) armed_beat_ms: Option<i64>,
     /// The council kinds that the waiting counts name.
     pub(super) waiting_kinds: littleguy_stores::waiting::CouncilKinds,
     pub(super) config: Arc<Config>,
@@ -146,6 +150,34 @@ impl View {
         std::future::ready(crate::memory_health::answer(request))
     }
 
+    /// The look-ahead list of the next `hours` (ADR `the-owner-looks-ahead`).
+    #[cfg(feature = "ahead")]
+    fn ahead(&self, hours: Option<u32>) -> Result<Response> {
+        super::ahead::answer(
+            &self.config,
+            self.stores.as_deref(),
+            super::ahead::Timers {
+                engine_ms: self.next_wake_ms,
+                beat_ms: self.armed_beat_ms,
+            },
+            hours,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The look-ahead list is off in a build without it.
+    #[cfg(not(feature = "ahead"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the list reads the view and its stores, which can fail"
+    )]
+    fn ahead(&self, _hours: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the look-ahead list", "ahead"),
+        })
+    }
+
     /// The answer to `request`, when it is a read. `None` for any other
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
@@ -199,6 +231,7 @@ impl View {
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
+            Request::Ahead { hours } => self.ahead(*hours),
             Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {

@@ -228,6 +228,19 @@ impl Kit {
         let tools = self.own_tools(config, tools)?;
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
+        // The engine runs `sweep` itself, so no list of tools holds it.
+        // Each source run reads outside text, and its row lands in the
+        // window, so a call marks the conversation (ADR 0036).
+        #[cfg(feature = "research")]
+        let sweep = config
+            .research
+            .is_some()
+            .then_some(autumn_harvest_agent::SWEEP_TOOL);
+        #[cfg(not(feature = "research"))]
+        let sweep: Option<&str> = None;
+        if let Some(name) = sweep {
+            self.untrusted.learn_name(name);
+        }
         Ok((tools, always))
     }
 

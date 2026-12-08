@@ -89,6 +89,25 @@ impl Untrusted {
         );
     }
 
+    /// Learns that the tool `name` brings outside text. The engine runs
+    /// some tools itself, such as `sweep` (ADR 0044). They are in no list
+    /// of tools, so the daemon names them here.
+    pub fn learn_name(&self, name: &str) {
+        self.tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned());
+    }
+
+    /// Whether a call of the tool `name` brings outside text.
+    #[must_use]
+    pub fn brings(&self, name: &str) -> bool {
+        self.tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
+    }
+
     /// Sets the mark from `transcript`, at the start of an op.
     pub fn reset(&self, transcript: &[ChatMessage]) {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
@@ -570,7 +589,7 @@ impl ApprovalGate {
         // A call that brings outside text marks the conversation, before it
         // runs, so a later run_code call in the same op waits.
         if let Code::Untrusted(seen) = &self.code
-            && tool.is_some_and(brings_outside_text)
+            && (tool.is_some_and(brings_outside_text) || seen.brings(&call.name))
         {
             seen.see();
         }
@@ -840,6 +859,21 @@ mod tests {
         mark.learn(&[tool("note", ToolEffect::Write, &[])]);
         mark.reset(&[call("web")]);
         assert!(mark.seen(), "a call of a tool that is off now still counts");
+    }
+
+    #[test]
+    fn a_tool_that_the_engine_runs_marks_by_its_name() {
+        let mark = Untrusted::default();
+        mark.reset(&[call("sweep")]);
+        assert!(!mark.seen(), "an unknown name does not mark");
+        mark.learn_name("sweep");
+        assert!(mark.brings("sweep"));
+        assert!(!mark.brings("note"));
+        mark.reset(&[call("sweep")]);
+        assert!(mark.seen(), "a sweep call in the transcript marks it");
+        mark.learn(&[tool("note", ToolEffect::Write, &[])]);
+        mark.reset(&[call("sweep")]);
+        assert!(mark.seen(), "learning more tools keeps the name");
     }
 
     #[test]

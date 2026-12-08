@@ -1140,7 +1140,10 @@ async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
         )
         .await;
     let rows = reply_text(&swept);
-    assert!(rows.contains("Source: https://a.example"), "the source run answered: {rows}");
+    assert!(
+        rows.contains("Source: https://a.example"),
+        "the source run answered: {rows}"
+    );
 
     let after = daemon
         .handle_request(UID, request("s-2", "run echo hi"))
@@ -1153,7 +1156,13 @@ async fn a_sweep_call_marks_the_conversation_so_code_waits_after_it() {
 
     // A restart reads the mark from the transcript again.
     daemon
-        .handle_request(UID, Request::Deny { id: 1, reason: None })
+        .handle_request(
+            UID,
+            Request::Deny {
+                id: 1,
+                reason: None,
+            },
+        )
         .await;
     drop(daemon);
     let mut again = open_sandboxed(&db, &config, &backend);

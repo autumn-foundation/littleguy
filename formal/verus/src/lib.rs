@@ -7,6 +7,7 @@
 use vstd::prelude::*;
 
 pub mod addr;
+pub mod ahead;
 pub mod argv;
 pub mod batch_wait;
 pub mod code_text;

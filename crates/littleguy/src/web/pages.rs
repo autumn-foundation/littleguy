@@ -23,6 +23,8 @@ use serde::Deserialize;
 use super::decisions::Poll;
 use super::{Owner, Web};
 
+#[cfg(feature = "ahead")]
+mod ahead;
 mod answer;
 mod scripts;
 mod sql;
@@ -112,6 +114,21 @@ pub fn routes() -> Vec<autumn_web::Route> {
         sql::sql_page,
         sql::reset,
     ]
+    .into_iter()
+    .chain(ahead_routes())
+    .collect()
+}
+
+/// The route of the Ahead page (ADR `the-owner-looks-ahead`).
+#[cfg(feature = "ahead")]
+fn ahead_routes() -> Vec<autumn_web::Route> {
+    routes![ahead::ahead_page]
+}
+
+/// No Ahead page in a build without the look-ahead list.
+#[cfg(not(feature = "ahead"))]
+const fn ahead_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
 }
 
 /// The web state of the app.
@@ -425,6 +442,15 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
             (pairs)
             (overlays)
             (connections)
+            @if cfg!(feature = "ahead") {
+                section {
+                    h2 { "Ahead" }
+                    p {
+                        a href="/ahead" { "What wakes littleguy next" }
+                        ": the booked wakes, the goal checks, the brief and the heartbeat."
+                    }
+                }
+            }
             section {
                 h2 { "SQL" }
                 p {

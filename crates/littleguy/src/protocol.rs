@@ -215,6 +215,15 @@ pub enum Request {
         /// The start of the window, in milliseconds since the Unix epoch.
         since_ms: i64,
     },
+    /// What wakes the assistant in the next `hours`: the wakes that it
+    /// booked, the goal checks, the brief slots and the armed heartbeat,
+    /// the soonest first (ADR `the-owner-looks-ahead`). It changes
+    /// nothing. Only the owner may.
+    Ahead {
+        /// The window in hours. `None` takes two days. Seven days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hours: Option<u32>,
+    },
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does, and change nothing (ADR 0061). Only the owner may.
     Recall {
@@ -812,6 +821,20 @@ pub struct Usage {
     pub unpriced_calls: u64,
 }
 
+/// The heartbeat setting beside the look-ahead list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AheadBeat {
+    /// The time between two ticks, in minutes.
+    pub every_minutes: u32,
+    /// The hours with no tick, as `22:00-08:00`, in `timezone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet: Option<String>,
+    /// The IANA time zone of `quiet`.
+    pub timezone: String,
+    /// Whether a tick researches an open idea when no goal is due.
+    pub research: bool,
+}
+
 /// What one model cost in a window, from the cost ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpend {
@@ -1058,6 +1081,23 @@ pub enum Response {
         since_ms: i64,
         /// One row for each model that the window called.
         models: Vec<ModelSpend>,
+    },
+    /// What wakes the assistant in a window, the soonest first.
+    Ahead {
+        /// The time of the list, in epoch milliseconds.
+        now_ms: i64,
+        /// The window in hours.
+        hours: u32,
+        /// When the engine timer fires next, in epoch milliseconds. It
+        /// aims at the earliest planned wake, so it can come before the
+        /// first entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timer_ms: Option<i64>,
+        /// The heartbeat setting, when the heartbeat is on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat: Option<AheadBeat>,
+        /// Each wake in the window.
+        entries: Vec<littleguy_core::ahead::Entry>,
     },
     /// What a `recall` found, best first.
     Recalled {
@@ -1576,6 +1616,37 @@ mod tests {
                 output_tokens: 3,
                 cost_usd_micros: 40,
                 unpriced_calls: 0,
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_ahead_request_and_answer_round_trip() {
+        let request = Request::Ahead { hours: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"ahead"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Ahead { hours: Some(6) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Ahead {
+            now_ms: 1_000,
+            hours: 6,
+            timer_ms: Some(2_000),
+            heartbeat: Some(AheadBeat {
+                every_minutes: 60,
+                quiet: Some(String::from("22:00-08:00")),
+                timezone: String::from("UTC"),
+                research: true,
+            }),
+            entries: vec![littleguy_core::ahead::Entry {
+                at_ms: 2_000,
+                reason: littleguy_core::ahead::Reason::Heartbeat,
+                id: None,
+                about: String::new(),
+                spends: Some(false),
             }],
         };
         let line = serde_json::to_string(&answer).unwrap();

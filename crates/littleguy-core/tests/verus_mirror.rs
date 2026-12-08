@@ -199,3 +199,11 @@ fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/run_key.rs",
     )
 }
+
+#[test]
+fn the_ahead_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/ahead.rs",
+        "formal/verus/src/ahead.rs",
+    )
+}

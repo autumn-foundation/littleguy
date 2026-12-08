@@ -4,6 +4,7 @@
 //! sockets, then asks [`route`] where each inbound message goes.
 
 pub mod addr;
+pub mod ahead;
 pub mod argv;
 pub mod batch_wait;
 pub mod clock;

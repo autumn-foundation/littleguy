@@ -1114,6 +1114,8 @@ impl Daemon {
         reads::View {
             owner_uid: self.owner_uid,
             next_wake_ms: self.next_wake_ms(),
+            #[cfg(feature = "ahead")]
+            armed_beat_ms: self.armed_beat_ms(),
             waiting_kinds: self.waiting_kinds(),
             config: Arc::new(self.kit.config.clone()),
             stores: self.kit.stores.clone(),
@@ -1287,6 +1289,7 @@ impl Daemon {
             | Request::Notes
             | Request::MemoryLeft
             | Request::SqlProfile
+            | Request::Ahead { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -2396,6 +2399,24 @@ impl Daemon {
             tracing::warn!(error = %error, "the next wake could not be read");
             None
         })
+    }
+
+    /// The time of the armed heartbeat, in epoch milliseconds, when the
+    /// engine timer aims at one (ADR `the-owner-looks-ahead`).
+    #[cfg(all(feature = "ahead", feature = "heartbeat"))]
+    fn armed_beat_ms(&self) -> Option<i64> {
+        self.wake
+            .as_ref()?
+            .armed_at()
+            .filter(|(_, kind)| *kind == crate::wake::Kind::Heartbeat)
+            .map(|(at, _)| at.as_millisecond())
+    }
+
+    /// No heartbeat is armed in a build without the heartbeat.
+    #[cfg(all(feature = "ahead", not(feature = "heartbeat")))]
+    #[expect(clippy::unused_self, reason = "the build with the list reads the plan")]
+    const fn armed_beat_ms(&self) -> Option<i64> {
+        None
     }
 
     /// What waits for the owner, as counts for a hook answer (ADR 0057). A
@@ -3678,6 +3699,8 @@ mod namespace_tests {
     }
 }
 
+#[cfg(feature = "ahead")]
+mod ahead;
 #[cfg(feature = "council")]
 mod council;
 #[cfg(feature = "discord")]

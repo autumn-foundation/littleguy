@@ -645,6 +645,10 @@ pub struct RecallHit {
     /// When it was written, as RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Whether the add time of a fact is not known. The move from
+    /// `memory.db` wrote it, so it was added at or before `at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undated: bool,
 }
 
 /// One open or answered idea.
@@ -1189,6 +1193,33 @@ pub enum Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 129: `undated` is left out when false, and an older daemon
+    /// that sends no `undated` reads as dated.
+    #[test]
+    fn a_recall_hit_keeps_the_wire_of_older_versions() {
+        let hit = RecallHit {
+            kind: String::from("fact"),
+            text: String::from("tea"),
+            score_permille: 500,
+            current: true,
+            block: None,
+            name: None,
+            at: Some(String::from("2026-03-01T00:00:00Z")),
+            undated: false,
+        };
+        let dated = serde_json::to_value(&hit).unwrap();
+        assert!(dated.get("undated").is_none(), "{dated}");
+        let older: RecallHit = serde_json::from_value(dated).unwrap();
+        assert_eq!(older, hit);
+        let moved = RecallHit {
+            undated: true,
+            ..hit
+        };
+        let wire = serde_json::to_value(&moved).unwrap();
+        assert_eq!(wire["undated"], serde_json::json!(true));
+        assert_eq!(serde_json::from_value::<RecallHit>(wire).unwrap(), moved);
+    }
 
     #[test]
     fn a_response_carries_its_kind() {

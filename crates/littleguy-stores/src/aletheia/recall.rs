@@ -17,6 +17,8 @@
 //! - The live index, with a filter on the times that each node keeps:
 //!   `added_ms` and `ended_ms` of a fact, `at_ms` of an episode. An ended
 //!   fact keeps its node, so this search reaches back to the first fact.
+//!   The move from `memory.db` writes undated facts. [`held`] is the
+//!   filter, and it ignores the add time of an undated fact.
 //! - The temporal vector index, as of that time. It reads each hit as it
 //!   was then, so it also finds a node that a clear retracted since. It
 //!   holds the newest snapshots only, and none from before the last change
@@ -32,7 +34,9 @@ use autumn_plugin_aletheiadb::{AletheiaTime, ErrorKind as DbErrorKind, NodeView,
 use littleguy_core::recall_window::{Window, fits};
 use serde_json::Value;
 
-use super::graph::{EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, int, text};
+use super::graph::{
+    EPISODE, FACT, FINDING, GOAL, IDEA, NOTE, PAGE, SCRIPT, SKILL, flag, int, text,
+};
 use super::{AletheiaStores, agent};
 
 /// The most hits that one recall returns.
@@ -160,6 +164,10 @@ pub struct Recalled {
     /// replaced or removed is not. An old version of a note, idea, goal,
     /// skill or script is not. An episode that a clear removed is not.
     pub current: bool,
+    /// Whether the add time of a fact is not known. The move from
+    /// `memory.db` writes an undated fact: it was added at or before
+    /// `at_ms`.
+    pub undated: bool,
 }
 
 impl AletheiaStores {
@@ -406,7 +414,8 @@ pub(super) fn keep(
         RecallKind::Episode => int(node, "at_ms"),
         _ => int(node, "added_ms"),
     };
-    fits(window, at_ms, ended).then(|| Recalled {
+    let undated = flag(node, "undated");
+    fits(window, at_ms, undated, ended).then(|| Recalled {
         kind,
         text: excerpt(kind, text(node, "text").unwrap_or_default()),
         block: text(node, "block"),
@@ -414,6 +423,7 @@ pub(super) fn keep(
         score,
         at_ms,
         current: ended.is_none(),
+        undated,
     })
 }
 
@@ -446,6 +456,7 @@ mod tests {
             score,
             at_ms: 0,
             current,
+            undated: false,
         }
     }
 

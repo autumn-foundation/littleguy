@@ -26,6 +26,8 @@ transcript, and the answer is the model's account, not the memory.
   `recalled` with the hits, best first. Each hit is the tool's row: the
   kind, the text, the score in permille, whether it is current, the block
   of a fact, the name of a note or the number of an idea, and the time.
+  A fact that the move from `memory.db` wrote is `undated`: it was added
+  at or before its time (amended 2026-12-08).
 - **It reads only.** It calls no model, and it writes nothing but the
   knowledge mirror refresh that the tool also runs (ADR 0050).
 - **It answers beside the loop** (ADR 0038), as the other reads do. A run
@@ -35,7 +37,7 @@ transcript, and the answer is the model's account, not the memory.
 - **It needs the memory.** With `[memory] enabled = false`, or in a build
   without `aletheia`, the answer is `off`, with the way to turn it on.
 - **`lg recall`** prints the hits, one line each. It marks a hit that is
-  not current.
+  not current. An undated hit shows `at or before <time>`.
 - **The time (amended 2026-12-08).** With no `as_of`, the request
   searches every time, as the tool does. A hit that an edit replaced or
   removed comes back with `current` false. `as_of` "now" keeps only the

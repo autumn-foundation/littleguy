@@ -371,6 +371,12 @@ before the clear. To see what you knew on a past day:
 recall {"query": "who is my dentist", "as_of": "2026-03-01"}
 ```
 
+`memory.db` keeps no add time. So a fact that the first start moved from
+`memory.db` is `undated`: its time is the time of the move, and `as_of`
+finds it at any earlier time
+([ADR](docs/adr/a-moved-fact-has-no-add-time.md)). A directory that moved
+before this change has no mark, and its moved facts keep the move time.
+
 The owner reads the same search with `lg recall`. It calls no model and
 writes nothing, and it answers beside the loop, so a run in progress does
 not hold it. A page of another program, such as a game that shows what a

@@ -144,10 +144,12 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     hits.iter()
         .map(|hit| {
             let old = if hit.current { "" } else { " (not current)" };
+            // An undated fact was added at or before its time.
+            let before = if hit.undated { " at or before" } else { "" };
             let at = hit
                 .at
                 .as_deref()
-                .map_or_else(String::new, |at| format!(" {at}"));
+                .map_or_else(String::new, |at| format!("{before} {at}"));
             format!("[{}{at}{old}] {}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
@@ -853,6 +855,7 @@ mod tests {
             block: None,
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
+            undated: false,
         };
         assert_eq!(
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
@@ -1068,6 +1071,39 @@ mod tests {
             text.contains(r#"s ["x", "", "a\u200b"]: exited 0"#),
             "{text}"
         );
+    }
+
+    /// Issue 129: `lg recall` says when a hit was added at or before its time.
+    #[test]
+    fn a_recalled_hit_with_no_add_time_shows_at_or_before() {
+        let moved = crate::protocol::RecallHit {
+            kind: String::from("fact"),
+            text: String::from("I prefer green tea"),
+            score_permille: 500,
+            current: true,
+            block: Some(String::from("memory")),
+            name: None,
+            at: Some(String::from("2026-03-01T00:00:00Z")),
+            undated: true,
+        };
+        let (text, ok) = render(&Response::Recalled {
+            hits: vec![moved.clone()],
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "[fact at or before 2026-03-01T00:00:00Z] I prefer green tea"
+        );
+        let dated = crate::protocol::RecallHit {
+            undated: false,
+            current: false,
+            ..moved
+        };
+        assert_eq!(
+            render_recalled(&[dated]),
+            "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea"
+        );
+        assert_eq!(render_recalled(&[]), "nothing found");
     }
 
     /// Issue 119: `lg script show` and `lg script accept` mark each code

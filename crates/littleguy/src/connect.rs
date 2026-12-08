@@ -108,7 +108,9 @@ pub fn tool(
         "Find what links several things you know. Give two or more topics. Each topic finds its \
          closest current fact, episode, note, idea, goal, skill, script, finding or page, the seed, and the tool returns \
          what sits between the seeds in meaning. A high novelty means nothing you know links \
-         them yet. Use it to join threads of your memory, or before you file an idea.",
+         them yet. Use it to join threads of your memory, or before you file an idea. A fact \
+         with \"undated\": true came from your old memory store: you learned it at or \
+         before its \"at\" time.",
         json!({
             "type": "object",
             "properties": {

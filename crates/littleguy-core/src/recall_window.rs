@@ -6,12 +6,15 @@
 //!
 //! - `recall` with no `as_of` searches every time. It finds the ended
 //!   versions too, and each hit says if it is current (issue 128).
-//! - `recall` with `as_of` keeps the versions that were alive then.
+//! - `recall` with `as_of` keeps the versions that the memory held then,
+//!   by the rule of [`crate::as_of::held`].
 //! - `connect` searches now. It keeps only the current versions.
 //!
 //! `formal/verus/src/recall_window.rs` proves each rule. The body between
 //! the mirror markers matches the proof. `verus_mirror` fails when they
 //! drift.
+
+use crate::as_of::held;
 
 /// The time that a search looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,20 +39,15 @@ impl Window {
 }
 
 /// Whether a search in `window` keeps a node that was added at `at_ms` and
-/// ended at `ended_ms`. A current node has no `ended_ms`.
+/// ended at `ended_ms`. A current node has no `ended_ms`. An `undated` node
+/// came from `memory.db`, so its add time is not known.
 #[must_use]
-pub const fn fits(window: Window, at_ms: i64, ended_ms: Option<i64>) -> bool {
+pub const fn fits(window: Window, at_ms: i64, undated: bool, ended_ms: Option<i64>) -> bool {
     // mirror-begin fits
     match window {
         Window::Ever => true,
         Window::Now => ended_ms.is_none(),
-        Window::Then(then) => {
-            at_ms <= then
-                && match ended_ms {
-                    None => true,
-                    Some(end) => end > then,
-                }
-        }
+        Window::Then(then) => held(then, at_ms, undated, ended_ms),
     }
     // mirror-end fits
 }
@@ -61,23 +59,26 @@ mod tests {
 
     #[test]
     fn a_search_with_no_time_keeps_an_ended_node() {
-        assert!(fits(Window::Ever, 10, Some(20)));
-        assert!(fits(Window::Ever, 10, None));
+        assert!(fits(Window::Ever, 10, false, Some(20)));
+        assert!(fits(Window::Ever, 10, false, None));
+        assert!(fits(Window::Ever, 10, true, Some(20)));
     }
 
     #[test]
     fn a_search_of_now_keeps_only_a_current_node() {
-        assert!(fits(Window::Now, 10, None));
-        assert!(!fits(Window::Now, 10, Some(20)));
+        assert!(fits(Window::Now, 10, false, None));
+        assert!(!fits(Window::Now, 10, false, Some(20)));
+        assert!(!fits(Window::Now, 10, true, Some(20)));
     }
 
     #[test]
-    fn a_search_of_a_past_time_keeps_the_nodes_alive_then() {
-        assert!(fits(Window::Then(15), 10, Some(20)), "alive at 15");
-        assert!(fits(Window::Then(10), 10, None), "added at 10");
-        assert!(!fits(Window::Then(9), 10, None), "not added yet");
-        assert!(!fits(Window::Then(20), 10, Some(20)), "ended at 20");
-        assert!(!fits(Window::Then(25), 10, Some(20)), "ended before");
+    fn a_search_of_a_past_time_keeps_the_nodes_held_then() {
+        assert!(fits(Window::Then(15), 10, false, Some(20)), "held at 15");
+        assert!(fits(Window::Then(10), 10, false, None), "added at 10");
+        assert!(!fits(Window::Then(9), 10, false, None), "not added yet");
+        assert!(!fits(Window::Then(20), 10, false, Some(20)), "ended at 20");
+        assert!(!fits(Window::Then(25), 10, false, Some(20)), "ended before");
+        assert!(fits(Window::Then(9), 10, true, None), "an undated node");
     }
 
     #[test]
@@ -91,11 +92,15 @@ mod tests {
         fn no_time_keeps_what_any_window_keeps(
             then in any::<i64>(),
             at in any::<i64>(),
+            undated in any::<bool>(),
             ended in any::<Option<i64>>(),
         ) {
             for window in [Window::Now, Window::Then(then)] {
-                prop_assert!(!fits(window, at, ended) || fits(Window::Ever, at, ended));
+                prop_assert!(
+                    !fits(window, at, undated, ended) || fits(Window::Ever, at, undated, ended)
+                );
             }
+            prop_assert_eq!(fits(Window::Then(then), at, undated, ended), held(then, at, undated, ended));
         }
     }
 }

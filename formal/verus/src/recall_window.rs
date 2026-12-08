@@ -6,6 +6,8 @@
 
 use vstd::prelude::*;
 
+use crate::as_of::{held, holds};
+
 verus! {
 
 /// The time that a search looks at.
@@ -19,23 +21,16 @@ pub enum Window {
     Then(i64),
 }
 
-/// The node was in the memory at `then`.
-pub open spec fn alive_at(then: i64, at_ms: i64, ended_ms: Option<i64>) -> bool {
-    at_ms <= then && match ended_ms {
-        None => true,
-        Some(end) => end > then,
-    }
-}
-
 // mirror: crates/littleguy-core/src/recall_window.rs fits
-pub fn fits(window: Window, at_ms: i64, ended_ms: Option<i64>) -> (r: bool)
+pub fn fits(window: Window, at_ms: i64, undated: bool, ended_ms: Option<i64>) -> (r: bool)
     ensures
         // A search with no time keeps each node, the ended ones too.
         window is Ever ==> r,
         // A search of now keeps exactly the nodes that did not end.
         window is Now ==> (r <==> ended_ms is None),
-        // A search of a past time keeps exactly the nodes alive then.
-        window matches Window::Then(then) ==> (r <==> alive_at(then, at_ms, ended_ms)),
+        // A search of a past time keeps exactly the nodes that the memory
+        // held then, by the as-of rule.
+        window matches Window::Then(then) ==> (r <==> holds(then, at_ms, undated, ended_ms)),
         // So a search of now never keeps an ended node.
         window is Now && ended_ms is Some ==> !r,
 {
@@ -43,13 +38,7 @@ pub fn fits(window: Window, at_ms: i64, ended_ms: Option<i64>) -> (r: bool)
     match window {
         Window::Ever => true,
         Window::Now => ended_ms.is_none(),
-        Window::Then(then) => {
-            at_ms <= then
-                && match ended_ms {
-                    None => true,
-                    Some(end) => end > then,
-                }
-        }
+        Window::Then(then) => held(then, at_ms, undated, ended_ms),
     }
     // mirror-end fits
 }

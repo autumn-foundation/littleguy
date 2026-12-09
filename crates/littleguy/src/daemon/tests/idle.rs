@@ -101,5 +101,6 @@ async fn an_idle_tick_still_answers_the_assistant() {
     else {
         panic!("no reply");
     };
-    assert!(text.contains("and coffee"), "{text}");
+    // The assertion prints no reply, so a failure logs no conversation.
+    assert!(text.contains("and coffee"));
 }

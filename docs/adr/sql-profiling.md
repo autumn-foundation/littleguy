@@ -54,7 +54,11 @@ schema version. Four reads change:
   the opening snapshot again. A long run made each page quadratic in its
   events. Now one pass reads the type, the name and the message id of
   each event of the run once, and a second read takes the one state that
-  each turn shows.
+  each turn shows. The engine runs each op in its own run, so those two
+  reads ran once per turn: 138 statements to open a conversation of 68
+  turns. Now one statement reads the events of every run of the
+  conversation, and one more reads every state, by a JSON list of keys.
+  `docs/sql-profiles/conversation-open-statements/` keeps the counters.
 - **The open of a past conversation.** It numbered every op of the
   history by the clears before it, twice for each open: once to check the
   id and once to read the turns. So its work grew with the whole history.

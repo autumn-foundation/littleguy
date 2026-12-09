@@ -8,7 +8,7 @@
 //! comes from another source, as a chat service message does, so it is an
 //! op and no turn. Then it reads the listing of the past conversations and
 //! opens four of them: the oldest, the middle one, the newest past one and
-//! the live one.
+//! the live one. Last it opens the conversation of the most turns alone.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -363,7 +363,36 @@ fn reads(socket: &Path, report: &mut String) -> Result<Vec<i64>> {
         picks.len()
     );
     phase(report, &title, &after_list, &after_open)?;
+    longest(socket, &listing, report)?;
     Ok(ids)
+}
+
+/// Opens the conversation of the most turns alone, and reports it. Its
+/// statement count shows whether one open grows with its turns.
+fn longest(socket: &Path, listing: &Value, report: &mut String) -> Result<()> {
+    let Some((id, count)) = listing["entries"]
+        .as_array()
+        .context("the listing holds no entries")?
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_i64()?, entry["turns"].as_i64()?)))
+        .max_by_key(|&(id, count)| (count, id))
+    else {
+        return Ok(());
+    };
+    let before = snapshot(socket)?;
+    let answer = ask(
+        socket,
+        &serde_json::json!({"kind": "conversation", "id": id}),
+    )?;
+    let Some(shown) = answer["turns"].as_array() else {
+        bail!("conversation {id} did not open: {answer}");
+    };
+    let after = snapshot(socket)?;
+    let title = format!(
+        "Open the longest conversation ({id}, {count} turns of the person, {} turns shown)",
+        shown.len()
+    );
+    phase(report, &title, &before, &after)
 }
 
 /// Runs the harness.

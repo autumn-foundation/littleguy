@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 41] = [
+pub const ALL: [Feature; 42] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -63,6 +63,10 @@ pub const ALL: [Feature; 41] = [
     Feature {
         name: "scripts",
         on: cfg!(feature = "scripts"),
+    },
+    Feature {
+        name: "jobs",
+        on: cfg!(feature = "jobs"),
     },
     Feature {
         name: "auto-approve",
@@ -228,6 +232,7 @@ pub fn check(config: &Config) -> Result<()> {
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),
+        (config.jobs.is_some(), "[jobs]", "jobs"),
         (
             config
                 .sandbox

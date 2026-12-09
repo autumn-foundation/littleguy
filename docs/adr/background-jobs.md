@@ -1,0 +1,145 @@
+# ADR: Background jobs
+
+## Status
+
+Accepted, 2026-12-09. Mark, after a Coding agent measured its sandbox:
+"those limits are practically useless. We need the idea of background
+work. It starts a cargo build, and then waits for it to stop."
+
+It builds on [ADR: Coding in a project](coding-in-a-project.md). A job
+runs in a project once the engine release with read-write folders
+(autumn-harvest #2952) reaches littleguy.
+
+## Context
+
+A Coding agent on a Sprite measured its `run_code` sandbox:
+
+- 30 seconds of CPU time.
+- 64 MiB for one file that the code writes.
+- No network, which is the `[sandbox] network` key of the owner.
+
+The first two are not rules of the engine. They are the default limits of
+`SandboxPolicy::for_development()`, and littleguy gives the owner no key
+to change them. The engine takes any limit from the embedder, up to the
+kernel bounds: CPU time up to `u32::MAX` seconds, a wall clock up to a
+year, files up to 1 PiB.
+
+Higher limits alone do not help. A `run_code` call is one tool call of
+one turn. A cargo build of a real workspace takes minutes. While it runs,
+the turn blocks: the model sees nothing, a person in the chat waits, and
+the tool call can hit its own deadline first.
+
+Claude Code solves this with a background command. It starts a build,
+gets an id at once, and gets told when the build stops. In the meantime
+it can read files, answer the owner, or wait on purpose.
+
+## Decision
+
+### The owner sets the limits
+
+- **`[sandbox.limits]`** sets the limits of each `run_code` and
+  `run_script` call. `default` is what a call gets when it asks for
+  nothing. `max` is the highest that a call can ask for. Each key is
+  optional, and a missing key keeps the engine value:
+
+  ```toml
+  [sandbox.limits]
+  default = { timeout_secs = 30, cpu_secs = 30, memory_mib = 512, file_mib = 64 }
+  max = { timeout_secs = 600, cpu_secs = 2400, memory_mib = 4096, file_mib = 1024 }
+  ```
+
+  The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
+  `processes`, `open_files` and `output_kib`. A `default` above its `max`
+  fails `lg serve` at start.
+
+### A job runs in the background
+
+- **`[jobs]`** (feature `jobs`, on by default) turns jobs on. It needs
+  `[sandbox]`. A job runs on the backend, the files and the network of
+  `[sandbox]`, with limits of its own:
+
+  ```toml
+  [jobs]
+  running = 2
+  limits = { timeout_secs = 3600, cpu_secs = 14400, memory_mib = 8192, file_mib = 8192 }
+  ```
+
+  A missing key of `limits` keeps the job default: one hour, four hours
+  of CPU, 4 GiB of memory, 4 GiB for one file, 1024 processes, 65,536
+  open files and 1 MiB of each output stream. A job may ask for a shorter
+  timeout, never a longer one.
+- **`start_job`** takes what `run_code` takes: a runtime, the code,
+  arguments, stdin and files. It also copies the files of the workspace
+  in, as `run_code` does. It returns a job id at once. The job runs on a
+  task of the daemon, outside the turn.
+- **`start_job` waits where `run_code` waits.** The approval gate holds it
+  under the same `[sandbox] approve` rule, and it has the same effect as
+  `run_code` on the same backend. A tick may call it where a tick may
+  call `run_code`.
+- **`job_status`** returns one job, or every job that the daemon knows:
+  its state, its runtime, how long it ran, and, once it ended, its exit
+  status and the tail of stdout and stderr. Its output may hold outside
+  text, so it carries `untrusted_input`.
+- **`job_wait`** waits for one job to end, for at most `wait_secs`: up
+  to eight minutes, one minute under the tool timeout of the engine. It
+  returns what `job_status` returns. A model that has nothing else to do calls it
+  in a loop. A model that has other work starts the job, does the work,
+  and waits later.
+- **`job_cancel`** stops a running job.
+- **A job that ends books a wake.** A turn can end before its job ends.
+  The end of the job then books a wake one minute ahead, with the fixed
+  prompt of ADR 0023. The wake text names the job and its exit status. A
+  `job_status` or `job_wait` call that sees the end first cancels that
+  wake, so a model that waited is not woken again.
+- **A running job holds the Sprite.** Each job holds a Sprite task (ADR
+  0051) until it ends, so a pause never cuts a build.
+- **At most `running` jobs run at once.** A `start_job` past the cap is
+  refused, and the refusal names the running jobs.
+
+```mermaid
+sequenceDiagram
+  participant M as model
+  participant D as lg daemon
+  participant S as sandbox
+  M->>D: start_job (cargo build)
+  D->>S: run, on a task of the daemon
+  D-->>M: job id
+  M->>D: project_read, answer the owner
+  M->>D: job_wait (up to eight minutes)
+  S-->>D: outcome
+  D-->>M: exit status, output tail
+  Note over D: a job that ends after the turn books a wake
+```
+
+### What a job does not do
+
+- **A job writes no workspace file.** The engine writes the files of a
+  `run_code` call back when the call ends. A job ends after its call, so
+  its changes to the copied workspace are lost. A job that must keep
+  files works in a project folder, once a run can bind one.
+- **A job does not outlive the daemon.** The registry is in memory, and
+  the engine kills the process when the daemon stops. After a restart,
+  `job_status` does not know the old ids. The ids carry the start time of
+  the daemon, so an old id never names a new job.
+- **A job shows no output while it runs.** The engine returns the output
+  of a run when the run ends. A live tail needs a streaming outcome from
+  the engine.
+
+## Options
+
+| Option | Result |
+|---|---|
+| Raise the `run_code` limits only | Rejected alone. A long build still blocks the turn and can pass the deadline of the call. Kept as `[sandbox.limits]`. |
+| A `background` flag on `run_code` | Rejected. `run_code` is the engine tool, and its outcome is a run outcome. A job id is a different answer. |
+| A durable engine activity with heartbeats | Rejected for now. The turn would still block on the activity. A wake gives the same notice with no engine change. |
+| Jobs in the daemon, with a wake at the end | Accepted. |
+
+## Consequences
+
+- An agent can run a build or a test suite for an hour, and stay
+  responsive while it runs.
+- The owner bounds each job, and the number of jobs, in the config.
+- A build in a project needs the engine release with read-write folders.
+  Until then, a job works on the code and files that it is given and the
+  copied workspace.
+- A live output tail and jobs that survive a restart stay open.

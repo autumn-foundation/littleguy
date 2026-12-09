@@ -42,6 +42,8 @@ repo = "autumn-foundation/littleguy"
 [sandbox]
 backend = "process"
 
+[jobs]
+
 [approvals]
 
 [flow]

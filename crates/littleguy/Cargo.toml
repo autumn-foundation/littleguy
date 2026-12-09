@@ -54,6 +54,7 @@ tower = { version = "0.5", optional = true, default-features = false, features =
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio-util = { version = "0.7", optional = true }
+base64 = { version = "0.23", optional = true }
 autumn-plugin-markstream = "0.4"
 opentelemetry = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
@@ -64,7 +65,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "aletheia", "semantic-reasoning", "clock", "otel", "ahead", "lately"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "otel", "ahead", "lately"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -100,6 +101,11 @@ sandbox = ["autumn-harvest/sandbox-activities", "autumn-harvest-agent/sandbox"]
 # `[scripts]`: `propose_script`, `run_script` and the Scripts tab. The owner
 # accepts a script once, and a tick may run it (ADR 0046). Needs `sandbox`.
 scripts = ["sandbox", "littleguy-stores/scripts", "dep:sha2", "dep:tokio-util"]
+# `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job
+# runs code outside the turn, with the limits of `[jobs]`, holds the Sprite
+# while it runs, and books a wake when it ends (ADR `background-jobs`).
+# Needs `sandbox`.
+jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]

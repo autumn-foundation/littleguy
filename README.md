@@ -872,6 +872,47 @@ Three things to know:
 come with the `scripts` feature, which is on by default and needs
 `sandbox`.
 
+## Sandbox limits and background jobs
+
+Each `run_code` and `run_script` call gets 30 seconds of CPU and 64 MiB
+for one file by default. That is too little for a build. Set the limits
+of a call in `[sandbox.limits]`:
+
+```toml
+[sandbox.limits]
+default = { timeout_secs = 60, cpu_secs = 120, file_mib = 512 }  # what a call gets
+max = { timeout_secs = 600, cpu_secs = 2400 }                    # the most it can ask for
+```
+
+The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
+`processes`, `open_files` and `output_kib`. A missing key keeps the
+engine value.
+
+A build still blocks the turn while it runs. With `[jobs]`, littleguy runs
+it in the background instead:
+
+```toml
+[jobs]
+running = 2   # optional; jobs at once, 1 to 16
+limits = { timeout_secs = 3600, memory_mib = 8192 }  # optional
+```
+
+`start_job` takes what `run_code` takes and returns a job id at once. The
+job runs outside the turn. `job_wait` waits for it for up to eight minutes
+a call, `job_status` shows its outcome and the end of its output, and
+`job_cancel` stops it. If the turn ends first, the end of the job books a
+wake, so littleguy looks at the outcome on its own. `start_job` waits for
+your approval where `run_code` does.
+
+A job gets one hour, four hours of CPU, 4 GiB of memory and 4 GiB for
+one file, unless `limits` says otherwise. On the `process` backend, a
+limit that you leave out stays under the hard limits of the daemon. A
+running job holds the Sprite awake. A job does not outlive the daemon,
+and it writes no workspace file back.
+[ADR: Background jobs](docs/adr/background-jobs.md) explains the design.
+Jobs come with the `jobs` feature, which is on by default and needs
+`sandbox`.
+
 ## Run it in a container
 
 The `process` sandbox backend runs only on Linux. On a Mac, the container

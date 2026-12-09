@@ -741,6 +741,9 @@ pub struct Extras {
     /// The sandbox of the saved scripts (ADR 0046).
     #[cfg(feature = "scripts")]
     pub scripts: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
+    /// The sandbox of the background jobs (ADR `background-jobs`).
+    #[cfg(feature = "jobs")]
+    pub jobs: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
     /// The tools of the MCP servers.
     pub mcp: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
     /// The Google API of the owner, for the `[google]` tools.
@@ -934,6 +937,8 @@ impl Daemon {
             sandbox,
             #[cfg(feature = "scripts")]
             scripts: crate::scripts::runtime(config)?,
+            #[cfg(feature = "jobs")]
+            jobs: crate::jobs::runtime(config)?,
             ..Extras::default()
         };
         Self::open_with(db, config, model, owner_uid, discord, extras)
@@ -994,6 +999,10 @@ impl Daemon {
             scripts_dir: crate::scripts::Dir::default(),
             #[cfg(feature = "scripts")]
             scripts_default: None,
+            #[cfg(feature = "jobs")]
+            jobs_runtime: extras.jobs,
+            #[cfg(feature = "jobs")]
+            jobs: None,
             tenant: extras.tenant,
             keys: extras.keys,
             #[cfg(feature = "aletheia")]
@@ -5653,6 +5662,8 @@ mod tests {
                 "script_draft",
                 "scripts",
                 "route",
+                "job",
+                "jobs",
             ]
             .iter()
             .any(|key| result.get(key).is_some())
@@ -8751,6 +8762,10 @@ mod tests {
     mod google;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     mod idle;
+    // The test backend lives with the scripts, and the wake with the
+    // follow-ups.
+    #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
+    mod jobs;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]

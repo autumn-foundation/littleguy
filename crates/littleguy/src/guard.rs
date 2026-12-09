@@ -28,7 +28,7 @@ use autumn_harvest_agent::{
 use littleguy_core::colleague::Verdict;
 use littleguy_stores::SqliteStores;
 
-use crate::sandbox::{ASK_REASON, Runtime, TOOL};
+use crate::sandbox::{ASK_REASON, Runtime, is_code};
 
 /// The reason that a `run_code` call waits under `approve = "untrusted"`.
 pub const UNTRUSTED_CODE_REASON: &str =
@@ -504,7 +504,7 @@ impl ApprovalGate {
 
     /// Why `call` always waits for a person, or `None`.
     fn ask_reason(&self, call: &ToolCall) -> Option<&'static str> {
-        if call.name == TOOL {
+        if is_code(&call.name) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -654,6 +654,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sandbox::TOOL;
 
     fn tool(name: &str, effect: ToolEffect, labels: &[&str]) -> Arc<dyn Tool> {
         let mut tool = FnTool::new(name, "A test tool.", json!({}), |_| async {
@@ -901,6 +902,31 @@ mod tests {
             ToolDecision::Allow
         );
         assert_eq!(local.decide_call(&code, None), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn a_job_waits_where_run_code_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
+        let job = ToolCall {
+            id: String::from("c-1"),
+            name: String::from(crate::sandbox::JOB_TOOL),
+            arguments: json!({"runtime": "sh", "code": "cargo build"}),
+        };
+        let always = ApprovalGate::new(
+            Arc::clone(&stores),
+            Code::Always,
+            Always::default(),
+            &FlowRules::new(),
+        );
+        assert_eq!(
+            always.decide_call(&job, None),
+            ToolDecision::RequireApproval {
+                reason: String::from(ASK_REASON)
+            }
+        );
+        let local = ApprovalGate::new(stores, Code::Never, Always::default(), &FlowRules::new());
+        assert_eq!(local.decide_call(&job, None), ToolDecision::Allow);
     }
 
     #[test]

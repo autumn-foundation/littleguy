@@ -51,6 +51,8 @@ mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
 mod house_keys;
+#[cfg(feature = "jobs")]
+mod jobs;
 mod memory;
 mod memory_health;
 #[cfg(feature = "aletheia")]
@@ -1654,6 +1656,8 @@ async fn start_owner(
             sandbox,
             #[cfg(feature = "scripts")]
             scripts: scripts::runtime(&config)?,
+            #[cfg(feature = "jobs")]
+            jobs: jobs::runtime(&config)?,
             mcp,
             #[cfg(feature = "google")]
             google: google_api(&config, connections.as_ref()),

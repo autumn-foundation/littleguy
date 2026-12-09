@@ -25,7 +25,8 @@ use anyhow::Context;
 use anyhow::Result;
 #[cfg(feature = "sandbox")]
 use autumn_harvest::sandbox::{
-    NetworkPolicy, SandboxBackend as Backend, SandboxPolicy, SandboxRuntime,
+    NetworkPolicy, SandboxBackend as Backend, SandboxLimits as EngineLimits, SandboxPolicy,
+    SandboxRuntime,
 };
 use autumn_harvest_agent::AgentHarness;
 #[cfg(feature = "sandbox")]
@@ -37,6 +38,16 @@ use littleguy_core::{SandboxApprove, SandboxConfig};
 /// The name of the tool. The engine names it the same way, and a test
 /// checks that.
 pub const TOOL: &str = "run_code";
+
+/// The name of the tool that starts a background job (ADR
+/// `background-jobs`). The approval gate holds it as it holds [`TOOL`].
+pub const JOB_TOOL: &str = "start_job";
+
+/// Whether the tool `name` runs code: `run_code`, or `start_job`.
+#[must_use]
+pub fn is_code(name: &str) -> bool {
+    name == TOOL || name == JOB_TOOL
+}
 
 /// The reason that a `run_code` call waits, for the approver.
 pub const ASK_REASON: &str = "the assistant wants to run code";
@@ -138,6 +149,20 @@ pub fn runtime_on(
     backend: Arc<dyn Backend>,
     config: &SandboxConfig,
 ) -> Result<Arc<SandboxRuntime>> {
+    let policy = policy_of(config);
+    let default_limits = overlay(policy.default_limits, &config.limits.default);
+    let max_limits = at_least(
+        overlay(policy.max_limits, &config.limits.max),
+        default_limits,
+        &config.limits.max,
+    );
+    runtime_with(backend, policy.with_limits(default_limits, max_limits))
+}
+
+#[cfg(feature = "sandbox")]
+/// The policy of `config` with the engine limits: the backend minimum and
+/// the network of `config`.
+fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     let policy = match config.backend {
         SandboxBackend::Process => SandboxPolicy::for_development(),
         SandboxBackend::Firecracker(_) => SandboxPolicy::default(),
@@ -147,7 +172,191 @@ pub fn runtime_on(
     } else {
         NetworkPolicy::Deny
     };
-    let policy = SandboxPolicy { network, ..policy };
+    SandboxPolicy { network, ..policy }
+}
+
+#[cfg(feature = "sandbox")]
+/// The limits of a job when `[jobs] limits` leaves a key out (ADR
+/// `background-jobs`). A cargo build of a real workspace fits them.
+pub const JOB_LIMITS: EngineLimits = EngineLimits {
+    wall_clock_ms: 60 * 60 * 1000,
+    cpu_seconds: 4 * 60 * 60,
+    memory_bytes: 4 << 30,
+    max_processes: 1024,
+    max_file_bytes: 4 << 30,
+    max_open_files: 65_536,
+    max_output_bytes: 1 << 20,
+};
+
+#[cfg(feature = "sandbox")]
+/// The runtime of the jobs: the backend and the network of `config`, and
+/// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
+/// job gets the full limits when it asks for nothing, and may ask for less.
+///
+/// # Errors
+///
+/// Returns an error when the backend does not start, or cannot meet the
+/// policy.
+pub fn job_runtime(
+    config: &SandboxConfig,
+    limits: &littleguy_core::RunLimits,
+    running: u32,
+) -> Result<Arc<SandboxRuntime>> {
+    let backend: Arc<dyn Backend> = match &config.backend {
+        SandboxBackend::Process => process(&config.files)?,
+        SandboxBackend::Firecracker(fc) => firecracker(fc)?,
+    };
+    job_runtime_on(backend, config, limits, running)
+}
+
+#[cfg(feature = "sandbox")]
+/// [`job_runtime`] on `backend`.
+///
+/// # Errors
+///
+/// Returns an error when the backend cannot meet the policy.
+pub fn job_runtime_on(
+    backend: Arc<dyn Backend>,
+    config: &SandboxConfig,
+    limits: &littleguy_core::RunLimits,
+    running: u32,
+) -> Result<Arc<SandboxRuntime>> {
+    let mut limits_of_job = overlay(JOB_LIMITS, limits);
+    // A child process cannot raise a hard rlimit of the daemon, and the
+    // engine refuses a policy above one. A Firecracker run sets its own.
+    if matches!(config.backend, SandboxBackend::Process) {
+        limits_of_job = under_host(limits_of_job, limits);
+    }
+    let limits = limits_of_job;
+    let policy = policy_of(config).with_limits(limits, limits);
+    let runtime = SandboxRuntime::new(backend, policy)
+        .map_err(|error| anyhow::anyhow!("the job sandbox does not start: {}", error.message()))?
+        .with_max_concurrent(usize::try_from(running).unwrap_or(1).max(1));
+    Ok(Arc::new(runtime))
+}
+
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+/// `limits`, held under the hard rlimits of the daemon in each key that
+/// `set` leaves out. A key that the owner names stays as it is, so a value
+/// above the host fails at start and the engine names the key.
+fn under_host(limits: EngineLimits, set: &littleguy_core::RunLimits) -> EngineLimits {
+    use autumn_harvest::sandbox::exec::DATA_HEADROOM_BYTES;
+    use rustix::process::{Resource, getrlimit};
+    // `None` is no hard limit. The engine sets the CPU hard limit one
+    // second past the soft one, and the data limit with a headroom.
+    let cap = |value: u64, resource: Resource, extra: u64, named: bool| match getrlimit(resource)
+        .maximum
+    {
+        Some(hard) if !named => value.min(hard.saturating_sub(extra).max(1)),
+        _ => value,
+    };
+    let cap32 = |value: u32, resource: Resource, named: bool| {
+        u32::try_from(cap(u64::from(value), resource, 0, named)).unwrap_or(value)
+    };
+    EngineLimits {
+        cpu_seconds: cap(limits.cpu_seconds, Resource::Cpu, 1, set.cpu_secs.is_some()),
+        memory_bytes: cap(
+            limits.memory_bytes,
+            Resource::Data,
+            DATA_HEADROOM_BYTES,
+            set.memory_mib.is_some(),
+        ),
+        max_file_bytes: cap(
+            limits.max_file_bytes,
+            Resource::Fsize,
+            0,
+            set.file_mib.is_some(),
+        ),
+        max_open_files: cap32(
+            limits.max_open_files,
+            Resource::Nofile,
+            set.open_files.is_some(),
+        ),
+        max_processes: cap32(
+            limits.max_processes,
+            Resource::Nproc,
+            set.processes.is_some(),
+        ),
+        ..limits
+    }
+}
+
+#[cfg(all(feature = "sandbox", not(target_os = "linux")))]
+/// `limits` as they are: the process backend runs only on Linux.
+const fn under_host(limits: EngineLimits, _set: &littleguy_core::RunLimits) -> EngineLimits {
+    limits
+}
+
+#[cfg(feature = "sandbox")]
+/// The engine limits of `base`, with each key of `limits` that is set.
+#[must_use]
+pub fn overlay(base: EngineLimits, limits: &littleguy_core::RunLimits) -> EngineLimits {
+    let kib = |kib: u64| kib.saturating_mul(1 << 10);
+    let mib = |mib: u64| mib.saturating_mul(1 << 20);
+    EngineLimits {
+        wall_clock_ms: limits
+            .timeout_secs
+            .map_or(base.wall_clock_ms, |secs| secs.saturating_mul(1000)),
+        cpu_seconds: limits.cpu_secs.unwrap_or(base.cpu_seconds),
+        memory_bytes: limits.memory_mib.map_or(base.memory_bytes, mib),
+        max_processes: limits.processes.unwrap_or(base.max_processes),
+        max_file_bytes: limits.file_mib.map_or(base.max_file_bytes, mib),
+        max_open_files: limits.open_files.unwrap_or(base.max_open_files),
+        max_output_bytes: limits.output_kib.map_or(base.max_output_bytes, kib),
+    }
+}
+
+#[cfg(feature = "sandbox")]
+/// `max`, raised to `default` in each key that `set` leaves out. An owner
+/// who raises a default and names no maximum means the default to hold.
+/// A key that `set` names stays as it is, and the config check already
+/// refuses a default above it.
+#[must_use]
+pub fn at_least(
+    max: EngineLimits,
+    default: EngineLimits,
+    set: &littleguy_core::RunLimits,
+) -> EngineLimits {
+    let pick = |max: u64, default: u64, named: bool| if named { max } else { max.max(default) };
+    let pick32 = |max: u32, default: u32, named: bool| if named { max } else { max.max(default) };
+    EngineLimits {
+        wall_clock_ms: pick(
+            max.wall_clock_ms,
+            default.wall_clock_ms,
+            set.timeout_secs.is_some(),
+        ),
+        cpu_seconds: pick(max.cpu_seconds, default.cpu_seconds, set.cpu_secs.is_some()),
+        memory_bytes: pick(
+            max.memory_bytes,
+            default.memory_bytes,
+            set.memory_mib.is_some(),
+        ),
+        max_processes: pick32(
+            max.max_processes,
+            default.max_processes,
+            set.processes.is_some(),
+        ),
+        max_file_bytes: pick(
+            max.max_file_bytes,
+            default.max_file_bytes,
+            set.file_mib.is_some(),
+        ),
+        max_open_files: pick32(
+            max.max_open_files,
+            default.max_open_files,
+            set.open_files.is_some(),
+        ),
+        max_output_bytes: pick(
+            max.max_output_bytes,
+            default.max_output_bytes,
+            set.output_kib.is_some(),
+        ),
+    }
+}
+
+#[cfg(feature = "sandbox")]
+/// The runtime of `policy` on `backend`.
+fn runtime_with(backend: Arc<dyn Backend>, policy: SandboxPolicy) -> Result<Arc<SandboxRuntime>> {
     let runtime = SandboxRuntime::new(backend, policy)
         .map_err(|error| anyhow::anyhow!("the sandbox does not start: {}", error.message()))?;
     Ok(Arc::new(runtime))
@@ -236,6 +445,165 @@ fn firecracker(config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 
 #[cfg(all(test, feature = "sandbox"))]
 mod tests {
+    use autumn_harvest::sandbox::policy::{DEFAULT_LIMITS, MAX_LIMITS};
+    use littleguy_core::RunLimits;
+
+    use super::*;
+
+    #[test]
+    fn no_owner_limit_keeps_the_engine_limits() {
+        assert_eq!(
+            overlay(DEFAULT_LIMITS, &RunLimits::default()),
+            DEFAULT_LIMITS
+        );
+    }
+
+    #[test]
+    fn an_owner_limit_replaces_its_key_in_engine_units() {
+        let limits = RunLimits {
+            timeout_secs: Some(90),
+            cpu_secs: Some(600),
+            memory_mib: Some(1024),
+            file_mib: Some(2048),
+            processes: Some(512),
+            open_files: Some(4096),
+            output_kib: Some(64),
+        };
+        let out = overlay(DEFAULT_LIMITS, &limits);
+        assert_eq!(out.wall_clock_ms, 90_000);
+        assert_eq!(out.cpu_seconds, 600);
+        assert_eq!(out.memory_bytes, 1 << 30);
+        assert_eq!(out.max_file_bytes, 2 << 30);
+        assert_eq!(out.max_processes, 512);
+        assert_eq!(out.max_open_files, 4096);
+        assert_eq!(out.max_output_bytes, 64 << 10);
+    }
+
+    #[test]
+    fn a_raised_default_raises_a_max_that_the_owner_left_out() {
+        let set = RunLimits {
+            timeout_secs: Some(900),
+            ..RunLimits::default()
+        };
+        let default = overlay(DEFAULT_LIMITS, &set);
+        let max = at_least(
+            overlay(MAX_LIMITS, &RunLimits::default()),
+            default,
+            &RunLimits::default(),
+        );
+        assert_eq!(max.wall_clock_ms, 900_000);
+        assert_eq!(max.cpu_seconds, MAX_LIMITS.cpu_seconds);
+        let named = RunLimits {
+            timeout_secs: Some(120),
+            ..RunLimits::default()
+        };
+        let kept = at_least(overlay(MAX_LIMITS, &named), default, &named);
+        assert_eq!(kept.wall_clock_ms, 120_000, "a named max stays");
+    }
+
+    fn config(limits: littleguy_core::SandboxLimits) -> SandboxConfig {
+        SandboxConfig {
+            backend: SandboxBackend::Process,
+            network: false,
+            approve: littleguy_core::SandboxApprove::Always,
+            files: SandboxFiles::Shared,
+            limits,
+        }
+    }
+
+    #[test]
+    fn the_runtime_takes_the_owner_limits() {
+        let limits = littleguy_core::SandboxLimits {
+            default: RunLimits {
+                cpu_secs: Some(120),
+                file_mib: Some(512),
+                ..RunLimits::default()
+            },
+            max: RunLimits {
+                timeout_secs: Some(1800),
+                ..RunLimits::default()
+            },
+        };
+        let runtime = runtime(&config(limits)).unwrap();
+        let policy = runtime.policy();
+        assert_eq!(policy.default_limits.cpu_seconds, 120);
+        assert_eq!(policy.default_limits.max_file_bytes, 512 << 20);
+        assert_eq!(policy.max_limits.wall_clock_ms, 1_800_000);
+        assert_eq!(policy.max_limits.max_file_bytes, 512 << 20);
+    }
+
+    #[test]
+    fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {
+        let runtime = job_runtime(&config(Default::default()), &RunLimits::default(), 2).unwrap();
+        let policy = runtime.policy();
+        let bounded = under_host(JOB_LIMITS, &RunLimits::default());
+        assert_eq!(policy.default_limits, bounded);
+        assert_eq!(policy.max_limits, bounded);
+        assert_eq!(bounded.wall_clock_ms, JOB_LIMITS.wall_clock_ms);
+        let raised = RunLimits {
+            timeout_secs: Some(7200),
+            ..RunLimits::default()
+        };
+        let runtime = job_runtime(&config(Default::default()), &raised, 2).unwrap();
+        assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_gets_room_for_a_build() {
+        use autumn_harvest::sandbox::SandboxRequest;
+        use tokio_util::sync::CancellationToken;
+        // The agent measured 64 MiB a file and 30 s of CPU. A job gets the
+        // job limits, under the hard limits of this host. In `sh`,
+        // `ulimit -f` counts blocks of 512 bytes.
+        let runtime = job_runtime(&config(Default::default()), &RunLimits::default(), 1).unwrap();
+        let out = runtime
+            .run(
+                &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        let limits = under_host(JOB_LIMITS, &RunLimits::default());
+        assert_eq!(
+            lines,
+            [
+                (limits.max_file_bytes >> 9).to_string(),
+                limits.cpu_seconds.to_string()
+            ],
+            "{out:?}"
+        );
+        assert!(limits.max_file_bytes > 64 << 20, "{limits:?}");
+        assert!(limits.cpu_seconds > 30, "{limits:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_code_gets_the_owner_limits() {
+        use autumn_harvest::sandbox::SandboxRequest;
+        use tokio_util::sync::CancellationToken;
+        let limits = littleguy_core::SandboxLimits {
+            default: RunLimits {
+                cpu_secs: Some(600),
+                file_mib: Some(1024),
+                ..RunLimits::default()
+            },
+            max: RunLimits::default(),
+        };
+        let runtime = runtime(&config(limits)).unwrap();
+        let out = runtime
+            .run(
+                &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        // In `sh`, `ulimit -f` counts blocks of 512 bytes: 1 GiB.
+        assert_eq!(lines, ["2097152", "600"], "{out:?}");
+    }
+
     #[cfg(test)]
     #[cfg(target_os = "linux")]
     mod files {
@@ -271,6 +639,7 @@ mod tests {
                 network: false,
                 approve: SandboxApprove::Always,
                 files,
+                limits: littleguy_core::SandboxLimits::default(),
             })
             .unwrap();
             let out = runtime

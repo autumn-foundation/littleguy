@@ -267,12 +267,16 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod jobs;
 mod projects;
 mod schema;
 mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use jobs::{
+    DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
+};
 pub use projects::{
     DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectsConfig, is_project_name,
 };
@@ -457,6 +461,9 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
+    /// The jobs section is not valid.
+    #[error("the jobs section is not valid: {0}")]
+    Jobs(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -2360,6 +2367,8 @@ pub struct SandboxConfig {
     pub approve: SandboxApprove,
     /// What files the code of the `process` backend sees (ADR 0064).
     pub files: SandboxFiles,
+    /// The limits of each call (ADR `background-jobs`).
+    pub limits: SandboxLimits,
 }
 
 /// What files the code of the `process` backend sees (ADR 0064).
@@ -2437,6 +2446,9 @@ struct RawSandbox {
     files: Option<String>,
     /// More absolute paths that the code reads with `files = "private"`.
     read_only: Option<Vec<PathBuf>>,
+    /// The limits of each `run_code` and `run_script` call.
+    #[serde(default)]
+    limits: SandboxLimits,
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2497,11 +2509,13 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "approve = \"local\" needs files = \"private\" on the process backend, so the code cannot reach the daemon",
         )));
     }
+    raw.limits.check()?;
     Ok(SandboxConfig {
         backend,
         network: raw.network.unwrap_or(false),
         approve: raw.approve,
         files,
+        limits: raw.limits,
     })
 }
 
@@ -2980,6 +2994,8 @@ struct Raw {
     sandbox: Option<RawSandbox>,
     /// The saved scripts, when the config has the section.
     scripts: Option<RawScripts>,
+    /// The jobs that run outside a turn, when the config has the section.
+    jobs: Option<jobs::RawJobs>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -3680,6 +3696,9 @@ pub struct Config {
     pub sandbox: Option<SandboxConfig>,
     /// The saved scripts, when the config has the section.
     pub scripts: Option<ScriptsConfig>,
+    /// The jobs that run outside a turn, when the config has the section
+    /// (ADR `background-jobs`).
+    pub jobs: Option<JobsConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -3758,6 +3777,7 @@ impl Config {
             tools: ToolsConfig::default(),
             sandbox: None,
             scripts: None,
+            jobs: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -3821,6 +3841,10 @@ impl Config {
             .map(|raw| heartbeat(raw, &memory.timezone))
             .transpose()?;
         let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
+        let jobs_section = raw
+            .jobs
+            .map(|raw| jobs::jobs(raw, sandbox_section.as_ref()))
+            .transpose()?;
         if raw.fleet.is_some() {
             return Err(ConfigError::Durability(String::from(
                 "[fleet] is now [durability], with the same keys less tenants. Rename the section",
@@ -3863,6 +3887,7 @@ impl Config {
             tools: tools_section,
             sandbox: sandbox_section,
             scripts: scripts_section,
+            jobs: jobs_section,
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),
@@ -4362,6 +4387,7 @@ mod tests {
                 network: false,
                 approve: SandboxApprove::Always,
                 files: SandboxFiles::Shared,
+                limits: SandboxLimits::default(),
             })
         );
         let trusting = Config::parse(

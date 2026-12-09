@@ -1,0 +1,454 @@
+use std::sync::Mutex;
+use std::time::Duration;
+
+use autumn_harvest::sandbox::runtime::BoxFuture;
+use autumn_harvest::sandbox::{
+    IsolationLevel, RunStatus, SandboxBackend, SandboxError, SandboxJob, SandboxOutcome,
+    SandboxPolicy,
+};
+use tokio::sync::Semaphore;
+
+use super::*;
+
+/// A backend that holds each run until the test adds a permit, or the run
+/// is cancelled. A run prints its code, and exits with the code `exit`.
+#[derive(Debug)]
+struct GateBackend {
+    gate: Arc<Semaphore>,
+    exit: i32,
+    stdout: Option<String>,
+}
+
+impl GateBackend {
+    fn new(exit: i32) -> Self {
+        Self {
+            gate: Arc::new(Semaphore::new(0)),
+            exit,
+            stdout: None,
+        }
+    }
+}
+
+impl SandboxBackend for GateBackend {
+    fn isolation(&self) -> IsolationLevel {
+        IsolationLevel::Process
+    }
+
+    fn supports_network(&self) -> bool {
+        true
+    }
+
+    fn execute(
+        &self,
+        job: SandboxJob,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+        let gate = Arc::clone(&self.gate);
+        let exit = self.exit;
+        let stdout = self.stdout.clone().unwrap_or_else(|| {
+            job.plan
+                .files
+                .iter()
+                .map(|file| String::from_utf8_lossy(&file.content).into_owned())
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        Box::pin(async move {
+            tokio::select! {
+                permit = gate.acquire() => {
+                    permit.map_err(|_| SandboxError::Cancelled)?.forget();
+                }
+                () = cancel.cancelled() => return Err(SandboxError::Cancelled),
+            }
+            Ok(SandboxOutcome {
+                status: RunStatus::Exited { code: exit },
+                stdout_bytes: stdout.len() as u64,
+                stdout,
+                stderr: String::from("warning: one"),
+                stderr_bytes: 12,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                outputs: Vec::new(),
+                skipped_outputs: Vec::new(),
+                duration_ms: 1,
+                isolation: IsolationLevel::Process,
+                image: None,
+            })
+        })
+    }
+}
+
+/// A waker that records what it booked and cancelled.
+#[derive(Debug, Default)]
+struct FakeWaker {
+    booked: Mutex<Vec<(String, String)>>,
+    cancelled: Mutex<Vec<i64>>,
+}
+
+impl Waker for FakeWaker {
+    fn book(&self, key: &str, about: &str) -> Option<i64> {
+        let mut booked = self.booked.lock().unwrap();
+        booked.push((key.to_owned(), about.to_owned()));
+        Some(i64::try_from(booked.len()).unwrap())
+    }
+
+    fn cancel(&self, wake: i64) {
+        self.cancelled.lock().unwrap().push(wake);
+    }
+}
+
+struct Fixture {
+    jobs: Arc<Jobs>,
+    gate: Arc<Semaphore>,
+    waker: Arc<FakeWaker>,
+}
+
+fn fixture_with(backend: GateBackend, running: u32) -> Fixture {
+    let gate = Arc::clone(&backend.gate);
+    let limits = crate::sandbox::JOB_LIMITS;
+    let policy = SandboxPolicy::for_development().with_limits(limits, limits);
+    let runtime = Arc::new(SandboxRuntime::new(Arc::new(backend), policy).unwrap());
+    let waker = Arc::new(FakeWaker::default());
+    let jobs = Arc::new(Jobs::new(
+        runtime,
+        running,
+        Some(Arc::clone(&waker) as Arc<dyn Waker>),
+        false,
+    ));
+    Fixture { jobs, gate, waker }
+}
+
+fn fixture(running: u32) -> Fixture {
+    fixture_with(GateBackend::new(0), running)
+}
+
+fn job(code: &str) -> StartJob {
+    StartJob {
+        runtime: String::from("sh"),
+        code: code.to_owned(),
+        args: Vec::new(),
+        stdin: None,
+        files: Vec::new(),
+        env: BTreeMap::new(),
+        timeout_secs: None,
+    }
+}
+
+/// Waits until the job `id` ended, with no status call that sees it.
+async fn ended(jobs: &Jobs, id: &JobId) {
+    let mut end = lock(&jobs.registry).jobs[id].end.clone();
+    end.wait_for(Option::is_some).await.unwrap();
+    // The task books the wake right after it sends the end.
+    for _ in 0..100 {
+        if lock(&jobs.registry).jobs[id].wake.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_job_runs_in_the_background_and_ends() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("cargo build"), &[]).unwrap();
+    let running = f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(running["state"], "running");
+    f.gate.add_permits(1);
+    let done = f
+        .jobs
+        .wait(id.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(done["state"], "ended");
+    assert_eq!(done["outcome"], "exited 0");
+    assert_eq!(done["exit_code"], 0);
+    assert_eq!(done["stdout"], "cargo build");
+    assert_eq!(done["stderr"], "warning: one");
+}
+
+#[tokio::test]
+async fn a_wait_that_ends_first_returns_a_running_job() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("sleep"), &[]).unwrap();
+    let view = f
+        .jobs
+        .wait(id.as_str(), Duration::from_millis(20))
+        .await
+        .unwrap();
+    assert_eq!(view["state"], "running");
+}
+
+#[tokio::test]
+async fn a_retried_call_starts_no_second_job() {
+    let f = fixture(2);
+    let first = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let again = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(f.jobs.list()["jobs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_cap_refuses_a_job_past_it() {
+    let f = fixture(1);
+    let first = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let error = f.jobs.start("call-2", job("b"), &[]).unwrap_err();
+    assert!(
+        error.message().contains(first.as_str()),
+        "{}",
+        error.message()
+    );
+    f.gate.add_permits(1);
+    f.jobs
+        .wait(first.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(f.jobs.start("call-2", job("b"), &[]).is_ok());
+}
+
+#[tokio::test]
+async fn a_cancel_stops_a_running_job() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    assert!(f.jobs.cancel(id.as_str()).unwrap());
+    let view = f
+        .jobs
+        .wait(id.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(view["outcome"], "cancelled");
+    assert!(!f.jobs.cancel(id.as_str()).unwrap(), "it ended already");
+}
+
+#[tokio::test]
+async fn an_unknown_id_is_refused() {
+    let f = fixture(2);
+    let error = f.jobs.status("nope").unwrap_err();
+    assert!(
+        error.message().contains("lg restarts"),
+        "{}",
+        error.message()
+    );
+    assert!(f.jobs.wait("nope", Duration::from_millis(1)).await.is_err());
+    assert!(f.jobs.cancel("nope").is_err());
+}
+
+#[tokio::test]
+async fn an_unseen_end_books_a_wake_and_a_status_cancels_it() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    let booked = f.waker.booked.lock().unwrap().clone();
+    assert_eq!(booked.len(), 1);
+    assert_eq!(booked[0].0, "job-end:call-1");
+    assert!(booked[0].1.contains(id.as_str()), "{}", booked[0].1);
+    assert!(booked[0].1.contains("exited 0"), "{}", booked[0].1);
+    f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(*f.waker.cancelled.lock().unwrap(), vec![1]);
+    f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(f.waker.cancelled.lock().unwrap().len(), 1, "one cancel");
+}
+
+#[tokio::test]
+async fn a_wait_that_sees_the_end_books_no_wake() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    let waiting = {
+        let jobs = Arc::clone(&f.jobs);
+        let id = id.clone();
+        tokio::spawn(async move { jobs.wait(id.as_str(), Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    f.gate.add_permits(1);
+    waiting.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let booked = f.waker.booked.lock().unwrap().len();
+    let cancelled = f.waker.cancelled.lock().unwrap().len();
+    // The wait may see the end before or after the task books. Either
+    // way, no wake stays.
+    assert_eq!(booked, cancelled, "booked {booked}, cancelled {cancelled}");
+}
+
+#[tokio::test]
+async fn the_workspace_is_copied_in_and_a_given_file_wins() {
+    let backend = GateBackend::new(0);
+    let f = fixture_with(backend, 2);
+    let mut start = job("main");
+    start.files.push(SandboxFile {
+        path: String::from("a.txt"),
+        text: Some(String::from("given")),
+        base64: None,
+        executable: false,
+    });
+    let workspace = [
+        SandboxFile {
+            path: String::from("a.txt"),
+            text: Some(String::from("workspace")),
+            base64: None,
+            executable: false,
+        },
+        SandboxFile {
+            path: String::from("b.txt"),
+            text: Some(String::from("kept")),
+            base64: None,
+            executable: false,
+        },
+    ];
+    let id = f.jobs.start("call-1", start, &workspace).unwrap();
+    f.gate.add_permits(1);
+    let view = f
+        .jobs
+        .wait(id.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let stdout = view["stdout"].as_str().unwrap();
+    assert!(stdout.contains("given"), "{stdout}");
+    assert!(stdout.contains("kept"), "{stdout}");
+    assert!(!stdout.contains("workspace"), "{stdout}");
+}
+
+#[tokio::test]
+async fn a_status_shows_the_tail_of_a_long_stream() {
+    let mut backend = GateBackend::new(1);
+    let long = format!("{}END", "x".repeat(TAIL_CHARS * 2));
+    backend.stdout = Some(long);
+    let f = fixture_with(backend, 2);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    f.gate.add_permits(1);
+    let view = f
+        .jobs
+        .wait(id.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let stdout = view["stdout"].as_str().unwrap();
+    assert_eq!(stdout.chars().count(), TAIL_CHARS);
+    assert!(stdout.ends_with("END"));
+    assert_eq!(view["stdout_cut"], true);
+    assert_eq!(view["outcome"], "exited 1");
+}
+
+#[tokio::test]
+async fn a_timeout_past_the_limit_is_refused() {
+    let f = fixture(2);
+    let mut start = job("a");
+    start.timeout_secs = Some(f.jobs.timeout_secs() + 1);
+    let error = f.jobs.start("call-1", start, &[]).unwrap_err();
+    assert!(
+        error.message().contains("timeout_secs"),
+        "{}",
+        error.message()
+    );
+    let mut zero = job("a");
+    zero.timeout_secs = Some(0);
+    assert!(f.jobs.start("call-2", zero, &[]).is_err());
+}
+
+#[tokio::test]
+async fn an_unknown_runtime_is_refused() {
+    let f = fixture(2);
+    let mut start = job("a");
+    start.runtime = String::from("cobol");
+    let error = f.jobs.start("call-1", start, &[]).unwrap_err();
+    assert!(error.message().contains("Runtimes"), "{}", error.message());
+}
+
+#[tokio::test]
+async fn the_registry_keeps_the_newest_ended_jobs() {
+    let f = fixture(1);
+    let mut ids = Vec::new();
+    for n in 0..=KEPT_ENDED + 1 {
+        let id = f.jobs.start(&format!("call-{n}"), job("a"), &[]).unwrap();
+        f.gate.add_permits(1);
+        f.jobs
+            .wait(id.as_str(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    // The next start prunes.
+    let last = f.jobs.start("call-last", job("a"), &[]).unwrap();
+    assert!(f.jobs.status(ids[0].as_str()).is_err(), "the oldest left");
+    assert!(f.jobs.status(ids[ids.len() - 1].as_str()).is_ok());
+    assert!(f.jobs.status(last.as_str()).is_ok());
+    // The call of a pruned job starts a new job, once a slot is free.
+    f.gate.add_permits(1);
+    f.jobs
+        .wait(last.as_str(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let again = f.jobs.start("call-0", job("a"), &[]).unwrap();
+    assert_ne!(again, ids[0]);
+}
+
+#[test]
+fn a_wait_ends_before_the_tool_timeout() {
+    let timeout = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT;
+    assert!(Duration::from_secs(MAX_WAIT_SECS) < timeout);
+    assert_eq!(wait_for(None), Duration::from_secs(MAX_WAIT_SECS));
+    assert_eq!(wait_for(Some(30)), Duration::from_secs(30));
+    assert_eq!(wait_for(Some(0)), Duration::from_secs(1));
+    assert_eq!(wait_for(Some(u64::MAX)), Duration::from_secs(MAX_WAIT_SECS));
+}
+
+#[test]
+fn ids_carry_the_start_in_base_36() {
+    assert_eq!(base36(0), "0");
+    assert_eq!(base36(35), "z");
+    assert_eq!(base36(36), "10");
+}
+
+#[tokio::test]
+async fn the_tools_offer_the_runtimes_and_the_effect_of_run_code() {
+    let f = fixture(2);
+    let tools = tools(&f.jobs);
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    assert_eq!(names, ["start_job", "job_status", "job_wait", "job_cancel"]);
+    let start = &tools[0];
+    assert!(crate::sandbox::is_code(start.name()));
+    // The process backend with no network may change host files.
+    assert_eq!(start.effect(), ToolEffect::Write);
+    assert!(start.uses_workspace());
+    assert_eq!(tools[1].effect(), ToolEffect::ReadOnly);
+    assert!(
+        tools[1]
+            .labels()
+            .iter()
+            .any(|l| l == labels::UNTRUSTED_INPUT)
+    );
+}
+
+#[tokio::test]
+async fn the_start_tool_runs_a_job_and_the_status_tool_lists_it() {
+    let f = fixture(2);
+    let tools = tools(&f.jobs);
+    let ctx = ToolContext {
+        run_id: autumn_harvest_agent::RunId::new("run-1"),
+        call_id: String::from("call-1"),
+        session_id: None,
+        step: 0,
+        workspace: None,
+    };
+    let started = tools[0]
+        .execute(json!({"runtime": "sh", "code": "true"}), &ctx)
+        .await
+        .unwrap();
+    let id = started["job"].as_str().unwrap().to_owned();
+    let listed = tools[1].execute(json!({}), &ctx).await.unwrap();
+    assert_eq!(listed["jobs"][0]["job"], id);
+    assert_eq!(listed["jobs"][0]["state"], "running");
+    f.gate.add_permits(1);
+    let done = tools[2]
+        .execute(json!({"job": id, "wait_secs": 5}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(done["state"], "ended");
+    let unknown = tools[0]
+        .execute(json!({"runtime": "sh", "code": "true", "nope": 1}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.message().contains("not valid"),
+        "{}",
+        unknown.message()
+    );
+}

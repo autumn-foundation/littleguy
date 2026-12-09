@@ -1,0 +1,112 @@
+//! Background jobs end to end on the daemon (ADR `background-jobs`): the
+//! assistant starts a job, the job ends after the turn, a wake is booked,
+//! and a status that sees the end cancels the wake.
+
+use std::time::Duration;
+
+use autumn_harvest::sandbox::SandboxBackend;
+use littleguy_core::{JobsConfig, RunLimits, SandboxApprove, SandboxBackend as BackendKind};
+
+use super::*;
+use crate::scripts::testing::EchoBackend;
+
+const START: &str =
+    r#"use start_job {"runtime": "sh", "code": "cargo build", "args": ["--release"]}"#;
+
+fn jobs_config() -> Config {
+    let mut config = config();
+    // `approve = "local"` with no network runs each call unasked.
+    config.sandbox = Some(littleguy_core::SandboxConfig {
+        backend: BackendKind::Process,
+        network: false,
+        approve: SandboxApprove::Local,
+        files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+    });
+    config.jobs = Some(JobsConfig {
+        running: 2,
+        limits: RunLimits::default(),
+    });
+    config
+}
+
+fn open_jobs(dir: &Path, config: &Config, backend: &Arc<EchoBackend>) -> Daemon {
+    let runtime = crate::sandbox::job_runtime_on(
+        Arc::clone(backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+        &RunLimits::default(),
+        2,
+    )
+    .unwrap();
+    let extras = Extras {
+        jobs: Some(runtime),
+        ..Extras::default()
+    };
+    Daemon::open_with(
+        &dir.join("lg.db"),
+        config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap()
+}
+
+fn text(response: &Response) -> String {
+    match response {
+        Response::Reply { text, .. } => text.clone(),
+        other => panic!("not a reply: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_ends_after_the_turn_and_books_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let config = jobs_config();
+    let mut daemon = open_jobs(dir.path(), &config, &backend);
+    let started = text(&daemon.handle_request(UID, request("j-1", START)).await);
+    assert!(started.contains("\"state\":\"running\""), "{started}");
+    let id = started
+        .split("\"job\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+    let stores = daemon.kit.stores().unwrap();
+    let mut wakes = Vec::new();
+    for _ in 0..200 {
+        wakes = stores.pending_wakes().unwrap();
+        if !wakes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(backend.runs(), 1);
+    assert_eq!(wakes.len(), 1, "the end booked a wake");
+    assert!(wakes[0].about.contains(&id), "{}", wakes[0].about);
+    assert!(wakes[0].about.contains("exited 0"), "{}", wakes[0].about);
+    let status = format!(r#"use job_status {{"job": "{id}"}}"#);
+    let seen = text(&daemon.handle_request(UID, request("j-2", &status)).await);
+    assert!(
+        seen.contains("--release"),
+        "the argv reached the run: {seen}"
+    );
+    assert!(
+        stores.pending_wakes().unwrap().is_empty(),
+        "a status that sees the end cancels the wake"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_without_jobs_has_no_job_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = jobs_config();
+    config.jobs = None;
+    let mut daemon = open_jobs(dir.path(), &config, &backend);
+    daemon.handle_request(UID, request("j-1", START)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.runs(), 0, "no [jobs], no job");
+}

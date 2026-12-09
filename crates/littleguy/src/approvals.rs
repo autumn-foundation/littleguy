@@ -285,7 +285,7 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
         .into_iter()
         .filter(|key| arguments.get(*key).is_some_and(|v| !v.is_null()))
         .collect();
-    if record.tool == crate::sandbox::TOOL && !extra.is_empty() {
+    if crate::sandbox::is_code(&record.tool) && !extra.is_empty() {
         let _ = write!(text, "\nIt also sets: {}.", extra.join(", "));
     }
     text

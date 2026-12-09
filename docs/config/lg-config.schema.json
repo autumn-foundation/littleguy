@@ -872,6 +872,27 @@
       ],
       "type": "object"
     },
+    "RawJobs": {
+      "additionalProperties": false,
+      "description": "The `[jobs]` section as the file holds it.",
+      "properties": {
+        "limits": {
+          "$ref": "#/$defs/RunLimits",
+          "description": "The limits of each job. A job may ask for a shorter timeout, never a\nlonger one. A missing key keeps the job default: one hour, four\nhours of CPU, 4 GiB of memory and of one file, 1024 processes,\n65536 open files and 1 MiB of each output stream."
+        },
+        "running": {
+          "default": 2,
+          "description": "The most jobs that run at once, from 1 to 16.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawMcp": {
       "additionalProperties": false,
       "description": "The MCP servers of the assistant.",
@@ -1504,6 +1525,10 @@
           ],
           "description": "The paths and ids of the Firecracker backend."
         },
+        "limits": {
+          "$ref": "#/$defs/SandboxLimits",
+          "description": "The limits of each `run_code` and `run_script` call."
+        },
         "network": {
           "default": false,
           "description": "Whether the code may use the network of the backend.",
@@ -1766,6 +1791,76 @@
         }
       ]
     },
+    "RunLimits": {
+      "additionalProperties": false,
+      "description": "The limits of one sandbox run. Each key is optional.",
+      "properties": {
+        "cpu_secs": {
+          "description": "The CPU time of the run, in seconds. With a cgroup, every process of\nthe run shares it. Without one, each process gets it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "file_mib": {
+          "description": "The size of one file that the code writes, in MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "memory_mib": {
+          "description": "The memory of the run, in MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "open_files": {
+          "description": "The open files of one process.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_kib": {
+          "description": "The bytes of stdout, and separately of stderr, that the outcome\nkeeps, in KiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "processes": {
+          "description": "The processes and threads that the code can have at one time.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The wall clock of the run, in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SandboxApprove": {
       "description": "When a `run_code` call waits for a person (ADR 0033).",
       "oneOf": [
@@ -1790,6 +1885,21 @@
           "type": "string"
         }
       ]
+    },
+    "SandboxLimits": {
+      "additionalProperties": false,
+      "description": "The `[sandbox.limits]` section: the limits of each `run_code` and\n`run_script` call.",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/RunLimits",
+          "description": "What a call gets when it asks for nothing. A missing key keeps the\nengine default."
+        },
+        "max": {
+          "$ref": "#/$defs/RunLimits",
+          "description": "The most that a call can ask for. A missing key keeps the engine\nmaximum."
+        }
+      },
+      "type": "object"
     },
     "TickWrites": {
       "description": "What a tick may change: a heartbeat, a brief, a reflection or a\nfollow-up. No person watches a tick (ADR `a-tick-writes-its-workspace`).",
@@ -1932,6 +2042,17 @@
         }
       ],
       "description": "The inbound hooks, when the config has the section."
+    },
+    "jobs": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawJobs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The jobs that run outside a turn, when the config has the section."
     },
     "max_request_bytes": {
       "description": "The cap of one model request, in bytes. When unset, it keeps the engine cap\nof 2 MiB. A request\nover the cap is not sent, and the op stops.",

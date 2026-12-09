@@ -94,6 +94,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["tools", "tick_calls"], json!(tools.tick_calls)),
         (&["sandbox", "network"], json!(false)),
         (&["sandbox", "approve"], json!(SandboxApprove::default())),
+        (&["jobs", "running"], json!(super::DEFAULT_JOBS_RUNNING)),
         (
             &["approvals", "timeout_secs"],
             json!(DEFAULT_APPROVAL_TIMEOUT_SECS),

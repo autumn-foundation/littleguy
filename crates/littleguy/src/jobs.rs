@@ -144,6 +144,8 @@ fn tail(text: &str) -> (String, bool) {
 /// One job in the registry.
 #[derive(Debug)]
 struct Job {
+    /// The count of its start. Ids sort as text, so this gives the order.
+    seq: u64,
     runtime: String,
     started_ms: i64,
     cancel: CancellationToken,
@@ -322,16 +324,14 @@ impl Jobs {
                 running.join(", ")
             )));
         }
-        let id = JobId(format!(
-            "{}-{}",
-            self.prefix,
-            self.next.fetch_add(1, Ordering::SeqCst)
-        ));
+        let seq = self.next.fetch_add(1, Ordering::SeqCst);
+        let id = JobId(format!("{}-{seq}", self.prefix));
         let cancel = CancellationToken::new();
         let (sender, end) = watch::channel(None);
         registry.jobs.insert(
             id.clone(),
             Job {
+                seq,
                 runtime: request.runtime.clone(),
                 started_ms: now_ms(),
                 cancel: cancel.clone(),
@@ -428,13 +428,12 @@ impl Jobs {
                 "no job `{id}`. A job ends when lg restarts. job_status with no id lists the jobs"
             )));
         };
-        let view = view(id, job, now_ms());
-        let wake = if job.end.borrow().is_some() {
-            job.seen = true;
-            job.wake.take()
-        } else {
-            None
-        };
+        // One snapshot gives the view and the acknowledgement. The job task
+        // sends its end before it takes the registry lock. So a second read
+        // can see an end that the view does not show.
+        let end = job.end.borrow().clone();
+        let view = view(id, job, end.as_ref(), now_ms());
+        let wake = acknowledge(job, end.as_ref());
         drop(registry);
         if let (Some(waker), Some(wake)) = (&self.waker, wake) {
             waker.cancel(wake);
@@ -446,10 +445,11 @@ impl Jobs {
     #[must_use]
     pub fn list(&self) -> Value {
         let now = now_ms();
-        let jobs: Vec<Value> = lock(&self.registry)
-            .jobs
-            .iter()
-            .rev()
+        let registry = lock(&self.registry);
+        let mut newest: Vec<(&JobId, &Job)> = registry.jobs.iter().collect();
+        newest.sort_by_key(|(_, job)| std::cmp::Reverse(job.seq));
+        let jobs: Vec<Value> = newest
+            .into_iter()
             .map(|(id, job)| {
                 let end = job.end.borrow();
                 json!({
@@ -461,6 +461,7 @@ impl Jobs {
                 })
             })
             .collect();
+        drop(registry);
         json!({"jobs": jobs, "running_max": self.running})
     }
 
@@ -509,14 +510,15 @@ impl Jobs {
 
 /// Drops the oldest ended jobs past [`KEPT_ENDED`].
 fn prune(registry: &mut Registry) {
-    let ended: Vec<JobId> = registry
+    let mut ended: Vec<(u64, JobId)> = registry
         .jobs
         .iter()
         .filter(|(_, job)| job.end.borrow().is_some())
-        .map(|(id, _)| id.clone())
+        .map(|(id, job)| (job.seq, id.clone()))
         .collect();
+    ended.sort_unstable();
     let extra = ended.len().saturating_sub(KEPT_ENDED);
-    for id in ended.into_iter().take(extra) {
+    for (_, id) in ended.into_iter().take(extra) {
         registry.jobs.remove(&id);
         registry.by_call.retain(|_, kept| *kept != id);
     }
@@ -527,9 +529,18 @@ const fn seconds(from_ms: i64, to_ms: i64) -> i64 {
     to_ms.saturating_sub(from_ms) / 1000
 }
 
-/// The view of one job that a status returns.
-fn view(id: &str, job: &Job, now: i64) -> Value {
-    job.end.borrow().as_ref().map_or_else(
+/// Marks `job` seen when the snapshot `end` shows its end. Returns the wake
+/// to cancel. A snapshot of a running job changes nothing, so its wake
+/// still comes.
+fn acknowledge(job: &mut Job, end: Option<&Ended>) -> Option<i64> {
+    end?;
+    job.seen = true;
+    job.wake.take()
+}
+
+/// The view of one job that a status returns, at the snapshot `end`.
+fn view(id: &str, job: &Job, end: Option<&Ended>, now: i64) -> Value {
+    end.map_or_else(
         || {
             json!({
                 "job": id,

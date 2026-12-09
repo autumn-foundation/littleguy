@@ -274,8 +274,14 @@ impl Kit {
             }
         }
         #[cfg(feature = "jobs")]
-        if let Some(jobs) = self.jobs_of(config)? {
-            tools = tools.with(crate::jobs::tools(&jobs));
+        {
+            #[cfg(feature = "followups")]
+            let waker = self.job_waker(config)?;
+            #[cfg(not(feature = "followups"))]
+            let waker = None;
+            if let Some(jobs) = self.jobs_of(config, waker) {
+                tools = tools.with(crate::jobs::tools(&jobs));
+            }
         }
         // The fetch counts live in the memory store (ADR 0063).
         #[cfg(feature = "self-debug")]
@@ -422,38 +428,42 @@ impl Kit {
             .set(named.or_else(|| self.scripts_default.clone()));
     }
 
-    /// The background jobs of `config`, when it has a `[jobs]` section and
-    /// the sandbox of the jobs started. The first call builds the registry,
-    /// and each later call keeps it.
+    /// The waker of a new job registry. The end of a job books a wake. A
+    /// wake lives with the goals and ideas, so it needs `[tools] plans`
+    /// (ADR 0023). A kept registry keeps its waker, so this opens no store
+    /// for it.
     ///
     /// # Errors
     ///
     /// Returns an error when the memory store does not open.
-    #[cfg(feature = "jobs")]
-    fn jobs_of(&mut self, config: &Config) -> Result<Option<Arc<crate::jobs::Jobs>>> {
-        if config.jobs.is_none() {
+    #[cfg(all(feature = "jobs", feature = "followups"))]
+    fn job_waker(&mut self, config: &Config) -> Result<Option<Arc<dyn crate::jobs::Waker>>> {
+        if config.jobs.is_none() || self.jobs.is_some() || !config.tools.plans {
             return Ok(None);
         }
+        Ok(Some(Arc::new(crate::jobs::StoredWaker {
+            stores: self.stores()?,
+            links: self.wake_links.clone(),
+        })))
+    }
+
+    /// The background jobs of `config`, when it has a `[jobs]` section and
+    /// the sandbox of the jobs started. The first call builds the registry
+    /// with `waker`, and each later call keeps it.
+    #[cfg(feature = "jobs")]
+    fn jobs_of(
+        &mut self,
+        config: &Config,
+        waker: Option<Arc<dyn crate::jobs::Waker>>,
+    ) -> Option<Arc<crate::jobs::Jobs>> {
+        config.jobs?;
         if let Some(jobs) = &self.jobs {
-            return Ok(Some(Arc::clone(jobs)));
+            return Some(Arc::clone(jobs));
         }
         let (Some(runtime), Some(section)) = (self.jobs_runtime.clone(), config.jobs) else {
             tracing::warn!("the job tools are off: their sandbox did not start");
-            return Ok(None);
+            return None;
         };
-        // The end of a job books a wake. A wake lives with the goals and
-        // ideas, so it needs `[tools] plans` (ADR 0023).
-        #[cfg(feature = "followups")]
-        let waker = if config.tools.plans {
-            Some(Arc::new(crate::jobs::StoredWaker {
-                stores: self.stores()?,
-                links: self.wake_links.clone(),
-            }) as Arc<dyn crate::jobs::Waker>)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "followups"))]
-        let waker = None;
         let jobs = Arc::new(crate::jobs::Jobs::new(
             runtime,
             section.running,
@@ -461,7 +471,7 @@ impl Kit {
             true,
         ));
         self.jobs = Some(Arc::clone(&jobs));
-        Ok(Some(jobs))
+        Some(jobs)
     }
 
     /// The saved scripts of `config`, when it has a `[scripts]` section and

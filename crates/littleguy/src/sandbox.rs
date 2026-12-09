@@ -175,7 +175,7 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     SandboxPolicy { network, ..policy }
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(feature = "jobs")]
 /// The limits of a job when `[jobs] limits` leaves a key out (ADR
 /// `background-jobs`). A cargo build of a real workspace fits them.
 pub const JOB_LIMITS: EngineLimits = EngineLimits {
@@ -188,7 +188,7 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
     max_output_bytes: 1 << 20,
 };
 
-#[cfg(feature = "sandbox")]
+#[cfg(feature = "jobs")]
 /// The runtime of the jobs: the backend and the network of `config`, and
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
@@ -209,7 +209,7 @@ pub fn job_runtime(
     job_runtime_on(backend, config, limits, running)
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(feature = "jobs")]
 /// [`job_runtime`] on `backend`.
 ///
 /// # Errors
@@ -235,7 +235,7 @@ pub fn job_runtime_on(
     Ok(Arc::new(runtime))
 }
 
-#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[cfg(all(feature = "jobs", target_os = "linux"))]
 /// `limits`, held under the hard rlimits of the daemon in each key that
 /// `set` leaves out. A key that the owner names stays as it is, so a value
 /// above the host fails at start and the engine names the key.
@@ -281,7 +281,7 @@ fn under_host(limits: EngineLimits, set: &littleguy_core::RunLimits) -> EngineLi
     }
 }
 
-#[cfg(all(feature = "sandbox", not(target_os = "linux")))]
+#[cfg(all(feature = "jobs", not(target_os = "linux")))]
 /// `limits` as they are: the process backend runs only on Linux.
 const fn under_host(limits: EngineLimits, _set: &littleguy_core::RunLimits) -> EngineLimits {
     limits
@@ -532,6 +532,7 @@ mod tests {
         assert_eq!(policy.max_limits.max_file_bytes, 512 << 20);
     }
 
+    #[cfg(feature = "jobs")]
     #[test]
     fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {
         let runtime = job_runtime(
@@ -558,7 +559,7 @@ mod tests {
         assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "jobs", target_os = "linux"))]
     #[tokio::test]
     async fn a_job_gets_room_for_a_build() {
         use autumn_harvest::sandbox::SandboxRequest;

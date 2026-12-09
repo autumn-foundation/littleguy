@@ -356,7 +356,9 @@ async fn an_unknown_runtime_is_refused() {
 async fn the_registry_keeps_the_newest_ended_jobs() {
     let f = fixture(1);
     let mut ids = Vec::new();
-    for n in 0..=KEPT_ENDED + 1 {
+    // Three ended jobs past the bound. Ids sort as text, so `-10` comes
+    // before `-2`. The prune must follow the start order instead.
+    for n in 0..KEPT_ENDED + 3 {
         let id = f.jobs.start(&format!("call-{n}"), job("a"), &[]).unwrap();
         f.gate.add_permits(1);
         f.jobs
@@ -367,9 +369,25 @@ async fn the_registry_keeps_the_newest_ended_jobs() {
     }
     // The next start prunes.
     let last = f.jobs.start("call-last", job("a"), &[]).unwrap();
-    assert!(f.jobs.status(ids[0].as_str()).is_err(), "the oldest left");
-    assert!(f.jobs.status(ids[ids.len() - 1].as_str()).is_ok());
+    for gone in &ids[..3] {
+        assert!(f.jobs.status(gone.as_str()).is_err(), "{gone} left");
+    }
+    for kept in &ids[3..] {
+        assert!(f.jobs.status(kept.as_str()).is_ok(), "{kept} stays");
+    }
     assert!(f.jobs.status(last.as_str()).is_ok());
+    // The list puts the newest job first, in the start order.
+    let shown = f.jobs.list();
+    let listed: Vec<&str> = shown["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| job["job"].as_str().unwrap())
+        .collect();
+    let mut newest: Vec<&str> = ids[3..].iter().map(JobId::as_str).collect();
+    newest.push(last.as_str());
+    newest.reverse();
+    assert_eq!(listed, newest);
     // The call of a pruned job starts a new job, once a slot is free.
     f.gate.add_permits(1);
     f.jobs
@@ -451,4 +469,33 @@ async fn the_start_tool_runs_a_job_and_the_status_tool_lists_it() {
         "{}",
         unknown.message()
     );
+}
+
+#[test]
+fn a_status_acknowledges_only_the_end_that_it_shows() {
+    // The job ends after the status took its snapshot. The view says
+    // running, so the wake must still come.
+    let (sender, end) = watch::channel(None);
+    let mut job = Job {
+        seq: 0,
+        runtime: "sh".to_owned(),
+        started_ms: 0,
+        cancel: CancellationToken::new(),
+        end,
+        wake: Some(7),
+        seen: false,
+    };
+    let snapshot = job.end.borrow().clone();
+    sender.send_replace(Some(Ended::without_output("ok".to_owned(), 1)));
+    let shown = view("j-0", &job, snapshot.as_ref(), 0);
+    assert_eq!(shown["state"], "running");
+    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), None);
+    assert!(!job.seen);
+    assert_eq!(job.wake, Some(7));
+    // A snapshot that shows the end acknowledges it once.
+    let snapshot = job.end.borrow().clone();
+    assert_eq!(view("j-0", &job, snapshot.as_ref(), 0)["state"], "ended");
+    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), Some(7));
+    assert!(job.seen);
+    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), None);
 }

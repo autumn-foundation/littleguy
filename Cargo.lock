@@ -4384,6 +4384,7 @@ version = "0.1.0"
 dependencies = [
  "autumn-harvest-agent",
  "littleguy-core",
+ "proptest",
  "reqwest 0.13.5",
  "serde_json",
  "sha2 0.11.1",

@@ -29,6 +29,7 @@ openai = ["littleguy-core/pq-tls", "dep:reqwest", "dep:tracing"]
 batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }

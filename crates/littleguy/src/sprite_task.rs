@@ -36,6 +36,10 @@ const REFRESH: Duration = Duration::from_secs(60);
 /// How long one call to the socket may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How soon a put that failed tries again. A Sprite pauses about thirty
+/// seconds after it goes idle, so the retry comes well before that.
+const RETRY: Duration = Duration::from_secs(5);
+
 /// The task that holds the Sprite while lg works.
 const RUNS_TASK: &str = "lg-runs";
 
@@ -76,11 +80,18 @@ impl Keeper {
     /// A keeper of the task `name` on `socket`, refreshed each `every`. It
     /// holds nothing on a host with no socket, or outside a runtime.
     pub fn start_at(socket: &Path, name: &str, every: Duration) -> Self {
+        Self::start_with(socket, name, every, RETRY.min(every))
+    }
+
+    /// [`start_at`](Self::start_at), where a put that fails tries again
+    /// after `retry`.
+    fn start_with(socket: &Path, name: &str, every: Duration, retry: Duration) -> Self {
         let (count, seen) = watch::channel(0);
         if socket.exists()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(keep(socket.to_path_buf(), name.to_owned(), every, seen));
+            let pace = Pace { every, retry };
+            runtime.spawn(keep(socket.to_path_buf(), name.to_owned(), pace, seen));
         }
         Self {
             count: Arc::new(count),
@@ -121,29 +132,36 @@ impl Drop for Busy {
     }
 }
 
+/// How often a keeper refreshes its task.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// The refresh of a task that the last put started.
+    every: Duration,
+    /// The retry of a put that failed.
+    retry: Duration,
+}
+
 /// The loop of a [`Keeper`]: it applies [`hold_step`] at each change of the
-/// count, and refreshes a held task each `every`. It deletes a held task
-/// and ends when the keeper and every guard are gone.
-async fn keep(socket: PathBuf, name: String, every: Duration, mut count: watch::Receiver<u64>) {
+/// count, and refreshes a held task each `every`. A put that fails tries
+/// again after `retry`, so the Sprite does not pause before the task
+/// starts. It deletes a held task and ends when the keeper and every guard
+/// are gone.
+async fn keep(socket: PathBuf, name: String, pace: Pace, mut count: watch::Receiver<u64>) {
     let mut held = false;
-    let mut refresh = tokio::time::interval(every);
-    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut next = tokio::time::Instant::now();
     loop {
         let busy = *count.borrow_and_update();
         match hold_step(busy, held) {
             HoldStep::Put => {
-                // A put that fails still counts as held. The refresh tries
-                // again, and the delete at zero is harmless.
-                if let Err(error) = put(&socket, &name).await {
-                    tracing::warn!(%error, task = name, "the Sprite task did not start; the Sprite may pause");
-                }
+                // A put that fails still counts as held. The retry comes
+                // soon, and the delete at zero is harmless.
+                next = tokio::time::Instant::now() + renew(&socket, &name, pace).await;
                 tracing::debug!(
                     task = name,
                     busy,
                     "a Sprite task holds the Sprite while lg works"
                 );
                 held = true;
-                refresh.reset();
             }
             HoldStep::Delete => {
                 end(&socket, &name).await;
@@ -161,11 +179,22 @@ async fn keep(socket: PathBuf, name: String, every: Duration, mut count: watch::
                     return;
                 }
             }
-            _ = refresh.tick(), if held => {
-                if let Err(error) = put(&socket, &name).await {
-                    tracing::warn!(%error, task = name, "the Sprite task did not refresh");
-                }
+            () = tokio::time::sleep_until(next), if held => {
+                next = tokio::time::Instant::now() + renew(&socket, &name, pace).await;
             }
+        }
+    }
+}
+
+/// Puts or refreshes the task `name`, and returns how long to wait before
+/// the next put: `every` after a put that landed, `retry` after one that
+/// failed.
+async fn renew(socket: &Path, name: &str, pace: Pace) -> Duration {
+    match put(socket, name).await {
+        Ok(()) => pace.every,
+        Err(error) => {
+            tracing::warn!(%error, task = name, "the Sprite task did not start or refresh; it tries again soon");
+            pace.retry
         }
     }
 }
@@ -373,6 +402,54 @@ mod tests {
             last.iter().any(|line| line.starts_with("DELETE ")),
             "{last:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_put_tries_again_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = text.lines().next().unwrap_or_default().to_owned();
+                // The first put fails, as a socket that is not ready yet.
+                let first = {
+                    let mut log = log.lock().unwrap();
+                    log.push(line);
+                    log.len() == 1
+                };
+                let answer: &[u8] = if first {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        // The refresh is an hour away, so only the retry can put again.
+        let keeper = Keeper::start_with(
+            &socket,
+            "lg-runs",
+            Duration::from_secs(3600),
+            Duration::from_millis(20),
+        );
+        let job = keeper.busy();
+        let puts = settle(&seen, 2).await;
+        assert_eq!(puts.len(), 2, "the failed put tried again: {puts:?}");
+        assert!(puts.iter().all(|line| line.starts_with("PUT ")), "{puts:?}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "a put that landed waits for the refresh"
+        );
+        drop(job);
+        drop(keeper);
     }
 
     #[tokio::test]

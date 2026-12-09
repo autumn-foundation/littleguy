@@ -1,6 +1,6 @@
 ---
 id: M5.5
-status: planned
+status: done
 ---
 
 Hold a Sprite task while a run is in flight or a hook is open, so a

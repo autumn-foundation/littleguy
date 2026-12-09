@@ -1141,3 +1141,53 @@ async fn the_oauth_connections_come_back_from_the_replica() {
     back.stop().await;
     fleet.close().await;
 }
+
+#[tokio::test]
+async fn a_lapse_holds_the_sprite_until_its_cap() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    assert!(hold.guard.is_some(), "a lapse holds at once");
+    let mut now = start;
+    // Polls each five seconds, until two minutes of awake time pass.
+    for _ in 0..23 {
+        now += FENCE_POLL;
+        assert!(!hold.poll(now), "the hold stays under its cap");
+        assert!(hold.guard.is_some());
+    }
+    now += FENCE_POLL;
+    assert!(hold.poll(now), "the hold lets go at its cap");
+    assert!(hold.guard.is_none());
+    now += FENCE_POLL;
+    assert!(!hold.poll(now), "the hold lets go once");
+    assert!(hold.guard.is_none());
+}
+
+#[tokio::test]
+async fn a_pause_gives_the_next_wake_a_hold_of_its_own() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    let mut now = start;
+    for _ in 0..30 {
+        now += FENCE_POLL;
+        hold.poll(now);
+    }
+    assert!(hold.guard.is_none(), "the cap passed");
+    // The Sprite pauses for ten minutes, and a hook wakes it.
+    now += Duration::from_secs(600);
+    assert!(!hold.poll(now));
+    assert!(hold.guard.is_some(), "the wake holds again");
+}
+
+#[tokio::test]
+async fn a_slow_renewal_counts_as_awake_time() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    // Each poll waits five seconds and a renewal that times out after twenty.
+    let mut now = start;
+    let mut let_go = false;
+    for _ in 0..5 {
+        now += FENCE_POLL + Duration::from_secs(20);
+        let_go |= hold.poll(now);
+    }
+    assert!(let_go, "five slow polls pass the cap of two minutes");
+}

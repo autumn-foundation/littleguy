@@ -1,0 +1,87 @@
+//! The tick polls every run only when the poll has work beyond the
+//! assistant: a due schedule or another running run. These tests hold the
+//! work that the poll does to the tick.
+
+use autumn_harvest_agent::consolidate_all::CONSOLIDATE_ALL_WORKFLOW_NAME;
+use autumn_harvest_sqlite::{ExecutionFilter, Stored};
+
+use super::*;
+
+/// A daemon on a hand clock with the offline model, after one message.
+async fn chatted(dir: &Path, clock: &HandClock) -> Daemon {
+    let hand = clock.clone();
+    let mut daemon = Daemon::open(
+        &dir.join("lg.db"),
+        &config(),
+        Arc::new(OfflineModel::new()),
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_clock(move || hand.now());
+    daemon
+        .handle_request(UID, request("r-1", "I like tea"))
+        .await;
+    daemon
+}
+
+/// The states of the runs of the nightly pass.
+fn passes(daemon: &Daemon) -> Vec<String> {
+    let filter = ExecutionFilter::new().workflow_name(CONSOLIDATE_ALL_WORKFLOW_NAME);
+    let page = daemon.rt.list_executions(&filter).unwrap();
+    page.executions
+        .into_iter()
+        .map(|run| match run.state {
+            Stored::Value(state) => state,
+            _ => String::from("?"),
+        })
+        .collect()
+}
+
+/// The time of the next slot of the nightly pass.
+fn next_slot(daemon: &Daemon) -> Timestamp {
+    daemon
+        .rt
+        .list_schedules()
+        .unwrap()
+        .into_iter()
+        .find(|schedule| schedule.workflow_name == CONSOLIDATE_ALL_WORKFLOW_NAME)
+        .and_then(|schedule| schedule.next_run_at)
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_fires_the_nightly_pass_at_its_slot_and_not_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    let slot = next_slot(&daemon);
+
+    clock.set(&(slot - jiff::SignedDuration::from_secs(1)).to_string());
+    daemon.tick().await.unwrap();
+    assert_eq!(
+        passes(&daemon),
+        Vec::<String>::new(),
+        "no pass before the slot"
+    );
+
+    clock.set(&(slot + jiff::SignedDuration::from_secs(1)).to_string());
+    daemon.tick().await.unwrap();
+    assert_eq!(passes(&daemon).len(), 1, "one pass at the slot");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_drives_a_run_beside_the_assistant_to_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    // A trigger starts the pass and drives nothing. Only a poll drives it.
+    daemon
+        .rt
+        .trigger_schedule(CONSOLIDATE_ALL_WORKFLOW_NAME, false, None)
+        .unwrap();
+    assert_eq!(passes(&daemon), vec![String::from("RUNNING")]);
+
+    tick_until(&mut daemon, || false).await;
+    assert_eq!(passes(&daemon), vec![String::from("COMPLETED")]);
+}

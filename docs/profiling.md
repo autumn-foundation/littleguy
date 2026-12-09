@@ -111,3 +111,15 @@ and the Rule of Two. The tick now loads it only then.
 | Path | Before | After | Fix |
 |---|---|---|---|
 | `Daemon::tick`, after 45 messages, no council | 9,303,243 and 9,420,101 | 6,486,049 and 6,467,137 (-31%) | No state load when no mark reads it. A load decodes the whole transcript, so the cost grew with the conversation. |
+
+### The idle tick: one drive of the assistant
+
+The third pass, 2026-12-09, read the idle tick again. A tick polled
+every run, and the poll drove the assistant one cycle. Then the tick
+drove the assistant until it blocked. A cycle replays the whole history
+of the run, so an idle tick replayed the conversation twice.
+
+| Path | Before | After | Fix |
+|---|---|---|---|
+| `Daemon::tick`, after 5 messages | 3,682,617 | | |
+| `Daemon::tick`, after 45 messages | 6,523,301 | | |

@@ -8712,6 +8712,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    mod idle;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]

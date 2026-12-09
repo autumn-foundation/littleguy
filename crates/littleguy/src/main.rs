@@ -169,6 +169,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::ahead::DEFAULT_HOURS)]
         hours: u32,
     },
+    /// Show what the assistant did on its own lately: a tally of each kind
+    /// of tick, how many ended with no model call, and the newest ticks
+    /// with their outcomes (ADR `the-owner-looks-back`).
+    Lately {
+        /// The window in hours, up to 168.
+        #[arg(long, default_value_t = littleguy_core::lately::DEFAULT_HOURS)]
+        hours: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -1925,6 +1933,7 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
         Command::Ahead { hours } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
+        Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2059,6 +2068,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lately_takes_a_window_in_hours() {
+        match Cli::try_parse_from(["lg", "lately", "--hours", "6"])
+            .unwrap()
+            .command
+        {
+            Command::Lately { hours } => assert_eq!(hours, 6),
+            _ => panic!("not lately"),
+        }
+        match Cli::try_parse_from(["lg", "lately"]).unwrap().command {
+            Command::Lately { hours } => assert_eq!(hours, 24),
+            _ => panic!("not lately"),
+        }
+    }
+
     #[test]
     fn ahead_takes_a_window_in_hours() {
         match Cli::try_parse_from(["lg", "ahead", "--hours", "6"])

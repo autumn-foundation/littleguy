@@ -321,6 +321,16 @@ pub fn render(response: &Response) -> (String, bool) {
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
         ),
+        Response::Lately {
+            now_ms,
+            hours,
+            partial,
+            tallies,
+            ticks,
+        } => (
+            render_lately(*now_ms, *hours, *partial, tallies, ticks),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -536,6 +546,48 @@ fn ahead_time(at_ms: i64) -> String {
         |_| at_ms.to_string(),
         |at| at.strftime("%Y-%m-%d %H:%M UTC").to_string(),
     )
+}
+
+/// One tally of the look-back list, for the owner: `heartbeat: 24 ran,
+/// 20 with no model call, longest 3 min`.
+fn tally_line(tally: &littleguy_core::lately::Tally) -> String {
+    format!(
+        "{}: {} ran, {} with no model call, longest {} min",
+        tally.kind, tally.ran, tally.quiet, tally.longest_minutes
+    )
+}
+
+/// The look-back list (ADR `the-owner-looks-back`): one tally for each
+/// kind of tick, then one line for each tick, the newest first.
+fn render_lately(
+    now_ms: i64,
+    hours: u32,
+    partial: bool,
+    tallies: &[littleguy_core::lately::Tally],
+    ticks: &[littleguy_core::lately::Tick],
+) -> String {
+    use littleguy_core::lately::ago;
+
+    if tallies.is_empty() {
+        return format!("nothing ran on its own in the last {hours} h");
+    }
+    let mut lines: Vec<String> = tallies.iter().map(tally_line).collect();
+    if partial {
+        lines.push(String::from(
+            "the tick log keeps its newest rows only, so older ticks of the window are gone",
+        ));
+    }
+    for tick in ticks {
+        lines.push(format!(
+            "{}  {:<16} {}, {} min: {}",
+            ahead_time(tick.seen_ms),
+            ago(tick.seen_ms, now_ms),
+            tick.kind,
+            tick.minutes(),
+            tick.outcome
+        ));
+    }
+    lines.join("\n")
 }
 
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
@@ -887,6 +939,36 @@ mod tests {
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
+
+    #[test]
+    fn the_look_back_list_shows_each_tally_and_each_tick() {
+        use littleguy_core::lately::{Tally, Tick};
+        // 2026-11-09T06:00:00Z.
+        let now = 1_794_204_000_000;
+        let hour = 3_600_000;
+        assert_eq!(
+            render_lately(now, 24, false, &[], &[]),
+            "nothing ran on its own in the last 24 h"
+        );
+        let tallies = [Tally {
+            kind: String::from("heartbeat"),
+            ran: 2,
+            quiet: 1,
+            longest_minutes: 3,
+        }];
+        let ticks = [Tick {
+            kind: String::from("heartbeat"),
+            due_ms: now - hour - 180_000,
+            seen_ms: now - hour,
+            outcome: String::from("ran"),
+        }];
+        assert_eq!(
+            render_lately(now, 24, true, &tallies, &ticks),
+            "heartbeat: 2 ran, 1 with no model call, longest 3 min\n\
+             the tick log keeps its newest rows only, so older ticks of the window are gone\n\
+             2026-11-09 05:00 UTC  1 h ago          heartbeat, 3 min: ran"
         );
     }
 

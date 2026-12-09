@@ -1123,6 +1123,22 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
 }
 
+#[cfg(feature = "lately")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/lately").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/lately\"]", 1);
+    let page = rig.client.get("/lately?hours=168").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#lately", 1);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=168\"]", 1);
+    let page = rig.client.get("/lately").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
     let rig = rig(&config(false)).await;

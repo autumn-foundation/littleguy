@@ -26,6 +26,8 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "lately")]
+mod lately;
 mod scripts;
 mod sql;
 mod unread;
@@ -116,6 +118,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     ]
     .into_iter()
     .chain(ahead_routes())
+    .chain(lately_routes())
     .collect()
 }
 
@@ -128,6 +131,18 @@ fn ahead_routes() -> Vec<autumn_web::Route> {
 /// No Ahead page in a build without the look-ahead list.
 #[cfg(not(feature = "ahead"))]
 const fn ahead_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Lately page (ADR `the-owner-looks-back`).
+#[cfg(feature = "lately")]
+fn lately_routes() -> Vec<autumn_web::Route> {
+    routes![lately::lately_page]
+}
+
+/// No Lately page in a build without the look-back list.
+#[cfg(not(feature = "lately"))]
+const fn lately_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -448,6 +463,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                     p {
                         a href="/ahead" { "What wakes littleguy next" }
                         ": the booked wakes, the goal checks, the brief and the heartbeat."
+                    }
+                }
+            }
+            @if cfg!(feature = "lately") {
+                section {
+                    h2 { "Lately" }
+                    p {
+                        a href="/lately" { "What littleguy did on its own" }
+                        ": each tick of the heartbeat, the brief and the booked wakes, and \
+                         which ones spent a model call."
                     }
                 }
             }

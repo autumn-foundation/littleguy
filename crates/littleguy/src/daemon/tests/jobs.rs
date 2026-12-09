@@ -53,11 +53,13 @@ fn open_jobs(dir: &Path, config: &Config, backend: &Arc<EchoBackend>) -> Daemon 
     .unwrap()
 }
 
+/// The text of a reply. A failure prints no reply, so it logs no
+/// conversation.
 fn text(response: &Response) -> String {
-    match response {
-        Response::Reply { text, .. } => text.clone(),
-        other => panic!("not a reply: {other:?}"),
-    }
+    let Response::Reply { text, .. } = response else {
+        panic!("not a reply");
+    };
+    text.clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -67,7 +69,7 @@ async fn a_job_ends_after_the_turn_and_books_a_wake() {
     let config = jobs_config();
     let mut daemon = open_jobs(dir.path(), &config, &backend);
     let started = text(&daemon.handle_request(UID, request("j-1", START)).await);
-    assert!(started.contains("\"state\":\"running\""), "{started}");
+    assert!(started.contains("\"state\":\"running\""));
     let id = started
         .split("\"job\":\"")
         .nth(1)
@@ -89,10 +91,7 @@ async fn a_job_ends_after_the_turn_and_books_a_wake() {
     assert!(wakes[0].about.contains("exited 0"), "{}", wakes[0].about);
     let status = format!(r#"use job_status {{"job": "{id}"}}"#);
     let seen = text(&daemon.handle_request(UID, request("j-2", &status)).await);
-    assert!(
-        seen.contains("--release"),
-        "the argv reached the run: {seen}"
-    );
+    assert!(seen.contains("--release"), "the argv reached the run");
     assert!(
         stores.pending_wakes().unwrap().is_empty(),
         "a status that sees the end cancels the wake"

@@ -178,6 +178,39 @@ impl View {
         })
     }
 
+    /// The look-back list of the last `hours` (ADR `the-owner-looks-back`).
+    #[cfg(feature = "lately")]
+    fn lately(&self, hours: Option<u32>) -> Result<Response> {
+        super::lately::answer(
+            self.stores.as_deref(),
+            hours,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The look-back list is off in a build without it.
+    #[cfg(not(feature = "lately"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the list reads the tick log of the view, which can fail"
+    )]
+    fn lately(&self, _hours: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the look-back list", "lately"),
+        })
+    }
+
+    /// The look-ahead or the look-back list, for a request of either.
+    /// `None` for any other request.
+    fn looks(&self, request: &Request) -> Option<Result<Response>> {
+        match request {
+            Request::Ahead { hours } => Some(self.ahead(*hours)),
+            Request::Lately { hours } => Some(self.lately(*hours)),
+            _ => None,
+        }
+    }
+
     /// The answer to `request`, when it is a read. `None` for any other
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
@@ -231,7 +264,7 @@ impl View {
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
-            Request::Ahead { hours } => self.ahead(*hours),
+            Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
             Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {

@@ -244,6 +244,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hours: Option<u32>,
     },
+    /// What the assistant did on its own in the last `hours`: a tally of
+    /// each kind of tick, and the newest ticks of the tick log, newest
+    /// first (ADR `the-owner-looks-back`). It changes nothing. Only the
+    /// owner may.
+    Lately {
+        /// The window in hours. `None` takes one day. Seven days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hours: Option<u32>,
+    },
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does, and change nothing (ADR 0061). Only the owner may.
     Recall {
@@ -1123,6 +1132,21 @@ pub enum Response {
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
     },
+    /// What the assistant did on its own in a window, from the tick log.
+    Lately {
+        /// The time of the list, in epoch milliseconds.
+        now_ms: i64,
+        /// The window in hours.
+        hours: u32,
+        /// Whether the tick log lost older ticks of the window. It keeps
+        /// its newest rows only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// One tally for each kind of tick that ran in the window.
+        tallies: Vec<littleguy_core::lately::Tally>,
+        /// The newest ticks of the window, newest first.
+        ticks: Vec<littleguy_core::lately::Tick>,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -1701,6 +1725,40 @@ mod tests {
             }],
         };
         let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_lately_request_and_answer_round_trip() {
+        let request = Request::Lately { hours: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"lately"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Lately { hours: Some(6) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Lately {
+            now_ms: 1_000,
+            hours: 6,
+            partial: false,
+            tallies: vec![littleguy_core::lately::Tally {
+                kind: String::from("heartbeat"),
+                ran: 2,
+                quiet: 1,
+                longest_minutes: 3,
+            }],
+            ticks: vec![littleguy_core::lately::Tick {
+                kind: String::from("heartbeat"),
+                due_ms: 500,
+                seen_ms: 900,
+                outcome: String::from("ran"),
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(
+            !line.contains("partial"),
+            "a whole list leaves the flag out"
+        );
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

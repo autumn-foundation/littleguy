@@ -1283,6 +1283,7 @@ impl Daemon {
             | Request::MemoryLeft
             | Request::SqlProfile
             | Request::Ahead { .. }
+            | Request::Lately { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -3774,6 +3775,8 @@ mod discord;
 mod gate;
 #[cfg(feature = "history")]
 mod history;
+#[cfg(feature = "lately")]
+mod lately;
 pub mod live;
 pub use reads::Reads;
 mod patches;

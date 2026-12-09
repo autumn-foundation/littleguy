@@ -501,7 +501,7 @@ mod tests {
         assert_eq!(kept.wall_clock_ms, 120_000, "a named max stays");
     }
 
-    fn config(limits: littleguy_core::SandboxLimits) -> SandboxConfig {
+    const fn config(limits: littleguy_core::SandboxLimits) -> SandboxConfig {
         SandboxConfig {
             backend: SandboxBackend::Process,
             network: false,
@@ -534,7 +534,12 @@ mod tests {
 
     #[test]
     fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {
-        let runtime = job_runtime(&config(Default::default()), &RunLimits::default(), 2).unwrap();
+        let runtime = job_runtime(
+            &config(littleguy_core::SandboxLimits::default()),
+            &RunLimits::default(),
+            2,
+        )
+        .unwrap();
         let policy = runtime.policy();
         let bounded = under_host(JOB_LIMITS, &RunLimits::default());
         assert_eq!(policy.default_limits, bounded);
@@ -544,7 +549,12 @@ mod tests {
             timeout_secs: Some(7200),
             ..RunLimits::default()
         };
-        let runtime = job_runtime(&config(Default::default()), &raised, 2).unwrap();
+        let runtime = job_runtime(
+            &config(littleguy_core::SandboxLimits::default()),
+            &raised,
+            2,
+        )
+        .unwrap();
         assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
     }
 
@@ -556,7 +566,12 @@ mod tests {
         // The agent measured 64 MiB a file and 30 s of CPU. A job gets the
         // job limits, under the hard limits of this host. In `sh`,
         // `ulimit -f` counts blocks of 512 bytes.
-        let runtime = job_runtime(&config(Default::default()), &RunLimits::default(), 1).unwrap();
+        let runtime = job_runtime(
+            &config(littleguy_core::SandboxLimits::default()),
+            &RunLimits::default(),
+            1,
+        )
+        .unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),

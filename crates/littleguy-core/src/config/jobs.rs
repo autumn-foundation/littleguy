@@ -139,7 +139,7 @@ pub(super) struct RawJobs {
 
 /// Checks the jobs section against the sandbox section.
 pub(super) fn jobs(
-    raw: RawJobs,
+    raw: &RawJobs,
     sandbox: Option<&SandboxConfig>,
 ) -> Result<JobsConfig, ConfigError> {
     if sandbox.is_none() {

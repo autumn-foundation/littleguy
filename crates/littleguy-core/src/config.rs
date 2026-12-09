@@ -1845,6 +1845,23 @@ fn quiet_hours(text: &str) -> Result<QuietHours, ConfigError> {
     Ok(QuietHours { start, end })
 }
 
+/// Checks the sections that run on a clock, the brief and the heartbeat.
+/// Each time zone defaults to `memory_timezone`.
+fn timed(
+    brief_raw: Option<RawBrief>,
+    heartbeat_raw: Option<RawHeartbeat>,
+    memory_timezone: &str,
+) -> Result<(Option<BriefConfig>, Option<HeartbeatConfig>), ConfigError> {
+    Ok((
+        brief_raw
+            .map(|raw| brief(raw, memory_timezone))
+            .transpose()?,
+        heartbeat_raw
+            .map(|raw| heartbeat(raw, memory_timezone))
+            .transpose()?,
+    ))
+}
+
 /// Checks the heartbeat section. Its time zone defaults to
 /// `memory_timezone`.
 fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig, ConfigError> {
@@ -2589,16 +2606,28 @@ struct RawScripts {
     network: Option<bool>,
 }
 
-/// Checks the sandbox section, then the scripts section against it.
+/// The sections that run code in the sandbox.
+type SandboxSections = (
+    Option<SandboxConfig>,
+    Option<ScriptsConfig>,
+    Option<JobsConfig>,
+);
+
+/// Checks the sandbox section, then the scripts and jobs sections against
+/// it.
 fn sandbox_and_scripts(
     sandbox_raw: Option<RawSandbox>,
     scripts_raw: Option<RawScripts>,
-) -> Result<(Option<SandboxConfig>, Option<ScriptsConfig>), ConfigError> {
+    jobs_raw: Option<&jobs::RawJobs>,
+) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
         .transpose()?;
-    Ok((sandbox_section, scripts_section))
+    let jobs_section = jobs_raw
+        .map(|raw| jobs::jobs(raw, sandbox_section.as_ref()))
+        .transpose()?;
+    Ok((sandbox_section, scripts_section, jobs_section))
 }
 
 /// Checks the scripts section against the sandbox section.
@@ -3832,19 +3861,9 @@ impl Config {
             .transpose()?;
         let (tools_section, projects_section) =
             projects::with_tools(&raw.tools, raw.projects, san_mateo_section.as_ref())?;
-        let brief = raw
-            .brief
-            .map(|raw| brief(raw, &memory.timezone))
-            .transpose()?;
-        let heartbeat = raw
-            .heartbeat
-            .map(|raw| heartbeat(raw, &memory.timezone))
-            .transpose()?;
-        let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
-        let jobs_section = raw
-            .jobs
-            .map(|raw| jobs::jobs(raw, sandbox_section.as_ref()))
-            .transpose()?;
+        let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
+        let (sandbox_section, scripts_section, jobs_section) =
+            sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
         if raw.fleet.is_some() {
             return Err(ConfigError::Durability(String::from(
                 "[fleet] is now [durability], with the same keys less tenants. Rename the section",

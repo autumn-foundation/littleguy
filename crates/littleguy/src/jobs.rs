@@ -94,12 +94,12 @@ pub struct Ended {
     /// Whether stderr lost bytes, to the limit or to the tail.
     pub stderr_cut: bool,
     /// When it ended, in epoch milliseconds.
-    pub ended_ms: i64,
+    pub at_ms: i64,
 }
 
 impl Ended {
     /// The end of a run that returned `outcome`.
-    fn of(outcome: &SandboxOutcome, ended_ms: i64) -> Self {
+    fn of(outcome: &SandboxOutcome, at_ms: i64) -> Self {
         let (stdout, stdout_tail) = tail(&outcome.stdout);
         let (stderr, stderr_tail) = tail(&outcome.stderr);
         let (text, exit_code) = match outcome.status {
@@ -114,12 +114,12 @@ impl Ended {
             stderr,
             stdout_cut: outcome.stdout_truncated || stdout_tail,
             stderr_cut: outcome.stderr_truncated || stderr_tail,
-            ended_ms,
+            at_ms,
         }
     }
 
     /// The end of a run that did not finish: `outcome` says why.
-    fn without_output(outcome: String, ended_ms: i64) -> Self {
+    const fn without_output(outcome: String, at_ms: i64) -> Self {
         Self {
             outcome,
             exit_code: None,
@@ -127,7 +127,7 @@ impl Ended {
             stderr: String::new(),
             stdout_cut: false,
             stderr_cut: false,
-            ended_ms,
+            at_ms,
         }
     }
 }
@@ -445,9 +445,8 @@ impl Jobs {
     /// A short view of every job, newest first.
     #[must_use]
     pub fn list(&self) -> Value {
-        let registry = lock(&self.registry);
         let now = now_ms();
-        let jobs: Vec<Value> = registry
+        let jobs: Vec<Value> = lock(&self.registry)
             .jobs
             .iter()
             .rev()
@@ -458,7 +457,7 @@ impl Jobs {
                     "runtime": job.runtime,
                     "state": end.as_ref().map_or("running", |_| "ended"),
                     "outcome": end.as_ref().map(|end| end.outcome.clone()),
-                    "seconds": seconds(job.started_ms, end.as_ref().map_or(now, |end| end.ended_ms)),
+                    "seconds": seconds(job.started_ms, end.as_ref().map_or(now, |end| end.at_ms)),
                 })
             })
             .collect();
@@ -472,15 +471,14 @@ impl Jobs {
     ///
     /// Returns a `Tool` error for an id that the registry does not hold.
     pub async fn wait(&self, id: &str, wait: Duration) -> Result<Value, AgentError> {
-        let mut end = {
-            let registry = lock(&self.registry);
-            let Some(job) = registry.jobs.get(&JobId(id.to_owned())) else {
-                return Err(refuse(format!(
-                    "no job `{id}`. A job ends when lg restarts. job_status with no id lists \
-                     the jobs"
-                )));
-            };
-            job.end.clone()
+        let end = lock(&self.registry)
+            .jobs
+            .get(&JobId(id.to_owned()))
+            .map(|job| job.end.clone());
+        let Some(mut end) = end else {
+            return Err(refuse(format!(
+                "no job `{id}`. A job ends when lg restarts. job_status with no id lists the jobs"
+            )));
         };
         // A closed channel means that the job task is gone, so the status
         // that follows says what is known.
@@ -494,14 +492,17 @@ impl Jobs {
     ///
     /// Returns a `Tool` error for an id that the registry does not hold.
     pub fn cancel(&self, id: &str) -> Result<bool, AgentError> {
-        let registry = lock(&self.registry);
-        let Some(job) = registry.jobs.get(&JobId(id.to_owned())) else {
+        let found = lock(&self.registry)
+            .jobs
+            .get(&JobId(id.to_owned()))
+            .map(|job| (job.end.borrow().is_some(), job.cancel.clone()));
+        let Some((ended, cancel)) = found else {
             return Err(refuse(format!("no job `{id}`")));
         };
-        if job.end.borrow().is_some() {
+        if ended {
             return Ok(false);
         }
-        job.cancel.cancel();
+        cancel.cancel();
         Ok(true)
     }
 }
@@ -522,34 +523,37 @@ fn prune(registry: &mut Registry) {
 }
 
 /// The whole seconds from `from_ms` to `to_ms`.
-fn seconds(from_ms: i64, to_ms: i64) -> i64 {
+const fn seconds(from_ms: i64, to_ms: i64) -> i64 {
     to_ms.saturating_sub(from_ms) / 1000
 }
 
 /// The view of one job that a status returns.
 fn view(id: &str, job: &Job, now: i64) -> Value {
-    let end = job.end.borrow();
-    match end.as_ref() {
-        None => json!({
-            "job": id,
-            "runtime": job.runtime,
-            "state": "running",
-            "seconds": seconds(job.started_ms, now),
-            "note": "A job shows its output when it ends. Call job_wait to wait for it.",
-        }),
-        Some(end) => json!({
-            "job": id,
-            "runtime": job.runtime,
-            "state": "ended",
-            "outcome": end.outcome,
-            "exit_code": end.exit_code,
-            "seconds": seconds(job.started_ms, end.ended_ms),
-            "stdout": end.stdout,
-            "stderr": end.stderr,
-            "stdout_cut": end.stdout_cut,
-            "stderr_cut": end.stderr_cut,
-        }),
-    }
+    job.end.borrow().as_ref().map_or_else(
+        || {
+            json!({
+                "job": id,
+                "runtime": job.runtime,
+                "state": "running",
+                "seconds": seconds(job.started_ms, now),
+                "note": "A job shows its output when it ends. Call job_wait to wait for it.",
+            })
+        },
+        |end| {
+            json!({
+                "job": id,
+                "runtime": job.runtime,
+                "state": "ended",
+                "outcome": end.outcome,
+                "exit_code": end.exit_code,
+                "seconds": seconds(job.started_ms, end.at_ms),
+                "stdout": end.stdout,
+                "stderr": end.stderr,
+                "stdout_cut": end.stdout_cut,
+                "stderr_cut": end.stderr_cut,
+            })
+        },
+    )
 }
 
 /// `value` in base 36, lower case.

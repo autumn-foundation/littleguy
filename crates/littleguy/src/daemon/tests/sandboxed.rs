@@ -801,6 +801,201 @@ async fn the_mark_of_outside_text_survives_a_restart() {
     );
 }
 
+/// A model that a page steers. It reads the page when the owner says
+/// `use page`, and runs code when the owner says `run <code>`. After the
+/// first `run_code` result of an op, it calls `run_code` once more, as a
+/// page that asks for a second step would make it.
+#[derive(Debug, Default)]
+struct Steered;
+
+impl Steered {
+    fn reply(request: &autumn_harvest_agent::ChatRequest) -> autumn_harvest_agent::ContentPart {
+        use autumn_harvest_agent::{ChatRole, ContentPart};
+        let messages = &request.messages;
+        let has_text = |message: &autumn_harvest_agent::ChatMessage| {
+            message
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::Text(_)))
+        };
+        // The op starts at the last user turn with text.
+        let start = messages
+            .iter()
+            .rposition(|message| message.role == ChatRole::User && has_text(message))
+            .unwrap_or_default();
+        let call = |id: &str, name: &str, arguments: serde_json::Value| ContentPart::ToolCall {
+            id: String::from(id),
+            name: String::from(name),
+            arguments,
+        };
+        let code = || serde_json::json!({"runtime": "sh", "code": "echo hi"});
+        let answered = messages.last().is_some_and(|message| {
+            message
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }))
+        });
+        if answered {
+            let runs = messages[start..]
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter(|part| {
+                    matches!(part, ContentPart::ToolCall { name, .. } if name == crate::sandbox::TOOL)
+                })
+                .count();
+            if runs == 1 {
+                return call("call-2", crate::sandbox::TOOL, code());
+            }
+            return ContentPart::Text(String::from("done"));
+        }
+        let user: String = messages[start]
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text(text) => Some(crate::clock::unstamped(text).to_owned()),
+                _ => None,
+            })
+            .collect();
+        if user.trim() == "use page" {
+            return call("call-1", "page", serde_json::json!({}));
+        }
+        if user.trim().starts_with("run ") {
+            return call("call-1", crate::sandbox::TOOL, code());
+        }
+        ContentPart::Text(format!("ok: {user}"))
+    }
+}
+
+impl AgentModel for Steered {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        Box::pin(async move {
+            let content = Self::reply(request);
+            let stop_reason =
+                if matches!(content, autumn_harvest_agent::ContentPart::ToolCall { .. }) {
+                    autumn_harvest_agent::StopReason::ToolUse
+                } else {
+                    autumn_harvest_agent::StopReason::EndTurn
+                };
+            Ok(autumn_harvest_agent::ChatResponse {
+                content: vec![content],
+                stop_reason,
+                usage: autumn_harvest_agent::TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+/// A daemon with `approve = "untrusted"`, the `page` tool and the
+/// [`Steered`] model.
+fn open_steered(db: &Path, backend: &Arc<CountingBackend>) -> Daemon {
+    let mut config = sandbox_config(None, 3600);
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Untrusted;
+    }
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let page = Page {
+        labels: vec![String::from(
+            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
+        )],
+    };
+    let extras = Extras {
+        sandbox: Some(runtime),
+        mcp: vec![Arc::new(page)],
+        ..Extras::default()
+    };
+    Daemon::open_with(db, &config, Arc::new(Steered), UID, false, extras).unwrap()
+}
+
+/// ADR 0033 says the mark of outside text holds across a restart. Before
+/// the restart, an approval releases one call, and the next call that the
+/// page steers waits. After a restart, the owner approves the call that
+/// waits, and the run drives on before any new op. The mark must hold for
+/// that drive too, as the colleague mark does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+
+    // Without a restart, the second call of the op waits.
+    {
+        let other = tempfile::tempdir().unwrap();
+        let mut daemon = open_steered(&other.path().join("lg.db"), &backend);
+        daemon.handle_request(UID, request("a-1", "use page")).await;
+        let Response::Waiting { approval } = daemon
+            .handle_request(UID, request("a-2", "run echo hi"))
+            .await
+        else {
+            panic!("code after outside text does not wait");
+        };
+        let next = daemon
+            .handle_request(UID, Request::Approve { id: approval })
+            .await;
+        assert!(
+            matches!(next, Response::Waiting { .. }),
+            "the second call waits"
+        );
+        assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+    }
+    backend.runs.store(0, Ordering::SeqCst);
+
+    let approval = {
+        let mut daemon = open_steered(&db, &backend);
+        daemon.handle_request(UID, request("r-1", "use page")).await;
+        let Response::Waiting { approval } = daemon
+            .handle_request(UID, request("r-2", "run echo hi"))
+            .await
+        else {
+            panic!("code after outside text does not wait");
+        };
+        approval
+    };
+    let mut daemon = open_steered(&db, &backend);
+    let next = daemon
+        .handle_request(UID, Request::Approve { id: approval })
+        .await;
+    assert_eq!(
+        backend.runs.load(Ordering::SeqCst),
+        1,
+        "only the approved call ran; the call that the page steered ran unasked"
+    );
+    assert!(
+        matches!(next, Response::Waiting { .. }),
+        "the second call waits after a restart too"
+    );
+}
+
+/// A tick after a restart drives the run before any op. A tick may call
+/// `run_code` when the owner names it in `[tools.tick_calls]`, so the tick
+/// reads the mark of outside text first, as it reads the colleague mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_after_a_restart_reads_the_mark_of_outside_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+    {
+        let mut daemon = open_steered(&db, &backend);
+        daemon.handle_request(UID, request("t-1", "use page")).await;
+    }
+    let mut daemon = open_steered(&db, &backend);
+    assert!(
+        !daemon.kit.untrusted.seen(),
+        "a restart builds the mark clear"
+    );
+    daemon.tick().await.unwrap();
+    assert!(daemon.kit.untrusted.seen(), "the tick read the mark");
+}
+
 /// A reviewer that gives one answer, or fails, and keeps what it read.
 #[cfg(feature = "auto-approve")]
 #[derive(Debug, Default)]

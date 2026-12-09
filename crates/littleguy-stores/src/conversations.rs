@@ -14,7 +14,7 @@
 //!
 //! Each read opens the file read only, as the run log does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -87,6 +87,14 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
     AgentError::new(
         ErrorKind::Tool,
         format!("the runtime database cannot be read: {error}"),
+    )
+}
+
+/// A list of keys that does not encode as a JSON parameter.
+fn json_error(error: &serde_json::Error) -> AgentError {
+    AgentError::new(
+        ErrorKind::Tool,
+        format!("the keys of a read do not encode: {error}"),
     )
 }
 
@@ -288,22 +296,29 @@ pub fn conversation(
     let Some(turns) = part_turns(&conn, agent, id)? else {
         return Ok(None);
     };
-    let mut runs: HashMap<String, Snapshots> = HashMap::new();
-    let mut ops = Vec::with_capacity(turns.len());
-    for (seq, text, exec, key) in turns {
-        if !runs.contains_key(&exec) {
-            let read = snapshots(&conn, &exec, agent.snapshot)?;
-            runs.insert(exec.clone(), read);
-        }
-        let after = match (runs.get(&exec), key) {
-            (Some(run), Some(key)) => match run.after(&key) {
-                Some(at) => state_at(&conn, &exec, at)?,
-                None => None,
-            },
-            _ => None,
-        };
-        ops.push(PastOp { seq, text, after });
-    }
+    let runs = snapshots(
+        &conn,
+        turns.iter().map(|turn| turn.2.as_str()),
+        agent.snapshot,
+    )?;
+    // The snapshot that each turn shows: its run and its seq.
+    let at: Vec<Option<(&str, i64)>> = turns
+        .iter()
+        .map(|(_, _, exec, key)| {
+            let after = runs.get(exec.as_str())?.after(key.as_deref()?)?;
+            Some((exec.as_str(), after))
+        })
+        .collect();
+    let states = states_at(&conn, at.iter().flatten().copied())?;
+    let after: Vec<Option<String>> = at
+        .iter()
+        .map(|at| at.and_then(|at| states.get(&at).cloned()))
+        .collect();
+    let ops = turns
+        .into_iter()
+        .zip(after)
+        .map(|((seq, text, _, _), after)| PastOp { seq, text, after })
+        .collect();
     Ok(Some(ops))
 }
 
@@ -329,33 +344,44 @@ impl Snapshots {
     }
 }
 
-/// The arrivals and the state snapshots of the run `exec`.
+/// The arrivals and the state snapshots of the runs `execs`, by run.
 ///
-/// One pass reads each event of the run once. The earlier query matched
-/// each turn against each event of its run, so a long run made each page
-/// quadratic in its events (ADR sql-profiling).
-fn snapshots(conn: &Connection, exec: &str, snapshot: &str) -> Result<Snapshots, AgentError> {
+/// One statement reads each event of each run once, in seq order within
+/// its run. The engine runs each op in its own run, so a read per run made
+/// the open of a conversation run one statement per turn. The earlier
+/// query matched each turn against each event of its run, so a long run
+/// made each page quadratic in its events (ADR sql-profiling).
+fn snapshots<'a>(
+    conn: &Connection,
+    execs: impl IntoIterator<Item = &'a str>,
+    snapshot: &str,
+) -> Result<HashMap<String, Snapshots>, AgentError> {
+    let execs: BTreeSet<&str> = execs.into_iter().collect();
+    let execs = serde_json::to_string(&execs).map_err(|e| json_error(&e))?;
     let mut statement = conn
         .prepare(
-            "SELECT seq, json_extract(event_json, '$.type'), \
+            "SELECT exec_id, seq, json_extract(event_json, '$.type'), \
                     json_extract(event_json, '$.data.name'), \
                     json_extract(event_json, '$.data.payload.op.message_id') \
-             FROM harvest_events WHERE exec_id = ?1 ORDER BY seq",
+             FROM harvest_events WHERE exec_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY exec_id, seq",
         )
         .map_err(|e| read_error(&e))?;
     let rows = statement
-        .query_map(params![exec], |row| {
+        .query_map(params![execs], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })
         .map_err(|e| read_error(&e))?;
-    let mut read = Snapshots::default();
+    let mut runs: HashMap<String, Snapshots> = HashMap::new();
     for row in rows {
-        let (seq, kind, name, key) = row.map_err(|e| read_error(&e))?;
+        let (exec, seq, kind, name, key) = row.map_err(|e| read_error(&e))?;
+        let read = runs.entry(exec).or_default();
         match kind.as_deref() {
             Some("SignalReceived") => {
                 if let Some(key) = key {
@@ -368,20 +394,50 @@ fn snapshots(conn: &Connection, exec: &str, snapshot: &str) -> Result<Snapshots,
             _ => {}
         }
     }
-    Ok(read)
+    Ok(runs)
 }
 
-/// The JSON of the state of the snapshot at `seq` of the run `exec`.
-fn state_at(conn: &Connection, exec: &str, seq: i64) -> Result<Option<String>, AgentError> {
-    conn.query_row(
-        "SELECT json_extract(event_json, '$.data.value.state') FROM harvest_events \
-         WHERE exec_id = ?1 AND seq = ?2",
-        params![exec, seq],
-        |row| row.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
-    .map_err(|e| read_error(&e))
+/// The JSON of the state of each snapshot in `at`, by its run and its
+/// seq. A snapshot with no state has no entry.
+///
+/// One statement reads them all. Each pair finds its event by the primary
+/// key of the events.
+fn states_at<'a>(
+    conn: &Connection,
+    at: impl IntoIterator<Item = (&'a str, i64)>,
+) -> Result<HashMap<(&'a str, i64), String>, AgentError> {
+    let at: Vec<(&str, i64)> = at
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if at.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let pairs = serde_json::to_string(&at).map_err(|e| json_error(&e))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT j.key, json_extract(e.event_json, '$.data.value.state') \
+             FROM json_each(?1) AS j \
+             CROSS JOIN harvest_events AS e \
+             ON e.exec_id = json_extract(j.value, '$[0]') \
+             AND e.seq = json_extract(j.value, '$[1]')",
+        )
+        .map_err(|e| read_error(&e))?;
+    let rows = statement
+        .query_map(params![pairs], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| read_error(&e))?;
+    let mut states = HashMap::new();
+    for row in rows {
+        let (index, state) = row.map_err(|e| read_error(&e))?;
+        let pair = usize::try_from(index).ok().and_then(|index| at.get(index));
+        if let (Some(&pair), Some(state)) = (pair, state) {
+            states.insert(pair, state);
+        }
+    }
+    Ok(states)
 }
 
 #[cfg(test)]
@@ -770,6 +826,148 @@ mod tests {
             ];
             let kinds: Vec<Kind> = picks.iter().map(|&i| all[usize::from(i)]).collect();
             same_for_every_id(&kinds);
+        }
+    }
+
+    /// The states of `turns` as the open read them before the batch: one
+    /// read of the events per run, and one read of the state per turn.
+    fn per_turn(conn: &Connection, turns: &[PartTurn]) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for (_, _, exec, key) in turns {
+            let mut statement = conn
+                .prepare(
+                    "SELECT seq, json_extract(event_json, '$.type'), \
+                            json_extract(event_json, '$.data.name'), \
+                            json_extract(event_json, '$.data.payload.op.message_id') \
+                     FROM harvest_events WHERE exec_id = ?1 ORDER BY seq",
+                )
+                .unwrap();
+            let mut run = Snapshots::default();
+            let rows = statement
+                .query_map(params![exec], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .unwrap();
+            for row in rows {
+                let (seq, kind, name, got) = row.unwrap();
+                match kind.as_deref() {
+                    Some("SignalReceived") => {
+                        if let Some(got) = got {
+                            run.got.entry(got).or_insert(seq);
+                        }
+                    }
+                    Some("SideEffectRecorded") if name.as_deref() == Some(AGENT.snapshot) => {
+                        run.states.push(seq);
+                    }
+                    _ => {}
+                }
+            }
+            let state = key
+                .as_deref()
+                .and_then(|key| run.after(key))
+                .and_then(|at| {
+                    conn.query_row(
+                        "SELECT json_extract(event_json, '$.data.value.state') FROM harvest_events \
+                     WHERE exec_id = ?1 AND seq = ?2",
+                        params![exec, at],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .unwrap()
+                    .flatten()
+                });
+            out.push(state);
+        }
+        out
+    }
+
+    /// Writes turns in the runs `runs` names, and the events of each run,
+    /// and checks the open against the read per turn.
+    fn same_states(runs: &[u8], events: &[(u8, u8, u8)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        for run in 0..4 {
+            conn.execute(
+                "INSERT OR IGNORE INTO harvest_executions \
+                 (exec_id, workflow_name, workflow_id, input_json, state) \
+                 VALUES (?1, 'agent', 'assistant/mark', '{}', 'COMPLETED')",
+                params![format!("r{run}")],
+            )
+            .unwrap();
+        }
+        for (n, run) in runs.iter().enumerate() {
+            let key = format!("cli-{n}");
+            say(&conn, &key, &format!("turn {n}"), i64::try_from(n).unwrap());
+            conn.execute(
+                "UPDATE harvest_signals SET exec_id = ?1 WHERE idempotency_key = ?2",
+                params![format!("r{run}"), key],
+            )
+            .unwrap();
+        }
+        let mut seq = 0;
+        for &(run, kind, turn) in events {
+            seq += 1;
+            let exec = format!("r{}", run % 4);
+            let key = format!("cli-{}", usize::from(turn) % runs.len().max(1));
+            match kind % 5 {
+                0 => got(&conn, &exec, seq, &key),
+                1 => snapshot(&conn, &exec, seq, seq),
+                // A snapshot with no state.
+                2 => event(
+                    &conn,
+                    &exec,
+                    seq,
+                    &serde_json::json!({"type": "SideEffectRecorded", "data": {"name": AGENT.snapshot}}),
+                ),
+                3 => event(
+                    &conn,
+                    &exec,
+                    seq,
+                    &serde_json::json!({"type": "SideEffectRecorded", "data": {"name": "other"}}),
+                ),
+                _ => event(
+                    &conn,
+                    &exec,
+                    seq,
+                    &serde_json::json!({"type": "TimerFired"}),
+                ),
+            }
+        }
+        let Some(first) = conversations(&db, AGENT)
+            .unwrap()
+            .conversations
+            .first()
+            .map(|c| c.id)
+        else {
+            assert_eq!(runs, &[] as &[u8]);
+            return;
+        };
+        let turns = part_turns(&conn, AGENT, first).unwrap().unwrap();
+        let read: Vec<Option<String>> = conversation(&db, AGENT, first)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|op| op.after)
+            .collect();
+        assert_eq!(
+            read,
+            per_turn(&conn, &turns),
+            "runs {runs:?}, events {events:?}"
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_batched_open_shows_the_states_of_the_read_per_turn(
+            runs in proptest::collection::vec(0_u8..4, 0..12),
+            events in proptest::collection::vec((0_u8..4, 0_u8..5, 0_u8..12), 0..40)
+        ) {
+            same_states(&runs, &events);
         }
     }
 }

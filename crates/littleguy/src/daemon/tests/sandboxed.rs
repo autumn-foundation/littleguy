@@ -941,7 +941,7 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
             .await;
         assert!(
             matches!(next, Response::Waiting { .. }),
-            "the second call waits: {next:?}"
+            "the second call waits"
         );
         assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
     }
@@ -965,11 +965,11 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
     assert_eq!(
         backend.runs.load(Ordering::SeqCst),
         1,
-        "only the approved call ran; the call that the page steered ran unasked: {next:?}"
+        "only the approved call ran; the call that the page steered ran unasked"
     );
     assert!(
         matches!(next, Response::Waiting { .. }),
-        "the second call waits after a restart too: {next:?}"
+        "the second call waits after a restart too"
     );
 }
 

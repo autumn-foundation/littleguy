@@ -1802,9 +1802,11 @@ impl Daemon {
         keep_research(&self.kit, transcript);
     }
 
-    /// Sets the colleague mark from the transcript once after the start, so
-    /// a resumed or scheduled run after a restart keeps the rule (ADR
-    /// `a-colleague-is-not-the-owner`).
+    /// Sets the marks from the transcript once after the start, so a
+    /// resumed or scheduled run after a restart keeps the rules. The mark
+    /// of outside text holds across a restart (ADR 0033), and so does the
+    /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
+    /// builds both clear, and the next op may come after a drive.
     ///
     /// # Errors
     ///
@@ -1813,19 +1815,23 @@ impl Daemon {
         clippy::needless_pass_by_ref_mut,
         reason = "the job loop future must be Send, and the daemon is not Sync"
     )]
-    pub(super) async fn know_colleague(&mut self) -> Result<()> {
+    pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
+        // Each reset of the colleague mark resets the mark of outside text
+        // too, so one flag says that both are known.
         if colleague.known() {
             return Ok(());
         }
         // A run that no drive started yet has no state to query. It has no
-        // transcript either, so the mark stays clear and unknown.
+        // transcript either, so the marks stay clear and unknown.
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(state) => {
-                colleague.reset(state.as_ref().map_or(&[], |state| &state.transcript));
+                let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
+                self.kit.untrusted.reset(transcript);
+                colleague.reset(transcript);
             }
             Err(error) => {
-                tracing::debug!(error = %format!("{error:#}"), "no state to read the colleague mark from");
+                tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
             }
         }
         Ok(())
@@ -2521,7 +2527,7 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot drive the run.
     pub async fn tick(&mut self) -> Result<()> {
-        self.know_colleague().await?;
+        self.know_marks().await?;
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
@@ -3083,9 +3089,9 @@ async fn chat_job(
 
 /// Runs one job on the runtime.
 async fn run_job(daemon: &mut Daemon, job: Job) {
-    // Each job may drive a run, so the colleague mark is known first.
-    if let Err(error) = daemon.know_colleague().await {
-        tracing::error!(error = %format!("{error:#}"), "the colleague mark was not read");
+    // Each job may drive a run, so the marks are known first.
+    if let Err(error) = daemon.know_marks().await {
+        tracing::error!(error = %format!("{error:#}"), "the marks were not read");
     }
     match job {
         Job::Socket {

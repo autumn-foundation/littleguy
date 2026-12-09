@@ -973,6 +973,27 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
     );
 }
 
+/// A tick after a restart drives the run before any op. A tick may call
+/// `run_code` when the owner names it in `[tools.tick_calls]`, so the tick
+/// reads the mark of outside text first, as it reads the colleague mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_after_a_restart_reads_the_mark_of_outside_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+    {
+        let mut daemon = open_steered(&db, &backend);
+        daemon.handle_request(UID, request("t-1", "use page")).await;
+    }
+    let mut daemon = open_steered(&db, &backend);
+    assert!(
+        !daemon.kit.untrusted.seen(),
+        "a restart builds the mark clear"
+    );
+    daemon.tick().await.unwrap();
+    assert!(daemon.kit.untrusted.seen(), "the tick read the mark");
+}
+
 /// A reviewer that gives one answer, or fails, and keeps what it read.
 #[cfg(feature = "auto-approve")]
 #[derive(Debug, Default)]

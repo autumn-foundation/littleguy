@@ -299,9 +299,9 @@ impl Daemon {
     ///
     /// Returns an error when the runtime or the store fails.
     pub(super) async fn resume(&mut self, record: &ApprovalRecord) -> Result<Response> {
-        // After a restart, the rest of an op that a colleague started keeps
-        // the colleague rule.
-        self.know_colleague().await?;
+        // After a restart, the rest of an op keeps the mark of outside text
+        // and the colleague rule.
+        self.know_marks().await?;
         let id = self.routing.assistant().clone();
         let run = sqlite::drive(&mut self.rt, &id).await?;
         let requester = Requester::decode(record.requester.as_deref());

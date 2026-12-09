@@ -15,6 +15,12 @@
 //! Server-Sent Events. It passes each text delta to the caller. It joins
 //! the chunks into the body that a plain request returns, and maps that
 //! body with the same code.
+//!
+//! OpenAI and most OpenRouter vendors cache a prompt prefix by themselves.
+//! Claude and Qwen on OpenRouter cache only at a `cache_control` mark. So
+//! [`cache_marks`] gives those routes a mark after the frozen prefix of the
+//! system prompt, and Claude a top-level mark for the conversation too
+//! (ADR `a-frozen-prefix-for-the-cache`).
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -23,6 +29,7 @@ use autumn_harvest_agent::{
 use serde_json::{Value, json};
 
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
+use crate::prefix::system_blocks;
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -432,13 +439,77 @@ pub fn with_reasoning(body: &mut Value, provider: Provider, effort: Option<Reaso
     }
 }
 
+/// The cache marks that a route needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheMarks {
+    /// The vendor caches a prefix by itself, so the request carries no mark.
+    None,
+    /// A mark after the frozen prefix of the system prompt.
+    Prefix,
+    /// The prefix mark, and a top-level mark that caches the conversation.
+    PrefixAndConversation,
+}
+
+/// The cache marks of `model` on `provider`.
+///
+/// OpenRouter documents that Anthropic and Alibaba (Qwen) cache only at a
+/// `cache_control` mark, and that only Anthropic of the two takes a
+/// top-level mark. Every other vendor gets no mark, because OpenRouter does
+/// not document what it does with one there. A server that copies the
+/// OpenAI API gets none either, whatever its model is called. A leading `~`
+/// is an OpenRouter alias of the latest model of a vendor.
+#[must_use]
+pub fn cache_marks(provider: Provider, model: &str) -> CacheMarks {
+    if provider != Provider::OpenRouter {
+        return CacheMarks::None;
+    }
+    let vendor = model
+        .trim_start_matches('~')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if vendor.eq_ignore_ascii_case("anthropic") {
+        CacheMarks::PrefixAndConversation
+    } else if vendor.eq_ignore_ascii_case("qwen") {
+        CacheMarks::Prefix
+    } else {
+        CacheMarks::None
+    }
+}
+
+/// Join the leading system messages into one, with the frozen prefix in a
+/// block that carries a cache mark and the memory snapshot in a block after
+/// it. A system message after the first other message stays as it is.
+fn mark_the_prefix(messages: &mut Vec<Value>) {
+    let leading = messages
+        .iter()
+        .take_while(|message| message["role"] == "system")
+        .count();
+    let texts: Vec<&str> = messages[..leading]
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    if let Some(blocks) = system_blocks(&texts) {
+        let system = json!({"role": "system", "content": blocks});
+        messages.splice(..leading, [system]);
+    }
+}
+
 /// The JSON body of one request.
 #[must_use]
 pub fn request_body(request: &ChatRequest, model: &str, provider: Provider) -> Value {
+    let mut messages = wire_messages(request);
+    let marks = cache_marks(provider, model);
+    if marks != CacheMarks::None {
+        mark_the_prefix(&mut messages);
+    }
     let mut body = json!({
         "model": model,
-        "messages": wire_messages(request),
+        "messages": messages,
     });
+    if marks == CacheMarks::PrefixAndConversation {
+        body["cache_control"] = json!({"type": "ephemeral"});
+    }
     if let Some(cap) = request.max_tokens {
         body[provider.cap_field()] = json!(cap);
     }
@@ -786,6 +857,120 @@ mod tests {
             temperature: Some(0.5),
             draw: None,
         }
+    }
+
+    /// `request` with an owner profile and an engine prompt that ends in a
+    /// memory snapshot.
+    fn with_memory() -> ChatRequest {
+        let mut request = request();
+        request.messages[0] = ChatMessage::text(
+            ChatRole::System,
+            "You are littleguy.\n\n## Memory\nYour own notes, as they were.",
+        );
+        request
+            .messages
+            .insert(0, ChatMessage::text(ChatRole::System, "Owner: Mark."));
+        request
+    }
+
+    #[test]
+    fn claude_and_qwen_on_openrouter_get_cache_marks_and_others_none() {
+        let cases = [
+            (
+                Provider::OpenRouter,
+                "anthropic/claude-opus-5-5",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (
+                Provider::OpenRouter,
+                "~anthropic/claude-opus-latest",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (
+                Provider::OpenRouter,
+                "Anthropic/claude-sonnet-5-5",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (Provider::OpenRouter, "qwen/qwen3-max", CacheMarks::Prefix),
+            (
+                Provider::OpenRouter,
+                "google/gemini-4-neon",
+                CacheMarks::None,
+            ),
+            (Provider::OpenRouter, "openai/gpt-5.5", CacheMarks::None),
+            (Provider::OpenRouter, "anthropicish/model", CacheMarks::None),
+            (Provider::OpenRouter, "", CacheMarks::None),
+            (
+                Provider::OpenAi,
+                "anthropic/claude-opus-5-5",
+                CacheMarks::None,
+            ),
+            (Provider::OpenAi, "gpt-5.5", CacheMarks::None),
+        ];
+        for (provider, model, marks) in cases {
+            assert_eq!(cache_marks(provider, model), marks, "{provider:?} {model}");
+        }
+    }
+
+    #[test]
+    fn claude_on_openrouter_marks_the_frozen_prefix_and_the_conversation() {
+        let body = request_body(
+            &with_memory(),
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+        );
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "the two system messages are one");
+        assert_eq!(messages[0]["role"], "system");
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "Owner: Mark.\n\nYou are littleguy.");
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("## Memory\n")
+        );
+        assert!(blocks[1].get("cache_control").is_none());
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "Read the file.");
+    }
+
+    #[test]
+    fn qwen_on_openrouter_marks_only_the_frozen_prefix() {
+        let body = request_body(&with_memory(), "qwen/qwen3-max", Provider::OpenRouter);
+        assert!(body.get("cache_control").is_none());
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn a_vendor_that_caches_by_itself_gets_the_plain_request() {
+        for (model, provider) in [
+            ("google/gemini-4-neon", Provider::OpenRouter),
+            ("anthropic/claude-opus-5-5", Provider::OpenAi),
+        ] {
+            let body = request_body(&with_memory(), model, provider);
+            assert!(body.get("cache_control").is_none());
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 6, "{model}: the system messages stay apart");
+            assert_eq!(messages[0]["content"], "Owner: Mark.");
+        }
+    }
+
+    #[test]
+    fn a_later_system_message_and_an_empty_prompt_stay_as_they_are() {
+        let mut request = request();
+        request.messages[0] = ChatMessage::text(ChatRole::System, "");
+        request
+            .messages
+            .push(ChatMessage::text(ChatRole::System, "A later note."));
+        let body = request_body(&request, "anthropic/claude-opus-5-5", Provider::OpenRouter);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "", "an empty prompt has no block");
+        assert_eq!(messages.last().unwrap()["content"], "A later note.");
     }
 
     #[test]

@@ -428,17 +428,17 @@ impl Kit {
             .set(named.or_else(|| self.scripts_default.clone()));
     }
 
-    /// The waker of a new job registry. The end of a job books a wake. A
+    /// The waker of the job registry. The end of a job books a wake. A
     /// wake lives with the goals and ideas, so it needs `[tools] plans`
-    /// (ADR 0023). A kept registry keeps its waker, so this opens no store
-    /// for it.
+    /// (ADR 0023). A reload can turn plans on or off, so each reload asks
+    /// again.
     ///
     /// # Errors
     ///
     /// Returns an error when the memory store does not open.
     #[cfg(all(feature = "jobs", feature = "followups"))]
     fn job_waker(&mut self, config: &Config) -> Result<Option<Arc<dyn crate::jobs::Waker>>> {
-        if config.jobs.is_none() || self.jobs.is_some() || !config.tools.plans {
+        if config.jobs.is_none() || !config.tools.plans {
             return Ok(None);
         }
         Ok(Some(Arc::new(crate::jobs::StoredWaker {
@@ -448,8 +448,8 @@ impl Kit {
     }
 
     /// The background jobs of `config`, when it has a `[jobs]` section and
-    /// the sandbox of the jobs started. The first call builds the registry
-    /// with `waker`, and each later call keeps it.
+    /// the sandbox of the jobs started. The first call builds the registry,
+    /// and each later call keeps it. Each call gives it `waker`.
     #[cfg(feature = "jobs")]
     fn jobs_of(
         &mut self,
@@ -458,6 +458,7 @@ impl Kit {
     ) -> Option<Arc<crate::jobs::Jobs>> {
         config.jobs?;
         if let Some(jobs) = &self.jobs {
+            jobs.set_waker(waker);
             return Some(Arc::clone(jobs));
         }
         let (Some(runtime), Some(section)) = (self.jobs_runtime.clone(), config.jobs) else {

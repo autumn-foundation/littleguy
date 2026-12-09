@@ -109,3 +109,41 @@ async fn a_build_without_jobs_has_no_job_tools() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(backend.runs(), 0, "no [jobs], no job");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_turns_plans_on_gives_jobs_a_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = jobs_config();
+    config.tools.plans = false;
+    let mut daemon = open_jobs(dir.path(), &config, &backend);
+    // Without plans, an end books no wake.
+    let first = text(&daemon.handle_request(UID, request("j-1", START)).await);
+    assert!(first.contains("\"state\":\"running\""));
+    for _ in 0..50 {
+        if backend.runs() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let stores = daemon.kit.stores().unwrap();
+    assert!(
+        stores.pending_wakes().unwrap().is_empty(),
+        "no plans, no wake"
+    );
+    // The kept registry takes the waker of the reload.
+    config.tools.plans = true;
+    daemon.reload(config).unwrap();
+    daemon.handle_request(UID, request("j-2", START)).await;
+    let mut wakes = Vec::new();
+    for _ in 0..200 {
+        wakes = stores.pending_wakes().unwrap();
+        if !wakes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(backend.runs(), 2);
+    assert_eq!(wakes.len(), 1, "the reload gave the jobs a waker");
+}

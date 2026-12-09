@@ -150,10 +150,24 @@ struct Job {
     started_ms: i64,
     cancel: CancellationToken,
     end: watch::Receiver<Option<Ended>>,
-    /// The wake that its end booked, while it waits.
-    wake: Option<i64>,
+    /// The wake that its end booked, while it waits, and the waker that
+    /// booked it. A reload can change the waker, so the wake keeps its own.
+    wake: Option<Booked>,
     /// Whether a status or a wait showed its end.
     seen: bool,
+}
+
+/// A booked wake and the waker that cancels it.
+#[derive(Debug, Clone)]
+struct Booked {
+    id: i64,
+    by: Arc<dyn Waker>,
+}
+
+impl Booked {
+    fn cancel(&self) {
+        self.by.cancel(self.id);
+    }
 }
 
 /// What the registry holds behind its lock.
@@ -172,7 +186,9 @@ pub struct Jobs {
     prefix: String,
     next: AtomicU64,
     registry: Mutex<Registry>,
-    waker: Option<Arc<dyn Waker>>,
+    /// The waker of each job end from now on. A reload sets it, because
+    /// `[tools] plans` can change without a restart.
+    waker: Mutex<Option<Arc<dyn Waker>>>,
     hold: bool,
 }
 
@@ -229,9 +245,23 @@ impl Jobs {
             prefix: base36(start),
             next: AtomicU64::new(1),
             registry: Mutex::default(),
-            waker,
+            waker: Mutex::new(waker),
             hold,
         }
+    }
+
+    /// Sets the waker of each job end from now on. A wake that is booked
+    /// already keeps the waker that booked it.
+    pub fn set_waker(&self, waker: Option<Arc<dyn Waker>>) {
+        *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = waker;
+    }
+
+    /// The waker of a job end now.
+    fn waker(&self) -> Option<Arc<dyn Waker>> {
+        self.waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The runtimes that a job may name.
@@ -394,22 +424,24 @@ impl Jobs {
         if seen {
             return;
         }
-        let Some(waker) = &self.waker else {
+        let Some(waker) = self.waker() else {
             return;
         };
-        let wake = waker.book(&format!("job-end:{key}"), &about);
+        let wake = waker
+            .book(&format!("job-end:{key}"), &about)
+            .map(|id| Booked { id, by: waker });
         let mut registry = lock(&self.registry);
         match (registry.jobs.get_mut(&id), wake) {
             // A status that showed the end while the wake was booked
             // leaves it to cancel here.
             (Some(job), Some(wake)) if job.seen => {
                 drop(registry);
-                waker.cancel(wake);
+                wake.cancel();
             }
             (Some(job), wake) => job.wake = wake,
             (None, Some(wake)) => {
                 drop(registry);
-                waker.cancel(wake);
+                wake.cancel();
             }
             (None, None) => {}
         }
@@ -435,8 +467,8 @@ impl Jobs {
         let view = view(id, job, end.as_ref(), now_ms());
         let wake = acknowledge(job, end.as_ref());
         drop(registry);
-        if let (Some(waker), Some(wake)) = (&self.waker, wake) {
-            waker.cancel(wake);
+        if let Some(wake) = wake {
+            wake.cancel();
         }
         Ok(view)
     }
@@ -532,7 +564,7 @@ const fn seconds(from_ms: i64, to_ms: i64) -> i64 {
 /// Marks `job` seen when the snapshot `end` shows its end. Returns the wake
 /// to cancel. A snapshot of a running job changes nothing, so its wake
 /// still comes.
-fn acknowledge(job: &mut Job, end: Option<&Ended>) -> Option<i64> {
+fn acknowledge(job: &mut Job, end: Option<&Ended>) -> Option<Booked> {
     end?;
     job.seen = true;
     job.wake.take()

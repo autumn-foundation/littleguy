@@ -250,6 +250,32 @@ async fn an_unseen_end_books_a_wake_and_a_status_cancels_it() {
 }
 
 #[tokio::test]
+async fn a_waker_set_by_a_reload_books_the_next_end() {
+    // The daemon starts with `[tools] plans` off, so the registry has no
+    // waker. A reload turns plans on while a job runs.
+    let f = fixture(2);
+    f.jobs.set_waker(None);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    f.jobs
+        .set_waker(Some(Arc::clone(&f.waker) as Arc<dyn Waker>));
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    assert_eq!(f.waker.booked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_booked_wake_cancels_through_the_waker_that_booked_it() {
+    let f = fixture(2);
+    let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
+    f.gate.add_permits(1);
+    ended(&f.jobs, &id).await;
+    // A reload turns plans off after the wake was booked.
+    f.jobs.set_waker(None);
+    f.jobs.status(id.as_str()).unwrap();
+    assert_eq!(*f.waker.cancelled.lock().unwrap(), vec![1]);
+}
+
+#[tokio::test]
 async fn a_wait_that_sees_the_end_books_no_wake() {
     let f = fixture(2);
     let id = f.jobs.start("call-1", job("a"), &[]).unwrap();
@@ -475,6 +501,7 @@ async fn the_start_tool_runs_a_job_and_the_status_tool_lists_it() {
 fn a_status_acknowledges_only_the_end_that_it_shows() {
     // The job ends after the status took its snapshot. The view says
     // running, so the wake must still come.
+    let waker = Arc::new(FakeWaker::default());
     let (sender, end) = watch::channel(None);
     let mut job = Job {
         seq: 0,
@@ -482,20 +509,26 @@ fn a_status_acknowledges_only_the_end_that_it_shows() {
         started_ms: 0,
         cancel: CancellationToken::new(),
         end,
-        wake: Some(7),
+        wake: Some(Booked {
+            id: 7,
+            by: Arc::clone(&waker) as Arc<dyn Waker>,
+        }),
         seen: false,
     };
     let snapshot = job.end.borrow().clone();
     sender.send_replace(Some(Ended::without_output("ok".to_owned(), 1)));
     let shown = view("j-0", &job, snapshot.as_ref(), 0);
     assert_eq!(shown["state"], "running");
-    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), None);
+    assert!(acknowledge(&mut job, snapshot.as_ref()).is_none());
     assert!(!job.seen);
-    assert_eq!(job.wake, Some(7));
+    assert_eq!(job.wake.as_ref().map(|wake| wake.id), Some(7));
     // A snapshot that shows the end acknowledges it once.
     let snapshot = job.end.borrow().clone();
     assert_eq!(view("j-0", &job, snapshot.as_ref(), 0)["state"], "ended");
-    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), Some(7));
+    assert_eq!(
+        acknowledge(&mut job, snapshot.as_ref()).map(|wake| wake.id),
+        Some(7)
+    );
     assert!(job.seen);
-    assert_eq!(acknowledge(&mut job, snapshot.as_ref()), None);
+    assert!(acknowledge(&mut job, snapshot.as_ref()).is_none());
 }

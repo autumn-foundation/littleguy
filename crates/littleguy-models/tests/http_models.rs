@@ -182,7 +182,7 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     assert_eq!(head.header("x-api-key").as_deref(), Some("sk-test"));
     assert!(head.header("anthropic-version").is_some());
     assert_eq!(head.body["model"], "claude-opus-5-5");
-    assert_eq!(head.body["system"], "You are littleguy.");
+    assert_eq!(head.body["system"][0]["text"], "You are littleguy.");
     // The second request sends the first turn back with its thinking block.
     let replayed = &requests[1].body["messages"][1];
     assert_eq!(replayed["role"], "assistant");

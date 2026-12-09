@@ -31,7 +31,7 @@ fn scope(owner: &OwnerName) -> MemoryScope {
     MemoryScope::new(format!("agent:assistant/{owner}"))
 }
 
-async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
+pub(super) async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
     let blocks = MemoryStore::load(stores, &scope(owner)).await.unwrap();
     blocks
         .into_iter()
@@ -41,7 +41,7 @@ async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
 }
 
 /// Writes one row of each store in the tenant database at `path`.
-async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
+pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
     let stores = SqliteStores::open_shared(path).unwrap();
     let add = MemoryOp::Add {
         block: String::from("memory"),
@@ -712,8 +712,9 @@ async fn the_overlays_and_the_pointer_come_back_from_the_replica() {
 }
 
 /// The ownership table of zerg, in memory, at the time of the system clock.
+/// The flag takes zerg offline: each call fails as a dropped connection.
 #[derive(Default)]
-pub(super) struct Table(Mutex<OwnershipTable>);
+pub(super) struct Table(Mutex<OwnershipTable>, AtomicBool);
 
 type Decided<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -722,6 +723,11 @@ impl Table {
         &self,
         decide: impl FnOnce(&mut OwnershipTable, i64) -> Result<T, OwnershipError>,
     ) -> Result<T, OwnershipError> {
+        if self.1.load(Ordering::Acquire) {
+            return Err(OwnershipError::Store(String::from(
+                "outbound HTTP request failed: error sending request",
+            )));
+        }
         let now = SystemClock.now().as_millisecond();
         let mut table = self.0.lock().unwrap();
         let mut after = table.clone();
@@ -755,6 +761,11 @@ impl Table {
                 Duration::from_secs(60),
             )
             .unwrap();
+    }
+
+    /// Takes zerg offline, or brings it back.
+    pub(super) fn set_offline(&self, offline: bool) {
+        self.1.store(offline, Ordering::Release);
     }
 
     fn live(&self) -> Vec<String> {
@@ -948,6 +959,77 @@ async fn a_host_that_loses_its_slots_is_fenced_and_keeps_them_closed() {
     assert!(why.contains("epoch"), "{why}");
     fleet.close().await;
     // A fenced host releases nothing: the slots stay with the new host.
+    assert_eq!(table.live(), vec![String::from("lg-z")]);
+}
+
+/// Waits until the tenant serves under `epoch` again: its local lease runs,
+/// and its database is open in the fleet with nothing draining.
+pub(super) async fn wait_serving(fleet: &Durability, epoch: u64) {
+    let key = fleet.tenant().unwrap().key.clone();
+    let serving = async {
+        loop {
+            let live = fleet
+                .databases
+                .ownership()
+                .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
+                .map(autumn_web::lock::FencingToken::get);
+            let stats = fleet.databases.stats();
+            if live == Some(epoch) && stats.open == 1 && stats.draining == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), serving)
+        .await
+        .expect("the tenant serves again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+
+    // The Sprite sleeps: no renewal lands, and the local lease runs out.
+    // zerg still holds the slot for this host.
+    table.set_offline(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fleet.fence().reason(), None);
+
+    // The Sprite wakes. The host renews under its own epoch, opens its
+    // tenant again, and never stops.
+    table.set_offline(false);
+    wait_serving(&fleet, 1).await;
+    assert_eq!(fleet.fence().reason(), None);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fleet.fence().reason(), None);
+    fleet.close().await;
+    // A host that served on releases its slots at close.
+    assert!(table.live().is_empty(), "{:?}", table.live());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_lease_that_another_host_took_fences_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+    table.set_offline(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fleet.fence().reason(), None);
+
+    // zerg moved the tenant while this host slept. The renewal fails.
+    table.give_to("lg-z");
+    table.set_offline(false);
+    let why = tokio::time::timeout(Duration::from_secs(30), fleet.fence().wait())
+        .await
+        .expect("the fence rises");
+    assert!(why.contains("epoch"), "{why}");
+    fleet.close().await;
     assert_eq!(table.live(), vec![String::from("lg-z")]);
 }
 

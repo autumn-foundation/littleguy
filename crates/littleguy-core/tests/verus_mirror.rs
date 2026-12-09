@@ -215,3 +215,11 @@ fn the_ahead_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/ahead.rs",
     )
 }
+
+#[test]
+fn the_slot_watch_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/slot_watch.rs",
+        "formal/verus/src/slot_watch.rs",
+    )
+}

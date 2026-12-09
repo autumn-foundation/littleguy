@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
 use littleguy_core::embed::{Embedder, HashingEmbedder};
+use littleguy_stores::SqliteStores;
 use littleguy_stores::aletheia::{self, AletheiaStores};
 
 use super::super::Durability;
-use super::super::tests::{Table, config, files_under, keys_in, mark, open_owned};
+use super::super::tests::{Table, config, files_under, keys_in, mark, open_owned, wait_serving};
+use super::super::tests::{entries as tenant_entries, remember as tenant_remember};
 use super::*;
 
 fn embedder() -> Arc<dyn Embedder> {
@@ -305,4 +307,47 @@ fn a_move_forgets_the_position_of_the_last_backup() {
     )
     .unwrap();
     assert!(memory_exists(dir.path()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_and_the_tenant_ship_on_after_a_lapsed_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+    let durable = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    let stores = open_store(&durable).await;
+    remember(&stores, "Mark drinks tea").await;
+
+    // The Sprite sleeps through its lease, then wakes and renews.
+    table.set_offline(true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    table.set_offline(false);
+    wait_serving(&durable, 1).await;
+    assert_eq!(durable.fence().reason(), None);
+
+    // The writes after the wake reach the replica too.
+    remember(&stores, "Mark walks at noon").await;
+    let tenant = durable.tenant().unwrap().path().to_path_buf();
+    tenant_remember(&tenant, &mark(), "Mark reads the news").await;
+    drop(stores);
+    durable.close().await;
+
+    let durable = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    let stores = open_store(&durable).await;
+    assert_eq!(
+        entries(&stores).await,
+        vec![
+            String::from("Mark drinks tea"),
+            String::from("Mark walks at noon")
+        ]
+    );
+    drop(stores);
+    let tenant = SqliteStores::open_shared(durable.tenant().unwrap().path()).unwrap();
+    assert_eq!(
+        tenant_entries(&tenant, &mark()).await,
+        vec![String::from("Mark reads the news")]
+    );
+    drop(tenant);
+    durable.close().await;
 }

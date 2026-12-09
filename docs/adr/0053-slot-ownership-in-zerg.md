@@ -96,9 +96,9 @@ sequenceDiagram
   their unshipped writes. The runtime is the history of the engine. Its
   last frames ship in the same close, before the release.
 - A Sprite in a warm pause keeps its monotonic clock. When it wakes, its
-  local lease can look lapsed. The fence then rises, and `lg serve`
-  restarts. zerg still names it the holder, so the restart claims the same
-  epoch again. Nothing measured this yet.
+  local lease can look lapsed. ADR `a-lapsed-lease-renews` changes what
+  happens then: the host renews at once and serves on. Only a renewal
+  that zerg refuses raises the fence.
 - The marker needs a hand to move a tenant back. zerg can remove it
   through `sprite exec` in Z4.
 - A config of `[fleet.ownership]` with no fleet token in its variable

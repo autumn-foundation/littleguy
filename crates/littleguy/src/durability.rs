@@ -56,6 +56,7 @@ use autumn_web::replication::{
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
+use littleguy_core::slot_watch::{SlotWatch, watch_slot};
 use littleguy_core::tenant_name::is_tenant_name;
 use littleguy_core::{DurabilityConfig, OwnerName, Replica};
 use tokio_util::sync::CancellationToken;
@@ -104,8 +105,25 @@ pub struct Tenant {
     epoch: Option<u64>,
     path: PathBuf,
     runtime: PathBuf,
-    /// Holds the database open while its daemon runs.
+    /// Holds the database open while its daemon runs. The fence watch opens
+    /// it again after a lapse of the lease closed it.
+    open: Arc<Mutex<OpenTenant>>,
+}
+
+/// The tenant database in the fleet, and the lease that holds it open.
+struct OpenTenant {
+    database: FleetDatabase,
     _lease: ShardLease,
+}
+
+impl OpenTenant {
+    fn of(database: FleetDatabase) -> Self {
+        let lease = database.lease();
+        Self {
+            database,
+            _lease: lease,
+        }
+    }
 }
 
 impl std::fmt::Debug for Tenant {
@@ -373,6 +391,7 @@ impl Durability {
                 opened.databases.clone(),
                 tenant.key.clone(),
                 tenant.epoch,
+                Arc::clone(&tenant.open),
                 opened.fence.clone(),
             )));
         }
@@ -466,7 +485,6 @@ impl Durability {
             .open(&key)
             .await
             .map_err(|error| anyhow!("opening {} failed: {error}", path.display()))?;
-        let lease = database.lease();
         let file = path.clone();
         tokio::task::spawn_blocking(move || SqliteStores::create_shared(&file))
             .await
@@ -495,7 +513,7 @@ impl Durability {
             epoch,
             runtime,
             path,
-            _lease: lease,
+            open: Arc::new(Mutex::new(OpenTenant::of(database))),
         })
     }
 
@@ -580,6 +598,9 @@ impl Durability {
     pub async fn close(mut self) {
         if let Some(watch) = self.watch.take() {
             watch.abort();
+            // The watch holds the tenant open: it ends before the tenant
+            // closes.
+            let _ = watch.await;
         }
         // The daemon closed its runtime, so the shipper ships the last frames
         // and stops.
@@ -677,23 +698,87 @@ async fn claim_slots(
 }
 
 /// Raises `fence` when the tenant `key` can no longer serve under the epoch
-/// `opened`: the host lost the slot, or its local lease ran out.
-async fn watch_epoch(fleet: DatabaseFleet, key: FleetDbKey, opened: Option<u64>, fence: Fence) {
+/// `opened`: the host lost the slot, or holds it under another epoch.
+///
+/// A local lease that ran out is a lapse, not a loss (ADR
+/// `a-lapsed-lease-renews`). A Sprite that sleeps through its lease wakes
+/// with the local lease over, while zerg still holds the slot for it. So
+/// the watch renews at once, each poll, until zerg answers. The fleet
+/// closes the tenant at the lapse, so the watch opens it again once the
+/// lease runs. A renewal that zerg refuses drops the claim, and the fence
+/// rises.
+async fn watch_epoch(
+    fleet: DatabaseFleet,
+    key: FleetDbKey,
+    opened: Option<u64>,
+    open: Arc<Mutex<OpenTenant>>,
+    fence: Fence,
+) {
     let mut every = tokio::time::interval(FENCE_POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lapsed = false;
     loop {
         every.tick().await;
-        let Some(ownership) = fleet.ownership() else {
+        let Some(ownership) = fleet.ownership().cloned() else {
             return;
         };
-        let now = ownership
-            .epoch_for(key.routing_slot())
+        let slot = key.routing_slot();
+        let live = ownership
+            .epoch_for(slot)
             .map(autumn_web::lock::FencingToken::get);
-        if now != opened {
-            fence.raise(format!(
-                "the tenant {key} opened under epoch {opened:?} and holds {now:?} now"
-            ));
-            return;
+        let held = ownership
+            .held()
+            .into_iter()
+            .find(|(range, _)| range.contains(slot))
+            .map(|(_, epoch)| epoch.get());
+        match watch_slot(live, held, opened) {
+            SlotWatch::Serving => {
+                if reopen_closed(&fleet, &key, &open).await && lapsed {
+                    tracing::info!(tenant = %key, "the host renewed its lapsed lease and serves on");
+                }
+                lapsed = false;
+            }
+            SlotWatch::Lapsed => {
+                if !lapsed {
+                    tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
+                    lapsed = true;
+                }
+                let report = ownership.refresh().await;
+                if let Some((_, error)) = report.failed.first() {
+                    tracing::warn!(tenant = %key, %error, "the renewal did not land; the next poll tries again");
+                }
+            }
+            SlotWatch::Lost => {
+                fence.raise(format!(
+                    "the tenant {key} opened under epoch {opened:?} and holds {live:?} now, with {held:?} kept"
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// Opens the tenant `key` again when the fleet closed it, and swaps in the
+/// new lease. Returns whether it opened the tenant again.
+async fn reopen_closed(fleet: &DatabaseFleet, key: &FleetDbKey, open: &Mutex<OpenTenant>) -> bool {
+    let closed = open
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .database
+        .closed()
+        .is_cancelled();
+    if !closed {
+        return false;
+    }
+    match fleet.open(key).await {
+        Ok(database) => {
+            *open.lock().unwrap_or_else(PoisonError::into_inner) = OpenTenant::of(database);
+            tracing::info!(tenant = %key, "the tenant database is open again and ships");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(tenant = %key, %error, "the tenant database did not open again; the next poll tries again");
+            false
         }
     }
 }

@@ -65,7 +65,11 @@ fences.
 
 - A Sprite that wakes from a pause serves the request that woke it.
 - While zerg cannot be reached, a lapsed host serves on, and its tenant
-  does not ship. The runtime and the memory stop at their own fences. The
-  writes ship once the tenant opens again. A move in zerg in that time
-  fences the host at its first renewal.
+  does not ship. The writes ship once the tenant opens again. A move in
+  zerg in that time fences the host at its first renewal.
+- The memory stays open through a lapse. Its fleet reads the same claim
+  but runs no ownership loop, so nothing closes it. Its generations do not
+  ship while the live epoch is missing, and ship again after the renewal.
+  A test writes to the memory and the tenant after a lapse, and restores
+  both on a new volume.
 - The watch holds the tenant open, so the close ends the watch first.

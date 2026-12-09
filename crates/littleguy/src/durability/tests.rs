@@ -31,7 +31,7 @@ fn scope(owner: &OwnerName) -> MemoryScope {
     MemoryScope::new(format!("agent:assistant/{owner}"))
 }
 
-async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
+pub(super) async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
     let blocks = MemoryStore::load(stores, &scope(owner)).await.unwrap();
     blocks
         .into_iter()
@@ -41,7 +41,7 @@ async fn entries(stores: &SqliteStores, owner: &OwnerName) -> Vec<String> {
 }
 
 /// Writes one row of each store in the tenant database at `path`.
-async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
+pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
     let stores = SqliteStores::open_shared(path).unwrap();
     let add = MemoryOp::Add {
         block: String::from("memory"),
@@ -964,7 +964,7 @@ async fn a_host_that_loses_its_slots_is_fenced_and_keeps_them_closed() {
 
 /// Waits until the tenant serves under `epoch` again: its local lease runs,
 /// and its database is open in the fleet with nothing draining.
-async fn wait_serving(fleet: &Durability, epoch: u64) {
+pub(super) async fn wait_serving(fleet: &Durability, epoch: u64) {
     let key = fleet.tenant().unwrap().key.clone();
     let serving = async {
         loop {

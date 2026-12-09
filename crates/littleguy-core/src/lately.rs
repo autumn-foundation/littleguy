@@ -28,6 +28,11 @@ pub const MAX_HOURS: u32 = 7 * 24;
 /// the window.
 pub const MAX_TICKS: usize = 50;
 
+/// The first word of the outcome of a tick that the daemon skipped. A tick
+/// that ran starts with `ran`, and its outcome may hold the answer of the
+/// model, so only the start of an outcome tells a skip.
+pub const SKIPPED: &str = "skipped";
+
 /// The words that end the outcome of a tick that made no model call. The
 /// heartbeat precheck and the reflection both write them.
 pub const NO_MODEL_CALL: &str = "no model call";
@@ -46,10 +51,11 @@ pub struct Tick {
 }
 
 impl Tick {
-    /// Whether the tick ended with no model call.
+    /// Whether the tick ended with no model call: the daemon skipped it,
+    /// and said so. The words in the answer of a tick that ran never count.
     #[must_use]
     pub fn quiet(&self) -> bool {
-        self.outcome.contains(NO_MODEL_CALL)
+        self.outcome.starts_with(SKIPPED) && self.outcome.contains(NO_MODEL_CALL)
     }
 
     /// The whole minutes from its due time to its end.
@@ -242,6 +248,30 @@ mod tests {
             .quiet()
         );
         assert!(!tick("heartbeat", 0, 0, "ran: 2 model calls").quiet());
+        assert!(
+            tick(
+                "reflection",
+                0,
+                0,
+                "skipped: no consolidation pass; no model call"
+            )
+            .quiet(),
+            "a reflection skips too"
+        );
+        // A regression: the answer of a tick that ran is not the daemon's word.
+        assert!(
+            !tick(
+                "heartbeat",
+                0,
+                0,
+                "ran; no tool calls; answered: the next beat needs no model call"
+            )
+            .quiet()
+        );
+        assert!(
+            !tick("heartbeat", 0, 0, "ran; called skipped_tool; no model call").quiet(),
+            "a tick that ran is never quiet"
+        );
     }
 
     #[test]

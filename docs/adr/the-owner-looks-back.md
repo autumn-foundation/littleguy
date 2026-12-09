@@ -27,8 +27,10 @@ asking the assistant, which itself costs a model call.
   `follow-up`): how many ran, how many ended with no model call, and the
   longest one, in whole minutes from its due time to its end.
 - **No model call, from the outcome.** The heartbeat precheck and the
-  reflection end the outcome of a skipped tick with "no model call". The
-  kernel reads those words. It adds no column to the tick log.
+  reflection start the outcome of a skipped tick with "skipped" and end it
+  with "no model call". The kernel reads both. The outcome of a tick that
+  ran starts with "ran" and may hold the answer of the model, so words in
+  an answer never count. It adds no column to the tick log.
 - **An honest window.** The tick log keeps its newest 500 rows. When it
   is full and its oldest row is still in the window, the answer sets
   `partial`, and both surfaces say that older ticks are gone.
@@ -49,9 +51,9 @@ asking the assistant, which itself costs a model call.
 
 - The owner sees the record beside the forecast: Ahead says the next beat
   skips, and Lately shows how many beats skipped.
-- The match on "no model call" ties the kernel to the words of two
-  outcomes. A test in each place pins the words, and the kernel names them
-  in one constant, `NO_MODEL_CALL`.
+- The match ties the kernel to the words of two outcomes. A test in each
+  place pins the words, and the kernel names them in two constants,
+  `SKIPPED` and `NO_MODEL_CALL`.
 - The times show in UTC, as the Ahead page does.
 - A later step can price the window with the spend ledger (ADR
   `spend-of-an-agent`): the calls that the ticks spent, and what they cost.

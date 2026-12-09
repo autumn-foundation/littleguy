@@ -26,6 +26,7 @@ pub mod route;
 pub mod run_key;
 pub mod script_name;
 pub mod slot_watch;
+pub mod sprite_hold;
 pub mod tenant_name;
 pub mod tick_calls;
 pub mod unread;

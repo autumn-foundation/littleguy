@@ -7,12 +7,21 @@
 //! it each minute with an expiry of five minutes, and deletes it when it
 //! drops. A crash then costs at most five minutes of compute. A host with
 //! no socket holds nothing.
+//!
+//! A run that waits on a model or a batch answers no request either. So the
+//! daemon takes a [`Busy`] guard for each job and tick until its runs
+//! block, and while a lapsed lease renews (M5.5). The keeper holds the task
+//! `lg-runs` while any guard lives, and deletes it when the last one drops.
+//! `littleguy_core::sprite_hold` decides each step.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use littleguy_core::sprite_hold::{HoldStep, hold_step};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The socket of the Sprite API inside a Sprite.
@@ -26,6 +35,147 @@ const REFRESH: Duration = Duration::from_secs(60);
 
 /// How long one call to the socket may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The task that holds the Sprite while lg works.
+const RUNS_TASK: &str = "lg-runs";
+
+/// How long work runs before it holds the Sprite. The daemon ticks each
+/// second, and most ticks find nothing due. A Sprite pauses about thirty
+/// seconds after it goes idle, so a second of grace loses nothing.
+const HOLD_AFTER: Duration = Duration::from_secs(1);
+
+/// The keeper of the process. The first guard starts it.
+static KEEPER: OnceLock<Keeper> = OnceLock::new();
+
+/// The keeper of the process.
+fn keeper() -> &'static Keeper {
+    KEEPER.get_or_init(|| Keeper::start_at(Path::new(SOCKET), RUNS_TASK, REFRESH))
+}
+
+/// Marks lg as busy until the guard drops. The Sprite does not pause while
+/// a guard lives. A host with no socket counts the guard and holds nothing.
+#[cfg(feature = "durability")]
+pub fn busy() -> Busy {
+    keeper().busy()
+}
+
+/// Runs `work`, and holds the Sprite once it runs for longer than a
+/// second, until it ends. Quick work, such as a tick with nothing due,
+/// holds nothing.
+pub async fn while_busy<F: Future>(work: F) -> F::Output {
+    keeper().while_busy(HOLD_AFTER, work).await
+}
+
+/// Counts the busy guards, and holds a task while the count is above zero.
+#[derive(Debug, Clone)]
+pub struct Keeper {
+    count: Arc<watch::Sender<u64>>,
+}
+
+impl Keeper {
+    /// A keeper of the task `name` on `socket`, refreshed each `every`. It
+    /// holds nothing on a host with no socket, or outside a runtime.
+    pub fn start_at(socket: &Path, name: &str, every: Duration) -> Self {
+        let (count, seen) = watch::channel(0);
+        if socket.exists()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(keep(socket.to_path_buf(), name.to_owned(), every, seen));
+        }
+        Self {
+            count: Arc::new(count),
+        }
+    }
+
+    /// A guard that holds the task until it drops.
+    pub fn busy(&self) -> Busy {
+        self.count.send_modify(|n| *n = n.saturating_add(1));
+        Busy {
+            count: Arc::clone(&self.count),
+        }
+    }
+
+    /// Runs `work`, and holds the task from `after` until `work` ends.
+    pub async fn while_busy<F: Future>(&self, after: Duration, work: F) -> F::Output {
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            biased;
+            out = &mut work => return out,
+            () = tokio::time::sleep(after) => {}
+        }
+        let _busy = self.busy();
+        work.await
+    }
+}
+
+/// One piece of work that keeps the Sprite running until it drops.
+#[derive(Debug)]
+#[must_use = "the Sprite may pause as soon as the guard drops"]
+pub struct Busy {
+    count: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.count.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// The loop of a [`Keeper`]: it applies [`hold_step`] at each change of the
+/// count, and refreshes a held task each `every`. It deletes a held task
+/// and ends when the keeper and every guard are gone.
+async fn keep(socket: PathBuf, name: String, every: Duration, mut count: watch::Receiver<u64>) {
+    let mut held = false;
+    let mut refresh = tokio::time::interval(every);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let busy = *count.borrow_and_update();
+        match hold_step(busy, held) {
+            HoldStep::Put => {
+                // A put that fails still counts as held. The refresh tries
+                // again, and the delete at zero is harmless.
+                if let Err(error) = put(&socket, &name).await {
+                    tracing::warn!(%error, task = name, "the Sprite task did not start; the Sprite may pause");
+                }
+                tracing::debug!(
+                    task = name,
+                    busy,
+                    "a Sprite task holds the Sprite while lg works"
+                );
+                held = true;
+                refresh.reset();
+            }
+            HoldStep::Delete => {
+                end(&socket, &name).await;
+                tracing::debug!(task = name, "lg is idle; the Sprite may pause");
+                held = false;
+            }
+            HoldStep::Keep | HoldStep::Idle => {}
+        }
+        tokio::select! {
+            changed = count.changed() => {
+                if changed.is_err() {
+                    if held {
+                        end(&socket, &name).await;
+                    }
+                    return;
+                }
+            }
+            _ = refresh.tick(), if held => {
+                if let Err(error) = put(&socket, &name).await {
+                    tracing::warn!(%error, task = name, "the Sprite task did not refresh");
+                }
+            }
+        }
+    }
+}
+
+/// Deletes the task `name`. A delete that fails leaves the task to expire.
+async fn end(socket: &Path, name: &str) {
+    if let Err(error) = call(socket, "DELETE", name, "").await {
+        tracing::warn!(%error, task = name, "the Sprite task did not end; it expires");
+    }
+}
 
 /// A task that holds the Sprite running until it drops.
 #[derive(Debug)]
@@ -74,11 +224,7 @@ impl Drop for Hold {
         self.refresh.abort();
         let (socket, name) = (self.socket.clone(), self.name.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if let Err(error) = call(&socket, "DELETE", &name, "").await {
-                    tracing::warn!(%error, task = name, "the Sprite task did not end; it expires");
-                }
-            });
+            runtime.spawn(async move { end(&socket, &name).await });
         }
     }
 }
@@ -169,6 +315,115 @@ mod tests {
             seen.last().map(String::as_str),
             Some("DELETE /v1/tasks/lg-start HTTP/1.1")
         );
+    }
+
+    /// Waits until `seen` holds `n` requests, or a second passes.
+    async fn settle(seen: &Arc<Mutex<Vec<String>>>, n: usize) -> Vec<String> {
+        for _ in 0..100 {
+            if seen.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_keeper_holds_the_task_while_any_guard_lives() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let seen = fake(&socket);
+        let keeper = Keeper::start_at(&socket, "lg-runs", Duration::from_secs(3600));
+        let job = keeper.busy();
+        let lapse = keeper.busy();
+        assert_eq!(
+            settle(&seen, 1).await,
+            vec!["PUT /v1/tasks/lg-runs HTTP/1.1 {\"expire\":300}"]
+        );
+        drop(job);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1, "one guard still lives");
+        drop(lapse);
+        assert_eq!(
+            settle(&seen, 2).await.last().map(String::as_str),
+            Some("DELETE /v1/tasks/lg-runs HTTP/1.1")
+        );
+        let again = keeper.busy();
+        let seen_now = settle(&seen, 3).await;
+        assert_eq!(seen_now.len(), 3, "{seen_now:?}");
+        assert!(seen_now[2].starts_with("PUT "), "{seen_now:?}");
+        drop(again);
+        settle(&seen, 4).await;
+        drop(keeper);
+    }
+
+    #[tokio::test]
+    async fn a_keeper_refreshes_a_held_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let seen = fake(&socket);
+        let keeper = Keeper::start_at(&socket, "lg-runs", Duration::from_millis(20));
+        let job = keeper.busy();
+        let puts = settle(&seen, 3).await;
+        assert!(puts.iter().all(|line| line.starts_with("PUT ")), "{puts:?}");
+        drop(job);
+        drop(keeper);
+        let last = settle(&seen, puts.len() + 1).await;
+        assert!(
+            last.iter().any(|line| line.starts_with("DELETE ")),
+            "{last:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_keeper_with_no_socket_counts_and_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Keeper::start_at(&dir.path().join("none.sock"), "lg-runs", REFRESH);
+        let job = keeper.busy();
+        assert_eq!(*keeper.count.borrow(), 1);
+        drop(job);
+        assert_eq!(*keeper.count.borrow(), 0);
+    }
+
+    #[tokio::test]
+    async fn quick_work_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Keeper::start_at(&dir.path().join("none.sock"), "lg-runs", REFRESH);
+        let seen = keeper.count.subscribe();
+        let out = keeper
+            .while_busy(Duration::from_secs(60), async { 7 })
+            .await;
+        assert_eq!(out, 7);
+        assert!(!seen.has_changed().unwrap(), "quick work took no guard");
+    }
+
+    #[tokio::test]
+    async fn slow_work_holds_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Keeper::start_at(&dir.path().join("none.sock"), "lg-runs", REFRESH);
+        let count = keeper.count.subscribe();
+        let out = keeper
+            .while_busy(Duration::from_millis(10), async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                *count.borrow()
+            })
+            .await;
+        assert_eq!(out, 1, "slow work holds a guard while it runs");
+        assert_eq!(*keeper.count.borrow(), 0, "the guard drops at the end");
+    }
+
+    #[tokio::test]
+    async fn the_process_keeper_runs_work() {
+        assert_eq!(while_busy(async { 3 }).await, 3);
+    }
+
+    #[cfg(feature = "durability")]
+    #[tokio::test]
+    async fn the_process_keeper_counts_guards() {
+        let first = busy();
+        let second = busy();
+        drop(first);
+        drop(second);
     }
 
     #[tokio::test]

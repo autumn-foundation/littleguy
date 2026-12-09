@@ -3399,26 +3399,34 @@ async fn serve(
                 let kind = job.kind();
                 let span = crate::telemetry::job_span(&from, kind);
                 let started = std::time::Instant::now();
+                // A job that waits on a model holds the Sprite running until
+                // its runs block (M5.5). A pause would cut the run.
                 match job {
                     Job::Socket { uid, request: Request::Reload, reply } => {
                         // Boxed, so the loop future stays small.
-                        let answer = Box::pin(reload::reload_job(
+                        let answer = crate::sprite_task::while_busy(Box::pin(reload::reload_job(
                             &mut daemon,
                             &mut camel,
                             &mut tasks,
                             &weak,
                             uid,
-                        ))
+                        )))
                         .instrument(span)
                         .await;
                         let _ = reply.send(answer);
                     }
-                    job => run_job(&mut daemon, job).instrument(span).await,
+                    job => {
+                        crate::sprite_task::while_busy(Box::pin(run_job(&mut daemon, job)))
+                            .instrument(span)
+                            .await;
+                    }
                 }
                 crate::telemetry::metrics::job(kind, started);
             }
             _ = ticker.tick() => {
-                if let Err(error) = daemon.tick().await {
+                // A tick with nothing due ends at once and holds nothing.
+                // A tick that runs an op holds the Sprite until it ends.
+                if let Err(error) = crate::sprite_task::while_busy(Box::pin(daemon.tick())).await {
                     tracing::warn!(error = %format!("{error:#}"), "a tick failed");
                 }
             }

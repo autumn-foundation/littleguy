@@ -225,6 +225,14 @@ fn the_slot_watch_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_sprite_hold_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/sprite_hold.rs",
+        "formal/verus/src/sprite_hold.rs",
+    )
+}
+
+#[test]
 fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/lately.rs",

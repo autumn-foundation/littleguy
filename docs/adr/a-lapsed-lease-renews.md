@@ -73,3 +73,12 @@ fences.
   A test writes to the memory and the tenant after a lapse, and restores
   both on a new volume.
 - The watch holds the tenant open, so the close ends the watch first.
+- A lapse holds the Sprite running while the watch renews (M5.5). A
+  measured wake showed why: the first renewal failed on a dead
+  connection, and the Sprite paused again before the poll five seconds
+  later. Each later wake did the same, until the slot was lost. The hold
+  counts only the time that the host is awake, and lets go after two
+  minutes. A zerg that does not answer then lets the Sprite pause, and
+  each wake gets a hold of its own. A gap of more than a minute between
+  two polls marks a pause. `formal/verus/src/sprite_hold.rs` proves the
+  cap.

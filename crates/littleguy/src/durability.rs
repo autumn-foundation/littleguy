@@ -40,7 +40,7 @@ mod ownership;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use autumn_web::config::{DatabaseFleetConfig, ReplicationConfig, ReplicationS3Config};
@@ -57,6 +57,7 @@ use autumn_web::replication::{
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::slot_watch::{SlotWatch, watch_slot};
+use littleguy_core::sprite_hold::lapse_holds;
 use littleguy_core::tenant_name::is_tenant_name;
 use littleguy_core::{DurabilityConfig, OwnerName, Replica};
 use tokio_util::sync::CancellationToken;
@@ -93,6 +94,62 @@ const RUNTIME_ENGINE: &str = "harvest";
 
 /// How often the fence watch reads the epoch of the tenant.
 const FENCE_POLL: Duration = Duration::from_secs(5);
+
+/// A gap between two polls of a lapse that is longer than this is a pause
+/// of the Sprite. One poll waits [`FENCE_POLL`] and one renewal of at most
+/// twenty seconds, so an awake host never leaves a gap this long.
+const WAKE_GAP: Duration = Duration::from_secs(60);
+
+/// The hold of the Sprite while a lapsed lease renews (M5.5).
+///
+/// A Sprite pauses about thirty seconds after it goes idle. A renewal
+/// that fails on a dead connection then never gets its next try, and the
+/// lease stays lapsed through each wake. The hold keeps the Sprite running
+/// while the watch renews. It counts only the time that the host is awake,
+/// and lets go at the cap of `lapse_holds`, so a zerg that does not answer
+/// does not bill a Sprite that does nothing. Each wake gets a hold of its
+/// own.
+#[derive(Debug)]
+struct LapseHold {
+    /// The time of the last poll.
+    last: Instant,
+    /// The awake time of the lapse since the last wake.
+    held: Duration,
+    /// The guard, until the cap.
+    guard: Option<crate::sprite_task::Busy>,
+}
+
+impl LapseHold {
+    /// Starts the hold of a lapse at `now`.
+    fn start(now: Instant) -> Self {
+        Self {
+            last: now,
+            held: Duration::ZERO,
+            guard: Some(crate::sprite_task::busy()),
+        }
+    }
+
+    /// Counts the time since the last poll at `now`. A pause starts the
+    /// count again. Returns whether the hold just let go at its cap.
+    fn poll(&mut self, now: Instant) -> bool {
+        let gap = now.saturating_duration_since(self.last);
+        self.last = now;
+        self.held = if gap > WAKE_GAP {
+            Duration::ZERO
+        } else {
+            self.held.saturating_add(gap)
+        };
+        let ms = u64::try_from(self.held.as_millis()).unwrap_or(u64::MAX);
+        if lapse_holds(ms) {
+            if self.guard.is_none() {
+                self.guard = Some(crate::sprite_task::busy());
+            }
+            false
+        } else {
+            self.guard.take().is_some()
+        }
+    }
+}
 
 /// The pause of a runtime shipper between two checks of its stop flag.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -716,7 +773,8 @@ async fn watch_epoch(
 ) {
     let mut every = tokio::time::interval(FENCE_POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut lapsed = false;
+    // A lapse holds the Sprite running while the watch renews.
+    let mut lapse: Option<LapseHold> = None;
     loop {
         every.tick().await;
         let Some(ownership) = fleet.ownership().cloned() else {
@@ -733,15 +791,22 @@ async fn watch_epoch(
             .map(|(_, epoch)| epoch.get());
         match watch_slot(live, held, opened) {
             SlotWatch::Serving => {
-                if reopen_closed(&fleet, &key, &open).await && lapsed {
+                if reopen_closed(&fleet, &key, &open).await && lapse.is_some() {
                     tracing::info!(tenant = %key, "the host renewed its lapsed lease and serves on");
                 }
-                lapsed = false;
+                lapse = None;
             }
             SlotWatch::Lapsed => {
-                if !lapsed {
-                    tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
-                    lapsed = true;
+                match lapse.as_mut() {
+                    None => {
+                        tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
+                        lapse = Some(LapseHold::start(Instant::now()));
+                    }
+                    Some(renewing) => {
+                        if renewing.poll(Instant::now()) {
+                            tracing::warn!(tenant = %key, "zerg has not renewed the lease in two minutes; the Sprite may pause, and the next wake tries again");
+                        }
+                    }
                 }
                 let report = ownership.refresh().await;
                 if let Some((_, error)) = report.failed.first() {

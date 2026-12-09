@@ -80,11 +80,21 @@ The documentation says this:
   token or its Slack signature, and `[hooks]` keeps the pages off a
   public bind.
 - **`lg serve` holds a task while it works (M5.5).** It holds the task
-  `lg-runs` while a run is in flight or a hook is open. It refreshes the
-  task every minute with an `expire` of five minutes, and deletes it when
-  the runs block. A crash then costs at most five minutes of compute. It
-  holds no task on a host without `/.sprite/api.sock`. Until M5.5 ships,
-  a run that outlasts the idle window can be cut, as the table says.
+  `lg-runs` while a job or a tick runs, until its runs block. A hook
+  waits on its job, so an open hook is covered too. It refreshes the task
+  every minute with an `expire` of five minutes, and deletes it when the
+  last piece of work ends. A crash then costs at most five minutes of
+  compute. It holds no task on a host without `/.sprite/api.sock`.
+  - The daemon ticks each second, and most ticks find nothing due. So a
+    job or a tick holds the task only once it runs for a second. Quick
+    work puts no task.
+  - A lapsed lease also holds the task while the fence watch renews it
+    (ADR `a-lapsed-lease-renews`).
+  - `littleguy_core::sprite_hold` decides each step, and
+    `formal/verus/src/sprite_hold.rs` proves that the task is held
+    exactly while some work runs.
+  - Billing follows the work. A heartbeat with no `max_steps` holds the
+    Sprite until the model answers. Set `max_steps` to bound it.
 - **A wake re-opens each connection.** Every pause drops the connections.
   The model client, the Slack client, the replicator and a control
   database must connect again on the first call after a wake.
@@ -133,6 +143,7 @@ littleguy keeps the parts that run inside `lg serve`:
   ships the runtime under the epoch of the claim, and hands off for a
   move. [ADR 0053](0053-slot-ownership-in-zerg.md) holds the design.
 - **The service, the task and the reconnects** of the decision above.
+  The task shipped with M5.5. The reconnects are part 3 of issue #243.
 
 ## Consequences
 

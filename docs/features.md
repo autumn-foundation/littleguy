@@ -65,6 +65,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
+| `jobs` | yes | `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job runs code outside the turn, with the limits of `[jobs]`, holds the Sprite while it runs, and books a wake when it ends (ADR `background-jobs`). Needs `sandbox`. | `base64`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `lately` | yes | `lg lately` and the Lately page: what the assistant did on its own in a window, from the tick log. A tally of each kind of tick, how many ended with no model call, and the newest ticks with their outcomes (ADR `the-owner-looks-back`). It reads the tick log of `self-debug`. | none |
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |

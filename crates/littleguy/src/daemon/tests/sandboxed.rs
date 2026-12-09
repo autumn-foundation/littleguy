@@ -54,6 +54,7 @@ fn sandbox_config(approver: Option<&str>, timeout: u64) -> Config {
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
         files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
     });
     config.approvals = ApprovalsConfig {
         approver: approver.map(|id| discord_sender(id).unwrap()),
@@ -297,6 +298,7 @@ fn a_firecracker_backend_with_missing_files_does_not_open() {
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
         files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
     });
     let error = Daemon::open(
         &dir.path().join("lg.db"),

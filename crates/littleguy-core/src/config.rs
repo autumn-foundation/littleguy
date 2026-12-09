@@ -267,12 +267,16 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod jobs;
 mod projects;
 mod schema;
 mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use jobs::{
+    DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
+};
 pub use projects::{
     DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectsConfig, is_project_name,
 };
@@ -457,6 +461,9 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
+    /// The jobs section is not valid.
+    #[error("the jobs section is not valid: {0}")]
+    Jobs(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -1838,6 +1845,23 @@ fn quiet_hours(text: &str) -> Result<QuietHours, ConfigError> {
     Ok(QuietHours { start, end })
 }
 
+/// Checks the sections that run on a clock, the brief and the heartbeat.
+/// Each time zone defaults to `memory_timezone`.
+fn timed(
+    brief_raw: Option<RawBrief>,
+    heartbeat_raw: Option<RawHeartbeat>,
+    memory_timezone: &str,
+) -> Result<(Option<BriefConfig>, Option<HeartbeatConfig>), ConfigError> {
+    Ok((
+        brief_raw
+            .map(|raw| brief(raw, memory_timezone))
+            .transpose()?,
+        heartbeat_raw
+            .map(|raw| heartbeat(raw, memory_timezone))
+            .transpose()?,
+    ))
+}
+
 /// Checks the heartbeat section. Its time zone defaults to
 /// `memory_timezone`.
 fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig, ConfigError> {
@@ -2360,6 +2384,8 @@ pub struct SandboxConfig {
     pub approve: SandboxApprove,
     /// What files the code of the `process` backend sees (ADR 0064).
     pub files: SandboxFiles,
+    /// The limits of each call (ADR `background-jobs`).
+    pub limits: SandboxLimits,
 }
 
 /// What files the code of the `process` backend sees (ADR 0064).
@@ -2437,6 +2463,9 @@ struct RawSandbox {
     files: Option<String>,
     /// More absolute paths that the code reads with `files = "private"`.
     read_only: Option<Vec<PathBuf>>,
+    /// The limits of each `run_code` and `run_script` call.
+    #[serde(default)]
+    limits: SandboxLimits,
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2497,11 +2526,13 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "approve = \"local\" needs files = \"private\" on the process backend, so the code cannot reach the daemon",
         )));
     }
+    raw.limits.check()?;
     Ok(SandboxConfig {
         backend,
         network: raw.network.unwrap_or(false),
         approve: raw.approve,
         files,
+        limits: raw.limits,
     })
 }
 
@@ -2575,16 +2606,28 @@ struct RawScripts {
     network: Option<bool>,
 }
 
-/// Checks the sandbox section, then the scripts section against it.
+/// The sections that run code in the sandbox.
+type SandboxSections = (
+    Option<SandboxConfig>,
+    Option<ScriptsConfig>,
+    Option<JobsConfig>,
+);
+
+/// Checks the sandbox section, then the scripts and jobs sections against
+/// it.
 fn sandbox_and_scripts(
     sandbox_raw: Option<RawSandbox>,
     scripts_raw: Option<RawScripts>,
-) -> Result<(Option<SandboxConfig>, Option<ScriptsConfig>), ConfigError> {
+    jobs_raw: Option<&jobs::RawJobs>,
+) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
         .transpose()?;
-    Ok((sandbox_section, scripts_section))
+    let jobs_section = jobs_raw
+        .map(|raw| jobs::jobs(raw, sandbox_section.as_ref()))
+        .transpose()?;
+    Ok((sandbox_section, scripts_section, jobs_section))
 }
 
 /// Checks the scripts section against the sandbox section.
@@ -2980,6 +3023,8 @@ struct Raw {
     sandbox: Option<RawSandbox>,
     /// The saved scripts, when the config has the section.
     scripts: Option<RawScripts>,
+    /// The jobs that run outside a turn, when the config has the section.
+    jobs: Option<jobs::RawJobs>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -3680,6 +3725,9 @@ pub struct Config {
     pub sandbox: Option<SandboxConfig>,
     /// The saved scripts, when the config has the section.
     pub scripts: Option<ScriptsConfig>,
+    /// The jobs that run outside a turn, when the config has the section
+    /// (ADR `background-jobs`).
+    pub jobs: Option<JobsConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -3758,6 +3806,7 @@ impl Config {
             tools: ToolsConfig::default(),
             sandbox: None,
             scripts: None,
+            jobs: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -3812,15 +3861,9 @@ impl Config {
             .transpose()?;
         let (tools_section, projects_section) =
             projects::with_tools(&raw.tools, raw.projects, san_mateo_section.as_ref())?;
-        let brief = raw
-            .brief
-            .map(|raw| brief(raw, &memory.timezone))
-            .transpose()?;
-        let heartbeat = raw
-            .heartbeat
-            .map(|raw| heartbeat(raw, &memory.timezone))
-            .transpose()?;
-        let (sandbox_section, scripts_section) = sandbox_and_scripts(raw.sandbox, raw.scripts)?;
+        let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
+        let (sandbox_section, scripts_section, jobs_section) =
+            sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
         if raw.fleet.is_some() {
             return Err(ConfigError::Durability(String::from(
                 "[fleet] is now [durability], with the same keys less tenants. Rename the section",
@@ -3863,6 +3906,7 @@ impl Config {
             tools: tools_section,
             sandbox: sandbox_section,
             scripts: scripts_section,
+            jobs: jobs_section,
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),
@@ -4362,6 +4406,7 @@ mod tests {
                 network: false,
                 approve: SandboxApprove::Always,
                 files: SandboxFiles::Shared,
+                limits: SandboxLimits::default(),
             })
         );
         let trusting = Config::parse(

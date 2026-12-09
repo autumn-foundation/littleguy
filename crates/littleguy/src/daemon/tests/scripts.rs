@@ -17,6 +17,7 @@ fn scripts_config(dir: &Path) -> Config {
         network: false,
         approve: SandboxApprove::Always,
         files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
     };
     config.scripts = Some(ScriptsConfig {
         dir: Some(dir.join("scripts")),

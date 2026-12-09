@@ -45,7 +45,7 @@ impl Merge {
 /// The restart sections start something at start. The owner names the
 /// agent and its rows. `model` builds the model clients. `san_mateo`, `ui` and `hooks` bind a server.
 /// `chat_relay` builds the relay client and its hooks.
-/// `google` needs the San Mateo connections. `sandbox` and `scripts` start a backend,
+/// `google` needs the San Mateo connections. `sandbox`, `scripts` and `jobs` start a backend,
 /// `mcp` starts the servers, `durability` opens the tenant database, and
 /// `telemetry` starts the exporters.
 #[must_use]
@@ -89,7 +89,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     keep!(san_mateo, google);
     live!(memory, brief, heartbeat, skills, projects);
     profile!(tools);
-    keep!(sandbox, scripts);
+    keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
     keep!(mcp);
     live!(refine, council, runs);

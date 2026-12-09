@@ -13,13 +13,98 @@ pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A client with the connect timeout.
 pub fn client() -> reqwest::Client {
+    builder().build().unwrap_or_default()
+}
+
+/// The builder of each model client: the connect timeout, on the
+/// post-quantum provider.
+fn builder() -> reqwest::ClientBuilder {
     // Reqwest panics without a provider. This one offers a post-quantum
     // key exchange first (issue #158).
     littleguy_core::tls::install_default();
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .build()
-        .unwrap_or_default()
+    reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
+}
+
+/// The two clients of a model: one that keeps its connections, and one
+/// that opens a fresh connection for each request.
+///
+/// A Sprite pause drops each open connection (ADR 0051). On the wake, a
+/// call that was in flight, or that took a pooled connection, fails before
+/// any answer comes. [`Http::send`] sends such a call once more on the
+/// fresh client, when the call is repeatable (ADR
+/// `a-broken-call-sends-again`). The kernel `littleguy_core::resend`
+/// decides.
+#[derive(Debug, Clone)]
+pub struct Http {
+    /// The client of each first send. It keeps its connections.
+    pooled: reqwest::Client,
+    /// The client of a resend. It keeps no idle connection, so each request
+    /// opens a new one.
+    fresh: reqwest::Client,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Http {
+    /// Both clients, with the connect timeout.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            pooled: client(),
+            fresh: builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A request on the pooled client.
+    pub fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        self.pooled.request(method, url)
+    }
+
+    /// A `POST` on the pooled client.
+    pub fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.request(reqwest::Method::POST, url)
+    }
+
+    /// Sends `request`. A send that fails before any answer goes once more
+    /// on a fresh connection, when `repeatable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the last send, or of a request that does not
+    /// build.
+    pub async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        repeatable: bool,
+    ) -> reqwest::Result<reqwest::Response> {
+        let request = request.build()?;
+        // A streamed body cannot be copied. Every model body is JSON.
+        let spare = request.try_clone();
+        let error = match self.pooled.execute(request).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let broke = error.is_request() || error.is_connect();
+        match spare {
+            Some(spare)
+                if littleguy_core::resend::resend(broke, error.is_timeout(), repeatable, 1) =>
+            {
+                tracing::info!(
+                    %error,
+                    "a call broke before any answer; it goes once more on a fresh connection"
+                );
+                self.fresh.execute(spare).await
+            }
+            _ => Err(error),
+        }
+    }
 }
 
 /// Read at most [`MAX_BODY_BYTES`] of `response`.
@@ -160,6 +245,91 @@ mod tests {
         // A bare `\r` ends a line, and a blank one ends the event.
         assert_eq!(frames.push(b"data: 3\rdata: 4\r\r"), ["3\n4"]);
         assert_eq!(frames.end(), Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod resend {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::Http;
+
+    /// A server that closes its first `broken` connections under the
+    /// request, as a pause does, and answers 200 on each later one. Returns
+    /// its URL and the count of connections.
+    async fn server(broken: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                if n >= broken {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+                // A broken connection drops here with no answer.
+            }
+        });
+        (url, count)
+    }
+
+    #[tokio::test]
+    async fn a_broken_call_goes_once_more_on_a_fresh_connection() {
+        let (url, count) = server(1).await;
+        let http = Http::new();
+        let response = http
+            .send(http.post(&url).json(&serde_json::json!({"a": 1})), true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(count.load(Ordering::SeqCst), 2, "one resend");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_not_repeatable_goes_once() {
+        let (url, count) = server(1).await;
+        let http = Http::new();
+        let error = http
+            .send(http.post(&url).json(&serde_json::json!({"a": 1})), false)
+            .await
+            .unwrap_err();
+        assert!(error.is_request(), "{error}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_break_ends_the_call() {
+        let (url, count) = server(5).await;
+        let http = Http::new();
+        let error = http
+            .send(http.request(reqwest::Method::GET, &url), true)
+            .await
+            .unwrap_err();
+        assert!(error.is_request(), "{error}");
+        assert_eq!(count.load(Ordering::SeqCst), 2, "two sends at most");
+    }
+
+    #[tokio::test]
+    async fn an_answer_goes_once() {
+        let (url, count) = server(0).await;
+        let http = Http::default();
+        let response = http
+            .send(http.request(reqwest::Method::GET, &url), true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }
 

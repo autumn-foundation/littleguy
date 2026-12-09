@@ -566,11 +566,15 @@ impl BatchModel {
     /// Sends a batch of one request. Returns its id, or why it did not go.
     async fn submit(&self, body: &Value, key: &str) -> Result<String, Refusal> {
         let batch = self.batch_body(body, key);
-        let response = self
+        // A submit is not repeatable: a lost answer can hide a batch that
+        // OpenRouter made, and a second send would pay for it twice.
+        let call = self
             .live
             .call(reqwest::Method::POST, &self.live.url("batches"))
-            .json(&batch)
-            .send()
+            .json(&batch);
+        let response = self
+            .live
+            .dispatch(call, false)
             .await
             .map_err(|e| Refusal::passing(format!("the batch did not go out: {e}")))?;
         let status = response.status().as_u16();
@@ -626,10 +630,10 @@ impl BatchModel {
 
     /// The JSON at `url`.
     async fn get(&self, url: &str) -> Result<Value, AgentError> {
+        let call = self.live.call(reqwest::Method::GET, url);
         let response = self
             .live
-            .call(reqwest::Method::GET, url)
-            .send()
+            .dispatch(call, true)
             .await
             .map_err(|e| AgentError::new(ErrorKind::Transport, format!("poll failed: {e}")))?;
         let status = response.status().as_u16();

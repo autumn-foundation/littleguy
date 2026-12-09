@@ -23,7 +23,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An embedder that calls an OpenAI-compatible endpoint.
 pub struct OpenAiEmbedder {
-    client: reqwest::Client,
+    client: http::Http,
     endpoint: String,
     model: String,
     dimensions: u32,
@@ -54,7 +54,7 @@ impl OpenAiEmbedder {
     ) -> Self {
         let url = url.into();
         Self {
-            client: http::client(),
+            client: http::Http::new(),
             endpoint: format!("{}/embeddings", url.trim_end_matches('/')),
             model: model.into(),
             dimensions,
@@ -74,7 +74,8 @@ impl OpenAiEmbedder {
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await.map_err(|e| {
+        // An embedding changes nothing, so a broken call goes once more.
+        let response = self.client.send(request, true).await.map_err(|e| {
             AgentError::new(
                 ErrorKind::Transport,
                 format!("the embeddings request failed: {e}"),

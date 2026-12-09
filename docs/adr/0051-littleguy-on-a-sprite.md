@@ -97,7 +97,10 @@ The documentation says this:
     Sprite until the model answers. Set `max_steps` to bound it.
 - **A wake re-opens each connection.** Every pause drops the connections.
   The model client, the Slack client, the replicator and a control
-  database must connect again on the first call after a wake.
+  database must connect again on the first call after a wake. The model
+  clients and the zerg ownership store send a broken call once more on a
+  fresh connection (ADR `a-broken-call-sends-again`). A Slack post is not
+  repeatable, and the replicator lives in autumn-web.
 - **Timers still need a tick from outside.** No scheduler wakes a Sprite.
   A cron calls `POST /hooks/tick`, as ADR 0015 says.
 
@@ -143,7 +146,8 @@ littleguy keeps the parts that run inside `lg serve`:
   ships the runtime under the epoch of the claim, and hands off for a
   move. [ADR 0053](0053-slot-ownership-in-zerg.md) holds the design.
 - **The service, the task and the reconnects** of the decision above.
-  The task shipped with M5.5. The reconnects are part 3 of issue #243.
+  The task shipped with M5.5. The reconnects of the clients of littleguy
+  shipped with ADR `a-broken-call-sends-again`.
 
 ## Consequences
 

@@ -79,5 +79,9 @@ tempfile = { workspace = true }
 name = "conversation_open"
 required-features = ["history"]
 
+[[test]]
+name = "conversation_open_statements"
+required-features = ["history"]
+
 [lints]
 workspace = true

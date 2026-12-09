@@ -85,3 +85,21 @@ async fn a_tick_drives_a_run_beside_the_assistant_to_its_end() {
     tick_until(&mut daemon, || false).await;
     assert_eq!(passes(&daemon), vec![String::from("COMPLETED")]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_tick_still_answers_the_assistant() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    // Only the assistant runs and nothing is due, and the next message
+    // still gets its answer.
+    assert!(!daemon.poll_needed().unwrap());
+    let Response::Reply { text, .. } = daemon
+        .handle_request(UID, request("r-2", "and coffee"))
+        .await
+    else {
+        panic!("no reply");
+    };
+    assert!(text.contains("and coffee"), "{text}");
+}

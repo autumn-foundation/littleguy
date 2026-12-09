@@ -2514,6 +2514,37 @@ impl Daemon {
         bail!("this build has no follow-ups, so it keeps no fleet wakes")
     }
 
+    /// Whether the tick polls every run before it drives the assistant.
+    ///
+    /// A poll fires each due schedule and drives each running run one
+    /// cycle. A cycle replays the whole history of its run, so a cycle of
+    /// the assistant costs more as the conversation grows. The tick drives
+    /// the assistant until it blocks anyway. So the poll adds work only
+    /// when another run is running, or when a wake is due: a schedule
+    /// slot, a timer, a retry or a deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its runs or its wakes.
+    fn poll_needed(&self) -> Result<bool> {
+        let running = autumn_harvest_sqlite::ExecutionFilter::new()
+            .state("RUNNING")
+            .limit(2);
+        let page = self.rt.list_executions(&running)?;
+        let assistant = self.routing.assistant().as_str();
+        let others = page.next.is_some()
+            || page.executions.iter().any(|run| {
+                run.workflow_name.value().map(String::as_str)
+                    != Some(autumn_harvest_agent::AGENT_WORKFLOW_NAME)
+                    || run.workflow_id.value().map(String::as_str) != Some(assistant)
+            });
+        if others {
+            return Ok(true);
+        }
+        let now = (self.clock)().as_millisecond();
+        Ok(self.rt.next_wake_at()?.is_some_and(|at| at <= now))
+    }
+
     /// Drives the assistant until it blocks, so a due timer fires. Then it
     /// arms the next brief slot.
     ///
@@ -2527,8 +2558,11 @@ impl Daemon {
         // A new profile reaches the run before a tick.
         self.roll().await?;
         // A poll fires each due schedule, such as the nightly consolidation,
-        // and drives every run once.
-        self.rt.poll_once().await?;
+        // and drives every run once. The drive below drives the assistant
+        // anyway, so the tick polls only when the poll has more to do.
+        if self.poll_needed()? {
+            self.rt.poll_once().await?;
+        }
         let first = sqlite::drive(&mut self.rt, self.routing.assistant()).await?;
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]

@@ -121,5 +121,5 @@ of the run, so an idle tick replayed the conversation twice.
 
 | Path | Before | After | Fix |
 |---|---|---|---|
-| `Daemon::tick`, after 5 messages | 3,682,617 | | |
-| `Daemon::tick`, after 45 messages | 6,523,301 | | |
+| `Daemon::tick`, after 5 messages | 3,682,617 | 2,254,564 (-39%) | The tick polls only when another run runs or a wake is due. Else the drive alone moves the assistant. |
+| `Daemon::tick`, after 45 messages | 6,523,301 | 3,694,467 (-43%) | The same. |

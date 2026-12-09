@@ -233,6 +233,14 @@ fn the_sprite_hold_proof_covers_the_shipped_kernels() -> TestResult {
 }
 
 #[test]
+fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/resend.rs",
+        "formal/verus/src/resend.rs",
+    )
+}
+
+#[test]
 fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/lately.rs",

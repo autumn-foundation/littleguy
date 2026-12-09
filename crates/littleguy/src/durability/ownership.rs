@@ -8,13 +8,21 @@
 //!
 //! Each call is one `POST` of JSON. zerg answers with the decision of the
 //! ownership table: a grant, a held range, a lost range or a release.
+//!
+//! A Sprite pause drops each open connection (ADR 0051), and the first call
+//! after a wake can break before zerg answers. Such a call goes once more
+//! at once, on a fresh connection (ADR `a-broken-call-sends-again`). Each
+//! call is keyed by the owner, so a second send is safe. A renewal or a
+//! release of the same epoch decides the same. A second claim of this
+//! owner takes the grant that zerg gives it, and the lost answer of the
+//! first claim names a grant that nothing used.
 
 use std::time::Duration;
 
 use autumn_web::db::fleet_ownership::{
     Grant, OwnerId, OwnershipError, OwnershipRow, SlotOwnershipStore, SlotRange,
 };
-use autumn_web::http_client::Client;
+use autumn_web::http_client::{Client, ClientError, Response};
 use autumn_web::lock::FencingToken;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -137,14 +145,25 @@ impl ZergOwnership {
     /// Sends `call`, and reads the answer. Any status but 200 is a store
     /// error, so the fleet keeps its local lease and tries again.
     async fn send(&self, call: Value) -> Result<Answer, OwnershipError> {
-        let response = self
-            .client
-            .post(&self.url)
-            .header("authorization", format!("Bearer {}", self.token))
-            .json(&call)
-            .send()
-            .await
-            .map_err(store_error)?;
+        let response = match self.post(&self.client, &call).await {
+            Err(ClientError::Request(error))
+                if littleguy_core::resend::resend(
+                    error.is_request() || error.is_connect(),
+                    error.is_timeout(),
+                    true,
+                    1,
+                ) =>
+            {
+                tracing::info!(
+                    %error,
+                    "an ownership call broke before zerg answered; it goes once more on a fresh connection"
+                );
+                // A new client has no pool, so its connection is fresh.
+                self.post(&Client::with_timeout(CALL_TIMEOUT), &call).await
+            }
+            sent => sent,
+        }
+        .map_err(store_error)?;
         let status = response.status();
         if !status.is_success() {
             let text = response.text();
@@ -152,6 +171,18 @@ impl ZergOwnership {
             return Err(store_error(format!("zerg answered {status}: {reason}")));
         }
         response.json::<Answer>().map_err(store_error)
+    }
+}
+
+impl ZergOwnership {
+    /// Posts `call` on `client`.
+    async fn post(&self, client: &Client, call: &Value) -> Result<Response, ClientError> {
+        client
+            .post(&self.url)
+            .header("authorization", format!("Bearer {}", self.token))
+            .json(call)
+            .send()
+            .await
     }
 }
 
@@ -278,6 +309,57 @@ mod tests {
             )),
             Err(OwnershipError::InvalidRange(_))
         ));
+    }
+
+    /// A zerg that closes its first `broken` connections under the call, as
+    /// a pause does, and answers `answer` on each later one. Returns its URL
+    /// and the count of connections.
+    async fn zerg(
+        broken: usize,
+        answer: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/fleet/ownership", listener.local_addr().unwrap());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0_u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                if n >= broken {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        answer.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        (url, count)
+    }
+
+    #[tokio::test]
+    async fn a_call_that_broke_goes_once_more_on_a_fresh_connection() {
+        let (url, count) = zerg(1, r#"{"released":true}"#).await;
+        let store = ZergOwnership::new(url, String::from("t"));
+        let owner = OwnerId::new(String::from("lg-a")).unwrap();
+        let epoch = FencingToken::try_from(3).unwrap();
+        let released = store.release(SlotRange::ALL, &owner, epoch).await.unwrap();
+        assert!(released);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_second_break_is_a_store_error() {
+        let (url, count) = zerg(5, r#"{"released":true}"#).await;
+        let store = ZergOwnership::new(url, String::from("t"));
+        let error = store.rows().await.unwrap_err();
+        assert!(matches!(error, OwnershipError::Store(_)), "{error}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

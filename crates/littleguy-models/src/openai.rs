@@ -22,7 +22,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
-use crate::http::{MAX_BODY_BYTES, SseFrames, client, error_kind, read_body};
+use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -89,7 +89,7 @@ pub struct OpenAiModel {
     reasoning: Option<Reasoning>,
     /// The provider and the model, so a response cache keeps them apart.
     id: String,
-    client: reqwest::Client,
+    client: Http,
 }
 
 /// The key stays out of every log line.
@@ -128,7 +128,7 @@ impl OpenAiModel {
             id: ledger_id(provider, &model),
             model,
             reasoning: None,
-            client: client(),
+            client: Http::new(),
         }
     }
 
@@ -176,6 +176,17 @@ impl OpenAiModel {
         call
     }
 
+    /// Sends `call`. A call that breaks before any answer goes once more
+    /// on a fresh connection, when `repeatable`.
+    #[cfg(feature = "batch")]
+    pub(crate) async fn dispatch(
+        &self,
+        call: reqwest::RequestBuilder,
+        repeatable: bool,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.client.send(call, repeatable).await
+    }
+
     /// The name of the model.
     #[cfg(feature = "batch")]
     pub(crate) fn model_name(&self) -> &str {
@@ -204,12 +215,17 @@ pub fn base_name(name: String) -> String {
 impl OpenAiModel {
     /// Send `body` and return the response, or the API error.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, AgentError> {
-        let mut call = self.client.post(self.endpoint()).bearer_auth(&self.api_key);
+        let mut call = self
+            .client
+            .post(&self.endpoint())
+            .bearer_auth(&self.api_key);
         if self.provider == Provider::OpenRouter {
             call = call.header("X-Title", APP_TITLE);
         }
+        // A completion changes nothing on the server, and the engine sends a
+        // failed one again anyway. So a broken call goes once more at once.
         let response =
-            call.json(body).send().await.map_err(|e| {
+            self.client.send(call.json(body), true).await.map_err(|e| {
                 AgentError::new(ErrorKind::Transport, format!("request failed: {e}"))
             })?;
         let status = response.status().as_u16();

@@ -20,10 +20,10 @@ tracing = { workspace = true, optional = true }
 [features]
 default = ["claude", "openai", "batch"]
 # Claude over the Messages API, with its turn store.
-claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2"]
+claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2", "dep:tracing"]
 # OpenAI, OpenRouter and any Chat Completions server, and the embeddings
 # API of the same servers.
-openai = ["littleguy-core/pq-tls", "dep:reqwest"]
+openai = ["littleguy-core/pq-tls", "dep:reqwest", "dep:tracing"]
 # Unattended calls over the batch API of OpenRouter, at about half the
 # price (ADR `unhurried-turns-go-by-batch`).
 batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]

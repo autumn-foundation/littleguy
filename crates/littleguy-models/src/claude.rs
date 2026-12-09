@@ -58,7 +58,7 @@ pub struct ClaudeModel {
     model: String,
     /// The model and every setting that changes its answers.
     id: String,
-    client: reqwest::Client,
+    client: crate::http::Http,
     turns: Turns,
 }
 
@@ -78,7 +78,7 @@ impl ClaudeModel {
     /// memory only.
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
-        let client = crate::http::client();
+        let client = crate::http::Http::new();
         Self {
             api_key: api_key.into(),
             endpoint: ENDPOINT.into(),
@@ -134,8 +134,10 @@ impl ClaudeModel {
         if self.model == DEFAULT_MODEL {
             call = call.header("anthropic-beta", FALLBACK_BETA);
         }
+        // A message changes nothing on the server, and the engine sends a
+        // failed one again anyway. So a broken call goes once more at once.
         let response =
-            call.json(body).send().await.map_err(|e| {
+            self.client.send(call.json(body), true).await.map_err(|e| {
                 AgentError::new(ErrorKind::Transport, format!("request failed: {e}"))
             })?;
         let status = response.status().as_u16();

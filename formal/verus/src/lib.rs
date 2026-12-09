@@ -22,6 +22,7 @@ pub mod pairing;
 pub mod patch_path;
 pub mod recall_window;
 pub mod reembed;
+pub mod resend;
 pub mod route;
 pub mod run_key;
 pub mod script_name;

@@ -879,6 +879,9 @@ for one file by default. That is too little for a build. Set the limits
 of a call in `[sandbox.limits]`:
 
 ```toml
+[sandbox]
+backend = "process"
+
 [sandbox.limits]
 default = { timeout_secs = 60, cpu_secs = 120, file_mib = 512 }  # what a call gets
 max = { timeout_secs = 600, cpu_secs = 2400 }                    # the most it can ask for
@@ -892,6 +895,9 @@ A build still blocks the turn while it runs. With `[jobs]`, littleguy runs
 it in the background instead:
 
 ```toml
+[sandbox]
+backend = "process"
+
 [jobs]
 running = 2   # optional; jobs at once, 1 to 16
 limits = { timeout_secs = 3600, memory_mib = 8192 }  # optional

@@ -1,5 +1,6 @@
 ---
-status: next
+status: done
+pr: 238
 ---
 
 A lapsed lease renews: a Sprite that wakes from a pause renews its slot in

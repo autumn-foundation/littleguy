@@ -206,6 +206,10 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "reviewer_name": config.model.reviewer_name,
             "batch": config.model.batches(),
             "batch_wait_minutes": config.model.batch_wait_minutes,
+            "prefix_cache_ttl": config.model.prefix_cache_ttl.map(|ttl| match ttl {
+                littleguy_core::ModelCacheTtl::FiveMinutes => "5m",
+                littleguy_core::ModelCacheTtl::OneHour => "1h",
+            }),
         },
         "council": config.council.as_ref().map(|council| json!({
             "accept": council.accept.iter().map(|kind| format!("{kind:?}").to_lowercase()).collect::<Vec<_>>(),
@@ -392,6 +396,13 @@ mod tests {
         assert_eq!(value["research"], Value::Null, "no [research] section");
         assert_eq!(value["agent"]["max_request_bytes"], Value::Null);
         assert_eq!(value["agent"]["user_about_chars"], Value::Null);
+        assert_eq!(
+            value["model"]["prefix_cache_ttl"],
+            Value::Null,
+            "the flag decides"
+        );
+        let five = Config::parse("owner = \"mark\"\n[model]\nprefix_cache_ttl = \"5m\"").unwrap();
+        assert_eq!(summary(&five, &boot())["model"]["prefix_cache_ttl"], "5m");
         assert_eq!(value["skills"]["off_without_refine"], true);
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
         assert_eq!(summary(&off, &boot())["tools"]["files"], false);

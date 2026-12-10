@@ -247,7 +247,7 @@ async fn a_reload_turns_the_catalog_off_and_on() {
     assert!(on.iter().any(|name| name == "execute_tool"), "{on:?}");
     write(&file, "[tools]\ncatalog = false");
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     daemon.handle_request(UID, chat("m2")).await;
     let off = last(&model);
     assert!(!off.iter().any(|name| name == "execute_tool"), "{off:?}");

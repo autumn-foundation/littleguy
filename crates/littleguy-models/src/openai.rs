@@ -29,7 +29,7 @@ use autumn_harvest_agent::{
 use serde_json::{Value, json};
 
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
-use crate::prefix::system_blocks;
+use crate::prefix::{CacheTtl, system_blocks};
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -97,6 +97,8 @@ pub struct OpenAiModel {
     /// The provider and the model, so a response cache keeps them apart.
     id: String,
     client: Http,
+    /// How long a route that takes a `ttl` keeps Tier 0 in its cache.
+    ttl: CacheTtl,
 }
 
 /// The key stays out of every log line.
@@ -136,6 +138,7 @@ impl OpenAiModel {
             model,
             reasoning: None,
             client: Http::new(),
+            ttl: CacheTtl::default(),
         }
     }
 
@@ -147,9 +150,17 @@ impl OpenAiModel {
         self
     }
 
+    /// Keep Tier 0 in the cache for `ttl` in place of one hour, on a
+    /// route that takes a `ttl`. Only Claude on OpenRouter does.
+    #[must_use]
+    pub const fn prefix_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
     /// The JSON body of `request` for this model.
     pub(crate) fn body(&self, request: &ChatRequest) -> Value {
-        let mut body = request_body(request, &self.model, self.provider);
+        let mut body = request_body(request, &self.model, self.provider, self.ttl);
         with_reasoning(&mut body, self.provider, self.reasoning);
         body
     }
@@ -480,7 +491,7 @@ pub fn cache_marks(provider: Provider, model: &str) -> CacheMarks {
 /// Join the leading system messages into one, with the frozen prefix in a
 /// block that carries a cache mark and the memory snapshot in a block after
 /// it. A system message after the first other message stays as it is.
-fn mark_the_prefix(messages: &mut Vec<Value>) {
+fn mark_the_prefix(messages: &mut Vec<Value>, ttl: CacheTtl) {
     let leading = messages
         .iter()
         .take_while(|message| message["role"] == "system")
@@ -489,19 +500,30 @@ fn mark_the_prefix(messages: &mut Vec<Value>) {
         .iter()
         .filter_map(|message| message["content"].as_str())
         .collect();
-    if let Some(blocks) = system_blocks(&texts) {
+    if let Some(blocks) = system_blocks(&texts, ttl) {
         let system = json!({"role": "system", "content": blocks});
         messages.splice(..leading, [system]);
     }
 }
 
-/// The JSON body of one request.
+/// The JSON body of one request. A route that caches the conversation
+/// keeps Tier 0 for `ttl`.
+///
+/// OpenRouter documents the one-hour `ttl` for Anthropic only. So Qwen
+/// keeps the five-minute default, whatever `ttl` says.
 #[must_use]
-pub fn request_body(request: &ChatRequest, model: &str, provider: Provider) -> Value {
+pub fn request_body(
+    request: &ChatRequest,
+    model: &str,
+    provider: Provider,
+    ttl: CacheTtl,
+) -> Value {
     let mut messages = wire_messages(request);
     let marks = cache_marks(provider, model);
-    if marks != CacheMarks::None {
-        mark_the_prefix(&mut messages);
+    match marks {
+        CacheMarks::None => {}
+        CacheMarks::Prefix => mark_the_prefix(&mut messages, CacheTtl::FiveMinutes),
+        CacheMarks::PrefixAndConversation => mark_the_prefix(&mut messages, ttl),
     }
     let mut body = json!({
         "model": model,
@@ -918,6 +940,7 @@ mod tests {
             &with_memory(),
             "anthropic/claude-opus-5-5",
             Provider::OpenRouter,
+            CacheTtl::OneHour,
         );
         assert_eq!(body["cache_control"]["type"], "ephemeral");
         let messages = body["messages"].as_array().unwrap();
@@ -926,7 +949,10 @@ mod tests {
         let blocks = messages[0]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["text"], "Owner: Mark.\n\nYou are littleguy.");
-        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
         assert!(
             blocks[1]["text"]
                 .as_str()
@@ -940,10 +966,32 @@ mod tests {
 
     #[test]
     fn qwen_on_openrouter_marks_only_the_frozen_prefix() {
-        let body = request_body(&with_memory(), "qwen/qwen3-max", Provider::OpenRouter);
+        let body = request_body(
+            &with_memory(),
+            "qwen/qwen3-max",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        );
         assert!(body.get("cache_control").is_none());
         let blocks = body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "OpenRouter documents the hour for Anthropic only"
+        );
+    }
+
+    #[test]
+    fn claude_on_openrouter_keeps_a_five_minute_ttl_when_asked() {
+        let body = request_body(
+            &with_memory(),
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+            CacheTtl::FiveMinutes,
+        );
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
     }
 
     #[test]
@@ -952,7 +1000,7 @@ mod tests {
             ("google/gemini-4-neon", Provider::OpenRouter),
             ("anthropic/claude-opus-5-5", Provider::OpenAi),
         ] {
-            let body = request_body(&with_memory(), model, provider);
+            let body = request_body(&with_memory(), model, provider, CacheTtl::OneHour);
             assert!(body.get("cache_control").is_none());
             let messages = body["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 6, "{model}: the system messages stay apart");
@@ -967,7 +1015,12 @@ mod tests {
         request
             .messages
             .push(ChatMessage::text(ChatRole::System, "A later note."));
-        let body = request_body(&request, "anthropic/claude-opus-5-5", Provider::OpenRouter);
+        let body = request_body(
+            &request,
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        );
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages[0]["content"], "", "an empty prompt has no block");
         assert_eq!(messages.last().unwrap()["content"], "A later note.");
@@ -975,7 +1028,7 @@ mod tests {
 
     #[test]
     fn the_request_maps_roles_calls_results_and_tools() {
-        let body = request_body(&request(), "gpt-x", Provider::OpenAi);
+        let body = request_body(&request(), "gpt-x", Provider::OpenAi, CacheTtl::OneHour);
         assert_eq!(body["model"], "gpt-x");
         assert_eq!(body["max_completion_tokens"], 512);
         assert!(body.get("max_tokens").is_none());
@@ -1001,7 +1054,7 @@ mod tests {
     #[test]
     fn the_reasoning_effort_goes_in_the_field_of_each_provider() {
         let openrouter = |effort| {
-            let mut body = request_body(&request(), "x/y", Provider::OpenRouter);
+            let mut body = request_body(&request(), "x/y", Provider::OpenRouter, CacheTtl::OneHour);
             with_reasoning(&mut body, Provider::OpenRouter, effort);
             body
         };
@@ -1018,7 +1071,7 @@ mod tests {
             openrouter(None).get("reasoning").is_none(),
             "no setting sends nothing"
         );
-        let mut openai = request_body(&request(), "gpt-x", Provider::OpenAi);
+        let mut openai = request_body(&request(), "gpt-x", Provider::OpenAi, CacheTtl::OneHour);
         with_reasoning(&mut openai, Provider::OpenAi, Some(Reasoning::Minimal));
         assert_eq!(openai["reasoning_effort"], "minimal");
         assert!(openai.get("reasoning").is_none());
@@ -1037,7 +1090,7 @@ mod tests {
 
     #[test]
     fn openrouter_takes_max_tokens_and_a_bare_request_sends_no_settings() {
-        let body = request_body(&request(), "x/y", Provider::OpenRouter);
+        let body = request_body(&request(), "x/y", Provider::OpenRouter, CacheTtl::OneHour);
         assert_eq!(body["max_tokens"], 512);
         assert!(body.get("max_completion_tokens").is_none());
         let bare = ChatRequest {
@@ -1047,7 +1100,7 @@ mod tests {
             temperature: None,
             draw: None,
         };
-        let body = request_body(&bare, "x/y", Provider::OpenRouter);
+        let body = request_body(&bare, "x/y", Provider::OpenRouter, CacheTtl::OneHour);
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
         assert!(body.get("tools").is_none());
@@ -1331,7 +1384,12 @@ mod tests {
 
     #[test]
     fn a_streamed_request_asks_for_the_usage() {
-        let body = streaming_body(request_body(&request(), "m", Provider::OpenRouter));
+        let body = streaming_body(request_body(
+            &request(),
+            "m",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        ));
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
     }

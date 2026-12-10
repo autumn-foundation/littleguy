@@ -3,7 +3,8 @@
 ## Status
 
 Accepted, 2026-12-09. Amended 2026-12-09: Claude and Qwen on OpenRouter
-get cache marks too. Mark sent a research finding: KV-cache cost and
+get cache marks too. Amended 2026-12-10: Tier 0 stays in the cache for
+an hour. Mark sent a research finding: KV-cache cost and
 context rot both call for a frozen Tier-0 prefix and episodic
 compaction. This ADR maps the recipe of that finding onto littleguy,
 builds the one part that littleguy lacked in its Claude adapter, and
@@ -25,7 +26,7 @@ Its recipe has five parts. littleguy already does most of them:
 |---|---|
 | A frozen Tier 0 | The owner profile goes first (ADR 0066). The clock line goes in each message, not in the system prompt (ADR 0065). The engine reads the memory snapshot once per segment. |
 | Skill bodies as tool results | The system prompt lists only the name and summary of each skill. `load_skill` returns a body as a tool result (ADR 0024). |
-| Mask old tool payloads | Not done. A context reset drops the tool results of an op (ADR 0043), and the engine bounds each result to about a sixth of the request cap. |
+| Mask old tool payloads | Not done here (ADR `old-tool-results-are-masked` adds it). A context reset drops the tool results of an op (ADR 0043), and the engine bounds each result to about a sixth of the request cap. |
 | A recap that keeps state | `save_progress` notes survive a reset (ADR 0043). |
 | Overwrite dated facts | The `memory` tool replaces and removes entries, and the nightly pass rewrites the blocks. |
 
@@ -66,13 +67,12 @@ them.
 - OpenAI needs no mark. It caches a prefix of the request by itself, and
   the snapshot is already last. So do DeepSeek, Grok, Moonshot, Z.AI and
   Gemini 2.5 or later on OpenRouter.
-- The breakpoint keeps the default lifetime of five minutes. A tick an
-  hour apart still writes the cache again. A longer lifetime costs more
-  per write, so it waits for a measure of the hit rate.
-- Masking old tool payloads stays open (roadmap
-  `old-tool-results-are-masked`). It changes the history that the engine
-  keeps, so it belongs in the engine, and a mask that moves on each
-  request would break the cache that this ADR keeps.
+- The breakpoint kept the default lifetime of five minutes at first. The
+  amendment "Tier 0 stays for an hour" below makes it one hour.
+- Masking old tool payloads stays open here. A mask that moves on each
+  request would break the cache that this ADR keeps. ADR
+  `old-tool-results-are-masked` builds one that moves only when a message
+  ends.
 
 ## Amendment: Claude and Qwen on OpenRouter
 
@@ -97,3 +97,44 @@ goes through the same route (ADR `unhurried-turns-go-by-batch`).
   each request. A mark on the last message would cache them. That waits
   for a measure of how much Qwen littleguy runs.
 
+## Amendment: Tier 0 stays for an hour
+
+A cache entry of the default kind lives five minutes after the last
+request that read or wrote it. An owner who reads an answer, thinks and
+writes back often takes longer than that. So the next message missed the
+cache for the tools and Tier 0, and wrote them again at 1.25 times the
+input price.
+
+- **The prefix mark asks for one hour.** `prefix::CacheTtl` names the
+  lifetime, and `system_blocks` puts `"ttl": "1h"` in the mark of the
+  Tier 0 block. The default is one hour.
+- **The conversation mark stays at five minutes.** The API needs each
+  one-hour mark before each five-minute mark, and the system prompt comes
+  before the messages. The conversation changes on each turn, so an hour
+  buys it little.
+- **`[model] prefix_cache_ttl` picks the lifetime**, `1h` or `5m`, as
+  does `--prefix-cache-ttl` and `LG_PREFIX_CACHE_TTL`. The config wins
+  over the flag, as for each key of `[model]` (ADR 0060). A change needs
+  a restart, as for the rest of `[model]`. `5m` sends the mark as before,
+  with no `ttl`.
+- **Claude only.** The Claude adapter and Claude on OpenRouter send the
+  hour. OpenRouter documents the `ttl` for Anthropic and not for Alibaba,
+  so Qwen keeps the five-minute mark whatever the setting says. OpenAI
+  and the vendors that cache by themselves get no mark at all.
+
+The cost: a one-hour write costs 2 times the input price, against 1.25
+for five minutes. A read costs a tenth of the input price or less. So
+one write of an hour costs 0.75 of the input price more than a write of
+five minutes, and each call that comes more than five minutes and less
+than an hour after the last one saves 1.15 or more. One such call pays for
+the hour. An owner who writes once an hour and no more pays 0.75 extra
+for each write, and `5m` is the better setting there.
+
+The heartbeat ticks every 60 minutes by default. An entry lives one hour
+from the start of the last request that read it. A tick that starts more
+than an hour after the last model call of the tick before misses it.
+Ticks 60 minutes apart sit on that edge: a tick of several calls keeps
+the entry a little past the next tick, and a tick of one call does not.
+A heartbeat of 55 minutes or less keeps Tier 0 warm between ticks. This amendment
+does not change the default interval: a tick that reads the cache also
+pays for the hour of each write, and the hit rate is not measured yet.

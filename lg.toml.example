@@ -58,6 +58,12 @@ window = 40
 ## cuts each tool result to about a sixth of it.
 # max_request_bytes = 600000
 
+## A tool result of more than this many characters leaves each model call
+## as a short placeholder once the assistant answered the message that
+## called it. The assistant calls the tool again when it needs the result.
+## 0 sends each result in full.
+# mask_tool_results_over = 1000
+
 ## ------------------------------------------------------------------ user
 
 ## What you want the assistant to know about you: who you are, how you

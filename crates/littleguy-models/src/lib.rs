@@ -22,6 +22,7 @@ mod http;
 pub mod offline;
 #[cfg(feature = "openai")]
 pub mod openai;
+pub mod prefix;
 #[cfg(feature = "claude")]
 mod turn_store;
 
@@ -33,4 +34,4 @@ pub use claude::ClaudeModel;
 pub use embeddings::OpenAiEmbedder;
 pub use offline::OfflineModel;
 #[cfg(feature = "openai")]
-pub use openai::{OpenAiModel, Provider, Reasoning};
+pub use openai::{CacheMarks, OpenAiModel, Provider, Reasoning};

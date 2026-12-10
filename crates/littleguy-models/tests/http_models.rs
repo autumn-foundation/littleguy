@@ -12,7 +12,7 @@ use autumn_harvest_agent::{
     AgentModel, ChatMessage, ChatRequest, ChatRole, ContentPart, ErrorKind, StopReason,
 };
 use littleguy_core::embed::Embedder;
-use littleguy_models::{ClaudeModel, OpenAiEmbedder, OpenAiModel, Provider};
+use littleguy_models::{CacheTtl, ClaudeModel, OpenAiEmbedder, OpenAiModel, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -189,6 +189,65 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     assert_eq!(replayed["content"][0]["type"], "thinking");
     assert_eq!(replayed["content"][0]["signature"], "sig-1");
     assert_eq!(replayed["content"][1]["text"], "hello");
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_keeps_tier_0_for_an_hour_unless_told_five_minutes() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer("one")),
+        Canned::json(200, &answer("two")),
+    ])
+    .await?;
+    let hour = ClaudeModel::new("sk-test").endpoint(endpoint.clone());
+    hour.chat(&ask("hi")).await?;
+    let five = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .prefix_ttl(CacheTtl::FiveMinutes);
+    five.chat(&ask("hi")).await?;
+    let requests = seen(&log)?;
+    assert_eq!(
+        requests[0].body["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        requests[1].body["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // The transcript mark stays at five minutes, after the hour mark.
+    for request in &requests {
+        assert_eq!(request.body["cache_control"], json!({"type": "ephemeral"}));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_on_openrouter_keeps_tier_0_for_the_ttl_it_is_given() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &completion("one")),
+        Canned::json(200, &completion("two")),
+    ])
+    .await?;
+    let base = endpoint.trim_end_matches("/messages").to_owned();
+    let claude = "anthropic/claude-opus-5-5";
+    OpenAiModel::new(Provider::OpenRouter, "sk-or", claude)
+        .base_url(base.clone())
+        .chat(&ask("hi"))
+        .await?;
+    OpenAiModel::new(Provider::OpenRouter, "sk-or", claude)
+        .base_url(base)
+        .prefix_ttl(CacheTtl::FiveMinutes)
+        .chat(&ask("hi"))
+        .await?;
+    let requests = seen(&log)?;
+    assert_eq!(
+        requests[0].body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        requests[1].body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
     Ok(())
 }
 

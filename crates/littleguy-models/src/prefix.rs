@@ -14,6 +14,38 @@ use serde_json::{Value, json};
 /// edit its memory or only read it.
 pub const MEMORY_HEAD: &str = "## Memory\nYour own notes";
 
+/// How long the provider keeps the frozen prefix in its cache after the
+/// last request that read or wrote it.
+///
+/// A one-hour entry costs twice the input price to write, and a
+/// five-minute entry costs 1.25 times. A read costs a tenth or less.
+/// An agent that waits more than five minutes between calls, as an owner
+/// who reads before they answer does, misses a five-minute entry and
+/// writes Tier 0 again. So a one-hour entry pays for itself at the second
+/// call that comes after five minutes and within the hour (ADR
+/// `a-frozen-prefix-for-the-cache`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheTtl {
+    /// The provider default of five minutes.
+    FiveMinutes,
+    /// One hour.
+    #[default]
+    OneHour,
+}
+
+impl CacheTtl {
+    /// The `cache_control` mark of a block that lives this long. The
+    /// five-minute mark carries no `ttl`, because that is the default of
+    /// every provider that reads the mark.
+    #[must_use]
+    pub fn mark(self) -> Value {
+        match self {
+            Self::FiveMinutes => json!({"type": "ephemeral"}),
+            Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+        }
+    }
+}
+
 /// The system prompt of a request as text blocks, or `None` when it holds
 /// no text.
 ///
@@ -30,8 +62,9 @@ pub const MEMORY_HEAD: &str = "## Memory\nYour own notes";
 /// The last [`MEMORY_HEAD`] starts the snapshot, because the engine always
 /// appends it last. A prompt with no snapshot is one block with the
 /// breakpoint. A prompt that is all snapshot is one block with none.
+/// The breakpoint keeps Tier 0 for `ttl`.
 #[must_use]
-pub fn system_blocks(system: &[&str]) -> Option<Value> {
+pub fn system_blocks(system: &[&str], ttl: CacheTtl) -> Option<Value> {
     let text = system.join("\n\n");
     if text.is_empty() {
         return None;
@@ -54,7 +87,7 @@ pub fn system_blocks(system: &[&str]) -> Option<Value> {
         blocks.push(json!({
             "type": "text",
             "text": frozen,
-            "cache_control": {"type": "ephemeral"},
+            "cache_control": ttl.mark(),
         }));
     }
     if !snapshot.is_empty() {
@@ -71,7 +104,7 @@ mod tests {
 
     /// The text of each system block, and whether it carries a breakpoint.
     fn blocks(system: &[&str]) -> Vec<(String, bool)> {
-        system_blocks(system)
+        system_blocks(system, CacheTtl::OneHour)
             .unwrap()
             .as_array()
             .unwrap()
@@ -132,8 +165,29 @@ mod tests {
         assert_eq!(blocks(&["Be brief."]), vec![("Be brief.".to_owned(), true)]);
         let memory = snapshot(SnapshotAccess::Read, "x");
         assert_eq!(blocks(&[&memory]), vec![(memory.clone(), false)]);
-        assert!(system_blocks(&[]).is_none());
-        assert!(system_blocks(&[""]).is_none());
+        assert!(system_blocks(&[], CacheTtl::OneHour).is_none());
+        assert!(system_blocks(&[""], CacheTtl::OneHour).is_none());
+    }
+
+    #[test]
+    fn the_breakpoint_keeps_tier_0_for_its_ttl() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let memory = snapshot(SnapshotAccess::Edit, "x");
+        let prompt = format!("Be brief.\n\n{memory}");
+        let long = system_blocks(&[&prompt], CacheTtl::OneHour).unwrap();
+        assert_eq!(
+            long[0]["cache_control"],
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert!(long[1].get("cache_control").is_none());
+        let short = system_blocks(&[&prompt], CacheTtl::FiveMinutes).unwrap();
+        assert_eq!(
+            short[0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"}),
+            "the five-minute mark is the one before the ttl existed"
+        );
+        assert_eq!(long[0]["text"], short[0]["text"]);
+        assert_eq!(CacheTtl::default(), CacheTtl::OneHour);
     }
 
     #[test]
@@ -154,7 +208,7 @@ mod tests {
         ) {
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             let text = parts.join("\n\n");
-            match system_blocks(&parts) {
+            match system_blocks(&parts, CacheTtl::OneHour) {
                 None => proptest::prop_assert!(text.trim().is_empty()),
                 Some(Value::Array(got)) => {
                     proptest::prop_assert!(!got.is_empty() && got.len() <= 2);

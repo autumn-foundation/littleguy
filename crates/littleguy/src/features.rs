@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 42] = [
+pub const ALL: [Feature; 43] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -131,6 +131,10 @@ pub const ALL: [Feature; 42] = [
     Feature {
         name: "clock",
         on: cfg!(feature = "clock"),
+    },
+    Feature {
+        name: "masking",
+        on: cfg!(feature = "masking"),
     },
     Feature {
         name: "otel",
@@ -249,6 +253,11 @@ pub fn check(config: &Config) -> Result<()> {
         (config.compaction.is_some(), "[compaction]", "compaction"),
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
+        (
+            config.mask_tool_results_over.is_some_and(|over| over > 0),
+            "mask_tool_results_over",
+            "masking",
+        ),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (

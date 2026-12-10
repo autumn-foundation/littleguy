@@ -6,6 +6,7 @@
 //! window = 40
 //! max_request_bytes = 600000
 //! clock = true
+//! mask_tool_results_over = 1000
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
@@ -184,6 +185,12 @@
 //! such as a character of a story, so that it reads only the date of its
 //! prompt.
 //!
+//! `mask_tool_results_over` hides the tool results of earlier messages from
+//! each model call (ADR `old-tool-results-are-masked`). A result of more
+//! than that many characters becomes a short placeholder once the model
+//! answered the message that called it. The default is 1000. Set it to 0 to
+//! send each result in full.
+//!
 //! The `[compaction]` section turns on compaction (ADR 0043). When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
 //! notes of at most `notes_bytes` bytes. Then the engine resets the window
@@ -308,6 +315,12 @@ pub const DEFAULT_SYSTEM: &str = concat!(
 
 /// The transcript bound when the config names none, in messages.
 pub const DEFAULT_WINDOW: u32 = 40;
+
+/// The default size in characters over which an old tool result is masked.
+///
+/// ADR `old-tool-results-are-masked`. A placeholder is about 150
+/// characters, so a smaller result costs little to keep.
+pub const DEFAULT_MASK_OVER: u32 = 1000;
 
 /// Why a config did not load.
 #[derive(Debug, Error)]
@@ -1171,6 +1184,25 @@ pub struct ModelConfig {
     /// the heartbeat interval, 20 at most. 25 at most.
     #[schemars(range(min = 1, max = 25))]
     pub batch_wait_minutes: Option<u32>,
+    /// How long the provider keeps the frozen system prompt in its cache,
+    /// as `--prefix-cache-ttl`: `1h` or `5m`. Empty is `1h`. An hour
+    /// costs more to write and fits an owner who answers minutes apart
+    /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
+    /// OpenRouter, only.
+    pub prefix_cache_ttl: Option<ModelCacheTtl>,
+}
+
+/// How long the frozen system prompt stays in the cache of the provider,
+/// in `[model]` (ADR `a-frozen-prefix-for-the-cache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+pub enum ModelCacheTtl {
+    /// Five minutes, the provider default. A write costs 1.25 times the
+    /// input price.
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// One hour. A write costs twice the input price.
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// Which model calls go through the batch API, in `[model]` (ADR
@@ -2993,6 +3025,11 @@ struct Raw {
     /// the `now` tool (ADR 0065). When unset, it is on. Turn it off for an
     /// agent that lives in another time, such as a character of a story.
     clock: Option<bool>,
+    /// Hide a tool result of more than this many characters once the model
+    /// answered the message that called it (ADR
+    /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
+    /// result in full.
+    mask_tool_results_over: Option<u32>,
     /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3701,6 +3738,11 @@ pub struct Config {
     /// default, which is on. A build without the `clock` feature refuses
     /// `Some(true)`.
     pub clock: Option<bool>,
+    /// The size in characters over which a tool result of an earlier
+    /// message is masked (ADR `old-tool-results-are-masked`). `None` is
+    /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
+    /// `masking` feature refuses any other value.
+    pub mask_tool_results_over: Option<u32>,
     /// Compaction, when the config has the section (ADR 0043).
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3791,6 +3833,14 @@ impl Config {
         self.clock != Some(false)
     }
 
+    /// The size in characters over which a tool result of an earlier
+    /// message is masked, or `None` when masking is off.
+    #[must_use]
+    pub fn mask_over(&self) -> Option<usize> {
+        let over = self.mask_tool_results_over.unwrap_or(DEFAULT_MASK_OVER);
+        (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -3802,6 +3852,7 @@ impl Config {
             max_steps: None,
             max_request_bytes: None,
             clock: None,
+            mask_tool_results_over: None,
             compaction: None,
             research: None,
             discord: DiscordConfig::default(),
@@ -3894,6 +3945,7 @@ impl Config {
             max_steps,
             max_request_bytes,
             clock: raw.clock,
+            mask_tool_results_over: raw.mask_tool_results_over,
             compaction: compaction_section,
             research: research_section,
             discord: DiscordConfig {
@@ -5214,6 +5266,18 @@ mod tests {
     }
 
     #[test]
+    fn old_tool_results_are_masked_over_1000_characters_by_default() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.mask_tool_results_over, None);
+        assert_eq!(bare.mask_over(), Some(1000));
+        let set = Config::parse("owner = \"mark\"\nmask_tool_results_over = 4000").unwrap();
+        assert_eq!(set.mask_over(), Some(4000));
+        let off = Config::parse("owner = \"mark\"\nmask_tool_results_over = 0").unwrap();
+        assert_eq!(off.mask_over(), None);
+        assert!(Config::parse("owner = \"mark\"\nmask_tool_results_over = -1").is_err());
+    }
+
+    #[test]
     fn the_request_cap_is_the_owners_call() {
         let bare = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(bare.max_request_bytes, None, "the engine cap by default");
@@ -5881,6 +5945,32 @@ mod tests {
         assert!(empty.to_string().contains("model.name"), "{empty}");
         assert!(parse("[model]\nprovider = \"gemini\"").is_err());
         assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
+    }
+
+    #[test]
+    fn the_model_section_takes_a_prefix_cache_ttl_of_an_hour_or_five_minutes() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"));
+        assert_eq!(parse("").unwrap().model.prefix_cache_ttl, None);
+        assert_eq!(
+            parse("prefix_cache_ttl = \"1h\"")
+                .unwrap()
+                .model
+                .prefix_cache_ttl,
+            Some(ModelCacheTtl::OneHour)
+        );
+        assert_eq!(
+            parse("prefix_cache_ttl = \"5m\"")
+                .unwrap()
+                .model
+                .prefix_cache_ttl,
+            Some(ModelCacheTtl::FiveMinutes)
+        );
+        for bad in ["\"2h\"", "\"1H\"", "60"] {
+            assert!(
+                parse(&format!("prefix_cache_ttl = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

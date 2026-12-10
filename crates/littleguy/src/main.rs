@@ -53,6 +53,8 @@ mod harvest;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
+#[cfg(feature = "masking")]
+mod masking;
 mod memory;
 mod memory_health;
 #[cfg(feature = "aletheia")]
@@ -578,6 +580,26 @@ impl From<ReasoningChoice> for littleguy_models::Reasoning {
     }
 }
 
+/// The values of `--prefix-cache-ttl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CacheTtlChoice {
+    /// Five minutes, the provider default.
+    #[value(name = "5m")]
+    FiveMinutes,
+    /// One hour.
+    #[value(name = "1h")]
+    OneHour,
+}
+
+impl From<CacheTtlChoice> for littleguy_models::CacheTtl {
+    fn from(choice: CacheTtlChoice) -> Self {
+        match choice {
+            CacheTtlChoice::FiveMinutes => Self::FiveMinutes,
+            CacheTtlChoice::OneHour => Self::OneHour,
+        }
+    }
+}
+
 /// The variable that holds the Claude API key.
 #[cfg(feature = "claude")]
 const API_KEY_VAR: &str = "ANTHROPIC_API_KEY";
@@ -637,6 +659,11 @@ struct ServeArgs {
     /// less of it answers sooner. Defaults to the model's own.
     #[arg(long, env = "LG_REASONING", value_enum)]
     reasoning: Option<ReasoningChoice>,
+    /// How long Claude keeps the frozen system prompt in its cache, direct
+    /// or on OpenRouter. An hour costs more to write and fits an owner who
+    /// answers minutes apart. Defaults to `1h`.
+    #[arg(long, env = "LG_PREFIX_CACHE_TTL", value_enum)]
+    prefix_cache_ttl: Option<CacheTtlChoice>,
     /// The Messages API endpoint. For tests.
     #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true)]
     claude_endpoint: Option<String>,
@@ -742,7 +769,9 @@ fn build_bare_model(
         #[cfg(feature = "claude")]
         ModelChoice::Claude => {
             let turns = db.parent().unwrap_or_else(|| Path::new(".")).join(TURN_DIR);
-            let mut model = ClaudeModel::new(key_of(API_KEY_VAR, "claude")?).turn_dir(turns);
+            let mut model = ClaudeModel::new(key_of(API_KEY_VAR, "claude")?)
+                .turn_dir(turns)
+                .prefix_ttl(prefix_ttl(args));
             if let Some(name) = &args.model_name {
                 model = model.model(name);
             }
@@ -774,7 +803,7 @@ fn build_bare_model(
                      Set [model] batch = \"unattended\" for the batch price"
                 );
             }
-            let mut model = OpenAiModel::new(provider, api_key, name);
+            let mut model = OpenAiModel::new(provider, api_key, name).prefix_ttl(prefix_ttl(args));
             if let Some(base_url) = &args.base_url {
                 model = model.base_url(base_url);
             }
@@ -784,6 +813,12 @@ fn build_bare_model(
             Arc::new(model)
         }
     })
+}
+
+/// The cache life of Tier 0 that `args` asks for, or an hour.
+#[cfg(any(feature = "claude", feature = "openai"))]
+fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
+    args.prefix_cache_ttl.map(Into::into).unwrap_or_default()
 }
 
 /// The model `name`, when set: the provider of the assistant with another
@@ -867,7 +902,7 @@ fn build_batch(
         .model_name
         .as_deref()
         .context("[model] batch needs a model name")?;
-    let mut live = OpenAiModel::new(provider, api_key, name);
+    let mut live = OpenAiModel::new(provider, api_key, name).prefix_ttl(prefix_ttl(args));
     if let Some(base_url) = &args.base_url {
         live = live.base_url(base_url);
     }
@@ -876,7 +911,8 @@ fn build_batch(
     }
     #[cfg(feature = "council")]
     let council = args.council_model_name.as_deref().map(|name| {
-        let mut council = OpenAiModel::new(provider, live_key(&key), name);
+        let mut council =
+            OpenAiModel::new(provider, live_key(&key), name).prefix_ttl(prefix_ttl(args));
         if let Some(base_url) = &args.base_url {
             council = council.base_url(base_url);
         }
@@ -1574,7 +1610,7 @@ const fn tenant_files(_host: Option<&HostDurability>) -> (Option<PathBuf>, Optio
 /// `args` with each key of `[model]` that is set over its flag (ADR 0060).
 /// A control plane that writes the config so picks the model of each agent.
 fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
-    use littleguy_core::{ModelProvider, ModelReasoning};
+    use littleguy_core::{ModelCacheTtl, ModelProvider, ModelReasoning};
     let mut args = args.clone();
     if let Some(provider) = model.provider {
         args.model = match provider {
@@ -1586,6 +1622,12 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
     }
     if let Some(name) = &model.name {
         args.model_name = Some(name.clone());
+    }
+    if let Some(ttl) = model.prefix_cache_ttl {
+        args.prefix_cache_ttl = Some(match ttl {
+            ModelCacheTtl::FiveMinutes => CacheTtlChoice::FiveMinutes,
+            ModelCacheTtl::OneHour => CacheTtlChoice::OneHour,
+        });
     }
     if let Some(reasoning) = model.reasoning {
         args.reasoning = Some(match reasoning {
@@ -2278,13 +2320,16 @@ mod tests {
         assert_eq!(plain.model_name.as_deref(), Some("a/b"));
         let config = littleguy_core::Config::parse(
             "owner = \"mark\"\n[model]\nname = \"vendor/small\"\nreasoning = \"low\"\n\
-             council_name = \"vendor/tiny\"\nreviewer_name = \"vendor/judge\"",
+             council_name = \"vendor/tiny\"\nreviewer_name = \"vendor/judge\"\n\
+             prefix_cache_ttl = \"5m\"",
         )
         .unwrap();
         let set = with_model(&args, &config.model);
         assert_eq!(set.model, ModelChoice::OpenRouter, "the provider stays");
         assert_eq!(set.model_name.as_deref(), Some("vendor/small"));
         assert_eq!(set.reasoning, Some(ReasoningChoice::Low));
+        assert_eq!(set.prefix_cache_ttl, Some(CacheTtlChoice::FiveMinutes));
+        assert_eq!(plain.prefix_cache_ttl, None, "an hour by default");
         #[cfg(feature = "council")]
         assert_eq!(set.council_model_name.as_deref(), Some("vendor/tiny"));
         #[cfg(feature = "auto-approve")]
@@ -2416,6 +2461,24 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("--model-name"));
+    }
+
+    #[test]
+    fn the_prefix_cache_ttl_flag_takes_an_hour_or_five_minutes() {
+        let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "5m"]);
+        assert_eq!(args.prefix_cache_ttl, Some(CacheTtlChoice::FiveMinutes));
+        let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "1h"]);
+        assert_eq!(args.prefix_cache_ttl, Some(CacheTtlChoice::OneHour));
+        assert!(Cli::try_parse_from(["lg", "serve", "--prefix-cache-ttl", "2h"]).is_err());
+        assert_eq!(
+            littleguy_models::CacheTtl::from(CacheTtlChoice::FiveMinutes),
+            littleguy_models::CacheTtl::FiveMinutes
+        );
+        #[cfg(any(feature = "claude", feature = "openai"))]
+        assert_eq!(
+            prefix_ttl(&serve_args(&["lg", "serve"])),
+            littleguy_models::CacheTtl::OneHour
+        );
     }
 
     #[test]

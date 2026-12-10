@@ -171,6 +171,19 @@ async fn a_daemon_without_a_file_refuses_a_reload() {
     assert!(matches!(answer, Response::Error { .. }), "a reload ran");
 }
 
+#[test]
+fn a_reload_refuses_a_switch_that_this_build_leaves_out() {
+    let mut config = Config::for_owner(littleguy_core::OwnerName::new("mark").unwrap());
+    config.mask_tool_results_over = Some(5000);
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "masking"));
+    config.mask_tool_results_over = Some(0);
+    assert!(refuse_left_out(&config).is_ok(), "0 turns masking off");
+    config.clock = Some(true);
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "clock"));
+    config.clock = Some(false);
+    assert!(refuse_left_out(&config).is_ok(), "the clock may be off");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_chat_sender_is_allowed_after_a_reload() {
     let dir = tempfile::tempdir().unwrap();

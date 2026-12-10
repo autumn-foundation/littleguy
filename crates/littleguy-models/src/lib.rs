@@ -35,3 +35,4 @@ pub use embeddings::OpenAiEmbedder;
 pub use offline::OfflineModel;
 #[cfg(feature = "openai")]
 pub use openai::{CacheMarks, OpenAiModel, Provider, Reasoning};
+pub use prefix::CacheTtl;

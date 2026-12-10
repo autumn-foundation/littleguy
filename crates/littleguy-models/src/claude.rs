@@ -34,7 +34,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
-pub use crate::prefix::{MEMORY_HEAD, system_blocks};
+pub use crate::prefix::{CacheTtl, MEMORY_HEAD, system_blocks};
 
 /// The default model. Only this model gets the effort and the fallback.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -62,6 +62,8 @@ pub struct ClaudeModel {
     id: String,
     client: crate::http::Http,
     turns: Turns,
+    /// How long the provider keeps Tier 0 in its cache.
+    ttl: CacheTtl,
 }
 
 /// The key stays out of every log line.
@@ -88,6 +90,7 @@ impl ClaudeModel {
             id: model_id(DEFAULT_MODEL),
             client,
             turns: Turns::default(),
+            ttl: CacheTtl::default(),
         }
     }
 
@@ -104,6 +107,13 @@ impl ClaudeModel {
     #[must_use]
     pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = endpoint.into();
+        self
+    }
+
+    /// Keep Tier 0 in the cache for `ttl` in place of one hour.
+    #[must_use]
+    pub const fn prefix_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.ttl = ttl;
         self
     }
 
@@ -171,7 +181,7 @@ impl AgentModel for ClaudeModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = request_body(request, &self.model, |before, visible| {
+            let body = request_body(request, &self.model, self.ttl, |before, visible| {
                 self.turns.get(before, visible)
             });
             let text = crate::http::read_body(self.send(&body).await?).await?;
@@ -187,9 +197,12 @@ impl AgentModel for ClaudeModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(request_body(request, &self.model, |before, visible| {
-                self.turns.get(before, visible)
-            }));
+            let body = streaming_body(request_body(
+                request,
+                &self.model,
+                self.ttl,
+                |before, visible| self.turns.get(before, visible),
+            ));
             let mut response = self.send(&body).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();
@@ -591,11 +604,12 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
 
 /// The JSON body of one Messages API request. `replay` returns the raw
 /// blocks of an assistant turn from the [`turn_context`] before it and its
-/// text and tool-call blocks.
+/// text and tool-call blocks. Tier 0 stays in the cache for `ttl`.
 #[must_use]
 pub fn request_body(
     request: &ChatRequest,
     model: &str,
+    ttl: CacheTtl,
     replay: impl Fn(&[Value], &[Value]) -> Option<Vec<Value>>,
 ) -> Value {
     let system = system_text(request);
@@ -629,7 +643,9 @@ pub fn request_body(
         .collect();
     // No `temperature`: the current models refuse sampling settings. No
     // `thinking`: the model default is adaptive thinking. The top-level
-    // `cache_control` caches the growing transcript.
+    // `cache_control` caches the growing transcript for five minutes. A
+    // one-hour mark must come before a five-minute one, and the system
+    // prompt does.
     let mut body = json!({
         "model": model,
         "max_tokens": request.max_tokens.unwrap_or_else(|| output_cap(model)),
@@ -641,7 +657,7 @@ pub fn request_body(
         body["output_config"] = json!({"effort": EFFORT});
         body["fallbacks"] = json!("default");
     }
-    if let Some(blocks) = system_blocks(&system) {
+    if let Some(blocks) = system_blocks(&system, ttl) {
         body["system"] = blocks;
     }
     if !tools.is_empty() {
@@ -757,25 +773,34 @@ mod tests {
         assert_eq!(output_cap("claude-sonnet-5-5"), MAX_OUTPUT_TOKENS);
         assert_eq!(output_cap("claude-haiku-4-5"), 64_000);
         assert_eq!(output_cap("claude-opus-4-1-20250805"), 32_000);
-        let body = request_body(&request(), "claude-haiku-4-5", |_, _| None);
+        let body = request_body(&request(), "claude-haiku-4-5", CacheTtl::OneHour, |_, _| {
+            None
+        });
         assert_eq!(body["max_tokens"], 64_000);
         let mut capped = request();
         capped.max_tokens = Some(512);
-        let body = request_body(&capped, DEFAULT_MODEL, |_, _| None);
+        let body = request_body(&capped, DEFAULT_MODEL, CacheTtl::OneHour, |_, _| None);
         assert_eq!(body["max_tokens"], 512);
     }
 
     #[test]
     fn the_request_body_maps_roles_tools_and_settings() {
-        let body = request_body(&request(), DEFAULT_MODEL, |_, _| None);
+        let body = request_body(&request(), DEFAULT_MODEL, CacheTtl::OneHour, |_, _| None);
         assert_eq!(body["model"], DEFAULT_MODEL);
         assert_eq!(body["max_tokens"], MAX_OUTPUT_TOKENS);
         assert_eq!(body["system"][0]["text"], "You are a researcher.");
-        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
         assert_eq!(body["system"].as_array().unwrap().len(), 1);
         assert_eq!(body["output_config"]["effort"], "high");
         assert_eq!(body["fallbacks"], "default");
-        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["cache_control"],
+            json!({"type": "ephemeral"}),
+            "the transcript keeps the five-minute default"
+        );
         // Opus 5.5 refuses sampling settings and a disabled-thinking setting.
         assert!(body.get("temperature").is_none());
         assert!(body.get("thinking").is_none());
@@ -792,8 +817,22 @@ mod tests {
     }
 
     #[test]
+    fn a_five_minute_ttl_leaves_the_ttl_off_the_mark() {
+        let body = request_body(&request(), DEFAULT_MODEL, CacheTtl::FiveMinutes, |_, _| {
+            None
+        });
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
     fn another_model_gets_no_effort_and_no_fallback() {
-        let body = request_body(&request(), "claude-haiku-5-5", |_, _| None);
+        let body = request_body(&request(), "claude-haiku-5-5", CacheTtl::OneHour, |_, _| {
+            None
+        });
         assert!(body.get("output_config").is_none());
         assert!(body.get("fallbacks").is_none());
         assert_eq!(model_id("claude-haiku-5-5"), "claude-haiku-5-5");
@@ -821,9 +860,12 @@ mod tests {
         turns.put(key, raw).unwrap();
         // The adapter replays the turn as text and a tool call. The request
         // finds the raw turn and sends the thinking block first.
-        let body = request_body(&request(), DEFAULT_MODEL, |before, visible| {
-            turns.get(before, visible)
-        });
+        let body = request_body(
+            &request(),
+            DEFAULT_MODEL,
+            CacheTtl::OneHour,
+            |before, visible| turns.get(before, visible),
+        );
         let assistant = &body["messages"][1]["content"];
         assert_eq!(assistant[0]["type"], "thinking");
         assert_eq!(assistant[0]["signature"], "sig");
@@ -864,9 +906,12 @@ mod tests {
                 .push(ChatMessage::text(ChatRole::Assistant, "Done."));
             next.messages
                 .push(ChatMessage::text(ChatRole::User, "And now?"));
-            let body = request_body(&next, DEFAULT_MODEL, |before, visible| {
-                turns.get(before, visible)
-            });
+            let body = request_body(
+                &next,
+                DEFAULT_MODEL,
+                CacheTtl::OneHour,
+                |before, visible| turns.get(before, visible),
+            );
             assert_eq!(body["messages"][1]["content"][0]["signature"], signature);
         }
     }
@@ -903,9 +948,12 @@ mod tests {
                 .push(ChatMessage::text(ChatRole::Assistant, "Done."));
             next.messages
                 .push(ChatMessage::text(ChatRole::User, "And now?"));
-            let body = request_body(&next, DEFAULT_MODEL, |before, visible| {
-                turns.get(before, visible)
-            });
+            let body = request_body(
+                &next,
+                DEFAULT_MODEL,
+                CacheTtl::OneHour,
+                |before, visible| turns.get(before, visible),
+            );
             assert_eq!(body["messages"][1]["content"][0]["signature"], signature);
         }
     }
@@ -1115,7 +1163,12 @@ mod tests {
 
     #[test]
     fn a_streamed_request_asks_for_eager_tool_input() {
-        let body = streaming_body(request_body(&request(), DEFAULT_MODEL, |_, _| None));
+        let body = streaming_body(request_body(
+            &request(),
+            DEFAULT_MODEL,
+            CacheTtl::OneHour,
+            |_, _| None,
+        ));
         assert_eq!(body["stream"], true);
         assert_eq!(body["tools"][0]["eager_input_streaming"], true);
         assert_eq!(API_VERSION, "2026-10-21");

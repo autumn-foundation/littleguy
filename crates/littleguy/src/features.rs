@@ -262,6 +262,16 @@ pub fn check(config: &Config) -> Result<()> {
             "mask_tool_results_over",
             "masking",
         ),
+        (
+            config.tools.catalog == Some(true),
+            "[tools] catalog = true",
+            "catalog",
+        ),
+        (
+            !config.tools.catalog_keep.is_empty(),
+            "[tools] catalog_keep",
+            "catalog",
+        ),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (

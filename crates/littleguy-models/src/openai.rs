@@ -22,6 +22,10 @@
 //! system prompt, and Claude a top-level mark for the conversation too
 //! (ADR `a-frozen-prefix-for-the-cache`). A one-shot request gets no
 //! top-level mark (ADR `the-conversation-is-cached-across-messages`).
+//!
+//! A live request carries a key that routes it to the machine that holds
+//! its cache: `session_id` on OpenRouter, and `prompt_cache_key` at the URL
+//! of OpenAI (ADR `requests-stick-to-a-warm-cache`). A batch carries none.
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -31,6 +35,10 @@ use serde_json::{Value, json};
 
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
+
+mod sticky;
+
+pub use sticky::{cache_key, route_field};
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -166,6 +174,27 @@ impl OpenAiModel {
         body
     }
 
+    /// The JSON body of a live call of `request`: [`Self::body`] and the
+    /// key that routes it to a warm cache.
+    ///
+    /// The key goes in a live call only. A batch runs where the provider
+    /// likes, and the batch book keys each request by its body (ADR
+    /// `requests-stick-to-a-warm-cache`).
+    fn live_body(&self, request: &ChatRequest) -> Value {
+        let mut body = self.body(request);
+        if let Some(field) = route_field(self.provider, &self.base_url)
+            && let Some(key) = cache_key(&self.model, request)
+        {
+            body[field] = json!(key);
+        }
+        body
+    }
+
+    /// The JSON body of a streamed live call of `request`.
+    fn stream_body(&self, request: &ChatRequest) -> Value {
+        streaming_body(self.live_body(request))
+    }
+
     /// Send each request under `base_url` in place of the provider default.
     #[must_use]
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -267,7 +296,7 @@ impl AgentModel for OpenAiModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.body(request);
+            let body = self.live_body(request);
             let text = read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
@@ -281,7 +310,7 @@ impl AgentModel for OpenAiModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(self.body(request));
+            let body = self.stream_body(request);
             let mut response = self.send(&body).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();

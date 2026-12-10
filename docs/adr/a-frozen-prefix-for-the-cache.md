@@ -169,3 +169,8 @@ messages (ADR `the-memory-snapshot-follows-the-message`). It goes in a
 system message after the opening of the op, and the system prompt holds
 Tier 0 alone. OpenAI, OpenRouter and the older Claude models keep the two
 blocks of this ADR.
+
+The OpenAI adapter now routes each live request to a warm cache: a
+`session_id` on OpenRouter and a `prompt_cache_key` at the URL of OpenAI,
+from a hash of the model and Tier 0 (ADR
+`requests-stick-to-a-warm-cache`).

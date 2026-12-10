@@ -256,6 +256,11 @@ async fn a_finished_batch_answers_the_call() -> TestResult {
     assert_eq!(sent["model"], "vendor/small");
     assert_eq!(sent["endpoint"], "/v1/chat/completions");
     assert_eq!(sent["requests"][0]["body"]["model"], "vendor/small");
+    // A batch runs where the provider likes, so it carries no route to a
+    // warm cache (ADR `requests-stick-to-a-warm-cache`).
+    for field in ["session_id", "prompt_cache_key"] {
+        assert!(sent["requests"][0]["body"].get(field).is_none(), "{field}");
+    }
     assert_eq!(book.outcomes(), [Outcome::Taken]);
     Ok(())
 }

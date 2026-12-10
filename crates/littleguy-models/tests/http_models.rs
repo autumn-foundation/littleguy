@@ -485,6 +485,10 @@ async fn openai_sends_a_bearer_key_and_reads_the_reply() -> TestResult {
     assert_eq!(head.header("x-title"), None);
     assert_eq!(head.body["model"], "gpt-test");
     assert_eq!(head.body["messages"][0]["role"], "system");
+    // A server at another URL than OpenAI's may refuse a field it does not
+    // know (ADR `requests-stick-to-a-warm-cache`).
+    assert!(head.body.get("prompt_cache_key").is_none());
+    assert!(head.body.get("session_id").is_none());
     Ok(())
 }
 
@@ -507,10 +511,11 @@ async fn openrouter_names_the_app_and_maps_an_upstream_error() -> TestResult {
     };
     assert_eq!(failure.kind(), ErrorKind::Provider);
     assert!(failure.message().contains("no credits"));
-    assert_eq!(
-        seen(&log)?[0].header("x-title").as_deref(),
-        Some("littleguy")
-    );
+    let requests = seen(&log)?;
+    assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // A live call sticks to the provider that holds its cache.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     Ok(())
 }
 
@@ -577,6 +582,9 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     let requests = seen(&log)?;
     assert_eq!(requests[0].body["stream"], true);
     assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // The stream sticks to the cache of the plain request.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     // An error status fails before any text, as a plain request does.
     let Err(failure) = model.chat_stream(&ask("hi"), &on_delta).await else {
         return Err("an error status gave a reply".into());

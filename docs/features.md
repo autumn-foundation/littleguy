@@ -72,7 +72,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `tracing` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `sha2`, `tracing` |
 | `otel` | yes | `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or any collector. Each hook, chat and wake is one trace, through the engine and each model and tool call (ADR `opentelemetry`). | `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `reqwest_otlp`, `rustls`, `tracing`, `tracing-opentelemetry`, `autumn-web/telemetry-otlp` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
@@ -112,7 +112,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 |---|---|---|---|
 | `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
 | `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `tracing` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `sha2`, `tracing` |
 
 ### `littleguy-stores`
 

@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-12-09. Mark sent a research finding: KV-cache cost and
+Accepted, 2026-12-09. Amended 2026-12-09: Claude and Qwen on OpenRouter
+get cache marks too. Mark sent a research finding: KV-cache cost and
 context rot both call for a frozen Tier-0 prefix and episodic
 compaction. This ADR maps the recipe of that finding onto littleguy,
 builds the one part that littleguy lacked in its Claude adapter, and
@@ -62,8 +63,9 @@ them.
   snapshot that has no text before it drop out.
 - A Tier 0 under the minimum length that a model caches gets no cache
   entry. The API then ignores the breakpoint. It does not fail.
-- The OpenAI adapter needs no change. OpenAI and OpenRouter cache a
-  prefix of the request by themselves, and the snapshot is already last.
+- OpenAI needs no mark. It caches a prefix of the request by itself, and
+  the snapshot is already last. So do DeepSeek, Grok, Moonshot, Z.AI and
+  Gemini 2.5 or later on OpenRouter.
 - The breakpoint keeps the default lifetime of five minutes. A tick an
   hour apart still writes the cache again. A longer lifetime costs more
   per write, so it waits for a measure of the hit rate.
@@ -71,3 +73,27 @@ them.
   `old-tool-results-are-masked`). It changes the history that the engine
   keeps, so it belongs in the engine, and a mask that moves on each
   request would break the cache that this ADR keeps.
+
+## Amendment: Claude and Qwen on OpenRouter
+
+The OpenRouter route sent no `cache_control` mark at all. OpenRouter
+documents that Anthropic and Alibaba (Qwen) cache only at a mark. So
+Claude on OpenRouter cached nothing, not even the conversation, and each
+request paid for its whole prompt. The batch mode of unattended turns
+goes through the same route (ADR `unhurried-turns-go-by-batch`).
+
+- `openai::cache_marks` picks the marks from the provider and the vendor
+  of the model. OpenRouter with an `anthropic/` model gets the prefix mark
+  and the top-level mark. OpenRouter with a `qwen/` model gets the prefix
+  mark only, because OpenRouter lists the top-level mark for Anthropic
+  and not for Alibaba. A leading `~` alias counts as its vendor.
+- The prefix mark joins the leading system messages into one, with the
+  content blocks of `prefix::system_blocks`. The split moved from the
+  Claude adapter to `prefix.rs`, so a build with only `openai` has it.
+- Every other vendor and every OpenAI-compatible server gets the request
+  as before. OpenRouter does not document what a vendor that caches by
+  itself does with a mark, so the adapter sends none there.
+- A Qwen conversation still pays for the turns after the system prompt on
+  each request. A mark on the last message would cache them. That waits
+  for a measure of how much Qwen littleguy runs.
+

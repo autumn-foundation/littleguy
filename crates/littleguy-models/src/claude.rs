@@ -7,8 +7,16 @@
 //! [`ClaudeModel`] implements the provider-neutral `AgentModel`. The request
 //! uses `claude-opus-5-5` by default, adaptive thinking (the model default),
 //! an explicit effort, automatic prompt caching, a frozen-prefix breakpoint
-//! before the memory snapshot and the server-side refusal fallback. The
-//! mapping functions are pure, so the tests need no network and no key.
+//! after Tier 0 and the server-side refusal fallback. The mapping functions
+//! are pure, so the tests need no network and no key.
+//!
+//! A model that takes a mid-conversation system message gets the memory
+//! snapshot in one, right after the message that opened the op. The system
+//! prompt then holds Tier 0 alone. So a memory edit, or the read-only head
+//! of a tick, changes no byte before the opening of the op, and the cache
+//! of the conversation before it holds. Every other model gets the snapshot
+//! at the end of the system prompt (ADR
+//! `the-memory-snapshot-follows-the-message`).
 //!
 //! `chat_stream` sends the same request with `"stream": true` and reads the
 //! Server-Sent Events (issue #2268). It passes each text delta to the caller,
@@ -53,7 +61,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
-pub use crate::prefix::{CacheTtl, MEMORY_HEAD, system_blocks};
+pub use crate::prefix::{CacheTtl, MEMORY_HEAD, prefix_blocks, split_snapshot, system_blocks};
 use crate::price::{self, CacheWrites};
 use crate::recent::Recent;
 use crate::turn_store::Chain;
@@ -434,6 +442,30 @@ impl AgentModel for ClaudeModel {
                 .map(|rates| price::cost_usd_micros(rates, usage, CacheWrites::default()))
         })
     }
+}
+
+/// Whether `model` takes a mid-conversation `{"role": "system"}` message.
+///
+/// Opus 5.5, Opus 5, Opus 4.8, each Fable 5 and Mythos 5, Sonnet 5.5 and
+/// Haiku 5.5 take one with no beta. Sonnet 5 and the older models do not.
+/// A dated snapshot or a settings suffix names the same model.
+#[must_use]
+pub fn takes_system_messages(model: &str) -> bool {
+    const EXACT: [&str; 5] = [
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    ];
+    const FAMILIES: [&str; 2] = ["claude-fable-5", "claude-mythos-5"];
+    let model = price::bare(model);
+    EXACT.contains(&model)
+        || FAMILIES.iter().any(|family| {
+            model
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
 }
 
 /// The most output that `model` takes in one turn. The models before the
@@ -850,21 +882,124 @@ fn push_message(chain: &mut Chain, message: &Value) {
 }
 
 /// What a turn key hashes before a turn: a head, then the messages as
-/// [`wire_messages`] gives them.
+/// the request sends them, before any replay: the [`wire_messages`], with
+/// the memory snapshot in its message when it moved there.
 ///
 /// The head holds what the signature of a thinking block binds besides the
 /// messages: the system prompt, the tools and `model`. The tools are the
 /// bytes of [`wire_tools`], sorted by name, because the signature binds
 /// them as a set. `eval` swaps the system prompt, so each prompt keeps its
 /// own raw blocks.
+///
+/// When the memory snapshot goes in a message, the head holds Tier 0 alone
+/// and the snapshot counts where the wire puts it. So the keys stay closed
+/// under a prefix: a moved snapshot changes the key of each turn after it
+/// and of no turn before it (ADR `the-memory-snapshot-follows-the-message`).
 #[must_use]
 pub fn turn_context(request: &ChatRequest, model: &str) -> Vec<Value> {
-    let mut tools = wire_tools(request);
-    tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    let head = json!({"system": system_text(request), "tools": tools, "model": model});
-    std::iter::once(head)
-        .chain(wire_messages(request))
-        .collect()
+    Wire::of(request, model).context(request, model)
+}
+
+/// A request as the wire carries it: the system text that stays in the
+/// system prompt, and the messages. [`request_body`] and [`turn_context`]
+/// both build on it, so the request and the key never disagree.
+struct Wire {
+    /// The system text parts that the system prompt holds.
+    system: Vec<String>,
+    /// Whether the memory snapshot left the system prompt for a message.
+    moved: bool,
+    /// The messages, with the snapshot message at its place when it moved.
+    messages: Vec<Value>,
+}
+
+impl Wire {
+    /// `request` as the wire carries it to `model`.
+    ///
+    /// A model that takes a system message gets the memory snapshot in a
+    /// message after the opening of the op, when the messages have a place
+    /// for it. Every other request keeps the snapshot in the system prompt,
+    /// as before.
+    fn of(request: &ChatRequest, model: &str) -> Self {
+        let parts = system_text(request);
+        let mut messages = wire_messages(request);
+        let text = parts.join("\n\n");
+        let (frozen, snapshot) = split_snapshot(&text);
+        let slot = (takes_system_messages(model) && !snapshot.is_empty())
+            .then(|| snapshot_slot(&messages))
+            .flatten();
+        let Some(slot) = slot else {
+            return Self {
+                system: parts.into_iter().map(str::to_owned).collect(),
+                moved: false,
+                messages,
+            };
+        };
+        messages.insert(slot, json!({"role": "system", "content": snapshot}));
+        Self {
+            system: (!frozen.is_empty())
+                .then(|| frozen.to_owned())
+                .into_iter()
+                .collect(),
+            moved: true,
+            messages,
+        }
+    }
+
+    /// The [`turn_context`] of these messages for `request` to `model`.
+    fn context(self, request: &ChatRequest, model: &str) -> Vec<Value> {
+        let mut tools = wire_tools(request);
+        tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        let head = json!({"system": self.system, "tools": tools, "model": model});
+        std::iter::once(head).chain(self.messages).collect()
+    }
+
+    /// The system blocks of the request. Tier 0 keeps its breakpoint for
+    /// `ttl`. A moved snapshot leaves Tier 0 alone in one block.
+    fn system_blocks(&self, ttl: CacheTtl) -> Option<Value> {
+        if self.moved {
+            prefix_blocks(&self.system.concat(), "", ttl)
+        } else {
+            let parts: Vec<&str> = self.system.iter().map(String::as_str).collect();
+            system_blocks(&parts, ttl)
+        }
+    }
+}
+
+/// Where a system message goes in the wire `messages`: the index to insert
+/// it at, or `None` when no place obeys the rules of the API.
+///
+/// The op opens at the first user message that holds no tool result after
+/// the last assistant message with no tool call. With no such answer, the
+/// first user message opens it. This is the boundary of the mask of old
+/// tool results (ADR `old-tool-results-are-masked`), so the snapshot moves
+/// only when the mask moves. The place skips any user message right after
+/// the opening, such as a steer or a tool result. So the system message
+/// follows a user message, and an assistant message follows it, or nothing
+/// does. It is never first.
+#[must_use]
+pub fn snapshot_slot(messages: &[Value]) -> Option<usize> {
+    let is_user = |message: &Value| message["role"] == "user";
+    let has = |message: &Value, kind: &str| {
+        message["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == kind))
+    };
+    let start = messages
+        .iter()
+        .rposition(|m| m["role"] == "assistant" && !has(m, "tool_use"))
+        .map_or(0, |answer| answer + 1);
+    let opening = messages
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, m)| is_user(m) && !has(m, "tool_result"))
+        .map(|(index, _)| index)?;
+    Some(
+        messages[opening..]
+            .iter()
+            .position(|m| !is_user(m))
+            .map_or(messages.len(), |offset| opening + offset),
+    )
 }
 
 /// The tools of `request` as the API takes them, in their order. A stream
@@ -949,10 +1084,11 @@ pub fn request_body(
     ttl: CacheTtl,
     replay: impl Fn(&[Value], &[Value]) -> Option<RawTurn>,
 ) -> Value {
-    let system = system_text(request);
+    let wire = Wire::of(request, model);
+    let system = wire.system_blocks(ttl);
     // The first entry is the head, so a message at `index` of the wire has
     // the context `keyed[..=index]` before it.
-    let keyed = turn_context(request, model);
+    let keyed = wire.context(request, model);
     // The digest of the messages sent so far, one message at a time.
     let mut chain = Chain::default();
     let mut messages = Vec::with_capacity(keyed.len().saturating_sub(1));
@@ -988,7 +1124,7 @@ pub fn request_body(
         body["output_config"] = json!({"effort": EFFORT});
         body["fallbacks"] = json!("default");
     }
-    if let Some(blocks) = system_blocks(&system, ttl) {
+    if let Some(blocks) = system {
         body["system"] = blocks;
     }
     if !tools.is_empty() {
@@ -2051,6 +2187,399 @@ mod tests {
         old("later.json");
         turns.put("b".into(), raw).unwrap();
         assert!(dir.path().join("later.json").exists());
+    }
+
+    /// A memory snapshot as the engine renders it, with the head of
+    /// `access` and one entry.
+    fn memory(access: autumn_harvest_agent::memory::SnapshotAccess, entry: &str) -> String {
+        let mut block = autumn_harvest_agent::MemoryBlock::defaults().remove(0);
+        block.entries.push(entry.to_owned());
+        autumn_harvest_agent::memory::render_snapshot(&[block], access)
+    }
+
+    /// The Tier 0 of [`remembering`].
+    const TIER_0: &str = "You are littleguy.\n\n## Skills\n\n- `x`: Do x.";
+
+    /// A request with the engine system prompt that ends in `snapshot`, and
+    /// `history` after it.
+    fn remembering(snapshot: &str, history: Vec<ChatMessage>) -> ChatRequest {
+        let mut messages = vec![ChatMessage::text(
+            ChatRole::System,
+            format!("{TIER_0}\n\n{snapshot}"),
+        )];
+        messages.extend(history);
+        ChatRequest {
+            messages,
+            ..request()
+        }
+    }
+
+    fn user(text: &str) -> ChatMessage {
+        ChatMessage::text(ChatRole::User, text)
+    }
+
+    fn answer(text: &str) -> ChatMessage {
+        ChatMessage::text(ChatRole::Assistant, text)
+    }
+
+    /// An assistant message that calls `name` with the call id `id`, and
+    /// the result of the call.
+    fn round(id: &str, name: &str) -> [ChatMessage; 2] {
+        [
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentPart::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: json!({}),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_call_id: id.into(),
+                    content: "ok".into(),
+                }],
+            },
+        ]
+    }
+
+    /// The plain body of `request` to `model`.
+    fn plain(request: &ChatRequest, model: &str) -> Value {
+        request_body(request, model, CacheTtl::OneHour, |_, _| None)
+    }
+
+    /// The messages of `body`.
+    fn sent(body: &Value) -> Vec<Value> {
+        body["messages"].as_array().unwrap().clone()
+    }
+
+    /// The index of the snapshot message of `body`, if any.
+    fn snapshot_at(body: &Value) -> Option<usize> {
+        sent(body).iter().position(|m| m["role"] == "system")
+    }
+
+    /// `value` with each `cache_control` mark removed.
+    fn unmarked(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| *key != "cache_control")
+                    .map(|(key, value)| (key.clone(), unmarked(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(unmarked).collect()),
+            other => other.clone(),
+        }
+    }
+
+    /// Check the placement rules of the API on a body: at most one
+    /// system message, never first, right after a user message, and
+    /// followed by an assistant message or last.
+    fn assert_placed(body: &Value) {
+        let messages = sent(body);
+        let at: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["role"] == "system")
+            .map(|(index, _)| index)
+            .collect();
+        assert!(at.len() <= 1, "{at:?}");
+        for index in at {
+            assert!(index > 0, "the snapshot is first");
+            assert_eq!(messages[index - 1]["role"], "user");
+            assert!(
+                messages
+                    .get(index + 1)
+                    .is_none_or(|next| next["role"] == "assistant"),
+                "the snapshot is followed by {}",
+                messages[index + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn the_models_that_take_a_system_message_are_listed() {
+        for model in [
+            DEFAULT_MODEL,
+            "claude-opus-5-5-20261101",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-fable-5",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ] {
+            assert!(takes_system_messages(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5",
+            "claude-sonnet-5-20260101",
+            "claude-opus-4-7",
+            "claude-haiku-4-5",
+            "claude-fable-50",
+            "claude-opus-5-1",
+            "gpt-x",
+        ] {
+            assert!(!takes_system_messages(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn tier_0_alone_goes_in_the_system_prompt_with_the_mark() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "Mark likes tea.");
+        let body = plain(&remembering(&snapshot, vec![user("Hi.")]), DEFAULT_MODEL);
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": TIER_0,
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}}])
+        );
+        assert_eq!(
+            sent(&body),
+            [
+                json!({"role": "user", "content": [{"type": "text", "text": "Hi."}]}),
+                json!({"role": "system", "content": snapshot}),
+            ],
+            "the first op of an empty history ends with the snapshot"
+        );
+        assert_placed(&body);
+    }
+
+    #[test]
+    fn the_snapshot_follows_the_opening_of_the_op_and_comes_before_an_answer() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let [call, result] = round("toolu_1", "read_file");
+        let history = vec![user("one"), answer("done one"), user("two"), call, result];
+        let body = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        let messages = sent(&body);
+        assert_eq!(snapshot_at(&body), Some(3));
+        assert_eq!(messages[2]["content"][0]["text"], "two");
+        assert_eq!(messages[3], json!({"role": "system", "content": snapshot}));
+        assert_eq!(messages[4]["role"], "assistant");
+        assert_eq!(messages.len(), 6);
+        assert_placed(&body);
+    }
+
+    #[test]
+    fn user_messages_right_after_the_opening_go_before_the_snapshot() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let [call, result] = round("toolu_1", "read_file");
+        let history = vec![user("two"), user("a steer"), call, result];
+        let body = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(2));
+        assert_placed(&body);
+        // A steer after the answer of the op is the next opening.
+        let history = vec![user("two"), answer("done"), user("a steer")];
+        let body = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(3));
+        assert_placed(&body);
+    }
+
+    #[test]
+    fn the_request_and_the_key_carry_the_same_messages() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let [call, result] = round("toolu_1", "read_file");
+        let asked = remembering(&snapshot, vec![user("one"), call, result]);
+        let body = plain(&asked, DEFAULT_MODEL);
+        let keyed = turn_context(&asked, DEFAULT_MODEL);
+        assert_eq!(keyed[1..], sent(&body)[..]);
+        // The head holds Tier 0 alone, so the snapshot counts only where
+        // the wire puts it.
+        assert_eq!(keyed[0]["system"], json!([TIER_0]));
+    }
+
+    #[test]
+    fn a_memory_edit_between_two_ops_keeps_every_byte_through_the_previous_opening() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let before = memory(SnapshotAccess::Edit, "before");
+        let after = memory(SnapshotAccess::Edit, "after");
+        let model = ClaudeModel::new("sk-test");
+        let thinks = |text: &str| thought(&format!("sig {text}"), text, DEFAULT_MODEL);
+        let calls = |text: &str| {
+            let mut body = thinks(text);
+            body["stop_reason"] = json!("tool_use");
+            body["content"].as_array_mut().unwrap().push(json!({
+                "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}
+            }));
+            body
+        };
+        // Op 0 asks once and answers.
+        let op_0 = vec![user("zero")];
+        finish(
+            &model,
+            &remembering(&before, op_0.clone()),
+            &thinks("done zero"),
+        );
+        // Op 1 calls a tool, then answers.
+        let mut op_1 = op_0;
+        op_1.extend([answer("done zero"), user("one")]);
+        let first = remembering(&before, op_1.clone());
+        let first_body = model.body(&first);
+        finish(&model, &first, &calls("reading"));
+        let [mut call, result] = round("toolu_1", "read_file");
+        call.content.insert(0, ContentPart::Text("reading".into()));
+        op_1.extend([call, result]);
+        let second = remembering(&before, op_1.clone());
+        // Inside an op the snapshot stays, so the thinking replays.
+        assert_eq!(replayed(&model.body(&second)), [false, true]);
+        finish(&model, &second, &thinks("done one"));
+        // The memory changes, and op 2 starts.
+        let mut op_2 = op_1;
+        op_2.extend([answer("done one"), user("two")]);
+        let next = model.body(&remembering(&after, op_2));
+        let opening = 2;
+        assert_eq!(sent(&first_body)[opening]["content"][0]["text"], "one");
+        assert_eq!(unmarked(&next["system"]), unmarked(&first_body["system"]));
+        assert_eq!(next["tools"], first_body["tools"]);
+        assert_eq!(
+            unmarked(&json!(sent(&next)[..=opening])),
+            unmarked(&json!(sent(&first_body)[..=opening]))
+        );
+        // The thinking after the previous opening drops, all of it.
+        assert_eq!(replayed(&next), [false, false, false]);
+        assert_eq!(snapshot_at(&next), Some(sent(&next).len() - 1));
+        assert_placed(&next);
+    }
+
+    #[test]
+    fn the_read_head_and_the_edit_head_change_only_the_snapshot_message() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let edit = memory(SnapshotAccess::Edit, "x");
+        let read = memory(SnapshotAccess::Read, "x");
+        assert_ne!(edit, read);
+        let [call, result] = round("toolu_1", "read_file");
+        let history = vec![user("one"), answer("done"), user("tick"), call, result];
+        let chat = plain(&remembering(&edit, history.clone()), DEFAULT_MODEL);
+        let tick = plain(&remembering(&read, history), DEFAULT_MODEL);
+        assert_eq!(chat["system"], tick["system"]);
+        let (chat, tick) = (sent(&chat), sent(&tick));
+        assert_eq!(chat.len(), tick.len());
+        let differ: Vec<usize> = (0..chat.len()).filter(|&i| chat[i] != tick[i]).collect();
+        assert_eq!(differ, [3], "only the snapshot after the opening differs");
+        assert_eq!(chat[2]["content"][0]["text"], "tick");
+    }
+
+    #[test]
+    fn the_restored_notes_after_the_opening_keep_the_placement_valid() {
+        use autumn_harvest_agent::context_reset::{RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let [notes, restored] = round(RESTORED_CALL_ID, SAVE_PROGRESS_TOOL);
+        let body = plain(
+            &remembering(&snapshot, vec![user("task"), notes, restored]),
+            DEFAULT_MODEL,
+        );
+        assert_eq!(snapshot_at(&body), Some(1));
+        assert_eq!(sent(&body)[2]["content"][0]["id"], RESTORED_CALL_ID);
+        assert_placed(&body);
+    }
+
+    #[test]
+    fn a_window_after_a_context_reset_puts_the_snapshot_after_the_task() {
+        use autumn_harvest_agent::context_reset::{RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Read, "x");
+        // The task, the booking that woke the segment, the wake message,
+        // the booking of the segment, a kept round, the notes, a steer.
+        let mut window = vec![user("task")];
+        window.extend(round("toolu_w", "schedule_followup"));
+        window.push(user("wake"));
+        window.extend(round("toolu_b", "schedule_followup"));
+        window.extend(round("toolu_k", "read_file"));
+        window.extend(round(RESTORED_CALL_ID, SAVE_PROGRESS_TOOL));
+        window.push(user("a steer"));
+        let body = plain(&remembering(&snapshot, window), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(1));
+        assert_placed(&body);
+    }
+
+    #[test]
+    fn a_history_with_no_opening_keeps_the_snapshot_in_the_system_prompt() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        for history in [vec![], vec![user("one"), answer("done")]] {
+            let asked = remembering(&snapshot, history);
+            let body = plain(&asked, DEFAULT_MODEL);
+            assert_eq!(snapshot_at(&body), None);
+            assert_eq!(body["system"][1]["text"], snapshot.as_str());
+            assert_eq!(body["messages"], json!(wire_messages(&asked)));
+            assert_eq!(
+                turn_context(&asked, DEFAULT_MODEL)[0]["system"],
+                json!(system_text(&asked))
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_with_no_system_messages_gets_the_body_of_before() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let [call, result] = round("toolu_1", "read_file");
+        let asked = remembering(&snapshot, vec![user("one"), call, result]);
+        let body = plain(&asked, "claude-sonnet-5");
+        assert_eq!(
+            body["system"],
+            system_blocks(&system_text(&asked), CacheTtl::OneHour).unwrap()
+        );
+        assert_eq!(body["system"][1]["text"], snapshot.as_str());
+        assert_eq!(body["messages"], json!(wire_messages(&asked)));
+        let keyed = turn_context(&asked, "claude-sonnet-5");
+        assert_eq!(keyed[0]["system"], json!(system_text(&asked)));
+        assert_eq!(keyed[1..], wire_messages(&asked)[..]);
+    }
+
+    proptest::proptest! {
+        /// On any history the snapshot obeys the placement rules of the
+        /// API, the request and the key agree, and the messages are the
+        /// plain wire messages with at most the snapshot added.
+        #[test]
+        fn the_snapshot_obeys_the_placement_rules_on_any_history(
+            kinds in proptest::collection::vec(0_u8..4, 0..12),
+            edit in proptest::bool::ANY,
+        ) {
+            use autumn_harvest_agent::context_reset::{RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+            use autumn_harvest_agent::memory::SnapshotAccess;
+            let access = if edit { SnapshotAccess::Edit } else { SnapshotAccess::Read };
+            let snapshot = memory(access, "x");
+            let mut history = Vec::new();
+            for (n, kind) in kinds.iter().enumerate() {
+                match kind {
+                    0 => history.push(user(&format!("ask {n}"))),
+                    1 => history.push(answer(&format!("answer {n}"))),
+                    2 => history.extend(round(&format!("toolu_{n}"), "read_file")),
+                    _ => history.extend(round(RESTORED_CALL_ID, SAVE_PROGRESS_TOOL)),
+                }
+            }
+            // An opening is a user message after the last plain answer.
+            let last_answer = kinds.iter().rposition(|kind| *kind == 1);
+            let opens = kinds
+                .iter()
+                .enumerate()
+                .any(|(n, kind)| *kind == 0 && last_answer.is_none_or(|at| n > at));
+            let asked = remembering(&snapshot, history);
+            let body = plain(&asked, DEFAULT_MODEL);
+            assert_placed(&body);
+            let mut messages = sent(&body);
+            let keyed = turn_context(&asked, DEFAULT_MODEL);
+            proptest::prop_assert_eq!(&keyed[1..], &messages[..]);
+            let at = snapshot_at(&body);
+            proptest::prop_assert_eq!(at.is_some(), opens);
+            if let Some(at) = at {
+                proptest::prop_assert_eq!(&messages[at]["content"], &json!(snapshot));
+                proptest::prop_assert_eq!(body["system"].as_array().unwrap().len(), 1);
+                proptest::prop_assert_eq!(&body["system"][0]["text"], TIER_0);
+                messages.remove(at);
+            } else {
+                proptest::prop_assert_eq!(&body["system"][1]["text"], &json!(snapshot));
+            }
+            proptest::prop_assert_eq!(messages, wire_messages(&asked));
+        }
     }
 
     proptest::proptest! {

@@ -152,3 +152,10 @@ of five-minute and one-hour writes.
 The turn key now hashes the tools and the model too (ADR
 `the-turn-key-binds-tools-and-model`), so the thinking blocks saved
 before that change miss once.
+
+The memory snapshot no longer ends the system prompt of the Claude
+adapter on a model that takes a system message in the middle of the
+messages (ADR `the-memory-snapshot-follows-the-message`). It goes in a
+system message after the opening of the op, and the system prompt holds
+Tier 0 alone. OpenAI, OpenRouter and the older Claude models keep the two
+blocks of this ADR.

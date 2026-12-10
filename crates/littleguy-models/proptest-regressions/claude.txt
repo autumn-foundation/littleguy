@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 9909d44c71f254069f1205c3312c710a61dc8738528a9cd55baec37ccd7eb01d # shrinks to parts = ["", ""]
+cc 9b73e8c1e7442e333ad5dd8a991b4c5fec7c8297c415cf1035147f2909f05eba # shrinks to kinds = [0], edit = false

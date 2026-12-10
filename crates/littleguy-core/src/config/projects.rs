@@ -96,13 +96,28 @@ pub struct Project {
     pub ticks: bool,
 }
 
+/// The device names Windows refuses as a file name, with or without an
+/// extension.
+///
+/// A project is a folder under `dir`, so a project called `nul` or `con`
+/// asks for a folder that cannot be made.
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
 /// Whether `name` is a project name.
+///
+/// The name is a folder under `dir`, so it also refuses the device names
+/// that Windows reserves: `nul`, `con`, `com1` and their siblings, with or
+/// without an extension.
 #[must_use]
 pub fn is_project_name(name: &str) -> bool {
     (1..=MAX_PROJECT_NAME).contains(&name.len())
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !RESERVED_DEVICE_NAMES.contains(&name.split('.').next().unwrap_or(name))
 }
 
 /// Whether `branch` is a branch name of the config: parts split by `/`,
@@ -248,6 +263,18 @@ mod tests {
         assert!(!is_project_name("a/b"));
         assert!(!is_project_name(".."));
         assert!(!is_project_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn a_project_name_is_not_a_reserved_device_name() {
+        // The name is a folder, and Windows reads `nul` and `nul.db` alike.
+        assert!(!is_project_name("nul"));
+        assert!(!is_project_name("con"));
+        assert!(!is_project_name("com1"));
+        assert!(!is_project_name("lpt9"));
+        // A name that only starts like one is a folder like any other.
+        assert!(is_project_name("nulrich"));
+        assert!(is_project_name("console"));
     }
 
     #[test]

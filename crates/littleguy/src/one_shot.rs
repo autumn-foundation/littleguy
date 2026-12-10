@@ -1,0 +1,506 @@
+//! `lg run`: one task in this process, then exit (ADR
+//! `one-task-from-the-command-line`).
+//!
+//! A harness such as Harbor calls one shell command per task, then reads
+//! the trajectory file. `lg run` opens the daemon in its own process, sends
+//! the task as one message, drives the op to its end, prints the answer and
+//! exits. It binds no socket, serves no page and starts no chat, camel
+//! route, San Mateo, config watcher or ticker. By default it runs on a
+//! fresh database in a private temp folder, so each task starts a new
+//! conversation and leaves nothing behind.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use autumn_harvest_agent::{AgentState, AgentStop};
+use littleguy_core::{Config, MessageId, OwnerName};
+
+use crate::paths::{CONFIG_TEXT_VAR, Env};
+use crate::protocol::{Request, Response};
+use crate::{ServeArgs, client, daemon, house_keys};
+
+/// The owner of a task with no config file and no `USER`.
+pub const DEFAULT_OWNER: &str = "lg";
+
+/// The arguments of `lg run`.
+#[derive(Debug, clap::Args)]
+#[command(mut_arg("db", |db| db.help(
+    "The database. Defaults to a fresh one in a private temp folder, which goes at the end"
+)))]
+pub struct RunArgs {
+    /// The model, the config and the database, as `lg serve` takes them.
+    #[command(flatten)]
+    pub serve: ServeArgs,
+    /// The task, as one message to the assistant. `-` reads it from stdin.
+    #[arg(allow_hyphen_values = true)]
+    pub task: String,
+    /// The message id of the task. It names the session of the trajectory.
+    /// On the same `--db`, a second run with the same id runs nothing.
+    #[arg(long)]
+    pub message_id: Option<String>,
+    /// Write the trajectory of the task to this file, in ATIF, also when
+    /// the task fails or times out.
+    #[cfg(feature = "trajectory")]
+    #[arg(long)]
+    pub trajectory: Option<PathBuf>,
+    /// The most seconds that the whole task takes, each model call and
+    /// each tool call included. A task past it stops and fails.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout: Option<u64>,
+    /// The most tool rounds of the task. It wins over `max_steps` of the
+    /// config.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_steps: Option<u32>,
+}
+
+/// Runs one task. Returns whether the op ended with an answer.
+///
+/// # Errors
+///
+/// Returns an error when the task cannot start: a bad config, a section
+/// that `lg run` does not start, a missing key, or a database that another
+/// daemon holds. A task that starts and fails is `Ok(false)`.
+pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
+    let task = task_text(&args.task, std::io::stdin().lock())?;
+    // A bad id fails the start, not the op.
+    if let Some(id) = &args.message_id {
+        MessageId::new(id.clone()).context("--message-id")?;
+    }
+    let user = std::env::var("USER").ok();
+    let mut config = run_config(args.serve.config.as_deref(), env, user)?;
+    crate::features::check(&config)?;
+    refuse_unstarted(&config)?;
+    if let Some(steps) = args.max_steps {
+        config.max_steps = Some(steps);
+    }
+    // The exporters send what waits when the task returns.
+    let _telemetry = crate::start_telemetry(&config)?;
+    let place = Place::new(args.serve.db.clone())?;
+    crate::check_free(&place.db)?;
+    // The model comes from the config, then the flags, as for `lg serve`.
+    let serve = crate::with_model(&args.serve, &config.model);
+    let keys = Arc::new(house_keys::HouseKeys::load(
+        &place.db,
+        house_keys::process_env(),
+    )?);
+    let model = crate::build_model(&serve, &place.db, |var| keys.get(var))?;
+    let extras = crate::shared_extras(&config, &serve, &place.db, &keys, None).await?;
+    let uid = rustix::process::getuid().as_raw();
+    let daemon =
+        daemon::Daemon::open_with(&place.db, &config, model, uid, false, extras)?.finishing_ops();
+    let agent = daemon.assistant().as_str().to_owned();
+    let message_id = args.message_id.unwrap_or_else(client::fresh_message_id);
+    let request = Request::Chat {
+        message_id: message_id.clone(),
+        text: task,
+    };
+    let started = Instant::now();
+    let done = finish(daemon, uid, request, args.timeout).await;
+    let ending = Ending::of(
+        done.response.as_ref(),
+        done.state.as_ref(),
+        args.timeout,
+        done.call.as_deref(),
+    );
+    #[cfg(feature = "trajectory")]
+    if let Some(path) = args.trajectory {
+        let info = crate::atif::Info {
+            model_name: Some(model_label(&serve)),
+            reasoning_effort: serve.reasoning.and_then(|effort| {
+                clap::ValueEnum::to_possible_value(&effort).map(|value| value.get_name().to_owned())
+            }),
+            session_id: Some(message_id),
+            extra: Some(serde_json::json!({"command": "lg run"})),
+            ..crate::atif::Info::littleguy()
+        };
+        write_trajectory(path, place.db.clone(), agent, info).await;
+    }
+    #[cfg(not(feature = "trajectory"))]
+    let _ = (agent, message_id);
+    report(&ending, done.state.as_ref(), started.elapsed());
+    // The temp folder goes last, after the trajectory read it.
+    drop(place);
+    if done.cut {
+        // The op that the cap cut still blocks a thread of the runtime in
+        // a model or tool call, and the runtime would wait for it at the
+        // exit. So the process ends here, with all its output written.
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        std::process::exit(1);
+    }
+    Ok(ending.failure.is_none())
+}
+
+/// What one op left: its answer, the state of the assistant after it, and
+/// the call that waits for an approval.
+struct Done {
+    /// The answer. `None` when `--timeout` cut the op.
+    response: Option<Response>,
+    /// The state of the assistant after the op, when it is known.
+    state: Option<AgentState>,
+    /// The call that waits, in words.
+    call: Option<String>,
+    /// `--timeout` cut the op, which still runs.
+    cut: bool,
+}
+
+/// Runs `request` on `daemon` to its end, or until `timeout` seconds pass,
+/// then closes the daemon.
+///
+/// The engine runs each model and tool call with `block_in_place`, so a
+/// drive holds its thread until the call returns. A timer around the drive
+/// on the same task never fires in that time. So the op runs on a task of
+/// its own, and this task waits for it or for the cap.
+async fn finish(
+    mut daemon: daemon::Daemon,
+    uid: u32,
+    request: Request,
+    timeout: Option<u64>,
+) -> Done {
+    let op = tokio::spawn(async move {
+        let response = daemon.handle_request(uid, request).await;
+        (daemon, response)
+    });
+    let joined = match timeout {
+        Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), op).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                return Done {
+                    response: None,
+                    state: None,
+                    call: None,
+                    cut: true,
+                };
+            }
+        },
+        None => op.await,
+    };
+    let (mut daemon, response) = match joined {
+        Ok(joined) => joined,
+        Err(error) => {
+            return Done {
+                response: Some(Response::Error {
+                    message: format!("the op stopped: {error}"),
+                }),
+                state: None,
+                call: None,
+                cut: false,
+            };
+        }
+    };
+    let state = daemon
+        .state()
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "the state of the assistant is not known");
+        })
+        .ok()
+        .flatten();
+    let call = match &response {
+        Response::Waiting { approval } | Response::Busy { approval } => {
+            waiting_call(&mut daemon, uid, *approval).await
+        }
+        _ => None,
+    };
+    // The runtime and its lock go now. Nothing else of the daemon runs.
+    drop(daemon);
+    Done {
+        response: Some(response),
+        state,
+        call,
+        cut: false,
+    }
+}
+
+/// Prints the answer to stdout, and why the task failed and one line on
+/// the op to stderr.
+fn report(ending: &Ending, state: Option<&AgentState>, took: Duration) {
+    if let Some(text) = &ending.answer {
+        println!("{text}");
+    }
+    if let Some(failure) = &ending.failure {
+        eprintln!("lg run: {failure}");
+    }
+    let spent = state.map_or_else(String::new, |state| {
+        format!(", {} rounds, {} tokens", state.rounds, state.tokens_used)
+    });
+    eprintln!(
+        "lg run: {}{spent}, {:.1} s",
+        ending.stop,
+        took.as_secs_f64()
+    );
+}
+
+/// The text of the task: `task`, or all of `stdin` when `task` is `-`.
+fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
+    let text = if task == "-" {
+        let mut text = String::new();
+        stdin
+            .read_to_string(&mut text)
+            .context("reading the task from stdin")?;
+        text
+    } else {
+        task.to_owned()
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("the task is empty");
+    }
+    Ok(text.to_owned())
+}
+
+/// The config of a task. It reads as `lg serve` does: `--config`, the text
+/// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
+/// is parsed in memory: `lg serve` writes it to its data folder, where a
+/// running daemon reloads it, and a task must not change that file. With no
+/// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
+/// takes its default. With no `HOME`, there is no default file to read.
+fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<Config> {
+    if let Some(text) = &env.config_text {
+        if explicit.is_some() {
+            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
+        }
+        return Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"));
+    }
+    if let Some(path) = explicit {
+        return Ok(Config::load(path)?);
+    }
+    if let Ok(path) = env.config()
+        && path.exists()
+    {
+        return Ok(Config::load(&path)?);
+    }
+    let owner = user
+        .filter(|user| !user.trim().is_empty())
+        .unwrap_or_else(|| String::from(DEFAULT_OWNER));
+    Ok(Config::for_owner(OwnerName::new(owner)?))
+}
+
+/// The sections of `config` whose service `lg run` never starts. Each one
+/// would be ignored quietly, so the task refuses it.
+fn unstarted(config: &Config) -> Vec<&'static str> {
+    [
+        (config.durability.is_some(), "[durability]"),
+        (config.hooks.is_some(), "[hooks]"),
+        (config.chat_relay.is_some(), "[chat_relay]"),
+        (!config.camel.is_empty(), "[[camel.route]]"),
+        (config.jobs.is_some(), "[jobs]"),
+        (config.san_mateo.is_some(), "[san_mateo]"),
+        (config.council.is_some(), "[council]"),
+    ]
+    .into_iter()
+    .filter_map(|(set, section)| set.then_some(section))
+    .collect()
+}
+
+/// Fails when `config` has a section that `lg run` does not start.
+fn refuse_unstarted(config: &Config) -> Result<()> {
+    let sections = unstarted(config);
+    if sections.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "lg run does not start {}: take {} out of the config, or run it under `lg serve`",
+        sections.join(", "),
+        if sections.len() == 1 { "it" } else { "them" }
+    )
+}
+
+/// The model of `args` as `<provider>:<model>`, for the trajectory.
+#[cfg(feature = "trajectory")]
+fn model_label(args: &ServeArgs) -> String {
+    use crate::ModelChoice;
+    let (provider, default) = match args.model {
+        ModelChoice::Offline => ("offline", littleguy_models::offline::OFFLINE_MODEL_ID),
+        ModelChoice::Claude => ("anthropic", CLAUDE_DEFAULT),
+        ModelChoice::OpenAi => ("openai", ""),
+        ModelChoice::OpenRouter => ("openrouter", ""),
+    };
+    format!(
+        "{provider}:{}",
+        args.model_name.as_deref().unwrap_or(default)
+    )
+}
+
+/// The Claude model when `--model-name` names none.
+#[cfg(all(feature = "trajectory", feature = "claude"))]
+const CLAUDE_DEFAULT: &str = littleguy_models::claude::DEFAULT_MODEL;
+
+/// A build without Claude refuses `--model claude` before a task runs.
+#[cfg(all(feature = "trajectory", not(feature = "claude")))]
+const CLAUDE_DEFAULT: &str = "";
+
+/// Writes the trajectory of the last op of `agent` in `db` to `path`, on a
+/// blocking thread. A failure logs a warning: the task ended as it ended.
+#[cfg(feature = "trajectory")]
+async fn write_trajectory(path: PathBuf, db: PathBuf, agent: String, info: crate::atif::Info) {
+    let shown = path.display().to_string();
+    let written = tokio::task::spawn_blocking(move || {
+        let trajectory = crate::atif::export(&db, &agent, crate::atif::Op::Last, &info)?;
+        crate::atif::write(&path, &trajectory)
+    })
+    .await;
+    match written {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(path = shown, error = %format!("{error:#}"), "the trajectory was not written");
+        }
+        Err(error) => {
+            tracing::warn!(path = shown, %error, "the trajectory export stopped");
+        }
+    }
+}
+
+/// The call that waits as request `approval`, in words.
+async fn waiting_call(daemon: &mut daemon::Daemon, uid: u32, approval: i64) -> Option<String> {
+    match daemon.handle_request(uid, Request::Approvals).await {
+        Response::Approvals { entries } => entries
+            .into_iter()
+            .find(|entry| entry.id == approval)
+            .map(|entry| format!("`{}` ({})", entry.tool, entry.text)),
+        _ => None,
+    }
+}
+
+/// How a task ended: what goes to stdout, why it failed, and its stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ending {
+    /// The answer, for stdout.
+    answer: Option<String>,
+    /// Why the task failed. `None` is success.
+    failure: Option<String>,
+    /// How the op stopped, in a word or two.
+    stop: String,
+}
+
+impl Ending {
+    /// The ending of a task that answered `response`, or `None` after
+    /// `timeout` seconds. `state` is the assistant after the op. `call`
+    /// names a call that waits for an approval.
+    fn of(
+        response: Option<&Response>,
+        state: Option<&AgentState>,
+        timeout: Option<u64>,
+        call: Option<&str>,
+    ) -> Self {
+        let stop = state.and_then(|state| state.last_stop);
+        let failed = |failure: String, word: &str| Self {
+            answer: None,
+            failure: Some(failure),
+            stop: stop
+                .filter(|stop| *stop != AgentStop::Completed)
+                .map_or_else(|| word.to_owned(), stop_name),
+        };
+        let waits = |approval: i64, what: &str| {
+            let call = call.unwrap_or("a call");
+            format!(
+                "{call} {what} as request #{approval}, and lg run cannot approve it. \
+                 Set the approve mode of [sandbox] so that no call waits"
+            )
+        };
+        let Some(response) = response else {
+            return Self {
+                answer: None,
+                failure: Some(format!(
+                    "the task ran past --timeout {}s and stopped",
+                    timeout.unwrap_or_default()
+                )),
+                stop: String::from("timed out"),
+            };
+        };
+        match response {
+            Response::Reply { text, .. } => match stop {
+                None | Some(AgentStop::Completed) => Self {
+                    answer: Some(text.clone()),
+                    failure: None,
+                    stop: String::from("completed"),
+                },
+                Some(early) => Self {
+                    answer: Some(text.clone()),
+                    failure: Some(format!(
+                        "the op stopped early ({}) with part of an answer",
+                        stop_name(early)
+                    )),
+                    stop: stop_name(early),
+                },
+            },
+            Response::Waiting { approval } => {
+                failed(waits(*approval, "waits for an approval"), "waiting")
+            }
+            Response::Busy { approval } => failed(
+                waits(*approval, "from an earlier op waits for an approval"),
+                "busy",
+            ),
+            Response::NoAnswer { reason } => failed(format!("no answer: {reason}"), "failed"),
+            Response::Error { message } => failed(format!("error: {message}"), "failed"),
+            Response::Dropped => failed(String::from("the daemon dropped the task"), "dropped"),
+            Response::Duplicate { .. } => failed(
+                String::from("this --message-id ran before on this database, so nothing ran again"),
+                "duplicate",
+            ),
+            other => failed(format!("an unexpected answer: {other:?}"), "failed"),
+        }
+    }
+}
+
+/// The name of `stop`, as the engine writes it, such as `steps_exhausted`.
+fn stop_name(stop: AgentStop) -> String {
+    serde_json::to_value(stop)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{stop:?}"))
+}
+
+/// Where the database of a task lives: the `--db` of the caller, which
+/// stays, or a fresh private folder in the temp folder, which goes when
+/// the task ends, also when it fails.
+struct Place {
+    /// The database.
+    db: PathBuf,
+    /// The folder to remove at the end, when the task made it.
+    made: Option<PathBuf>,
+}
+
+impl Place {
+    /// The place of `db`, or a fresh folder when it is `None`.
+    fn new(db: Option<PathBuf>) -> Result<Self> {
+        if let Some(db) = db {
+            return Ok(Self { db, made: None });
+        }
+        let dir = fresh_dir(&std::env::temp_dir())?;
+        Ok(Self {
+            db: dir.join("lg.db"),
+            made: Some(dir),
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.made
+            && let Err(error) = std::fs::remove_dir_all(dir)
+        {
+            tracing::warn!(dir = %dir.display(), %error, "the temp folder of the task stays");
+        }
+    }
+}
+
+/// Makes a new folder in `base` that only this user can open, named for
+/// this process and the clock. It never takes a folder that exists.
+fn fresh_dir(base: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let dir = base.join(format!("lg-run-{}-{nanos}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("making {}", dir.display()))?;
+    Ok(dir)
+}
+
+#[cfg(test)]
+mod tests;

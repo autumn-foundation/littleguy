@@ -1,0 +1,155 @@
+# ADR: One task from the command line
+
+## Status
+
+Accepted, 2026-12-10. The owner asked for it, to put littleguy on the
+Harness Leaderboard. The leaderboard runs each task of Harbor in its own
+container: it calls one shell command, then reads
+`<logs>/agent/trajectory.json`.
+
+It builds on [ADR: Code runs unasked on a throwaway box](code-runs-unasked-on-a-throwaway-box.md),
+which runs the code of a task in its container, and
+[ADR: A trajectory for each op](a-trajectory-for-each-op.md), which writes
+that file. It keeps [ADR 0014](0014-autumn-web-app.md) and
+[ADR 0035](0035-a-run-per-message-and-retention.md) as they are, and
+follows [ADR 0026](0026-every-capability-is-a-feature.md) in refusing a
+section that would be ignored.
+
+## Context
+
+littleguy runs as a daemon. `lg serve` owns the database, the socket, the
+pages, the chats and a ticker, and `lg chat` asks it over the socket. A
+harness that runs one task and then throws the container away has no use
+for most of that. It needs one command that takes the task, works until
+the task ends, prints the answer, writes the trajectory and exits with a
+status that says how the task ended.
+
+Three facts of the engine shape the command:
+
+- **A model retry waits on a durable deadline.** The engine retries a
+  model call that fails with a rate limit, an outage or a timeout, after a
+  backoff of two seconds and more. In the SQLite runtime the backoff is a
+  deadline in the database, so the drive returns while the op has not
+  ended. `lg serve` answered then with "the op ended without an answer",
+  and its ticker drove the op to its end a second later. With no ticker,
+  the op would never end.
+- **A drive blocks its thread.** The SQLite runtime runs each model and
+  tool call with `block_in_place`, so a drive holds its thread until the
+  call returns. A timer around the drive on the same task does not fire
+  in that time.
+- **The runtime is one writer.** It takes `<db>.lock`. A task on the
+  database of a running `lg serve` would fail to open it, and a task that
+  shares a database also shares its conversation.
+
+## Decision
+
+**`lg run <task>`** runs one task in its own process, with no daemon. `-`
+reads the task from stdin. It takes the flags of `lg serve` (the model,
+the config and the database) and four of its own: `--message-id`,
+`--max-steps`, `--timeout` and `--trajectory` (the last one behind the
+`trajectory` feature). It runs before `lg` looks for its socket, so it
+needs no `HOME`. It needs no feature of its own: like `lg chat`, it is
+plumbing, and it builds with no feature at all.
+
+**The config reads as for `lg serve`**, with three differences. With no
+config file and no `USER`, the owner is `lg`. With no `HOME`, there is no
+default file, so the task runs on the defaults. The text of
+`LG_CONFIG_TOML` is parsed in memory: `lg serve` writes it to its data
+folder, where a running daemon reloads it, and a task must not change it.
+
+**A section whose service `lg run` never starts is refused by name**, as a
+config section of a missing feature is (ADR 0026), rather than ignored:
+`[durability]`, `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`,
+`[san_mateo]` (with the `[google]` and `[api]` tools that need it) and
+`[council]`, whose turns run on ticks. A refused config exits with status
+2. The Discord and Slack tokens are environment variables, not sections:
+`lg run` never reads them, and starts no chat. The other sections stay as
+they are. `[memory]`, `[heartbeat]` and the brief act on ticks alone: the
+nightly memory pass is a schedule that only a poll of the ticker fires,
+and the heartbeat and the brief are armed by the ticker. `lg run` never
+ticks, so none of them runs in a task. `[telemetry]` starts as in
+`lg serve`.
+
+**The database is fresh by default.** Without `--db`, the task runs on
+`lg.db` in a new folder `lg-run-<pid>-<nanos>` under the temp folder, made
+with mode `0700` and never one that exists. The memory, the workspace and
+the house keys beside the database go there too. A guard removes the
+folder at the end, after the trajectory was read, also when the task
+fails. So each task starts a new conversation, never meets the lock of a
+running `lg serve`, and leaves nothing behind. An explicit `--db` stays.
+`check_free` runs first either way, as for `lg serve`.
+
+**The model and the extras build as for `lg serve`.** One function,
+`shared_extras`, builds the sandbox, the scripts and the jobs runtimes, the
+MCP tools, the memory store and the side models for both commands, so the
+two cannot drift. The parts that only `lg serve` starts keep their
+defaults: the chats, San Mateo, camel, the tenant and the durable runtime.
+
+**The daemon finishes each op before it answers.** `Daemon::finishing_ops`
+sets a flag that only `lg run` sets. After the first drive of an op, while
+no call waits for an approval and the committed state of the assistant has
+not moved past the state before the op (the end of an op marks
+`last_active_ms`; a failure, a new segment or a new life also count), the
+daemon naps until the next wake of the runtime and drives the op again.
+The nap is at most one second, so a wake far off, such as the nightly
+memory pass, never holds the task, and at least ten milliseconds, so a
+deadline that a drive cannot clear never spins. Then the answer comes from
+the same code as before. `lg serve` keeps its behaviour: its daemon
+answers after the first drive, and its ticker finishes the op. The gap of
+`lg chat` that answers "no answer" while a retry waits stays, and a later
+change can set the flag there too.
+
+**The op runs on a task of its own, under `--timeout`.** The command waits
+for that task or for the cap. A task past the cap stops: the trajectory
+is written, the temp folder goes, and the process exits with status 1 at
+once, because the runtime would wait at the exit for the call that still
+blocks its thread. A `run_code` process that the cap cut then runs until
+its own limit, `[sandbox.limits]`.
+
+**The exit status says how the op ended**, read from the state of the
+assistant, because the ok flag of `lg chat` is too lax:
+
+- `0`: the op completed with an answer, a reply whose stop is
+  `completed` or none.
+- `1`: no answer, an error, a dropped message, a message id that ran
+  before, a call that waits for an approval (the message names the call
+  and says that `lg run` cannot approve it), an early stop such as
+  `steps_exhausted` (the part of the answer still goes to stdout), and
+  `--timeout`.
+- `2`: the task could not start: a bad config, a refused section, a
+  missing key, a database that another daemon holds.
+
+The answer goes to stdout and the log to stderr. The last line of stderr
+names the stop, the tool rounds, the tokens and the time. The rounds and
+the tokens are the totals of the assistant, which are the totals of the
+task on a fresh database.
+
+**The trajectory is written after the op**, also after a failure or the
+cap, when `--trajectory` names a file. It is the last op of the assistant
+in ATIF, with the model as `<provider>:<model>`, the reasoning effort, the
+message id as the session and `{"command": "lg run"}` in the extra of the
+agent. The export runs on a blocking thread. An op in flight has no state
+after it yet, so the exporter takes the run that a model turn or a tool
+call of the newest execution names: each op ends its execution. A failed
+export logs a warning and does not change the exit status.
+
+**`lg run` never starts** a socket, the pages or the hooks, the ticker, a
+chat, a camel route, San Mateo, the config watcher, the memory upkeep, the
+council or a background job. The daemon goes before the process ends, and
+its runtime lock with it. The MCP servers of `[[mcp.server]]` start as in
+`lg serve`. A server that runs as a child sees its stdin close when `lg`
+exits.
+
+## Consequences
+
+- littleguy runs as a headless coding harness with one command and one
+  config file, as the README shows for Harbor.
+- A model retry no longer ends a task. `lg serve` is unchanged.
+- A task on the defaults never touches the files of the owner, and a task
+  on `--db` continues the conversation there, one op at a time.
+- The refused sections are a list to keep: a new section whose service
+  runs outside an op joins it, with a test.
+- A task cut by `--timeout` exits at once, and a call that it cut can
+  outlive it. In a container that goes after the task, that is harmless.
+- The engine could expose a way to cancel a drive, or run a call without
+  `block_in_place`. Then the cap could cancel the call too.

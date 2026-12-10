@@ -154,8 +154,20 @@ impl History<'_> {
     }
 
     /// The run id of the last op: the state that the newest execution holds
-    /// counts the segments, and the last one ran the op.
+    /// counts the segments, and the last one ran the op. An op in flight,
+    /// such as one that the `--timeout` of `lg run` cut, has no state after
+    /// it yet. Each op ends its execution, so a model turn or a tool call in
+    /// the newest execution names the run of that op.
     fn last_run(&mut self, agent: &str) -> Result<String> {
+        if let Some(&newest) = self.execs.first()
+            && let Some(run) = self
+                .events(newest)?
+                .iter()
+                .rev()
+                .find_map(|event| run_of(&event.event))
+        {
+            return Ok(run.to_owned());
+        }
         for exec in self.execs.clone() {
             let Some(state) = self.events(exec)?.iter().rev().find_map(state_in) else {
                 continue;

@@ -1140,6 +1140,100 @@ On a host that sleeps, such as a Sprite, timers do not fire while it
 sleeps, so the heartbeat, the brief and booked wakes need a cron outside
 that calls `/hooks/tick` (see [Hooks](#hooks)).
 
+## Run one task
+
+`lg run` runs one task in its own process and exits. It needs no
+`lg serve`, binds no socket and serves no page:
+
+```sh
+lg run "summarize the files in this folder"
+echo "fix the failing test" | lg run -    # `-` reads the task from stdin
+```
+
+It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
+the default file) and takes the same model flags: `--model`,
+`--model-name`, `--base-url`, `--reasoning` and the rest. With no config
+file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
+defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
+
+- **The database.** Without `--db`, each task runs on a fresh database
+  in a private folder (`0700`) under the temp folder, so it starts a new
+  conversation. The folder goes at the end, also when the task fails.
+  With `--db`, the database stays; a second run with the same
+  `--message-id` on it runs nothing again.
+- **Flags of its own.** `--message-id` names the task, and the session of
+  its trajectory. `--max-steps` caps the tool rounds and wins over
+  `max_steps` of the config. `--timeout <secs>` caps the whole task, each
+  model and tool call included. `--trajectory <file>` writes the op as an
+  ATIF trajectory, the `trajectory.json` of Harbor
+  ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails
+  or times out. A trajectory that cannot be written logs a warning and
+  does not change the exit status.
+- **Output.** The answer goes to stdout. The log goes to stderr, and its
+  last line sums the op up: how it stopped, the tool rounds, the tokens
+  and the time.
+- **Exit status.** `0` when the op completed with an answer. `1` when it
+  did not: no answer, an error of the model, an early stop such as
+  `--max-steps` (the part of the answer still goes to stdout), a call that
+  waits for an approval (`lg run` cannot approve one), or `--timeout`. `2`
+  when the task could not start, such as a bad config or a missing key.
+- **What it never starts.** No chat, camel route, San Mateo, hook, config
+  watcher or ticker. So it refuses, by name, a config with `[durability]`,
+  `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`, `[san_mateo]`
+  or `[council]`, rather than ignore it. The Discord and Slack tokens in
+  the environment are not read. A heartbeat, a brief and the nightly
+  memory pass act on ticks, so they never run in a task.
+- **Retries.** The engine retries a model call that fails with a rate
+  limit, an outage or a timeout. `lg run` waits out the backoff and
+  drives the op on, so a task does not end on one bad answer.
+
+[ADR: One task from the command line](docs/adr/one-task-from-the-command-line.md)
+explains the design.
+
+### A coding harness in a container
+
+In a task container that is thrown away after one task, such as a task of
+Harbor, `lg run` is a coding agent: the code runs at once, as `lg`, in
+the folder of the task (see [Code on a throwaway box](#code-on-a-throwaway-box)).
+A config for it:
+
+```toml
+owner = "lg"
+system = """
+You are a coding agent. Work in the folder of the task. Read the code, \
+then change it. Run code to build and test each change. \
+Finish with a short summary of what you changed and how you checked it."""
+
+[sandbox]
+backend = "host"
+work_dir = "/app"
+network = true
+approve = "dangerous"
+
+[sandbox.limits]
+default = { timeout_secs = 540 }   # the engine caps a tool call at 10 minutes
+
+[memory]
+enabled = false
+
+[tools]
+files = false                      # the files are in /app: run_code reads and writes them
+```
+
+The command line, as the manifest of the Harness Leaderboard would run it,
+with the key of the meter in `OPENAI_API_KEY`:
+
+```sh
+lg run --config /installed-agent/lg.toml \
+  --model openai --base-url "$METER_URL" --model-name "$MODEL" \
+  --reasoning high \
+  --trajectory /logs/agent/trajectory.json \
+  "$(cat /task/instruction.md)"
+```
+
+**This is dangerous outside a disposable container**: each call runs as
+the user of `lg`, with the network, and no call waits for a person.
+
 ## MCP servers
 
 Each `[[mcp.server]]` gives the assistant the tools of one MCP server. A
@@ -1864,7 +1958,7 @@ when a code is live and when a new one is issued.
 | `crates/littleguy-models` | `AgentModel` implementations: the offline model, Claude, and OpenAI or OpenRouter. |
 | `crates/littleguy-tools` | The tools: web fetch with its address guard, web search, the workspace files, the MCP client, and Gmail and Calendar. |
 | `crates/littleguy-stores` | The SQLite memory store and episode store, until the engine has its own, and the calls that wait for approval. |
-| `crates/littleguy` | The `lg` binary: `serve`, `chat`, `pair`, `pairs`, `unpair`, `connect`, `connections`, `disconnect`, `approvals`, `approve` and `deny`, the camel routes, San Mateo, the sandbox and the approval gate. |
+| `crates/littleguy` | The `lg` binary: `serve`, `chat`, `run`, `pair`, `pairs`, `unpair`, `connect`, `connections`, `disconnect`, `approvals`, `approve` and `deny`, the camel routes, San Mateo, the sandbox and the approval gate. |
 | `formal/verus` | Verus proofs of the kernels. |
 | `xtask` | Every CI gate: `cargo xtask ci`, and the feature matrix: `cargo xtask features`. |
 

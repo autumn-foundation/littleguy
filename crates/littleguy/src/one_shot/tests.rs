@@ -1,0 +1,252 @@
+use std::os::unix::fs::PermissionsExt as _;
+
+use super::*;
+
+fn state(stop: Option<AgentStop>) -> AgentState {
+    let mut state = AgentState::default();
+    state.last_stop = stop;
+    state
+}
+
+fn reply(text: &str) -> Response {
+    Response::Reply {
+        text: String::from(text),
+        usage: None,
+    }
+}
+
+#[test]
+fn a_dash_reads_the_task_from_stdin_and_a_task_is_trimmed() {
+    assert_eq!(task_text("-", &b"  fix it\n"[..]).unwrap(), "fix it");
+    assert_eq!(task_text(" fix it ", &b"unread"[..]).unwrap(), "fix it");
+    assert!(task_text("-", &b" \n"[..]).is_err());
+    assert!(task_text("  ", &b""[..]).is_err());
+}
+
+#[test]
+fn with_no_config_the_owner_is_the_user_else_lg() {
+    let dir = tempfile::tempdir().unwrap();
+    let homeless = Env::default();
+    let config = run_config(None, &homeless, None).unwrap();
+    assert_eq!(config.owner.as_str(), DEFAULT_OWNER);
+    let config = run_config(None, &homeless, Some(String::from(" "))).unwrap();
+    assert_eq!(config.owner.as_str(), DEFAULT_OWNER);
+    let config = run_config(None, &homeless, Some(String::from("ana"))).unwrap();
+    assert_eq!(config.owner.as_str(), "ana");
+    // A home with no config file is the same.
+    let home = Env {
+        home: Some(dir.path().to_path_buf()),
+        ..Env::default()
+    };
+    let config = run_config(None, &home, Some(String::from("ana"))).unwrap();
+    assert_eq!(config.owner.as_str(), "ana");
+}
+
+#[test]
+fn the_default_file_and_an_explicit_file_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env {
+        config_home: Some(dir.path().to_path_buf()),
+        ..Env::default()
+    };
+    let default = dir.path().join("littleguy/lg.toml");
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, "owner = \"dora\"\n").unwrap();
+    assert_eq!(run_config(None, &env, None).unwrap().owner.as_str(), "dora");
+    let explicit = dir.path().join("other.toml");
+    std::fs::write(&explicit, "owner = \"eve\"\nmax_steps = 9\n").unwrap();
+    let config = run_config(Some(&explicit), &env, None).unwrap();
+    assert_eq!(config.owner.as_str(), "eve");
+    assert_eq!(config.max_steps, Some(9));
+}
+
+#[test]
+fn the_config_text_of_the_environment_is_read_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = Env {
+        data_home: Some(dir.path().to_path_buf()),
+        config_text: Some(String::from("owner = \"fay\"\n")),
+        ..Env::default()
+    };
+    assert_eq!(run_config(None, &env, None).unwrap().owner.as_str(), "fay");
+    // `lg serve` writes the text to its data folder. A task writes nothing.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let error = run_config(Some(Path::new("/c.toml")), &env, None).unwrap_err();
+    assert!(error.to_string().contains("not both"), "{error}");
+    let bad = Env {
+        config_text: Some(String::from("owner = ")),
+        ..Env::default()
+    };
+    assert!(run_config(None, &bad, None).is_err());
+}
+
+#[test]
+fn each_section_that_lg_run_does_not_start_is_refused_by_name() {
+    let cases: [(&str, &[&str]); 7] = [
+        ("[hooks]\n", &["[hooks]"]),
+        (
+            "[hooks]\nowner_token_env = \"O\"\n\
+             [chat_relay]\nurl = \"https://zerg.example/chat/v1\"\nbearer_env = \"T\"\n",
+            &["[hooks]", "[chat_relay]"],
+        ),
+        ("[sandbox]\nbackend = \"process\"\n[jobs]\n", &["[jobs]"]),
+        ("[council]\n", &["[council]"]),
+        ("[san_mateo]\n", &["[san_mateo]"]),
+        (
+            "[durability.replica]\npath = \"/mnt/replica\"\n",
+            &["[durability]"],
+        ),
+        (
+            "[[camel.route]]\nid = \"t\"\nfrom = \"timer:t?period=60000\"\n",
+            &["[[camel.route]]"],
+        ),
+    ];
+    for (text, sections) in cases {
+        let config = Config::parse(&format!("owner = \"mark\"\n{text}")).unwrap();
+        assert_eq!(unstarted(&config), sections, "{text}");
+        let error = refuse_unstarted(&config).unwrap_err().to_string();
+        for section in sections {
+            assert!(error.contains(section), "{error}");
+        }
+    }
+    let config =
+        Config::parse("owner = \"mark\"\n[hooks]\n[sandbox]\nbackend = \"process\"\n[jobs]\n")
+            .unwrap();
+    let error = refuse_unstarted(&config).unwrap_err().to_string();
+    assert!(error.contains("[hooks], [jobs]"), "{error}");
+    assert!(error.contains("them"), "{error}");
+}
+
+#[test]
+fn the_sections_that_act_on_ticks_alone_or_in_the_op_pass() {
+    let text = "owner = \"mark\"\n\
+                [memory]\nenabled = false\n\
+                [heartbeat]\nevery_minutes = 30\n\
+                [tools]\nfiles = false\n";
+    let config = Config::parse(text).unwrap();
+    assert_eq!(unstarted(&config), Vec::<&str>::new());
+    refuse_unstarted(&Config::for_owner(OwnerName::new("mark").unwrap())).unwrap();
+}
+
+#[test]
+fn a_completed_reply_is_the_only_success() {
+    let done = Ending::of(
+        Some(&reply("Fixed.")),
+        Some(&state(Some(AgentStop::Completed))),
+        None,
+        None,
+    );
+    assert_eq!(done.answer.as_deref(), Some("Fixed."));
+    assert_eq!(done.failure, None);
+    assert_eq!(done.stop, "completed");
+    // A reply with no stop on record still counts.
+    assert_eq!(
+        Ending::of(Some(&reply("ok")), None, None, None).failure,
+        None
+    );
+}
+
+#[test]
+fn a_reply_that_stopped_early_prints_its_text_and_fails() {
+    let early = Ending::of(
+        Some(&reply("Half done.\n\n(I stopped early: ...)")),
+        Some(&state(Some(AgentStop::StepsExhausted))),
+        None,
+        None,
+    );
+    assert!(early.answer.is_some());
+    assert!(early.failure.unwrap().contains("steps_exhausted"));
+    assert_eq!(early.stop, "steps_exhausted");
+}
+
+#[test]
+fn every_other_answer_fails() {
+    let failure = |response: Response| {
+        Ending::of(Some(&response), Some(&state(None)), None, None)
+            .failure
+            .unwrap()
+    };
+    assert!(
+        failure(Response::NoAnswer {
+            reason: String::from("HTTP 400: bad")
+        })
+        .contains("HTTP 400: bad")
+    );
+    assert!(
+        failure(Response::Error {
+            message: String::from("disk full")
+        })
+        .contains("disk full")
+    );
+    assert!(failure(Response::Dropped).contains("dropped"));
+    assert!(failure(Response::Duplicate { last_answer: None }).contains("--message-id"));
+    assert!(failure(Response::Busy { approval: 4 }).contains("#4"));
+    let waits = Ending::of(
+        Some(&Response::Waiting { approval: 3 }),
+        None,
+        None,
+        Some("`run_code` (rm -rf /)"),
+    );
+    let text = waits.failure.unwrap();
+    assert!(text.contains("`run_code` (rm -rf /)"), "{text}");
+    assert!(text.contains("#3"), "{text}");
+    assert!(text.contains("cannot approve"), "{text}");
+    assert_eq!(waits.stop, "waiting");
+    assert_eq!(waits.answer, None);
+}
+
+#[test]
+fn a_task_past_its_timeout_fails_and_says_so() {
+    let late = Ending::of(None, Some(&state(None)), Some(30), None);
+    assert_eq!(late.answer, None);
+    assert!(late.failure.unwrap().contains("--timeout 30s"));
+    assert_eq!(late.stop, "timed out");
+}
+
+#[test]
+fn a_fresh_place_is_private_and_goes_at_the_end() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = fresh_dir(base.path()).unwrap();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("lg-run-{}-", std::process::id()))
+    );
+    let place = Place {
+        db: dir.join("lg.db"),
+        made: Some(dir.clone()),
+    };
+    std::fs::write(&place.db, b"x").unwrap();
+    drop(place);
+    assert!(!dir.exists());
+    // A database that the caller named stays.
+    let kept = base.path().join("kept.db");
+    std::fs::write(&kept, b"x").unwrap();
+    drop(Place::new(Some(kept.clone())).unwrap());
+    assert!(kept.exists());
+}
+
+#[cfg(feature = "trajectory")]
+#[test]
+fn the_model_of_a_trajectory_names_its_provider() {
+    use clap::Parser as _;
+    let args = |words: &[&str]| {
+        let mut all = vec!["lg", "serve"];
+        all.extend_from_slice(words);
+        match crate::Cli::try_parse_from(all).unwrap().command {
+            crate::Command::Serve(args) => args,
+            _ => unreachable!(),
+        }
+    };
+    assert_eq!(
+        model_label(&args(&["--model", "openai", "--model-name", "gpt-x"])),
+        "openai:gpt-x"
+    );
+    assert_eq!(
+        model_label(&args(&[])),
+        format!("offline:{}", littleguy_models::offline::OFFLINE_MODEL_ID)
+    );
+}

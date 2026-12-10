@@ -1,0 +1,507 @@
+//! `lg run`, with real processes (ADR `one-task-from-the-command-line`).
+//!
+//! Each test starts `lg run` as a child, with its own home, data, config
+//! and temp folders, so it never touches a real file. A small HTTP server
+//! plays an OpenAI-compatible provider where a test needs a model that
+//! calls tools, fails or stalls.
+
+use std::error::Error;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const LG: &str = env!("CARGO_BIN_EXE_lg");
+
+/// The folders of one test: a home, a temp folder and a work folder.
+struct Place {
+    dir: tempfile::TempDir,
+}
+
+impl Place {
+    fn new() -> TestResult<Self> {
+        let place = Self {
+            dir: tempfile::tempdir()?,
+        };
+        for name in ["home", "tmp", "work", "config", "data"] {
+            std::fs::create_dir(place.path(name))?;
+        }
+        Ok(place)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// `lg run` with this place as its whole world. Each `LG_*` variable
+    /// of the test process goes, so an outer setting cannot leak in.
+    fn lg(&self) -> Command {
+        let mut command = Command::new(LG);
+        for (name, _) in std::env::vars_os() {
+            let text = name.to_string_lossy();
+            if (text.starts_with("LG_") && text != "LG_SQL_STRICT") || text.starts_with("XDG_") {
+                command.env_remove(&name);
+            }
+        }
+        command
+            .arg("run")
+            .env("HOME", self.path("home"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env("TMPDIR", self.path("tmp"))
+            .env("USER", "tester")
+            .env("OPENAI_API_KEY", "dummy")
+            .env("LG_LOG", "warn")
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Writes `text` as a config file and returns its path.
+    fn config(&self, text: &str) -> TestResult<PathBuf> {
+        let path = self.path("lg.toml");
+        std::fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// What `lg run` left in the temp folder.
+    fn leftovers(&self) -> TestResult<Vec<String>> {
+        Ok(std::fs::read_dir(self.path("tmp"))?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+fn stdout(output: &Output) -> TestResult<String> {
+    Ok(String::from_utf8(output.stdout.clone())?.trim().to_owned())
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_task_on_the_offline_model_prints_its_answer_and_leaves_nothing() -> TestResult {
+    let place = Place::new()?;
+    let output = place.lg().arg("hello").output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output)?, "littleguy (offline): you said 'hello'");
+    // The last line of stderr sums the op up.
+    assert!(stderr(&output).contains("lg run: completed"), "{output:?}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    // lg run binds no socket and writes no data of its own.
+    assert_eq!(std::fs::read_dir(place.path("data"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_dash_reads_the_task_from_stdin() -> TestResult {
+    let place = Place::new()?;
+    let mut child = place
+        .lg()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all(b"hello from stdin\n")?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        stdout(&output)?,
+        "littleguy (offline): you said 'hello from stdin'"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_task_runs_with_no_home_and_no_user() -> TestResult {
+    let place = Place::new()?;
+    let output = place
+        .lg()
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("USER")
+        .arg("hello")
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output)?, "littleguy (offline): you said 'hello'");
+    Ok(())
+}
+
+#[test]
+fn a_bad_message_id_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let output = place.lg().args(["--message-id", "", "hello"]).output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr(&output).contains("--message-id"), "{output:?}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn an_explicit_database_stays() -> TestResult {
+    let place = Place::new()?;
+    let db = place.path("kept.db");
+    let output = place.lg().arg("--db").arg(&db).arg("hello").output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(db.exists());
+    Ok(())
+}
+
+#[test]
+fn a_section_that_lg_run_does_not_start_is_refused() -> TestResult {
+    let place = Place::new()?;
+    let config = place.config("owner = \"tester\"\n[hooks]\ntoken_env = \"LG_HOOK_TOKEN\"\n")?;
+    let output = place
+        .lg()
+        .arg("--config")
+        .arg(&config)
+        .arg("hello")
+        .output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(stderr(&output).contains("[hooks]"), "{output:?}");
+    assert_eq!(stdout(&output)?, "");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// The tasks on a fake OpenAI-compatible provider. A coding task runs its
+/// code on the host.
+#[cfg(all(feature = "openai", feature = "host-code"))]
+mod on_a_provider {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// What the fake provider answers to one request.
+    #[derive(Debug, Clone)]
+    enum Canned {
+        /// A call of `run_code` with these arguments.
+        Code(Value),
+        /// A plain answer.
+        Text(&'static str),
+        /// An HTTP error.
+        Status(u16),
+        /// No answer for a long time.
+        Stall,
+    }
+
+    /// A server that plays an OpenAI-compatible provider. It answers each
+    /// request with the next canned answer, and the last one after that. It
+    /// keeps the JSON body of each request.
+    struct Provider {
+        base: String,
+        seen: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl Provider {
+        fn start(script: Vec<Canned>) -> TestResult<Self> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let base = format!("http://{}/v1", listener.local_addr()?);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let mut n = 0;
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let Some(body) = read(&stream) else {
+                        continue;
+                    };
+                    let streams = body["stream"].as_bool().unwrap_or(false);
+                    if let Ok(mut seen) = log.lock() {
+                        seen.push(body);
+                    }
+                    let canned = script
+                        .get(n)
+                        .or_else(|| script.last())
+                        .cloned()
+                        .unwrap_or(Canned::Status(500));
+                    n += 1;
+                    answer(&mut stream, &canned, n, streams);
+                }
+            });
+            Ok(Self { base, seen })
+        }
+
+        fn requests(&self) -> TestResult<Vec<Value>> {
+            Ok(self
+                .seen
+                .lock()
+                .map_err(|_| "the server thread panicked")?
+                .clone())
+        }
+    }
+
+    /// Reads one request and returns its JSON body.
+    fn read(stream: &TcpStream) -> Option<Value> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut length = 0_usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().ok()?;
+            }
+        }
+        let mut body = vec![0_u8; length];
+        reader.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// The message and finish reason of `canned`, as one choice.
+    fn choice(canned: &Canned, n: usize) -> (Value, &'static str) {
+        match canned {
+            Canned::Code(arguments) => (
+                json!({"role": "assistant", "content": null, "tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{n}"),
+                    "type": "function",
+                    "function": {"name": "run_code", "arguments": arguments.to_string()},
+                }]}),
+                "tool_calls",
+            ),
+            Canned::Text(text) => (json!({"role": "assistant", "content": text}), "stop"),
+            Canned::Status(_) | Canned::Stall => (Value::Null, "stop"),
+        }
+    }
+
+    fn answer(stream: &mut TcpStream, canned: &Canned, n: usize, streams: bool) {
+        let usage = json!({"prompt_tokens": 7, "completion_tokens": 2});
+        let (status, kind, body) = match canned {
+            Canned::Stall => {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
+            Canned::Status(status) => (
+                *status,
+                "application/json",
+                json!({"error": {"message": format!("canned {status}")}}).to_string(),
+            ),
+            canned if streams => {
+                let (message, finish) = choice(canned, n);
+                let chunk =
+                    json!({"choices": [{"index": 0, "delta": message, "finish_reason": finish}]});
+                let tail = json!({"choices": [], "usage": usage});
+                (
+                    200,
+                    "text/event-stream",
+                    format!("data: {chunk}\n\ndata: {tail}\n\ndata: [DONE]\n\n"),
+                )
+            }
+            canned => {
+                let (message, finish) = choice(canned, n);
+                let body = json!({
+                    "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                    "usage": usage,
+                });
+                (200, "application/json", body.to_string())
+            }
+        };
+        let reply = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+    }
+
+    /// A config for the fake provider: code runs on the host in `work`, at
+    /// once, and the memory is off.
+    fn coding_config(work: &Path) -> String {
+        format!(
+            "owner = \"tester\"\n\
+             system = \"Work in the folder of the task. Finish with a short summary.\"\n\
+             max_steps = 8\n\
+             [memory]\nenabled = false\n\
+             [tools]\nfiles = false\n\
+             [sandbox]\nbackend = \"host\"\nwork_dir = \"{}\"\nnetwork = true\napprove = \"dangerous\"\n",
+            work.display()
+        )
+    }
+
+    /// `lg run` on the fake provider at `base`.
+    fn on_provider(place: &Place, base: &str, config: &Path) -> Command {
+        let mut command = place.lg();
+        command
+            .arg("--config")
+            .arg(config)
+            .args(["--model", "openai", "--model-name", "fake-coder"])
+            .args(["--base-url", base]);
+        command
+    }
+
+    #[test]
+    fn a_coding_task_runs_code_on_the_host_and_answers() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Code(json!({"runtime": "sh", "code": "echo hi > made.txt && cat made.txt"})),
+            Canned::Text("Made made.txt."),
+        ])?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let trajectory = place.path("logs/agent/trajectory.json");
+        let mut command = on_provider(&place, &provider.base, &config);
+        #[cfg(feature = "trajectory")]
+        command.arg("--trajectory").arg(&trajectory);
+        let output = command
+            .args(["--message-id", "task-1", "make the file"])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output)?, "Made made.txt.");
+        assert_eq!(
+            std::fs::read_to_string(place.path("work/made.txt"))?,
+            "hi\n"
+        );
+        let requests = provider.requests()?;
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        let result = requests[1]["messages"]
+            .as_array()
+            .ok_or("no messages")?
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .ok_or("no tool result in the second request")?;
+        assert_eq!(result["tool_call_id"], "call_1");
+        assert!(result["content"].to_string().contains("hi"), "{result}");
+        assert_eq!(place.leftovers()?, Vec::<String>::new());
+        #[cfg(feature = "trajectory")]
+        check_trajectory(&trajectory)?;
+        #[cfg(not(feature = "trajectory"))]
+        assert!(!trajectory.exists());
+        Ok(())
+    }
+
+    /// The trajectory of the coding task holds the `run_code` call and its
+    /// result, and its steps follow the ATIF rules that Harbor checks.
+    #[cfg(feature = "trajectory")]
+    fn check_trajectory(path: &Path) -> TestResult {
+        let trajectory: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        assert_eq!(trajectory["session_id"], "task-1");
+        assert_eq!(trajectory["agent"]["name"], "littleguy");
+        assert_eq!(trajectory["agent"]["model_name"], "openai:fake-coder");
+        assert_eq!(trajectory["agent"]["extra"]["command"], "lg run");
+        let steps = trajectory["steps"].as_array().ok_or("no steps")?;
+        for (at, step) in steps.iter().enumerate() {
+            assert_eq!(step["step_id"].as_u64(), Some(u64::try_from(at)? + 1));
+        }
+        let sources: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| step["source"].as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            ["system", "user", "agent", "agent"],
+            "{trajectory}"
+        );
+        let call = &steps[2]["tool_calls"][0];
+        assert_eq!(call["function_name"], "run_code");
+        assert_eq!(call["tool_call_id"], "call_1");
+        assert_eq!(call["arguments"]["runtime"], "sh");
+        let result = &steps[2]["observation"]["results"][0];
+        assert_eq!(result["source_call_id"], "call_1");
+        assert!(
+            result["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("hi")),
+            "{result}"
+        );
+        assert_eq!(steps[3]["message"], "Made made.txt.");
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_call_that_fails_once_is_retried_and_the_op_finishes() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Status(503), Canned::Text("Done.")])?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n")?;
+        let output = on_provider(&place, &provider.base, &config)
+            .arg("go")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output)?, "Done.");
+        assert_eq!(provider.requests()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_that_refuses_each_call_fails_the_task() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Status(400)])?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n")?;
+        let trajectory = place.path("trajectory.json");
+        let mut command = on_provider(&place, &provider.base, &config);
+        #[cfg(feature = "trajectory")]
+        command.arg("--trajectory").arg(&trajectory);
+        let output = command.arg("go").output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("400"), "{output:?}");
+        assert_eq!(stdout(&output)?, "");
+        assert_eq!(provider.requests()?.len(), 1, "a 400 does not retry");
+        #[cfg(feature = "trajectory")]
+        {
+            let written: Value = serde_json::from_str(&std::fs::read_to_string(&trajectory)?)?;
+            assert!(
+                written["steps"]
+                    .as_array()
+                    .is_some_and(|steps| !steps.is_empty())
+            );
+        }
+        #[cfg(not(feature = "trajectory"))]
+        let _ = trajectory;
+        assert_eq!(place.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_past_its_timeout_stops() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Stall])?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n")?;
+        let trajectory = place.path("trajectory.json");
+        let started = Instant::now();
+        let mut command = on_provider(&place, &provider.base, &config);
+        #[cfg(feature = "trajectory")]
+        command.arg("--trajectory").arg(&trajectory);
+        let output = command.args(["--timeout", "1", "go"]).output()?;
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("--timeout"), "{output:?}");
+        assert_eq!(place.leftovers()?, Vec::<String>::new());
+        // The op that the cap cut is in the trajectory, with the task.
+        #[cfg(feature = "trajectory")]
+        {
+            let written: Value = serde_json::from_str(&std::fs::read_to_string(&trajectory)?)?;
+            let steps = written["steps"].as_array().ok_or("no steps")?;
+            assert!(
+                steps.iter().any(|step| step["source"] == "user"
+                    && step["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("go"))),
+                "{written}"
+            );
+        }
+        #[cfg(not(feature = "trajectory"))]
+        let _ = trajectory;
+        Ok(())
+    }
+}

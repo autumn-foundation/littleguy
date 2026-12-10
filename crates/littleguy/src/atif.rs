@@ -69,6 +69,13 @@ pub enum Op {
     /// agent, as `<incarnation>:s<segments - 1>`.
     Last,
     /// The op with this run id, `<incarnation>:s<segment>`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "lg run exports the last op; only the tests name a run"
+        )
+    )]
     Run(String),
 }
 

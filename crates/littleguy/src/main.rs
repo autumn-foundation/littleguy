@@ -33,6 +33,8 @@ mod camel;
 #[cfg(not(feature = "camel"))]
 #[path = "camel_off.rs"]
 mod camel;
+#[cfg(feature = "catalog")]
+mod catalog;
 mod chats;
 #[cfg(feature = "memory-cleanup")]
 mod cleanup;

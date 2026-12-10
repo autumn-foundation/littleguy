@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 43] = [
+pub const ALL: [Feature; 44] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -135,6 +135,10 @@ pub const ALL: [Feature; 43] = [
     Feature {
         name: "masking",
         on: cfg!(feature = "masking"),
+    },
+    Feature {
+        name: "catalog",
+        on: cfg!(feature = "catalog"),
     },
     Feature {
         name: "otel",
@@ -410,6 +414,16 @@ mod tests {
                 "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",
                 "memory.backend",
                 "aletheia",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog = true",
+                "catalog = true",
+                "catalog",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
+                "catalog_keep",
+                "catalog",
             ),
         ];
         for (text, section, feature) in cases {

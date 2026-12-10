@@ -99,6 +99,12 @@ fn masks_over(config: &Config) -> Option<usize> {
     }
 }
 
+/// Whether the tools that are not core wait behind the meta tools (ADR
+/// `tools-behind-a-catalog`). A build without the feature has no catalog.
+fn catalog_on(config: &Config) -> bool {
+    cfg!(feature = "catalog") && config.tools.catalog_on()
+}
+
 /// Whether the environment variable `name` holds a value. Only that.
 fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
@@ -153,6 +159,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "runs": config.tools.runs,
             "plans": config.tools.plans,
             "fetch_max_chars": config.tools.fetch_max_chars,
+            "catalog": catalog_on(config),
+            "catalog_keep": config.tools.catalog_keep,
         },
         "memory": {
             "enabled": config.memory.enabled,

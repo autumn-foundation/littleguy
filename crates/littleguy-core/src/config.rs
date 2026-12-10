@@ -71,6 +71,8 @@
 //! plans = true
 //! fetch_max_chars = 20000
 //! tick_writes = "workspace"
+//! catalog = true
+//! catalog_keep = ["run_log"]
 //!
 //! [tools.tick_calls]
 //! fleet__fleet_chat = 6
@@ -184,6 +186,11 @@
 //! default. Set `clock = false` for an agent that lives in another time,
 //! such as a character of a story, so that it reads only the date of its
 //! prompt.
+//!
+//! `[tools] catalog` puts each tool that is not core behind three meta
+//! tools: `discover_tools`, `describe_tool` and `execute_tool` (ADR
+//! `tools-behind-a-catalog`). It is on by default. `catalog_keep` names
+//! more tools that stay in each model call.
 //!
 //! `mask_tool_results_over` hides the tool results of earlier messages from
 //! each model call (ADR `old-tool-results-are-masked`). A result of more
@@ -467,6 +474,11 @@ pub enum ConfigError {
          such as fleet__fleet_chat"
     )]
     TickCallName(String),
+    /// A name in `[tools] catalog_keep` cannot be a tool name.
+    #[error(
+        "tools.catalog_keep: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`"
+    )]
+    CatalogKeepName(String),
     /// A cap in `[tools.tick_calls]` is out of range.
     #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
@@ -1608,6 +1620,11 @@ pub struct ToolsConfig {
     /// The tools that a tick may call beyond its workspace, each with the
     /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
     pub tick_calls: BTreeMap<String, u32>,
+    /// Put the tools that are not core behind the meta tools (ADR
+    /// `tools-behind-a-catalog`). `None` is the default: on.
+    pub catalog: Option<bool>,
+    /// More tools that stay in each model call, past the core.
+    pub catalog_keep: Vec<String>,
 }
 
 /// What a tick may change: a heartbeat, a brief, a reflection or a
@@ -1643,7 +1660,17 @@ impl Default for ToolsConfig {
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
             tick_writes: TickWrites::None,
             tick_calls: BTreeMap::new(),
+            catalog: None,
+            catalog_keep: Vec::new(),
         }
+    }
+}
+
+impl ToolsConfig {
+    /// Whether the catalog is on. It is on by default.
+    #[must_use]
+    pub fn catalog_on(&self) -> bool {
+        self.catalog.unwrap_or(true)
     }
 }
 
@@ -1671,6 +1698,12 @@ struct RawTools {
     /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
     /// needs `tick_writes = "workspace"`.
     tick_calls: Option<BTreeMap<String, u32>>,
+    /// Put the tools that are not core behind `discover_tools`,
+    /// `describe_tool` and `execute_tool`. It is on by default.
+    catalog: Option<bool>,
+    /// More tools that stay in each model call, past the core, such as
+    /// `run_log`.
+    catalog_keep: Option<Vec<String>>,
 }
 
 /// Checks `[tools.tick_calls]`. A name is one that a tool can have, and a
@@ -1686,11 +1719,7 @@ fn tick_calls(
         return Err(ConfigError::TickCallsNoWrites);
     }
     for (name, cap) in &calls {
-        let fits = (1..=64).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !fits {
+        if !crate::catalog::is_tool_name(name) {
             return Err(ConfigError::TickCallName(name.clone()));
         }
         if !(1..=crate::tick_calls::MAX_TICK_CALLS).contains(cap) {
@@ -1723,7 +1752,19 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         fetch_max_chars,
         tick_writes,
         tick_calls,
+        catalog: raw.catalog,
+        catalog_keep: catalog_keep(raw.catalog_keep.as_ref())?,
     })
+}
+
+/// Checks `[tools] catalog_keep`: each entry is a name that a tool can
+/// have.
+fn catalog_keep(raw: Option<&Vec<String>>) -> Result<Vec<String>, ConfigError> {
+    let keep = raw.cloned().unwrap_or_default();
+    if let Some(bad) = keep.iter().find(|name| !crate::catalog::is_tool_name(name)) {
+        return Err(ConfigError::CatalogKeepName(bad.clone()));
+    }
+    Ok(keep)
 }
 
 /// The default schedule of the morning brief: 07:30 on weekdays.
@@ -4064,6 +4105,8 @@ mod tests {
                 fetch_max_chars: 500,
                 tick_writes: TickWrites::None,
                 tick_calls: BTreeMap::new(),
+                catalog: None,
+                catalog_keep: Vec::new(),
             }
         );
         let ticks =
@@ -4099,6 +4142,37 @@ mod tests {
         );
         let none = Config::parse("owner = \"mark\"").unwrap();
         assert!(none.tools.tick_calls.is_empty());
+    }
+
+    #[test]
+    fn the_catalog_is_on_by_default_and_keeps_the_named_tools() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.tools.catalog, None);
+        assert!(none.tools.catalog_on());
+        assert_eq!(none.tools.catalog_keep, Vec::<String>::new());
+        let on = Config::parse("owner = \"mark\"\n[tools]\ncatalog = true").unwrap();
+        assert_eq!(on.tools.catalog, Some(true));
+        assert!(on.tools.catalog_on());
+        let off = Config::parse("owner = \"mark\"\n[tools]\ncatalog = false").unwrap();
+        assert!(!off.tools.catalog_on());
+        let kept = Config::parse(
+            "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\", \"fleet__fleet_chat\"]",
+        )
+        .unwrap();
+        assert_eq!(kept.tools.catalog_keep, ["run_log", "fleet__fleet_chat"]);
+    }
+
+    #[test]
+    fn a_kept_tool_needs_a_tool_name() {
+        for bad in ["\"two words\"", "\"\"", "\"a.b\""] {
+            let parsed = Config::parse(&format!(
+                "owner = \"mark\"\n[tools]\ncatalog_keep = [{bad}]"
+            ));
+            assert!(
+                matches!(parsed, Err(ConfigError::CatalogKeepName(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

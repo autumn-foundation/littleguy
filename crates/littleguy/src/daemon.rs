@@ -73,6 +73,20 @@ fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
     model
 }
 
+/// `model` behind the lens of the catalog of `tools`, when the build has
+/// the `catalog` feature and the config turns it on (ADR
+/// `tools-behind-a-catalog`).
+#[cfg(feature = "catalog")]
+fn lensed(model: Arc<dyn AgentModel>, tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
+    crate::catalog::wrap(model, tools.catalog())
+}
+
+/// A build without the `catalog` feature sends each tool.
+#[cfg(not(feature = "catalog"))]
+fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// `model` with the recap of a context reset, when the build has the
 /// `compaction` feature and the config has a `[compaction]` section. The
 /// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
@@ -267,10 +281,14 @@ pub fn harness(
         profile = tick_base(profile, keep_notes || tidy, writes);
     }
     // The profile stays out of the system prompt, so a refine overlay
-    // cannot drop it (ADR 0066).
+    // cannot drop it (ADR 0066). The lens sits inside the mask and the
+    // recap, so both see the real tool names (ADR `tools-behind-a-catalog`).
     let model = recapped(
         masked(
-            crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+            lensed(
+                crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+                &tools,
+            ),
             config,
         ),
         config,
@@ -286,7 +304,10 @@ pub fn harness(
             crate::batch::BATCH_MODEL,
             recapped(
                 masked(
-                    crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                    lensed(
+                        crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                        &tools,
+                    ),
                     config,
                 ),
                 config,
@@ -5722,6 +5743,9 @@ mod tests {
                 "route",
                 "job",
                 "jobs",
+                // The meta tools of the catalog.
+                "tools",
+                "input_schema",
             ]
             .iter()
             .any(|key| result.get(key).is_some())
@@ -8810,6 +8834,8 @@ mod tests {
         any(feature = "discord", feature = "sandbox", feature = "clock")
     ))]
     mod batch;
+    #[cfg(feature = "catalog")]
+    mod catalog;
     #[cfg(all(
         feature = "memory-cleanup",
         any(feature = "discord", feature = "sandbox")

@@ -10,6 +10,7 @@ pub mod addr;
 pub mod ahead;
 pub mod argv;
 pub mod as_of;
+pub mod catalog;
 pub mod batch_wait;
 pub mod code_text;
 pub mod colleague;

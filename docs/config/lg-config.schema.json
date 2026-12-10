@@ -1712,6 +1712,24 @@
       "additionalProperties": false,
       "description": "The built-in tools of the assistant.",
       "properties": {
+        "catalog": {
+          "description": "Put the tools that are not core behind `discover_tools`,\n`describe_tool` and `execute_tool`. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "catalog_keep": {
+          "default": [],
+          "description": "More tools that stay in each model call, past the core, such as\n`run_log`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "fetch_max_chars": {
           "default": 20000,
           "description": "The most characters of one fetched page.",

@@ -26,6 +26,13 @@
 //! a feature that this build leaves out fails at start.
 
 mod approvals;
+// `lg run` wires the export in. Until then only the tests call it.
+#[cfg(feature = "trajectory")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the export waits for its command")
+)]
+mod atif;
 mod batch;
 mod brief;
 #[cfg(feature = "camel")]

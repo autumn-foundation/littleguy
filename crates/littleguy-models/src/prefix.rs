@@ -9,6 +9,7 @@
 //! Claude adapter moves the snapshot to a message when the model takes one
 //! (ADR `the-memory-snapshot-follows-the-message`).
 
+use autumn_harvest_agent::{ChatRequest, ChatRole};
 use serde_json::{Value, json};
 
 /// The start of the memory snapshot that the engine appends to the system
@@ -53,6 +54,38 @@ impl CacheTtl {
             Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
         }
     }
+}
+
+/// Whether a later message can extend the conversation of `request`: it
+/// offers tools or holds an answer.
+///
+/// A request with no tool and no answer asks one question and gets one
+/// reply, as the reviewer, the consolidation pass and the refine proposer
+/// ask. No later request starts with its messages. So a mark on them
+/// writes the cache at 1.25 times the input price or more, and nothing
+/// reads it (ADR `the-conversation-is-cached-across-messages`).
+#[must_use]
+pub fn converses(request: &ChatRequest) -> bool {
+    !request.tools.is_empty()
+        || request
+            .messages
+            .iter()
+            .any(|message| message.role == ChatRole::Assistant)
+}
+
+/// Whether another request can read the cache of the messages of
+/// `request`.
+///
+/// A later message can extend them ([`converses`]), or the request is a
+/// draw. The sibling draws of a council ask the same messages within
+/// seconds, so they read the write of the first draw.
+///
+/// A request that is not extendable is one-shot. It carries the Tier 0
+/// mark alone, because Tier 0 is shared with the other requests of the
+/// agent.
+#[must_use]
+pub fn extendable(request: &ChatRequest) -> bool {
+    converses(request) || request.draw.is_some()
 }
 
 /// The system text `text` split into Tier 0 and the memory snapshot.
@@ -247,6 +280,48 @@ mod tests {
         assert_eq!(tier_0.as_array().unwrap().len(), 1);
         assert_eq!(tier_0[0]["text"], quoted.as_str());
         assert!(prefix_blocks("", "", CacheTtl::OneHour).is_none());
+    }
+
+    #[test]
+    fn a_request_with_tools_an_answer_or_a_draw_can_grow() {
+        use autumn_harvest_agent::{ChatMessage, ChatRequest, ChatRole, DrawId, ToolDefinition};
+        let one_shot = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review this."),
+                ChatMessage::text(ChatRole::User, "The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        assert!(!extendable(&one_shot));
+        assert!(!converses(&one_shot));
+        let mut tools = one_shot.clone();
+        tools.tools.push(ToolDefinition {
+            name: "x".into(),
+            description: "Do x.".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        });
+        assert!(extendable(&tools));
+        assert!(converses(&tools));
+        let mut answered = one_shot.clone();
+        answered
+            .messages
+            .push(ChatMessage::text(ChatRole::Assistant, "Fine."));
+        answered
+            .messages
+            .push(ChatMessage::text(ChatRole::User, "And now?"));
+        assert!(extendable(&answered));
+        assert!(converses(&answered));
+        // A draw shares its prefix with its sibling draws, not with a
+        // later message.
+        let drawn = ChatRequest {
+            draw: Some(DrawId::new(2)),
+            ..one_shot
+        };
+        assert!(extendable(&drawn));
+        assert!(!converses(&drawn));
     }
 
     proptest::proptest! {

@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 9909d44c71f254069f1205c3312c710a61dc8738528a9cd55baec37ccd7eb01d # shrinks to parts = ["", ""]
 cc 9b73e8c1e7442e333ad5dd8a991b4c5fec7c8297c415cf1035147f2909f05eba # shrinks to kinds = [0], edit = false
+cc d8f04844b31a740ab1e20ae79184e2186bbabae169ff926c0ba67c869f043f28 # shrinks to kinds = [], long = false, tools = false, moves = false

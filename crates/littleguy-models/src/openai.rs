@@ -20,7 +20,8 @@
 //! Claude and Qwen on OpenRouter cache only at a `cache_control` mark. So
 //! [`cache_marks`] gives those routes a mark after the frozen prefix of the
 //! system prompt, and Claude a top-level mark for the conversation too
-//! (ADR `a-frozen-prefix-for-the-cache`).
+//! (ADR `a-frozen-prefix-for-the-cache`). A one-shot request gets no
+//! top-level mark (ADR `the-conversation-is-cached-across-messages`).
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -529,8 +530,10 @@ pub fn request_body(
         "model": model,
         "messages": messages,
     });
-    if marks == CacheMarks::PrefixAndConversation {
-        body["cache_control"] = json!({"type": "ephemeral"});
+    // A one-shot request gets no conversation mark: nothing reads it
+    // (ADR `the-conversation-is-cached-across-messages`).
+    if marks == CacheMarks::PrefixAndConversation && crate::prefix::extendable(request) {
+        body["cache_control"] = CacheTtl::FiveMinutes.mark();
     }
     if let Some(cap) = request.max_tokens {
         body[provider.cap_field()] = json!(cap);
@@ -994,6 +997,38 @@ mod tests {
         );
         let blocks = body["messages"][0]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn claude_on_openrouter_marks_no_conversation_that_nothing_extends() {
+        let one_shot = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review the plan."),
+                ChatMessage::text(ChatRole::User, "The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let claude = "anthropic/claude-opus-5-5";
+        let body = request_body(&one_shot, claude, Provider::OpenRouter, CacheTtl::OneHour);
+        assert!(
+            body.get("cache_control").is_none(),
+            "a write that nothing reads costs 1.25 times the input"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            "Tier 0 keeps its mark"
+        );
+        // A draw shares its prefix with its sibling draws.
+        let drawn = ChatRequest {
+            draw: Some(autumn_harvest_agent::DrawId::new(1)),
+            ..one_shot
+        };
+        let body = request_body(&drawn, claude, Provider::OpenRouter, CacheTtl::OneHour);
         assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
     }
 

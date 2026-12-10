@@ -18,6 +18,12 @@
 //! at the end of the system prompt (ADR
 //! `the-memory-snapshot-follows-the-message`).
 //!
+//! The opening of each op carries a cache mark, so the next op reads the
+//! conversation through it for the lifetime of Tier 0. A request inside an
+//! op marks where the previous request ended. A one-shot request carries
+//! the Tier 0 mark alone ([`message_marks`], ADR
+//! `the-conversation-is-cached-across-messages`).
+//!
 //! `chat_stream` sends the same request with `"stream": true` and reads the
 //! Server-Sent Events (issue #2268). It passes each text delta to the caller,
 //! builds the message that a plain request returns, and maps that message
@@ -968,38 +974,112 @@ impl Wire {
 /// Where a system message goes in the wire `messages`: the index to insert
 /// it at, or `None` when no place obeys the rules of the API.
 ///
-/// The op opens at the first user message that holds no tool result after
-/// the last assistant message with no tool call. With no such answer, the
-/// first user message opens it. This is the boundary of the mask of old
-/// tool results (ADR `old-tool-results-are-masked`), so the snapshot moves
-/// only when the mask moves. The place skips any user message right after
-/// the opening, such as a steer or a tool result. So the system message
-/// follows a user message, and an assistant message follows it, or nothing
-/// does. It is never first.
+/// The snapshot follows the [`opening`] of the op. The place skips any
+/// user message right after the opening, such as a steer or a tool result.
+/// So the system message follows a user message, and an assistant message
+/// follows it, or nothing does. It is never first.
 #[must_use]
 pub fn snapshot_slot(messages: &[Value]) -> Option<usize> {
-    let is_user = |message: &Value| message["role"] == "user";
-    let has = |message: &Value, kind: &str| {
-        message["content"]
-            .as_array()
-            .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == kind))
-    };
-    let start = messages
-        .iter()
-        .rposition(|m| m["role"] == "assistant" && !has(m, "tool_use"))
-        .map_or(0, |answer| answer + 1);
-    let opening = messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .find(|(_, m)| is_user(m) && !has(m, "tool_result"))
-        .map(|(index, _)| index)?;
+    let opening = opening(messages)?;
     Some(
         messages[opening..]
             .iter()
-            .position(|m| !is_user(m))
+            .position(|m| m["role"] != "user")
             .map_or(messages.len(), |offset| opening + offset),
     )
+}
+
+/// The index of the message that opens the current op in the wire
+/// `messages`, or `None` when no message opens one.
+///
+/// The op opens at the first user message that holds no tool result after
+/// the last assistant message with no tool call. With no such answer, the
+/// first user message opens it. This is the boundary of the mask of old
+/// tool results (ADR `old-tool-results-are-masked`), so the snapshot and
+/// the marks move only when the mask moves.
+#[must_use]
+pub fn opening(messages: &[Value]) -> Option<usize> {
+    let start = last_answer(messages).map_or(0, |answer| answer + 1);
+    messages
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, m)| m["role"] == "user" && !holds(m, "tool_result"))
+        .map(|(index, _)| index)
+}
+
+/// The index of the last assistant message with no tool call: the answer
+/// that ended the previous op.
+fn last_answer(messages: &[Value]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| m["role"] == "assistant" && !holds(m, "tool_use"))
+}
+
+/// Whether `message` holds a content block of the type `kind`.
+fn holds(message: &Value, kind: &str) -> bool {
+    message["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == kind))
+}
+
+/// The messages of the wire `messages` that carry an explicit cache mark,
+/// each with its mark, in order (ADR
+/// `the-conversation-is-cached-across-messages`).
+///
+/// The top-level mark caches the request through its last block, but a
+/// breakpoint looks back at most 20 blocks for an entry, and a five-minute
+/// entry dies while the owner reads. So the next op could read the
+/// conversation only when it came soon and the previous request was short.
+/// These marks stand at places that the next request sends again:
+///
+/// - The first request of an op marks the opening of the previous op and
+///   its own opening for `ttl`. The next op marks the same two places, one
+///   op on, so it reads the previous op through its opening.
+/// - A request inside an op marks its opening for `ttl`, and for five
+///   minutes the last user message of the previous request. That one
+///   reads what the previous request wrote, however many blocks a wide
+///   round of parallel calls added since.
+///
+/// The previous request ended at the last user message before the newest
+/// assistant message. The snapshot message after the opening does not
+/// count, so the request after the first call of an op is still a first
+/// request. A system message never carries a mark. Each one-hour mark
+/// comes before each five-minute mark, and with the Tier 0 mark and the
+/// top-level mark the request carries four at most.
+#[must_use]
+pub fn message_marks(messages: &[Value], ttl: CacheTtl) -> Vec<(usize, Value)> {
+    let Some(current) = opening(messages) else {
+        return Vec::new();
+    };
+    let ended = messages
+        .iter()
+        .rposition(|m| m["role"] == "assistant")
+        .and_then(|newest| messages[..newest].iter().rposition(|m| m["role"] == "user"))
+        .filter(|&ended| ended > current);
+    ended.map_or_else(
+        || {
+            let previous = last_answer(messages).and_then(|answer| opening(&messages[..answer]));
+            previous
+                .into_iter()
+                .chain([current])
+                .map(|index| (index, ttl.mark()))
+                .collect()
+        },
+        |ended| vec![(current, ttl.mark()), (ended, CacheTtl::FiveMinutes.mark())],
+    )
+}
+
+/// Put `mark` on the last content block of `message`. A message with no
+/// block list keeps no mark.
+fn mark_last_block(message: &mut Value, mark: Value) {
+    if let Some(block) = message["content"]
+        .as_array_mut()
+        .and_then(|blocks| blocks.last_mut())
+        && let Some(block) = block.as_object_mut()
+    {
+        block.insert("cache_control".to_owned(), mark);
+    }
 }
 
 /// The tools of `request` as the API takes them, in their order. A stream
@@ -1107,18 +1187,35 @@ pub fn request_body(
         push_message(&mut chain, &sent);
         messages.push(sent);
     }
+    // A one-shot request marks only Tier 0, so it pays for no write that
+    // nothing reads.
+    if crate::prefix::converses(request) {
+        for (index, mark) in message_marks(&messages, ttl) {
+            mark_last_block(&mut messages[index], mark);
+        }
+    }
+    // The top-level mark caches the growing transcript for five minutes. A
+    // one-hour mark must come before a five-minute one, and the system
+    // prompt and the message marks do. With an explicit mark on the last
+    // block, the top-level mark adds nothing, and the API refuses the two
+    // when their lifetimes differ.
+    let last_marked = messages
+        .last()
+        .and_then(|message| message["content"].as_array())
+        .and_then(|blocks| blocks.last())
+        .is_some_and(|block| block.get("cache_control").is_some());
+    let top = crate::prefix::extendable(request) && !last_marked;
     let tools = wire_tools(request);
     // No `temperature`: the current models refuse sampling settings. No
-    // `thinking`: the model default is adaptive thinking. The top-level
-    // `cache_control` caches the growing transcript for five minutes. A
-    // one-hour mark must come before a five-minute one, and the system
-    // prompt does.
+    // `thinking`: the model default is adaptive thinking.
     let mut body = json!({
         "model": model,
         "max_tokens": request.max_tokens.unwrap_or_else(|| output_cap(model)),
         "messages": messages,
-        "cache_control": {"type": "ephemeral"},
     });
+    if top {
+        body["cache_control"] = CacheTtl::FiveMinutes.mark();
+    }
     // Another model may not take these settings, so it gets its defaults.
     if model == DEFAULT_MODEL {
         body["output_config"] = json!({"effort": EFFORT});
@@ -2340,7 +2437,8 @@ mod tests {
         assert_eq!(
             sent(&body),
             [
-                json!({"role": "user", "content": [{"type": "text", "text": "Hi."}]}),
+                json!({"role": "user", "content": [{"type": "text", "text": "Hi.",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}),
                 json!({"role": "system", "content": snapshot}),
             ],
             "the first op of an empty history ends with the snapshot"
@@ -2388,7 +2486,7 @@ mod tests {
         let asked = remembering(&snapshot, vec![user("one"), call, result]);
         let body = plain(&asked, DEFAULT_MODEL);
         let keyed = turn_context(&asked, DEFAULT_MODEL);
-        assert_eq!(keyed[1..], sent(&body)[..]);
+        assert_eq!(json!(keyed[1..]), unmarked(&body["messages"]));
         // The head holds Tier 0 alone, so the snapshot counts only where
         // the wire puts it.
         assert_eq!(keyed[0]["system"], json!([TIER_0]));
@@ -2528,10 +2626,432 @@ mod tests {
             system_blocks(&system_text(&asked), CacheTtl::OneHour).unwrap()
         );
         assert_eq!(body["system"][1]["text"], snapshot.as_str());
-        assert_eq!(body["messages"], json!(wire_messages(&asked)));
+        // Only the cache marks of the messages differ.
+        assert_eq!(unmarked(&body["messages"]), json!(wire_messages(&asked)));
         let keyed = turn_context(&asked, "claude-sonnet-5");
         assert_eq!(keyed[0]["system"], json!(system_text(&asked)));
         assert_eq!(keyed[1..], wire_messages(&asked)[..]);
+    }
+
+    /// Where a `cache_control` mark sits in a body.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum At {
+        /// The system block at this index.
+        System(usize),
+        /// The last block of the message at this index.
+        Message(usize),
+        /// The top level of the body.
+        Top,
+    }
+
+    fn hour() -> Value {
+        json!({"type": "ephemeral", "ttl": "1h"})
+    }
+
+    fn five() -> Value {
+        json!({"type": "ephemeral"})
+    }
+
+    /// Each mark of `body` in the order of the wire: the system blocks, the
+    /// messages, then the top level. It checks the rules of the API on them
+    /// too: at most four, each one-hour mark before each five-minute mark,
+    /// none on a system message, and no top-level mark when the last block
+    /// carries one.
+    fn marks(body: &Value) -> Vec<(At, Value)> {
+        let mut found = Vec::new();
+        for tool in body["tools"].as_array().into_iter().flatten() {
+            assert!(tool.get("cache_control").is_none(), "a tool is marked");
+        }
+        for (index, block) in body["system"].as_array().into_iter().flatten().enumerate() {
+            if let Some(mark) = block.get("cache_control") {
+                found.push((At::System(index), mark.clone()));
+            }
+        }
+        let messages = sent(body);
+        for (index, message) in messages.iter().enumerate() {
+            assert!(message.get("cache_control").is_none());
+            for (slot, block) in message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if let Some(mark) = block.get("cache_control") {
+                    assert_ne!(message["role"], "system", "a system message is marked");
+                    assert_eq!(
+                        Some(slot + 1),
+                        message["content"].as_array().map(Vec::len),
+                        "a mark goes on the last block of a message"
+                    );
+                    found.push((At::Message(index), mark.clone()));
+                }
+            }
+        }
+        if let Some(mark) = body.get("cache_control") {
+            let last = messages.len().checked_sub(1);
+            assert!(
+                !matches!(found.last(), Some((At::Message(index), _)) if Some(*index) == last),
+                "the last block and the top level both carry a mark"
+            );
+            found.push((At::Top, mark.clone()));
+        }
+        assert!(found.len() <= 4, "more than four marks: {found:?}");
+        if let Some(short) = found.iter().position(|(_, mark)| *mark != hour()) {
+            assert!(
+                found[short..].iter().all(|(_, mark)| *mark == five()),
+                "an hour mark after a five-minute mark: {found:?}"
+            );
+        }
+        found
+    }
+
+    /// Op 0 with its answer, and the opening of op 1.
+    fn second_op() -> Vec<ChatMessage> {
+        vec![user("zero"), answer("done zero"), user("one")]
+    }
+
+    #[test]
+    fn the_first_request_of_an_op_marks_both_openings() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        // The wire: zero, done zero, one, the snapshot.
+        let body = plain(&remembering(&snapshot, second_op()), DEFAULT_MODEL);
+        let both = [
+            (At::System(0), hour()),
+            (At::Message(0), hour()),
+            (At::Message(2), hour()),
+            (At::Top, five()),
+        ];
+        assert_eq!(marks(&body), both);
+        // The snapshot sits between the opening and the first call, so the
+        // second request of the op is still a first request.
+        let mut history = second_op();
+        history.extend(round("toolu_1", "read_file"));
+        let body = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(3));
+        assert_eq!(marks(&body), both);
+        // The first op has no previous opening.
+        let body = plain(&remembering(&snapshot, vec![user("zero")]), DEFAULT_MODEL);
+        assert_eq!(
+            marks(&body),
+            [
+                (At::System(0), hour()),
+                (At::Message(0), hour()),
+                (At::Top, five())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mid_op_request_marks_the_opening_and_the_end_of_the_previous_request() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let mut history = second_op();
+        history.extend(round("toolu_1", "read_file"));
+        history.extend(round("toolu_2", "read_file"));
+        // The wire: zero, done zero, one, the snapshot, call 1, result 1,
+        // call 2, result 2. The previous request ended at result 1.
+        let body = plain(&remembering(&snapshot, history.clone()), DEFAULT_MODEL);
+        assert_eq!(
+            marks(&body),
+            [
+                (At::System(0), hour()),
+                (At::Message(2), hour()),
+                (At::Message(5), five()),
+                (At::Top, five()),
+            ]
+        );
+        // A steer after the opening goes before the snapshot. The previous
+        // request still ended at the result before the newest call.
+        history.insert(3, user("a steer"));
+        let body = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(4));
+        assert_eq!(
+            marks(&body),
+            [
+                (At::System(0), hour()),
+                (At::Message(2), hour()),
+                (At::Message(6), five()),
+                (At::Top, five()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_top_level_mark_leaves_when_the_last_block_carries_one() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        // Sonnet 5 keeps the snapshot in the system prompt, so the opening
+        // is the last message.
+        let body = plain(&remembering(&snapshot, second_op()), "claude-sonnet-5");
+        let openings = [
+            (At::System(0), hour()),
+            (At::Message(0), hour()),
+            (At::Message(2), hour()),
+        ];
+        assert_eq!(marks(&body), openings);
+        assert!(body.get("cache_control").is_none());
+        // With no snapshot the opening is last as well.
+        let body = plain(&talk(1), DEFAULT_MODEL);
+        assert_eq!(marks(&body), openings);
+        // The same holds when every mark is five minutes.
+        let body = request_body(&talk(1), DEFAULT_MODEL, CacheTtl::FiveMinutes, |_, _| None);
+        assert_eq!(marks(&body).len(), 3);
+        assert!(body.get("cache_control").is_none());
+    }
+
+    /// A request of one question with no tools, as the reviewer, the
+    /// consolidation pass and the refine proposer ask it.
+    fn one_shot() -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review the plan."),
+                user("The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        }
+    }
+
+    #[test]
+    fn a_one_shot_request_keeps_only_the_tier_0_mark() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let body = plain(&one_shot(), DEFAULT_MODEL);
+        assert_eq!(marks(&body), [(At::System(0), hour())]);
+        // A moved snapshot changes nothing.
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let mut asked = remembering(&snapshot, vec![user("Consolidate.")]);
+        asked.tools.clear();
+        let body = plain(&asked, DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&body), Some(1));
+        assert_eq!(marks(&body), [(At::System(0), hour())]);
+        let body = plain(&asked, "claude-sonnet-5");
+        assert_eq!(marks(&body), [(At::System(0), hour())]);
+    }
+
+    #[test]
+    fn a_council_draw_keeps_the_top_level_mark_for_its_siblings() {
+        let drawn = ChatRequest {
+            draw: Some(autumn_harvest_agent::DrawId::new(1)),
+            ..one_shot()
+        };
+        let body = plain(&drawn, DEFAULT_MODEL);
+        assert_eq!(
+            marks(&body),
+            [(At::System(0), hour()), (At::Top, five())],
+            "the sibling draws read the prefix within five minutes"
+        );
+    }
+
+    #[test]
+    fn a_five_minute_ttl_makes_every_mark_five_minutes() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let first = second_op();
+        let mut mid = second_op();
+        mid.extend(round("toolu_1", "read_file"));
+        mid.extend(round("toolu_2", "read_file"));
+        for history in [first, mid] {
+            let asked = remembering(&snapshot, history);
+            let short = request_body(&asked, DEFAULT_MODEL, CacheTtl::FiveMinutes, |_, _| None);
+            let long = plain(&asked, DEFAULT_MODEL);
+            let (short, long) = (marks(&short), marks(&long));
+            assert_eq!(short.len(), 4);
+            assert!(short.iter().all(|(_, mark)| *mark == five()));
+            let places = |found: &[(At, Value)]| -> Vec<At> {
+                found.iter().map(|(at, _)| at.clone()).collect()
+            };
+            assert_eq!(places(&short), places(&long));
+        }
+    }
+
+    /// The text that the mask puts in place of a tool result of op k once
+    /// op k ended (ADR `old-tool-results-are-masked`).
+    const HIDDEN: &str = "[littleguy hid this result of `read_file` from an earlier \
+                          message to save room: 2 characters. Call the tool again if you need it.]";
+
+    /// The call message that the engine keeps for a response of `calls`.
+    fn kept_call(id: &str, text: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![
+                ContentPart::Text(text.into()),
+                ContentPart::ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: json!({}),
+                },
+            ],
+        }
+    }
+
+    /// The result of the call `id`, hidden by the mask when `hidden`.
+    fn kept_result(id: &str, hidden: bool) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.into(),
+                content: if hidden { HIDDEN } else { "ok" }.into(),
+            }],
+        }
+    }
+
+    /// The tools, the system prompt and the messages through `opening` of
+    /// `body`, with no mark, as the cache compares them.
+    fn through(body: &Value, opening: usize) -> String {
+        let prefix = json!({
+            "tools": body["tools"],
+            "system": body["system"],
+            "messages": sent(body)[..=opening],
+        });
+        serde_json::to_string(&unmarked(&prefix)).unwrap()
+    }
+
+    /// THE STANDING CACHE TEST. The first request of op k+1 sends every
+    /// byte of op k through its opening as op k sent it, whatever the mask,
+    /// the memory and the restored notes do after it. And the opening of
+    /// op k carries a mark in each request of op k and in the first of op
+    /// k+1, so op k+1 reads the cache through it
+    /// (ADR `the-conversation-is-cached-across-messages`).
+    #[test]
+    fn the_next_op_reads_the_previous_op_through_its_opening() {
+        use autumn_harvest_agent::context_reset::{RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let before = memory(SnapshotAccess::Edit, "before");
+        let after = memory(SnapshotAccess::Edit, "after");
+        let cases = [
+            (DEFAULT_MODEL, false, false),
+            (DEFAULT_MODEL, true, false),
+            (DEFAULT_MODEL, false, true),
+            (DEFAULT_MODEL, true, true),
+            ("claude-sonnet-5", false, false),
+            ("claude-sonnet-5", false, true),
+        ];
+        for (name, edits, notes) in cases {
+            let case = format!("{name}, a memory edit {edits}, restored notes {notes}");
+            let model = ClaudeModel::new("sk-test").model(name);
+            let thinks = |text: &str| thought(&format!("sig {text}"), text, name);
+            let calls = |id: &str, text: &str| {
+                let mut body = thinks(text);
+                body["stop_reason"] = json!("tool_use");
+                body["content"].as_array_mut().unwrap().push(json!({
+                    "type": "tool_use", "id": id, "name": "read_file", "input": {}
+                }));
+                body
+            };
+            // Op k-1 called a tool and answered. The mask hides its result
+            // from op k on.
+            let earlier = vec![
+                user("zero"),
+                kept_call("toolu_0", "looking"),
+                kept_result("toolu_0", true),
+                answer("done zero"),
+            ];
+            let opening = earlier.len();
+            // Op k asks three times: a first request, a second one after
+            // one call and a mid-op one after two.
+            let mut op_k = earlier.clone();
+            op_k.push(user("one"));
+            let mut bodies = Vec::new();
+            for (id, text) in [("toolu_1", "reading"), ("toolu_2", "again")] {
+                let asked = remembering(&before, op_k.clone());
+                bodies.push(model.body(&asked));
+                finish(&model, &asked, &calls(id, text));
+                op_k.extend([kept_call(id, text), kept_result(id, false)]);
+            }
+            let asked = remembering(&before, op_k);
+            bodies.push(model.body(&asked));
+            finish(&model, &asked, &thinks("done one"));
+            // Op k ended. The mask now hides its results too.
+            let mut next = earlier;
+            next.extend([
+                user("one"),
+                kept_call("toolu_1", "reading"),
+                kept_result("toolu_1", true),
+                kept_call("toolu_2", "again"),
+                kept_result("toolu_2", true),
+                answer("done one"),
+                user("two"),
+            ]);
+            if notes {
+                next.extend(round(RESTORED_CALL_ID, SAVE_PROGRESS_TOOL));
+            }
+            let now = if edits { &after } else { &before };
+            let next = model.body(&remembering(now, next));
+            assert!(
+                marks(&next).contains(&(At::Message(opening), hour())),
+                "{case}"
+            );
+            for (step, body) in bodies.iter().enumerate() {
+                assert_eq!(sent(body)[opening]["content"][0]["text"], "one", "{case}");
+                assert_eq!(
+                    through(&next, opening),
+                    through(body, opening),
+                    "{case}, step {step}"
+                );
+                assert!(
+                    marks(body).contains(&(At::Message(opening), hour())),
+                    "{case}, step {step}"
+                );
+            }
+            // The first requests also mark the opening of op k-1, and the
+            // mid-op one marks where the second request ended.
+            assert!(
+                marks(&bodies[0]).contains(&(At::Message(0), hour())),
+                "{case}"
+            );
+            let mid = marks(&bodies[2]);
+            assert_eq!(
+                mid.iter().filter(|(_, mark)| *mark == five()).count(),
+                2,
+                "{case}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// On any history, with or without tools, at either lifetime and
+        /// with the snapshot moved or not, the marks obey the rules of the
+        /// API, and they change nothing else in the messages.
+        #[test]
+        fn the_marks_obey_the_rules_of_the_api_on_any_history(
+            kinds in proptest::collection::vec(0_u8..4, 0..12),
+            long in proptest::bool::ANY,
+            tools in proptest::bool::ANY,
+            moves in proptest::bool::ANY,
+        ) {
+            use autumn_harvest_agent::context_reset::{RESTORED_CALL_ID, SAVE_PROGRESS_TOOL};
+            use autumn_harvest_agent::memory::SnapshotAccess;
+            let snapshot = memory(SnapshotAccess::Edit, "x");
+            let mut history = Vec::new();
+            for (n, kind) in kinds.iter().enumerate() {
+                match kind {
+                    0 => history.push(user(&format!("ask {n}"))),
+                    1 => history.push(answer(&format!("answer {n}"))),
+                    2 => history.extend(round(&format!("toolu_{n}"), "read_file")),
+                    _ => history.extend(round(RESTORED_CALL_ID, SAVE_PROGRESS_TOOL)),
+                }
+            }
+            let mut asked = remembering(&snapshot, history);
+            if !tools {
+                asked.tools.clear();
+            }
+            let ttl = if long { CacheTtl::OneHour } else { CacheTtl::FiveMinutes };
+            let model = if moves { DEFAULT_MODEL } else { "claude-sonnet-5" };
+            let body = request_body(&asked, model, ttl, |_, _| None);
+            let found = marks(&body);
+            proptest::prop_assert_eq!(&found[0], &(At::System(0), ttl.mark()));
+            if !crate::prefix::extendable(&asked) {
+                proptest::prop_assert_eq!(found.len(), 1);
+            }
+            if !long {
+                proptest::prop_assert!(found.iter().all(|(_, mark)| *mark == five()));
+            }
+            let keyed = turn_context(&asked, model);
+            proptest::prop_assert_eq!(unmarked(&json!(sent(&body))), json!(keyed[1..]));
+        }
     }
 
     proptest::proptest! {
@@ -2565,7 +3085,7 @@ mod tests {
             let asked = remembering(&snapshot, history);
             let body = plain(&asked, DEFAULT_MODEL);
             assert_placed(&body);
-            let mut messages = sent(&body);
+            let mut messages = sent(&unmarked(&body));
             let keyed = turn_context(&asked, DEFAULT_MODEL);
             proptest::prop_assert_eq!(&keyed[1..], &messages[..]);
             let at = snapshot_at(&body);

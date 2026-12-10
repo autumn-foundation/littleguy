@@ -112,7 +112,10 @@ input price.
 - **The conversation mark stays at five minutes.** The API needs each
   one-hour mark before each five-minute mark, and the system prompt comes
   before the messages. The conversation changes on each turn, so an hour
-  buys it little.
+  buys it little. ADR `the-conversation-is-cached-across-messages` later
+  marks the opening of each op for `prefix_cache_ttl`, so the next op
+  reads the conversation through it. The top-level mark stays at five
+  minutes, and a one-shot request no longer carries it.
 - **`[model] prefix_cache_ttl` picks the lifetime**, `1h` or `5m`, as
   does `--prefix-cache-ttl` and `LG_PREFIX_CACHE_TTL`. The config wins
   over the flag, as for each key of `[model]` (ADR 0060). A change needs

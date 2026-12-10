@@ -189,6 +189,15 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     assert_eq!(replayed["content"][0]["type"], "thinking");
     assert_eq!(replayed["content"][0]["signature"], "sig-1");
     assert_eq!(replayed["content"][1]["text"], "hello");
+    // The first ask is one-shot and carries no mark on the conversation.
+    // The second one marks the opening of each message for the hour, and
+    // its last block carries a mark, so the top level carries none.
+    assert!(head.body.get("cache_control").is_none());
+    let hour = json!({"type": "ephemeral", "ttl": "1h"});
+    let next = &requests[1].body;
+    assert_eq!(next["messages"][0]["content"][0]["cache_control"], hour);
+    assert_eq!(next["messages"][2]["content"][0]["cache_control"], hour);
+    assert!(next.get("cache_control").is_none());
     Ok(())
 }
 
@@ -243,9 +252,15 @@ async fn claude_keeps_tier_0_for_an_hour_unless_told_five_minutes() -> TestResul
         requests[1].body["system"][0]["cache_control"],
         json!({"type": "ephemeral"})
     );
-    // The transcript mark stays at five minutes, after the hour mark.
+    // One question with no tools is one-shot: nothing reads a mark on the
+    // conversation, so it carries none.
     for request in &requests {
-        assert_eq!(request.body["cache_control"], json!({"type": "ephemeral"}));
+        assert!(request.body.get("cache_control").is_none());
+        assert!(
+            request.body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
     }
     Ok(())
 }
@@ -277,6 +292,10 @@ async fn claude_on_openrouter_keeps_tier_0_for_the_ttl_it_is_given() -> TestResu
         requests[1].body["messages"][0]["content"][0]["cache_control"],
         json!({"type": "ephemeral"})
     );
+    // A one-shot ask carries no mark on the conversation.
+    for request in &requests {
+        assert!(request.body.get("cache_control").is_none());
+    }
     Ok(())
 }
 

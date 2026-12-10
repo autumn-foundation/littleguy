@@ -84,6 +84,9 @@ message.
   `memory` tool. So a tick still misses the cache of a chat at the tools.
   The snapshot no longer adds a second cause.
 - The automatic breakpoint caches the growing conversation as before. The
-  request uses the same two breakpoints.
+  request uses the same two breakpoints. ADR
+  `the-conversation-is-cached-across-messages` adds marks on the openings
+  of the ops, and `claude::opening` finds them for the snapshot and the
+  marks alike.
 - Each kept thinking block misses once after the upgrade: its key held the
   snapshot in the head.

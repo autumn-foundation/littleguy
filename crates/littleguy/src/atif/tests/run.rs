@@ -80,7 +80,7 @@ async fn ask(daemon: &mut Daemon, id: &str, text: &str) -> String {
     };
     match daemon.handle_request(UID, request).await {
         Response::Reply { text, .. } => text,
-        other => panic!("no reply: {other:?}"),
+        _ => panic!("the op gave no reply"),
     }
 }
 

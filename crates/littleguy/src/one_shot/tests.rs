@@ -289,7 +289,7 @@ fn only_an_answer_before_the_op_means_that_the_task_ran_no_op() {
         Response::Duplicate { last_answer: None },
         Response::Dropped,
     ] {
-        assert!(ran_no_op(Ok(&response)), "{response:?}");
+        assert!(ran_no_op(Ok(&response)), "the response ran no op");
     }
     // These ran an op, or may have: the export checks its message id.
     for response in [
@@ -302,7 +302,7 @@ fn only_an_answer_before_the_op_means_that_the_task_ran_no_op() {
             reason: String::from("x"),
         },
     ] {
-        assert!(!ran_no_op(Ok(&response)), "{response:?}");
+        assert!(!ran_no_op(Ok(&response)), "the response ran an op");
     }
     assert!(!ran_no_op(Err(&Cut::Timeout(1))));
 }

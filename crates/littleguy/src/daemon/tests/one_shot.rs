@@ -65,7 +65,11 @@ async fn a_one_shot_daemon_waits_out_a_model_retry() {
     let mut daemon = open_with_model(&dir.path().join("lg.db"), &model).finishing_ops();
     let started = std::time::Instant::now();
     let response = daemon.handle_request(UID, request("f-1", "go")).await;
-    assert_eq!(reply_text(&response), "done", "{response:?}");
+    assert_eq!(
+        reply_text(&response),
+        "done",
+        "the op answers after the retry"
+    );
     assert_eq!(model.calls(), 2, "the retry ran");
     // The engine backs off two seconds. The daemon naps at most one second
     // at a time, so it never sleeps far past the retry.
@@ -87,7 +91,7 @@ async fn a_serving_daemon_leaves_the_retry_to_its_ticker() {
     // `lg serve` answers at once. Its ticker runs the retry later.
     assert!(
         matches!(response, Response::NoAnswer { .. }),
-        "{response:?}"
+        "lg serve answers at once"
     );
     assert_eq!(model.calls(), 1);
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -101,7 +105,7 @@ async fn a_one_shot_daemon_does_not_wait_on_a_call_that_cannot_retry() {
     let started = std::time::Instant::now();
     let response = daemon.handle_request(UID, request("f-3", "go")).await;
     let Response::NoAnswer { reason } = response else {
-        panic!("a failed op answered: {response:?}");
+        panic!("a failed op answered");
     };
     assert!(reason.contains("the provider is down"), "{reason}");
     assert_eq!(model.calls(), 1);

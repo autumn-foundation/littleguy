@@ -1361,7 +1361,7 @@ async fn with_approve_dangerous_code_with_the_network_never_waits() {
         .await;
     assert!(
         matches!(asked, Response::Waiting { .. }),
-        "a colleague's code still waits for the owner: {asked:?}"
+        "a colleague's code still waits for the owner"
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }

@@ -254,16 +254,16 @@ async fn the_code_gets_the_environment_of_lg_without_its_secrets() {
         .env
         .insert(String::from("FROM_CALL"), String::from("1"));
     let out = host.run(&request).await;
-    assert!(out.success(), "{out:?}");
+    assert!(out.success(), "env failed");
     for secret in ["lg-secret", "sk-openai", "sk-ant", "ghp-secret", "LG_"] {
-        assert!(!out.stdout.contains(secret), "{secret}: {}", out.stdout);
+        assert!(!out.stdout.contains(secret), "the code saw a secret");
     }
     let lines: Vec<&str> = out.stdout.lines().collect();
     for kept in ["KEEP_ME=yes", "HOME=/home/owner", "FROM_CALL=1"] {
-        assert!(lines.contains(&kept), "{kept}: {}", out.stdout);
+        assert!(lines.contains(&kept), "{kept} is missing");
     }
     let pwd = format!("PWD={}", host.work.path().display());
-    assert!(lines.contains(&pwd.as_str()), "{}", out.stdout);
+    assert!(lines.contains(&pwd.as_str()), "PWD is not the work folder");
 }
 
 #[tokio::test]

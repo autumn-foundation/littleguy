@@ -88,9 +88,12 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(discord, slack, camel);
     keep!(san_mateo, google);
     live!(memory, brief, heartbeat, skills, projects);
-    profile!(tools);
+    profile!(tools, research);
     keep!(sandbox, scripts);
     live!(approvals, flow);
+    // `patches` and `api` name San Mateo integrations and shape the tools,
+    // so they belong with `tools` and the profile.
+    profile!(patches, api);
     keep!(mcp);
     live!(refine, council, runs);
     keep!(ui, hooks, chat_relay, durability, telemetry);
@@ -102,12 +105,76 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     }
 }
 
+/// Fails to build when a field is added to [`Config`] and left out of the
+/// lists in [`merge`].
+///
+/// A field in none of `keep!`, `live!` and `profile!` takes its new value
+/// with no record: `applied`, `restart` and `profile` stay empty, so the
+/// reload reports that nothing changed while the running daemon has already
+/// taken the value. The destructure below names every field and uses no
+/// `..`, so a new field stops the build here. Add it to a list in [`merge`],
+/// then add it below.
+const _: () = {
+    #[allow(dead_code, reason = "the destructure is the check")]
+    fn every_field_is_classified(config: &Config) {
+        let Config {
+            owner: _,
+            system: _,
+            user: _,
+            window: _,
+            max_steps: _,
+            max_request_bytes: _,
+            clock: _,
+            compaction: _,
+            research: _,
+            discord: _,
+            slack: _,
+            chat_relay: _,
+            camel: _,
+            san_mateo: _,
+            google: _,
+            api: _,
+            patches: _,
+            projects: _,
+            memory: _,
+            brief: _,
+            heartbeat: _,
+            skills: _,
+            tools: _,
+            sandbox: _,
+            scripts: _,
+            approvals: _,
+            flow: _,
+            mcp: _,
+            model: _,
+            refine: _,
+            council: _,
+            runs: _,
+            ui: _,
+            hooks: _,
+            durability: _,
+            telemetry: _,
+        } = config;
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(text: &str) -> Config {
         Config::parse(&format!("owner = \"mark\"\n{text}")).unwrap()
+    }
+
+    #[test]
+    fn a_research_and_api_change_applies_at_once() {
+        // Both were in no list: the reload reported nothing and the running
+        // daemon took the value anyway.
+        let merge = merge(&parse(""), parse("[research]\nconcurrency = 4"));
+        assert_eq!(merge.profile, ["research"]);
+        assert!(!merge.is_empty(), "the owner is told that it changed");
+        assert_eq!(merge.applied, [] as [&str; 0]);
+        assert_eq!(merge.restart, [] as [&str; 0]);
     }
 
     #[test]

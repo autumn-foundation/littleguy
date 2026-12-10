@@ -116,7 +116,7 @@ pub fn labelled(blocks: &[MemoryBlock]) -> bool {
 }
 
 /// What the assistant does to make room in `due`. `notes` says whether it
-/// has `write_note`, and `labelled` whether an entry has flow labels (see
+/// has the `note` tool, and `labelled` whether an entry has flow labels (see
 /// [`labelled`]). With `alone`, the section ends with the reply line of a
 /// tick.
 #[must_use]
@@ -152,8 +152,8 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
         );
     } else if notes {
         text.push_str(
-            "3. Move detail that you do not need in each message into a note with \
-             write_note. Keep one line in the block that names the note.\n",
+            "3. Move detail that you do not need in each message into a note with the \
+             note tool. Keep one line in the block that names the note.\n",
         );
     }
     text.push_str(
@@ -436,7 +436,7 @@ mod tests {
         );
         assert!(text.contains("Merge entries that say the same thing."));
         assert!(text.contains("Shorten each long entry to one line."));
-        assert!(text.contains("write_note"));
+        assert!(text.contains("note tool"));
         assert!(text.contains("The owner sees each entry that leaves a block."));
         assert!(text.ends_with("unless the owner should know something now."));
         let inside = section(&found, true, false, false);
@@ -456,9 +456,9 @@ mod tests {
             target: 70,
         }];
         let text = section(&found, true, true, true);
-        assert!(!text.contains("write_note"), "{text}");
+        assert!(!text.contains("note tool"), "{text}");
         assert!(text.contains("A note keeps no flow labels"));
-        assert!(!section(&found, false, false, true).contains("write_note"));
+        assert!(!section(&found, false, false, true).contains("note tool"));
     }
 
     fn recorded() -> (Recorded, Arc<SqliteStores>) {

@@ -6256,7 +6256,7 @@ mod tests {
                 UID,
                 request(
                     "h-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -6335,7 +6335,7 @@ mod tests {
                 UID,
                 request(
                     "u-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -6886,7 +6886,7 @@ mod tests {
                 UID,
                 request(
                     "w-1",
-                    r#"use wake_me {"in_minutes": 10, "about": "check the deploy"}"#,
+                    r#"use wake {"action": "book", "in_minutes": 10, "about": "check the deploy"}"#,
                 ),
             )
             .await;
@@ -6967,7 +6967,7 @@ mod tests {
                     UID,
                     request(
                         "r-1",
-                        r#"use wake_me {"in_minutes": 30, "about": "check CI"}"#,
+                        r#"use wake {"action": "book", "in_minutes": 30, "about": "check CI"}"#,
                     ),
                 )
                 .await;
@@ -7002,7 +7002,7 @@ mod tests {
         }
         assert_eq!(stores.pending_wakes().unwrap(), []);
 
-        // The tick log has it, and so does recent_wakes.
+        // The tick log has it, and so does the wakes view of run_log.
         #[cfg(feature = "self-debug")]
         {
             let ticks = stores.recent_ticks(5).unwrap();
@@ -7015,7 +7015,7 @@ mod tests {
                 "it ended the booked wake"
             );
             let seen = daemon
-                .handle_request(UID, request("r-2", "use recent_wakes {}"))
+                .handle_request(UID, request("r-2", r#"use run_log {"view": "wakes"}"#))
                 .await;
             assert!(reply_text(&seen).contains(r#""kind":"follow-up""#));
         }
@@ -7084,7 +7084,7 @@ mod tests {
                 UID,
                 request(
                     "t-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -7130,7 +7130,7 @@ mod tests {
         let mut config = heartbeat_config();
         if let Some(beat) = config.heartbeat.as_mut() {
             beat.prompt = String::from(
-                r#"use write_note {"name": "heartbeat-design", "text": "Fixed on a tick."}"#,
+                r#"use note {"action": "write", "name": "heartbeat-design", "text": "Fixed on a tick."}"#,
             );
         }
         let mut daemon = Daemon::open(
@@ -7148,7 +7148,7 @@ mod tests {
                 UID,
                 request(
                     "p-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -7191,7 +7191,7 @@ mod tests {
                 UID,
                 request(
                     "p-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -7245,7 +7245,7 @@ mod tests {
                 UID,
                 request(
                     "p-1",
-                    r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
                 ),
             )
             .await;
@@ -7261,7 +7261,7 @@ mod tests {
             "{outcome}"
         );
         assert!(
-            !outcome.contains("add_idea"),
+            !outcome.contains(", plan") && !outcome.contains("called plan"),
             "the person's call is not the tick's"
         );
     }
@@ -7840,7 +7840,10 @@ mod tests {
             .handle_request(UID, request("r-1", "my secret is plum"))
             .await;
         let runs = daemon
-            .handle_request(UID, request("r-2", "use recent_runs {\"limit\": 5}"))
+            .handle_request(
+                UID,
+                request("r-2", r#"use run_log {"view": "runs", "limit": 5}"#),
+            )
             .await;
         let runs: serde_json::Value =
             serde_json::from_str(reply_text(&runs).strip_prefix("log: ").unwrap()).unwrap();
@@ -7870,7 +7873,7 @@ mod tests {
         );
 
         let failed = daemon
-            .handle_request(UID, request("r-4", "use failed_attempts {}"))
+            .handle_request(UID, request("r-4", r#"use run_log {"view": "failures"}"#))
             .await;
         assert_eq!(reply_text(&failed), "log: {\"failures\":[]}");
     }
@@ -7903,7 +7906,10 @@ mod tests {
         let tried = daemon
             .handle_request(
                 UID,
-                request("p-1", r#"use add_idea {"title": "T", "body": "B"}"#),
+                request(
+                    "p-1",
+                    r#"use plan {"action": "add_idea", "title": "T", "body": "B"}"#,
+                ),
             )
             .await;
         assert!(!reply_text(&tried).starts_with("ok"));
@@ -7923,7 +7929,7 @@ mod tests {
                 UID,
                 request(
                     "p-1",
-                    r#"use add_idea {"title": "Docs links", "body": "They rot."}"#,
+                    r#"use plan {"action": "add_idea", "title": "Docs links", "body": "They rot."}"#,
                 ),
             )
             .await;
@@ -7933,7 +7939,7 @@ mod tests {
                 UID,
                 request(
                     "p-2",
-                    r#"use research_idea {"idea": 1, "note": "3 are broken."}"#,
+                    r#"use plan {"action": "research_idea", "idea": 1, "note": "3 are broken."}"#,
                 ),
             )
             .await;
@@ -7942,7 +7948,7 @@ mod tests {
                 UID,
                 request(
                     "p-3",
-                    r#"use propose_goal {"title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
                 ),
             )
             .await;
@@ -7985,7 +7991,7 @@ mod tests {
                 UID,
                 request(
                     "p-4",
-                    r#"use goal_progress {"goal": 1, "note": "Fixed.", "finished": true}"#,
+                    r#"use plan {"action": "goal_progress", "goal": 1, "note": "Fixed.", "finished": true}"#,
                 ),
             )
             .await;
@@ -8010,11 +8016,11 @@ mod tests {
         for (id, text) in [
             (
                 "p-1",
-                r#"use add_idea {"title": "Docs links", "body": "Do they rot?"}"#,
+                r#"use plan {"action": "add_idea", "title": "Docs links", "body": "Do they rot?"}"#,
             ),
             (
                 "p-2",
-                r#"use add_idea {"title": "Other", "body": "Still open."}"#,
+                r#"use plan {"action": "add_idea", "title": "Other", "body": "Still open."}"#,
             ),
         ] {
             daemon.handle_request(UID, request(id, text)).await;
@@ -8024,7 +8030,7 @@ mod tests {
                 UID,
                 request(
                     "p-3",
-                    r#"use conclude_idea {"idea": 1, "note": "No: all links resolve."}"#,
+                    r#"use plan {"action": "conclude_idea", "idea": 1, "note": "No: all links resolve."}"#,
                 ),
             )
             .await;
@@ -8181,7 +8187,7 @@ mod tests {
                 UID,
                 request(
                     "c-1",
-                    r#"use propose_goal {"title": "Steal the seal", "why": "The crown needs it."}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Steal the seal", "why": "The crown needs it."}"#,
                 ),
             )
             .await;
@@ -8216,7 +8222,7 @@ mod tests {
                 UID,
                 request(
                     "c-3",
-                    r#"use propose_goal {"title": "Burn the inn", "why": "Fun."}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Burn the inn", "why": "Fun."}"#,
                 ),
             )
             .await;
@@ -8240,7 +8246,7 @@ mod tests {
                 UID,
                 request(
                     "c-5",
-                    r#"use propose_goal {"title": "Read the letter", "why": "A page said so."}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Read the letter", "why": "A page said so."}"#,
                 ),
             )
             .await;
@@ -8302,7 +8308,7 @@ mod tests {
                 UID,
                 request(
                     "t-2",
-                    r#"use propose_goal {"title": "Read the letter", "why": "A page said so."}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Read the letter", "why": "A page said so."}"#,
                 ),
             )
             .await;
@@ -8331,7 +8337,7 @@ mod tests {
                 UID,
                 request(
                     "t-3",
-                    r#"use propose_goal {"title": "Steal the seal", "why": "The crown."}"#,
+                    r#"use plan {"action": "propose_goal", "title": "Steal the seal", "why": "The crown."}"#,
                 ),
             )
             .await;
@@ -8366,7 +8372,10 @@ mod tests {
         daemon
             .handle_request(
                 UID,
-                request("b-1", r#"use propose_goal {"title": "T", "why": "W"}"#),
+                request(
+                    "b-1",
+                    r#"use plan {"action": "propose_goal", "title": "T", "why": "W"}"#,
+                ),
             )
             .await;
         daemon.tick().await.unwrap();
@@ -8481,11 +8490,11 @@ mod tests {
         assert_eq!(drafts[0]["id"], id);
         assert!(drafts[0].get("body").is_none(), "the listing has no body");
 
-        // read_skill_draft returns the whole draft.
+        // list_plans with a draft returns the whole draft.
         let read = daemon
             .handle_request(
                 UID,
-                request("r-3", &format!(r#"use read_skill_draft {{"id": {id}}}"#)),
+                request("r-3", &format!(r#"use list_plans {{"draft": {id}}}"#)),
             )
             .await;
         let read: serde_json::Value =
@@ -8499,13 +8508,10 @@ mod tests {
         let missing = daemon
             .handle_request(
                 UID,
-                request(
-                    "r-4",
-                    &format!(r#"use read_skill_draft {{"id": {}}}"#, id + 1),
-                ),
+                request("r-4", &format!(r#"use list_plans {{"draft": {}}}"#, id + 1)),
             )
             .await;
-        assert!(reply_text(&missing).contains("list_plans lists the waiting drafts"));
+        assert!(reply_text(&missing).contains("list_plans with no draft lists the waiting drafts"));
 
         // A declined draft no longer reads.
         assert!(matches!(
@@ -8517,7 +8523,7 @@ mod tests {
         let declined = daemon
             .handle_request(
                 UID,
-                request("r-5", &format!(r#"use read_skill_draft {{"id": {id}}}"#)),
+                request("r-5", &format!(r#"use list_plans {{"draft": {id}}}"#)),
             )
             .await;
         assert!(reply_text(&declined).contains(&format!("no skill draft {id} waits")));

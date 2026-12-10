@@ -1,8 +1,8 @@
 //! The look-back list of the owner (ADR `the-owner-looks-back`).
 //!
 //! The daemon writes one row to the tick log for each tick that it saw
-//! end. Only the assistant read the log, through `recent_wakes`. This read
-//! shows it to the owner: a tally of each kind of tick in a window, and
+//! end. Only the assistant read the log, through the `wakes` view of
+//! `run_log`. This read shows it to the owner: a tally of each kind of tick in a window, and
 //! the newest ticks with their outcomes. It changes nothing.
 //!
 //! The log keeps the newest [`MAX_ROWS`] rows. When it is full and its

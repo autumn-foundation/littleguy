@@ -162,7 +162,7 @@ async fn a_heartbeat_tick_runs_a_blessed_script() {
             UID,
             request(
                 "p-2",
-                r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
             ),
         )
         .await;

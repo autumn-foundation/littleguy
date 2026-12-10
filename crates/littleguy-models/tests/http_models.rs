@@ -192,6 +192,35 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     Ok(())
 }
 
+/// A turn directory that cannot be written costs the restart its replay,
+/// not the paid call (ADR `the-turn-key-binds-tools-and-model`).
+#[tokio::test]
+async fn a_turn_dir_that_cannot_be_written_does_not_fail_the_chat() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer("hello")),
+        Canned::json(200, &answer("again")),
+    ])
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, b"x")?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .turn_dir(file.join("turns"));
+    let first = model.chat(&ask("hi")).await?;
+    assert_eq!(first.content, vec![ContentPart::Text("hello".into())]);
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    // The memory still replays the thinking block.
+    let replayed = &seen(&log)?[1].body["messages"][1];
+    assert_eq!(replayed["content"][0]["signature"], "sig-1");
+    Ok(())
+}
+
 #[tokio::test]
 async fn claude_keeps_tier_0_for_an_hour_unless_told_five_minutes() -> TestResult {
     let (endpoint, log) = serve(vec![

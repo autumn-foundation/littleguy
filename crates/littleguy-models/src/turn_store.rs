@@ -3,20 +3,80 @@
 //! A turn file is a cache of blocks that the API wants back. A lost file
 //! costs a replay, not data. So the helpers write through a rename and
 //! refuse a symlink, and the reader turns every failure into a miss.
+//! [`prune`] removes the files that nothing replays any more.
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
 /// The SHA-256 of `key`, in hex.
 pub fn hashed(key: &str) -> String {
-    Sha256::digest(key.as_bytes())
+    hex(&Sha256::digest(key.as_bytes()))
+}
+
+/// `bytes` in lower-case hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes
         .iter()
-        .fold(String::with_capacity(64), |mut text, byte| {
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
             let _ = write!(text, "{byte:02x}");
             text
         })
+}
+
+/// A running SHA-256 over pieces, one after another. A clone carries the
+/// state, so the digest after each piece costs no second pass.
+#[derive(Debug, Clone, Default)]
+pub struct Chain(Sha256);
+
+impl Chain {
+    /// Add `piece` to the chain.
+    pub fn push(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+
+    /// The digest of every piece so far, in hex.
+    pub fn digest(&self) -> String {
+        hex(&self.0.clone().finalize())
+    }
+}
+
+/// Remove each turn file and each scratch file in `dir` that changed
+/// before `now - max_age`. Return how many went.
+///
+/// Only a regular file whose name ends in `.json` or `.tmp` goes. A
+/// symlink, a directory and every other file stay. A file that cannot go
+/// stays too: a lost turn costs a replay, and a kept one costs disk.
+///
+/// # Errors
+///
+/// Returns an error when `dir` cannot be listed. A missing directory has
+/// nothing to prune.
+pub fn prune(dir: &Path, max_age: Duration, now: SystemTime) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let Some(cutoff) = now.checked_sub(max_age) else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "tmp");
+        let old = std::fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.file_type().is_file() && meta.modified().is_ok_and(|at| at < cutoff)
+        });
+        if ours && old && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// The bytes of the regular file at `path`, or `None` when it does not
@@ -117,6 +177,53 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(read_regular(&link).is_err());
         assert!(read_regular(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_chain_digest_is_the_hash_of_its_pieces_so_far() {
+        let mut chain = Chain::default();
+        assert_eq!(chain.digest(), hashed(""));
+        chain.push(b"ab");
+        let after_ab = chain.digest();
+        chain.push(b"c");
+        assert_eq!(after_ab, hashed("ab"));
+        assert_eq!(chain.digest(), hashed("abc"));
+    }
+
+    /// A file at `path` with `bytes`, last changed `age` ago.
+    fn aged(path: &Path, age: Duration) {
+        let file = std::fs::File::create(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn pruning_removes_only_old_turn_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let week = Duration::from_hours(7 * 24);
+        let old = week + Duration::from_secs(60);
+        let fresh = Duration::from_secs(60);
+        aged(&dir.path().join("old.json"), old);
+        aged(&dir.path().join(".old.json.1.0.tmp"), old);
+        aged(&dir.path().join("new.json"), fresh);
+        aged(&dir.path().join("notes.txt"), old);
+        std::fs::create_dir(dir.path().join("sub.json")).unwrap();
+        let target = dir.path().join("notes.txt");
+        std::os::unix::fs::symlink(&target, dir.path().join("link.json")).unwrap();
+        let removed = prune(dir.path(), week, SystemTime::now()).unwrap();
+        assert_eq!(removed, 2);
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["link.json", "new.json", "notes.txt", "sub.json"]);
+        // A missing directory has nothing to prune.
+        assert_eq!(
+            prune(&dir.path().join("none"), week, SystemTime::now()).unwrap(),
+            0
+        );
+        // A file that is not a directory cannot be listed.
+        assert!(prune(&target, week, SystemTime::now()).is_err());
     }
 
     #[test]

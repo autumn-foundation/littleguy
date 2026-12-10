@@ -148,3 +148,7 @@ when the API says why a request missed. The histogram
 `lg.model.cache.tokens` holds the reads and writes of each call by
 `lg.cache.kind`. The ledger prices each Claude call with its exact split
 of five-minute and one-hour writes.
+
+The turn key now hashes the tools and the model too (ADR
+`the-turn-key-binds-tools-and-model`), so the thinking blocks saved
+before that change miss once.

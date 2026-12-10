@@ -54,6 +54,14 @@ impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
             .get(key)
             .cloned()
     }
+
+    /// Drop `key`, as a lost entry. A test uses it.
+    #[cfg(test)]
+    pub fn remove(&self, key: &K) {
+        let mut entries = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.map.remove(key);
+        entries.order.retain(|kept| kept != key);
+    }
 }
 
 #[cfg(test)]

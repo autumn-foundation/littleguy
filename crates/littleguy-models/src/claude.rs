@@ -19,10 +19,20 @@
 //! The adapter's `ChatMessage` carries text, tool calls and tool results. It
 //! has no place for a thinking block, and the API wants each thinking block
 //! back unchanged in a tool loop. So the model keeps each raw assistant turn.
-//! Its key is the hash of the messages before it and of its own text and
-//! tool calls. Two turns with the same text in two conversations then keep
+//! Its key is the hash of what the signature of a thinking block binds: the
+//! system prompt, the tools as a set sorted by name, the model and the
+//! messages before the turn. The key hashes the turn's own text and tool
+//! calls too. Two turns with the same text in two conversations then keep
 //! their own blocks. The next request finds the turn by the same hash and
-//! sends the raw blocks. With a turn directory, the turns survive a restart.
+//! sends the raw blocks (ADR `the-turn-key-binds-tools-and-model`).
+//!
+//! A raw turn also keeps the digest of the messages that went before it,
+//! raw blocks included. It replays only after the same messages. So an
+//! earlier turn that lost its blocks drops every later turn that was signed
+//! after them, and the API never sees a thinking block missing from the
+//! middle of the history. A response from a fallback model keeps no raw
+//! blocks: another model signed them. With a turn directory, the turns
+//! survive a restart, and a file older than a week goes.
 //!
 //! The model prices each call from its own rate table, with the exact split
 //! of five-minute and one-hour cache writes (ADR
@@ -33,8 +43,9 @@
 //! records it on the span of the call as `lg.cache.miss_reason`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -45,6 +56,7 @@ use serde_json::{Value, json};
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, system_blocks};
 use crate::price::{self, CacheWrites};
 use crate::recent::Recent;
+use crate::turn_store::Chain;
 
 /// The default model. Only this model gets the effort and the fallback.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -94,6 +106,19 @@ const KEPT_COSTS: usize = 256;
 /// The most response ids that the model keeps. One conversation needs
 /// only its newest turn, so this covers many conversations.
 const KEPT_IDS: usize = 1_024;
+
+/// The most raw turns that the model keeps in memory. The engine keeps a
+/// window of 40 messages, so one conversation replays at most 20 turns.
+/// A turn holds a signed thinking block of some kilobytes, so the cap
+/// keeps the memory small. The turn directory holds the rest.
+const KEPT_TURNS: usize = 1_024;
+
+/// How long a turn file stays. A conversation idle for a week has a new
+/// memory snapshot and a trimmed window, so its old turns miss anyway.
+const TURN_FILE_AGE: Duration = Duration::from_hours(7 * 24);
+
+/// How often the model prunes the turn directory.
+const PRUNE_EVERY: Duration = Duration::from_hours(24);
 
 /// The token counts of `usage`, as a key.
 const fn usage_key(usage: &TokenUsage) -> UsageKey {
@@ -224,23 +249,38 @@ impl ClaudeModel {
             self.turns.get(before, visible)
         });
         if self.diagnostics.unwrap_or(self.endpoint == ENDPOINT) {
-            let previous = newest_turn_key(request).and_then(|key| self.ids.get(&key));
+            let previous = newest_turn_key(request, &self.model).and_then(|key| self.ids.get(&key));
             body["diagnostics"] = json!({"previous_message_id": previous});
         }
         body
     }
 
-    /// Map a whole message body. Keep its raw turn for a replay, its id for
-    /// the next diagnostics and its cost for the ledger.
-    fn finish(&self, request: &ChatRequest, body: &Value) -> Result<ChatResponse, AgentError> {
+    /// Map a whole message body. `sent` is the body of the request that got
+    /// it. Keep its raw turn for a replay, its id for the next diagnostics
+    /// and its cost for the ledger.
+    ///
+    /// The call is paid for, so a turn that cannot reach the disk only logs
+    /// a warning. The turn still replays from memory.
+    fn finish(
+        &self,
+        request: &ChatRequest,
+        sent: &Value,
+        body: &Value,
+    ) -> Result<ChatResponse, AgentError> {
         let response = parse_response(body)?;
-        let context = turn_context(request);
+        let context = turn_context(request, &self.model);
         if let Some(id) = body["id"].as_str() {
             let key = turn_key(&context, &visible(&turn_blocks(body)));
             self.ids.put(key, id.to_owned());
         }
-        if let Some((key, raw)) = replayable(&context, body) {
-            self.turns.put(key, raw)?;
+        let messages = sent["messages"].as_array().map_or(&[][..], Vec::as_slice);
+        if let Some((key, raw)) = replayable(&context, body, &self.model, messages)
+            && let Err(error) = self.turns.put(key, raw)
+        {
+            tracing::warn!(
+                %error,
+                "a raw turn is not on disk, so it replays only until a restart"
+            );
         }
         self.costs.put(
             usage_key(&response.usage),
@@ -319,11 +359,11 @@ fn count(value: &Value) -> u32 {
     u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
-/// The turn key of the newest assistant turn of `request`, as the replay
-/// finds it. `None` when the request holds no assistant turn.
+/// The turn key of the newest assistant turn of `request` to `model`, as
+/// the replay finds it. `None` when the request holds no assistant turn.
 #[must_use]
-pub fn newest_turn_key(request: &ChatRequest) -> Option<String> {
-    let keyed = turn_context(request);
+pub fn newest_turn_key(request: &ChatRequest, model: &str) -> Option<String> {
+    let keyed = turn_context(request, model);
     let index = keyed.iter().rposition(|m| m["role"] == "assistant")?;
     let shown = keyed[index]["content"]
         .as_array()
@@ -338,11 +378,11 @@ impl AgentModel for ClaudeModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.body(request);
-            let text = crate::http::read_body(self.send(&body).await?).await?;
+            let sent = self.body(request);
+            let text = crate::http::read_body(self.send(&sent).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
-            self.finish(request, &body)
+            self.finish(request, &sent, &body)
         })
     }
 
@@ -352,8 +392,8 @@ impl AgentModel for ClaudeModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(self.body(request));
-            let mut response = self.send(&body).await?;
+            let sent = streaming_body(self.body(request));
+            let mut response = self.send(&sent).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();
             let mut read = 0_usize;
@@ -377,7 +417,7 @@ impl AgentModel for ClaudeModel {
                 stream.event(&data, on_delta)?;
             }
             let body = stream.finish()?;
-            self.finish(request, &body)
+            self.finish(request, &sent, &body)
         })
     }
 
@@ -606,46 +646,107 @@ fn block_index(event: &Value) -> Result<usize, AgentError> {
         .ok_or_else(|| AgentError::new(ErrorKind::Decode, "a content-block event has no index"))
 }
 
+/// A raw assistant turn, kept for a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawTurn {
+    /// The [`sent_digest`] of the messages that went before the turn, as the
+    /// request that got it sent them.
+    pub sent_before: String,
+    /// The blocks of the turn as the API sent them.
+    pub blocks: Vec<Value>,
+}
+
+impl RawTurn {
+    /// The turn as a turn file holds it.
+    fn to_json(&self) -> Value {
+        json!({"sent_before": self.sent_before, "blocks": self.blocks})
+    }
+
+    /// The turn of a turn file. A file of another shape is a miss.
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            sent_before: value["sent_before"].as_str()?.to_owned(),
+            blocks: value["blocks"].as_array()?.clone(),
+        })
+    }
+}
+
 /// The raw assistant turns that hold more than text and tool calls.
-#[derive(Debug, Clone, Default)]
+///
+/// The memory keeps the newest turns and drops the oldest first. Within one
+/// conversation an older turn comes earlier, so the memory drops thinking
+/// from the front of a history. [`request_body`] then drops each later turn
+/// that followed the lost one.
+#[derive(Debug, Clone)]
 struct Turns {
     dir: Option<PathBuf>,
-    memory: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+    memory: Recent<String, RawTurn>,
+    /// When the model last pruned the turn directory.
+    pruned: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self::with_cap(KEPT_TURNS)
+    }
 }
 
 impl Turns {
+    /// A store that keeps at most `cap` turns in memory.
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            dir: None,
+            memory: Recent::new(cap),
+            pruned: Arc::default(),
+        }
+    }
+
     fn path(&self, key: &str) -> Option<PathBuf> {
         self.dir.as_ref().map(|dir| dir.join(format!("{key}.json")))
     }
 
-    fn put(&self, key: String, raw: Vec<Value>) -> Result<(), AgentError> {
-        if let Some(path) = self.path(&key) {
-            let store = |e: String| AgentError::new(ErrorKind::Unavailable, e);
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| store(e.to_string()))?;
-            }
-            let bytes = serde_json::to_vec(&raw).map_err(|e| store(e.to_string()))?;
-            crate::turn_store::write_atomic(&path, &bytes).map_err(store)?;
-        }
-        self.memory
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, raw);
-        Ok(())
+    /// Keep `raw` under `key`, in memory and then on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the turn file cannot be written. The memory keeps the
+    /// turn anyway.
+    fn put(&self, key: String, raw: RawTurn) -> Result<(), String> {
+        let bytes = raw.to_json().to_string();
+        let path = self.path(&key);
+        self.memory.put(key, raw);
+        let (Some(dir), Some(path)) = (&self.dir, path) else {
+            return Ok(());
+        };
+        self.prune_if_due(dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        crate::turn_store::write_atomic(&path, bytes.as_bytes())
     }
 
-    fn get(&self, before: &[Value], visible: &[Value]) -> Option<Vec<Value>> {
-        let key = turn_key(before, visible);
-        if let Some(raw) = self
-            .memory
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+    /// Prune `dir` once a day: on the first write, then each day after.
+    fn prune_if_due(&self, dir: &Path) {
         {
-            return Some(raw.clone());
+            let mut last = self.pruned.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        match crate::turn_store::prune(dir, TURN_FILE_AGE, SystemTime::now()) {
+            Ok(0) => {}
+            Ok(removed) => tracing::debug!(removed, "pruned old raw turns"),
+            Err(error) => tracing::warn!(%error, "cannot prune the old raw turns"),
+        }
+    }
+
+    fn get(&self, before: &[Value], visible: &[Value]) -> Option<RawTurn> {
+        let key = turn_key(before, visible);
+        if let Some(raw) = self.memory.get(&key) {
+            return Some(raw);
         }
         let bytes = crate::turn_store::read_regular(&self.path(&key)?).ok()??;
-        serde_json::from_slice(&bytes).ok()
+        RawTurn::from_json(&serde_json::from_slice(&bytes).ok()?)
     }
 }
 
@@ -690,24 +791,97 @@ fn visible(blocks: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The key and the raw blocks of a response that holds more than text and
+/// The key and the raw turn of a response that holds more than text and
 /// tool calls, such as a thinking block. `None` when nothing needs a replay.
 ///
-/// `before` is the [`turn_context`] of the request that got the response.
+/// `before` is the [`turn_context`] of the request that got the response,
+/// `model` the model it asked for and `sent` the messages it sent. A body
+/// from another model, after a server-side fallback, gives `None`: another
+/// model signed its thinking, so it cannot go back to `model`. A dated
+/// snapshot of `model` is the same model.
 #[must_use]
-pub fn replayable(before: &[Value], body: &Value) -> Option<(String, Vec<Value>)> {
+pub fn replayable(
+    before: &[Value],
+    body: &Value,
+    model: &str,
+    sent: &[Value],
+) -> Option<(String, RawTurn)> {
+    if body["model"]
+        .as_str()
+        .is_some_and(|served| price::bare(served) != price::bare(model))
+    {
+        return None;
+    }
     let blocks = turn_blocks(body);
     let shown = visible(&blocks);
-    (blocks.len() > shown.len()).then(|| (turn_key(before, &shown), blocks))
+    (blocks.len() > shown.len()).then(|| {
+        let raw = RawTurn {
+            sent_before: sent_digest(sent),
+            blocks,
+        };
+        (turn_key(before, &shown), raw)
+    })
 }
 
-/// What a turn key hashes before a turn: the system prompt, then the
-/// messages as [`wire_messages`] gives them. `eval` swaps the system prompt,
-/// so each prompt keeps its own raw blocks.
+/// The digest of `messages` as a request sends them, raw blocks included.
+/// A `cache_control` mark does not count: the API ignores the marks when it
+/// checks a signature.
 #[must_use]
-pub fn turn_context(request: &ChatRequest) -> Vec<Value> {
-    std::iter::once(json!({"system": system_text(request)}))
+pub fn sent_digest(messages: &[Value]) -> String {
+    let mut chain = Chain::default();
+    for message in messages {
+        push_message(&mut chain, message);
+    }
+    chain.digest()
+}
+
+/// Add `message` to `chain`, with no cache marks. One JSON object ends
+/// where the next begins, so the pieces need no separator.
+fn push_message(chain: &mut Chain, message: &Value) {
+    let mut unmarked = message.clone();
+    if let Some(blocks) = unmarked.get_mut("content").and_then(Value::as_array_mut) {
+        for block in blocks {
+            if let Some(block) = block.as_object_mut() {
+                block.remove("cache_control");
+            }
+        }
+    }
+    chain.push(unmarked.to_string().as_bytes());
+}
+
+/// What a turn key hashes before a turn: a head, then the messages as
+/// [`wire_messages`] gives them.
+///
+/// The head holds what the signature of a thinking block binds besides the
+/// messages: the system prompt, the tools and `model`. The tools are the
+/// bytes of [`wire_tools`], sorted by name, because the signature binds
+/// them as a set. `eval` swaps the system prompt, so each prompt keeps its
+/// own raw blocks.
+#[must_use]
+pub fn turn_context(request: &ChatRequest, model: &str) -> Vec<Value> {
+    let mut tools = wire_tools(request);
+    tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let head = json!({"system": system_text(request), "tools": tools, "model": model});
+    std::iter::once(head)
         .chain(wire_messages(request))
+        .collect()
+}
+
+/// The tools of `request` as the API takes them, in their order. A stream
+/// adds `eager_input_streaming` to each, a delivery setting that binds
+/// nothing.
+#[must_use]
+pub fn wire_tools(request: &ChatRequest) -> Vec<Value> {
+    request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.input_schema,
+            })
+        })
         .collect()
 }
 
@@ -762,45 +936,42 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
         .collect()
 }
 
-/// The JSON body of one Messages API request. `replay` returns the raw
-/// blocks of an assistant turn from the [`turn_context`] before it and its
-/// text and tool-call blocks. Tier 0 stays in the cache for `ttl`.
+/// The JSON body of one Messages API request to `model`.
+///
+/// `replay` returns the raw turn of an assistant turn from the
+/// [`turn_context`] before it and its text and tool-call blocks. A raw turn
+/// goes back only after the same messages that went before it when it was
+/// kept. Tier 0 stays in the cache for `ttl`.
 #[must_use]
 pub fn request_body(
     request: &ChatRequest,
     model: &str,
     ttl: CacheTtl,
-    replay: impl Fn(&[Value], &[Value]) -> Option<Vec<Value>>,
+    replay: impl Fn(&[Value], &[Value]) -> Option<RawTurn>,
 ) -> Value {
     let system = system_text(request);
-    // The first entry is the system prompt, so a message at `index` of the
-    // wire has the context `keyed[..=index]` before it.
-    let keyed = turn_context(request);
-    let messages: Vec<Value> = keyed[1..]
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            if message["role"] != "assistant" {
-                return message.clone();
-            }
+    // The first entry is the head, so a message at `index` of the wire has
+    // the context `keyed[..=index]` before it.
+    let keyed = turn_context(request, model);
+    // The digest of the messages sent so far, one message at a time.
+    let mut chain = Chain::default();
+    let mut messages = Vec::with_capacity(keyed.len().saturating_sub(1));
+    for (index, message) in keyed.iter().enumerate().skip(1) {
+        let sent = if message["role"] == "assistant" {
             let shown = message["content"].as_array().cloned().unwrap_or_default();
-            replay(&keyed[..=index], &shown).map_or_else(
-                || message.clone(),
-                |raw| json!({"role": "assistant", "content": raw}),
-            )
-        })
-        .collect();
-    let tools: Vec<Value> = request
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-            })
-        })
-        .collect();
+            replay(&keyed[..index], &shown)
+                .filter(|raw| raw.sent_before == chain.digest())
+                .map_or_else(
+                    || message.clone(),
+                    |raw| json!({"role": "assistant", "content": raw.blocks}),
+                )
+        } else {
+            message.clone()
+        };
+        push_message(&mut chain, &sent);
+        messages.push(sent);
+    }
+    let tools = wire_tools(request);
     // No `temperature`: the current models refuse sampling settings. No
     // `thinking`: the model default is adaptive thinking. The top-level
     // `cache_control` caches the growing transcript for five minutes. A
@@ -926,6 +1097,34 @@ mod tests {
         }
     }
 
+    /// The body of `request` with the raw turns of `turns`.
+    fn replay_body(turns: &Turns, request: &ChatRequest) -> Value {
+        request_body(
+            request,
+            DEFAULT_MODEL,
+            CacheTtl::OneHour,
+            |before, shown| turns.get(before, shown),
+        )
+    }
+
+    /// Ask `request` with `turns`, as the model does, and keep the raw turn
+    /// of `response`. Return the body that went out.
+    fn ask_and_keep(turns: &Turns, request: &ChatRequest, response: &Value) -> Value {
+        let sent = replay_body(turns, request);
+        let messages = sent["messages"].as_array().unwrap();
+        let context = turn_context(request, DEFAULT_MODEL);
+        if let Some((key, raw)) = replayable(&context, response, DEFAULT_MODEL, messages) {
+            turns.put(key, raw).unwrap();
+        }
+        sent
+    }
+
+    /// Finish `body` as the answer to `request`, as the model does after a
+    /// call.
+    fn finish(model: &ClaudeModel, request: &ChatRequest, body: &Value) -> ChatResponse {
+        model.finish(request, &model.body(request), body).unwrap()
+    }
+
     #[test]
     fn a_request_with_no_cap_asks_for_the_most_that_the_model_takes() {
         assert_eq!(output_cap(DEFAULT_MODEL), MAX_OUTPUT_TOKENS);
@@ -1015,23 +1214,17 @@ mod tests {
         // The request that got the response held the messages before it.
         let mut asked = request();
         asked.messages.truncate(2);
-        let (key, raw) = replayable(&turn_context(&asked), &response).unwrap();
-        turns.put(key, raw).unwrap();
+        ask_and_keep(&turns, &asked, &response);
         // The adapter replays the turn as text and a tool call. The request
         // finds the raw turn and sends the thinking block first.
-        let body = request_body(
-            &request(),
-            DEFAULT_MODEL,
-            CacheTtl::OneHour,
-            |before, visible| turns.get(before, visible),
-        );
+        let body = replay_body(&turns, &request());
         let assistant = &body["messages"][1]["content"];
         assert_eq!(assistant[0]["type"], "thinking");
         assert_eq!(assistant[0]["signature"], "sig");
         assert_eq!(assistant[2]["id"], "toolu_1");
         // A turn with text and tool calls only needs no replay.
         let plain = json!({"type": "message", "content": [{"type": "text", "text": "x"}]});
-        assert!(replayable(&[], &plain).is_none());
+        assert!(replayable(&[], &plain, DEFAULT_MODEL, &[]).is_none());
     }
 
     /// Two conversations can end a turn with the same text and different
@@ -1056,8 +1249,7 @@ mod tests {
                 ],
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             });
-            let (key, raw) = replayable(&turn_context(&conversation(task)), &response).unwrap();
-            turns.put(key, raw).unwrap();
+            ask_and_keep(&turns, &conversation(task), &response);
         }
         for (task, signature) in [("Run experiment 1.", "one"), ("Run experiment 2.", "two")] {
             let mut next = conversation(task);
@@ -1065,12 +1257,7 @@ mod tests {
                 .push(ChatMessage::text(ChatRole::Assistant, "Done."));
             next.messages
                 .push(ChatMessage::text(ChatRole::User, "And now?"));
-            let body = request_body(
-                &next,
-                DEFAULT_MODEL,
-                CacheTtl::OneHour,
-                |before, visible| turns.get(before, visible),
-            );
+            let body = replay_body(&turns, &next);
             assert_eq!(body["messages"][1]["content"][0]["signature"], signature);
         }
     }
@@ -1098,8 +1285,7 @@ mod tests {
                 ],
                 "usage": {"input_tokens": 1, "output_tokens": 1}
             });
-            let (key, raw) = replayable(&turn_context(&conversation(system)), &response).unwrap();
-            turns.put(key, raw).unwrap();
+            ask_and_keep(&turns, &conversation(system), &response);
         }
         for (system, signature) in prompts {
             let mut next = conversation(system);
@@ -1107,12 +1293,7 @@ mod tests {
                 .push(ChatMessage::text(ChatRole::Assistant, "Done."));
             next.messages
                 .push(ChatMessage::text(ChatRole::User, "And now?"));
-            let body = request_body(
-                &next,
-                DEFAULT_MODEL,
-                CacheTtl::OneHour,
-                |before, visible| turns.get(before, visible),
-            );
+            let body = replay_body(&turns, &next);
             assert_eq!(body["messages"][1]["content"][0]["signature"], signature);
         }
     }
@@ -1124,7 +1305,10 @@ mod tests {
             dir: Some(dir.path().to_path_buf()),
             ..Turns::default()
         };
-        let raw = vec![json!({"type": "thinking", "thinking": "", "signature": "s"})];
+        let raw = RawTurn {
+            sent_before: sent_digest(&[]),
+            blocks: vec![json!({"type": "thinking", "thinking": "", "signature": "s"})],
+        };
         let shown = vec![json!({"type": "text", "text": "a"})];
         turns.put(turn_key(&[], &shown), raw.clone()).unwrap();
         let restarted = Turns {
@@ -1287,8 +1471,8 @@ mod tests {
             (40, 12)
         );
         // The thinking block keeps its signature for the replay.
-        let (_, raw) = replayable(&[], &body).unwrap();
-        assert_eq!(raw[0]["signature"], "sig");
+        let (_, raw) = replayable(&[], &body, DEFAULT_MODEL, &[]).unwrap();
+        assert_eq!(raw.blocks[0]["signature"], "sig");
     }
 
     #[test]
@@ -1432,7 +1616,7 @@ mod tests {
     fn a_call_is_priced_with_its_exact_cache_writes() {
         let model = ClaudeModel::new("sk-test");
         let clone = model.clone();
-        let usage = model.finish(&request(), &priced_body()).unwrap().usage;
+        let usage = finish(&model, &request(), &priced_body()).usage;
         // 8000 + 5000 + 15000 + 64000 + 20000 micro dollars.
         assert_eq!(model.cost_usd_micros(&usage), Some(112_000));
         // A usage the model did not answer prices every write at the
@@ -1465,7 +1649,7 @@ mod tests {
         assert_eq!(model.cost_usd_micros(&TokenUsage::new(1, 1)), None);
         let mut body = priced_body();
         body["model"] = json!("claude-haiku-9");
-        let usage = model.finish(&request(), &body).unwrap().usage;
+        let usage = finish(&model, &request(), &body).usage;
         assert_eq!(model.cost_usd_micros(&usage), None);
     }
 
@@ -1474,14 +1658,14 @@ mod tests {
         let model = ClaudeModel::new("sk-test");
         let mut body = priced_body();
         body["model"] = json!("claude-sonnet-5-5");
-        let usage = model.finish(&request(), &body).unwrap().usage;
+        let usage = finish(&model, &request(), &body).usage;
         // Half the Opus rates: 4000 + 2500 + 7500 + 32000 + 10000.
         assert_eq!(model.cost_usd_micros(&usage), Some(56_000));
         // A model the table does not know leaves the call unpriced, not
         // priced at the rates of the model that was asked.
         body["model"] = json!("claude-unknown-1");
         body["usage"]["output_tokens"] = json!(7);
-        let usage = model.finish(&request(), &body).unwrap().usage;
+        let usage = finish(&model, &request(), &body).usage;
         assert_eq!(model.cost_usd_micros(&usage), None);
     }
 
@@ -1514,7 +1698,7 @@ mod tests {
             "content": [{"type": "text", "text": "Done."}],
             "usage": {"input_tokens": 1, "output_tokens": 1}
         });
-        model.finish(&first_turn(), &answer).unwrap();
+        finish(&model, &first_turn(), &answer);
         let mut next = first_turn();
         next.messages
             .push(ChatMessage::text(ChatRole::Assistant, "Done."));
@@ -1587,5 +1771,342 @@ mod tests {
         assert_eq!(error_kind(409), ErrorKind::Unavailable);
         assert!(error_kind(503).is_retryable());
         assert!(!error_kind(400).is_retryable());
+    }
+
+    // The turn key binds what the signature binds (ADR
+    // `the-turn-key-binds-tools-and-model`).
+
+    /// A conversation of `answers` exchanges under the tools of
+    /// [`request`]. Exchange `n` is the answer `answer n` and the user
+    /// message `next n`.
+    fn talk(answers: usize) -> ChatRequest {
+        let mut talk = first_turn();
+        for n in 0..answers {
+            talk.messages.push(ChatMessage::text(
+                ChatRole::Assistant,
+                format!("answer {n}"),
+            ));
+            talk.messages
+                .push(ChatMessage::text(ChatRole::User, format!("next {n}")));
+        }
+        talk
+    }
+
+    /// An answer of `model` with a thinking block signed `signature` and the
+    /// text `text`.
+    fn thought(signature: &str, text: &str, model: &str) -> Value {
+        json!({
+            "type": "message",
+            "model": model,
+            "stop_reason": "end_turn",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": signature},
+                {"type": "text", "text": text}
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })
+    }
+
+    /// Whether each assistant message of `body` sends a thinking block.
+    fn replayed(body: &Value) -> Vec<bool> {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| m["content"][0]["type"] == "thinking")
+            .collect()
+    }
+
+    /// Keep `n` thinking turns of [`talk`] in `turns`. Return their keys.
+    fn keep_turns(turns: &Turns, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|j| {
+                let answer = thought(&format!("sig {j}"), &format!("answer {j}"), DEFAULT_MODEL);
+                ask_and_keep(turns, &talk(j), &answer);
+                newest_turn_key(&talk(j + 1), DEFAULT_MODEL).unwrap()
+            })
+            .collect()
+    }
+
+    fn tool(name: &str, description: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn changing_the_tools_or_the_model_drops_every_replayed_turn() {
+        let turns = Turns::default();
+        keep_turns(&turns, 2);
+        let next = talk(2);
+        assert_eq!(replayed(&replay_body(&turns, &next)), [true, true]);
+        let mut more = next.clone();
+        more.tools.push(tool("write_file", "Write a file."));
+        assert_eq!(replayed(&replay_body(&turns, &more)), [false, false]);
+        let mut described = next.clone();
+        described.tools[0].description = "Read one file.".into();
+        assert_eq!(replayed(&replay_body(&turns, &described)), [false, false]);
+        let other = request_body(&next, "claude-sonnet-5-5", CacheTtl::OneHour, |b, v| {
+            turns.get(b, v)
+        });
+        assert_eq!(replayed(&other), [false, false]);
+    }
+
+    #[test]
+    fn the_same_tools_in_another_order_keep_the_key() {
+        let turns = Turns::default();
+        let with_tools = |names: [&str; 2]| {
+            let mut talk = talk(1);
+            talk.tools = names.iter().map(|name| tool(name, "A tool.")).collect();
+            talk
+        };
+        let answer = thought("sig", "answer 0", DEFAULT_MODEL);
+        let mut first = with_tools(["search", "read_file"]);
+        first.messages.truncate(2);
+        ask_and_keep(&turns, &first, &answer);
+        let forward = with_tools(["search", "read_file"]);
+        let backward = with_tools(["read_file", "search"]);
+        assert_eq!(
+            turn_context(&forward, DEFAULT_MODEL)[0],
+            turn_context(&backward, DEFAULT_MODEL)[0]
+        );
+        assert_eq!(
+            newest_turn_key(&forward, DEFAULT_MODEL),
+            newest_turn_key(&backward, DEFAULT_MODEL)
+        );
+        assert_eq!(replayed(&replay_body(&turns, &backward)), [true]);
+    }
+
+    #[test]
+    fn the_key_hashes_the_tools_as_sent() {
+        let mut asked = talk(1);
+        asked.tools = vec![
+            tool("search", "Search the web."),
+            tool("read_file", "Read a file."),
+        ];
+        let head = &turn_context(&asked, DEFAULT_MODEL)[0];
+        assert_eq!(head["system"], json!(["You are a researcher."]));
+        assert_eq!(head["model"], DEFAULT_MODEL);
+        // The head holds the tools of the body, sorted by name.
+        let sent = streaming_body(replay_body(&Turns::default(), &asked));
+        let mut tools = sent["tools"].as_array().unwrap().clone();
+        for tool in &mut tools {
+            assert_eq!(tool["eager_input_streaming"], true);
+            tool.as_object_mut()
+                .unwrap()
+                .remove("eager_input_streaming");
+        }
+        tools.reverse();
+        assert_eq!(head["tools"], json!(tools));
+        assert_eq!(wire_tools(&asked), sent_tools(&asked));
+        // Each part of a tool changes the key.
+        let key = newest_turn_key(&asked, DEFAULT_MODEL);
+        let mut schema = asked.clone();
+        schema.tools[1].input_schema = json!({"type": "object", "required": ["path"]});
+        assert_ne!(newest_turn_key(&schema, DEFAULT_MODEL), key);
+        let mut renamed = asked.clone();
+        renamed.tools[1].name = "open_file".into();
+        assert_ne!(newest_turn_key(&renamed, DEFAULT_MODEL), key);
+        assert_ne!(newest_turn_key(&asked, "claude-opus-5"), key);
+    }
+
+    /// The tools of the plain body of `request`.
+    fn sent_tools(request: &ChatRequest) -> Vec<Value> {
+        replay_body(&Turns::default(), request)["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn a_fallback_answer_keeps_nothing_replayable() {
+        let mut answer = thought("other", "answer 0", "claude-sonnet-5-5");
+        answer["stop_reason"] = json!("tool_use");
+        answer["content"].as_array_mut().unwrap().push(json!({
+            "type": "tool_use", "id": "toolu_9", "name": "read_file", "input": {"path": "a"}
+        }));
+        let context = turn_context(&first_turn(), DEFAULT_MODEL);
+        assert!(replayable(&context, &answer, DEFAULT_MODEL, &[]).is_none());
+        // The text and the tool call still map.
+        let response = parse_response(&answer).unwrap();
+        assert_eq!(response.content.len(), 2);
+        assert_eq!(response.stop_reason, StopReason::ToolUse);
+        // A dated snapshot of the model asked for is the same model.
+        answer["model"] = json!("claude-opus-5-5-20261101");
+        assert!(replayable(&context, &answer, DEFAULT_MODEL, &[]).is_some());
+        // The model keeps no raw turn of a fallback answer.
+        let model = ClaudeModel::new("sk-test");
+        finish(
+            &model,
+            &talk(0),
+            &thought("other", "answer 0", "claude-sonnet-5-5"),
+        );
+        assert_eq!(replayed(&model.body(&talk(1))), [false]);
+        finish(&model, &talk(0), &thought("own", "answer 0", DEFAULT_MODEL));
+        assert_eq!(replayed(&model.body(&talk(1))), [true]);
+    }
+
+    #[test]
+    fn a_turn_dir_that_cannot_be_written_does_not_fail_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let model = ClaudeModel::new("sk-test").turn_dir(file.join("turns"));
+        let sent = model.body(&talk(0));
+        let answer = thought("sig", "answer 0", DEFAULT_MODEL);
+        assert!(model.finish(&talk(0), &sent, &answer).is_ok());
+        // The memory keeps the turn.
+        assert_eq!(replayed(&model.body(&talk(1))), [true]);
+    }
+
+    #[test]
+    fn the_memory_drops_the_oldest_turn_first() {
+        let turns = Turns::with_cap(2);
+        let shown = |n: u8| vec![json!({"type": "text", "text": n.to_string()})];
+        let raw = RawTurn {
+            sent_before: sent_digest(&[]),
+            blocks: vec![json!({"type": "thinking"})],
+        };
+        for n in 0..3 {
+            turns.put(turn_key(&[], &shown(n)), raw.clone()).unwrap();
+        }
+        assert_eq!(turns.get(&[], &shown(0)), None);
+        assert_eq!(turns.get(&[], &shown(1)), Some(raw.clone()));
+        assert_eq!(turns.get(&[], &shown(2)), Some(raw));
+        // The oldest turns of a conversation go first, so the rest replay.
+        let turns = Turns::with_cap(2);
+        keep_turns(&turns, 3);
+        assert_eq!(
+            replayed(&replay_body(&turns, &talk(3))),
+            [false, false, false]
+        );
+        let turns = Turns::with_cap(3);
+        keep_turns(&turns, 3);
+        assert_eq!(replayed(&replay_body(&turns, &talk(3))), [true, true, true]);
+    }
+
+    #[test]
+    fn a_turn_replays_only_after_the_messages_it_followed() {
+        let lose = |lost: usize| {
+            let turns = Turns::default();
+            let keys = keep_turns(&turns, 3);
+            turns.memory.remove(&keys[lost]);
+            replayed(&replay_body(&turns, &talk(3)))
+        };
+        // A lost turn drops every turn after it, never one in the middle.
+        assert_eq!(lose(0), [false, false, false]);
+        assert_eq!(lose(1), [true, false, false]);
+        assert_eq!(lose(2), [true, true, false]);
+    }
+
+    #[test]
+    fn a_cache_mark_does_not_change_the_sent_digest() {
+        let plain = [json!({"role": "user", "content": [{"type": "text", "text": "a"}]})];
+        let marked = [json!({"role": "user", "content": [
+            {"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}
+        ]})];
+        assert_eq!(sent_digest(&plain), sent_digest(&marked));
+        let other = [json!({"role": "user", "content": [{"type": "text", "text": "b"}]})];
+        assert_ne!(sent_digest(&plain), sent_digest(&other));
+    }
+
+    #[test]
+    fn a_turn_file_of_the_old_shape_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = Turns {
+            dir: Some(dir.path().to_path_buf()),
+            ..Turns::default()
+        };
+        let shown = vec![json!({"type": "text", "text": "a"})];
+        let key = turn_key(&[], &shown);
+        let old = json!([{"type": "thinking", "thinking": "", "signature": "s"}]);
+        std::fs::write(dir.path().join(format!("{key}.json")), old.to_string()).unwrap();
+        assert_eq!(turns.get(&[], &shown), None);
+    }
+
+    #[test]
+    fn a_write_prunes_the_old_turn_files_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = Turns {
+            dir: Some(dir.path().to_path_buf()),
+            ..Turns::default()
+        };
+        let age = TURN_FILE_AGE + Duration::from_secs(60);
+        let old = |name: &str| {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+        };
+        old("stale.json");
+        let raw = RawTurn {
+            sent_before: sent_digest(&[]),
+            blocks: Vec::new(),
+        };
+        turns.put("a".into(), raw.clone()).unwrap();
+        assert!(!dir.path().join("stale.json").exists());
+        assert!(dir.path().join("a.json").exists());
+        // The next prune waits a day.
+        old("later.json");
+        turns.put("b".into(), raw).unwrap();
+        assert!(dir.path().join("later.json").exists());
+    }
+
+    proptest::proptest! {
+        /// Whatever turns the store loses, a turn that replays follows
+        /// exactly the decisions that came before it when it was kept.
+        #[test]
+        fn replay_decisions_are_prefix_closed(
+            answers in proptest::collection::vec(
+                (proptest::bool::weighted(0.8), proptest::bool::weighted(0.2)),
+                1..7,
+            ),
+            losses in proptest::collection::vec(
+                proptest::collection::vec(proptest::bool::weighted(0.15), 7),
+                8,
+            ),
+        ) {
+            let turns = Turns::default();
+            // The decisions of the earlier turns in the request of each turn.
+            let mut decided: Vec<Vec<bool>> = Vec::new();
+            let mut keys: Vec<Option<String>> = Vec::new();
+            for (step, lost_now) in losses.iter().enumerate().take(answers.len() + 1) {
+                for (key, lost) in keys.iter().zip(lost_now) {
+                    if let (Some(key), true) = (key, lost) {
+                        turns.memory.remove(key);
+                    }
+                }
+                let asked = talk(step);
+                let body = replay_body(&turns, &asked);
+                let now = replayed(&body);
+                for (j, replays) in now.iter().enumerate() {
+                    if *replays {
+                        proptest::prop_assert_eq!(&now[..j], &decided[j][..]);
+                        proptest::prop_assert!(keys[j].is_some());
+                    }
+                }
+                let Some((thinks, falls_back)) = answers.get(step) else {
+                    break;
+                };
+                let text = format!("answer {step}");
+                let model = if *falls_back { "claude-sonnet-5-5" } else { DEFAULT_MODEL };
+                let answer = if *thinks {
+                    thought(&format!("sig {step}"), &text, model)
+                } else {
+                    json!({"type": "message", "model": model, "stop_reason": "end_turn",
+                           "content": [{"type": "text", "text": text}]})
+                };
+                let sent = body["messages"].as_array().unwrap();
+                let context = turn_context(&asked, DEFAULT_MODEL);
+                let kept = replayable(&context, &answer, DEFAULT_MODEL, sent);
+                proptest::prop_assert_eq!(kept.is_some(), *thinks && !*falls_back);
+                keys.push(kept.map(|(key, raw)| {
+                    turns.put(key.clone(), raw).unwrap();
+                    key
+                }));
+                decided.push(now);
+            }
+        }
     }
 }

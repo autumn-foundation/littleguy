@@ -1533,6 +1533,14 @@
           ],
           "type": "string"
         },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Variables of each `run_code`, `run_script` and job call. A variable\nthat the call sets wins. The engine names and `LD_*` are refused.",
+          "type": "object"
+        },
         "files": {
           "description": "What files the code of the `process` backend sees: `shared` (the\ndefault) or `private`.",
           "type": [
@@ -1563,6 +1571,16 @@
             "null"
           ]
         },
+        "path": {
+          "description": "Absolute folders before the `PATH` of each call, such as the `bin`\nfolder of a toolchain in `read_only`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "read_only": {
           "description": "More absolute paths that the code reads with `files = \"private\"`.",
           "items": {
@@ -1572,6 +1590,14 @@
             "array",
             "null"
           ]
+        },
+        "toolchains": {
+          "default": [],
+          "description": "Toolchains of the host that `lg serve` finds at start, such as\n`[\"rust\"]`. Each call gets their folders and variables, and their\nfiles read-only with `files = \"private\"`.",
+          "items": {
+            "$ref": "#/$defs/Toolchain"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1938,6 +1964,16 @@
         {
           "const": "workspace",
           "description": "A tick also changes the files of its own workspace. Each other tool\nthat writes or acts outside stays refused.",
+          "type": "string"
+        }
+      ]
+    },
+    "Toolchain": {
+      "description": "A toolchain of the host that `lg serve` finds at start, and gives to\neach call of the process backend (ADR `sandbox-toolchains`).",
+      "oneOf": [
+        {
+          "const": "rust",
+          "description": "The default Rust toolchain of the host: the `bin` folder of its\nsysroot, and the crates of its cargo home for offline builds.",
           "type": "string"
         }
       ]

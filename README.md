@@ -936,6 +936,81 @@ and it writes no workspace file back.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.
 
+## Toolchains from the host
+
+The short form names the toolchain, and `lg serve` finds it at start:
+
+```toml
+[sandbox]
+backend = "process"
+files = "private"
+approve = "local"
+toolchains = ["rust"]
+read_only = ["/home/sprite/src/myproject"]
+```
+
+`lg serve` asks the `rustc` of its own `PATH` (or of its cargo home) for
+the sysroot of the default toolchain. Each call then gets the `bin`
+folder of the sysroot, the variables below, and the sysroot and the
+`registry` and `git` folders of the cargo home read-only. A folder of
+`path` comes first, and a variable of `[sandbox.env]` wins. A host with
+no Rust logs a warning, and the rest of the sandbox still runs.
+[ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
+
+The long form names each path itself. With `files = "private"`,
+`read_only` mounts host folders in the new root of each call. `path` puts
+folders before the `PATH` of each call, and `[sandbox.env]` gives each
+call variables. A variable that the call sets wins. So the Rust toolchain
+of a Sprite builds a project with no setup in the script:
+
+```toml
+[sandbox]
+backend = "process"
+files = "private"
+approve = "local"
+read_only = [
+  "/home/sprite/.rustup",          # the toolchain
+  "/home/sprite/.cargo/registry",  # the crates that the Sprite holds
+  "/home/sprite/.cargo/git",       # the git crates that the Sprite holds
+  "/home/sprite/src/myproject",    # the project
+]
+path = ["/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]
+
+[sandbox.env]
+CARGO_HOME = "/home/sprite/.cargo"
+RUSTC = "/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc"
+RUSTC_WRAPPER = "/lib64/ld-linux-x86-64.so.2"
+RUSTFLAGS = "-Clinker-features=-lld"
+```
+
+The code then runs `cargo build --offline --locked --manifest-path
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+has no `/proc`, so three parts of the toolchain need help:
+
+- The rustup proxies in `~/.cargo/bin` do not start. `path` names the
+  `bin` folder of the toolchain instead.
+- `rustc` does not find its libraries. The loader runs it by path as
+  `RUSTC_WRAPPER`, and then finds them.
+- The `lld` of the toolchain does not start. `RUSTFLAGS` links with the
+  system `cc`.
+
+Mount only `registry` and `git` of the cargo home, never the whole
+folder. `credentials.toml` holds the registry tokens of the owner, and
+each call can read what `read_only` names. The rustup proxies in
+`.cargo/bin` also stay out. Cargo looks for a subcommand there before the
+`PATH`, and a proxy fails.
+
+The build reads only crates that the Sprite has already, since the code
+has no network. `cargo fetch` on the Sprite gets a new one. `cargo clippy`,
+`cargo fmt` and `rustdoc` still need `/proc`, so they and doc tests fail
+until the engine mounts one (autumn-harvest #3082). Clippy runs as a
+wrapper of `cargo check`:
+`RUSTC_WORKSPACE_WRAPPER="$(dirname "$RUSTC")/clippy-driver" cargo check --offline`.
+The engine refuses `LD_*` names and the names that it sets itself (`HOME`,
+`PATH`, `PWD`, `TMPDIR`, `LANG`), so the config check refuses them too.
+[ADR: Sandbox path and env](docs/adr/sandbox-path-and-env.md) explains
+the design.
+
 ## Run it in a container
 
 The `process` sandbox backend runs only on Linux. On a Mac, the container

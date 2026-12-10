@@ -35,6 +35,11 @@ use autumn_harvest_agent::sandbox::SandboxTool;
 use littleguy_core::{FirecrackerConfig, SandboxBackend, SandboxFiles};
 use littleguy_core::{SandboxApprove, SandboxConfig};
 
+#[cfg(feature = "sandbox")]
+mod owner_env;
+#[cfg(feature = "sandbox")]
+mod toolchain;
+
 /// The name of the tool. The engine names it the same way, and a test
 /// checks that.
 pub const TOOL: &str = "run_code";
@@ -124,13 +129,15 @@ pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
 }
 
 #[cfg(feature = "sandbox")]
-/// Builds the runtime of `config`.
+/// Builds the runtime of `config`, with each toolchain of the host that it
+/// names (ADR `sandbox-toolchains`).
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start, for example a missing
 /// Firecracker binary or image, or when the backend cannot meet the policy.
 pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
@@ -149,6 +156,7 @@ pub fn runtime_on(
     backend: Arc<dyn Backend>,
     config: &SandboxConfig,
 ) -> Result<Arc<SandboxRuntime>> {
+    let backend = owner_env::OwnerEnv::wrap(backend, &config.env.vars);
     let policy = policy_of(config);
     let default_limits = overlay(policy.default_limits, &config.limits.default);
     let max_limits = at_least(
@@ -172,7 +180,14 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     } else {
         NetworkPolicy::Deny
     };
-    SandboxPolicy { network, ..policy }
+    // The `path` folders of the owner come first (ADR
+    // `sandbox-path-and-env`).
+    let path_env = config.env.path_env(&policy.path_env);
+    SandboxPolicy {
+        network,
+        path_env,
+        ..policy
+    }
 }
 
 #[cfg(feature = "jobs")]
@@ -192,6 +207,8 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// The runtime of the jobs: the backend and the network of `config`, and
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
+/// It gets each toolchain of the host that `config` names, as `run_code`
+/// does.
 ///
 /// # Errors
 ///
@@ -202,6 +219,7 @@ pub fn job_runtime(
     limits: &littleguy_core::RunLimits,
     running: u32,
 ) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
@@ -228,6 +246,7 @@ pub fn job_runtime_on(
         limits_of_job = under_host(limits_of_job, limits);
     }
     let limits = limits_of_job;
+    let backend = owner_env::OwnerEnv::wrap(backend, &config.env.vars);
     let policy = policy_of(config).with_limits(limits, limits);
     let runtime = SandboxRuntime::new(backend, policy)
         .map_err(|error| anyhow::anyhow!("the job sandbox does not start: {}", error.message()))?
@@ -501,13 +520,62 @@ mod tests {
         assert_eq!(kept.wall_clock_ms, 120_000, "a named max stays");
     }
 
-    const fn config(limits: littleguy_core::SandboxLimits) -> SandboxConfig {
+    fn config(limits: littleguy_core::SandboxLimits) -> SandboxConfig {
         SandboxConfig {
             backend: SandboxBackend::Process,
             network: false,
             approve: littleguy_core::SandboxApprove::Always,
             files: SandboxFiles::Shared,
             limits,
+            env: littleguy_core::RunEnv::default(),
+        }
+    }
+
+    #[test]
+    fn the_config_check_refuses_each_env_name_that_the_engine_refuses() {
+        use autumn_harvest::sandbox::request::{EXECUTOR_ENV, validate_env_name};
+        assert_eq!(littleguy_core::config::EXECUTOR_ENV, EXECUTOR_ENV);
+        for name in [
+            "",
+            "A",
+            "_a1",
+            "CARGO_HOME",
+            "RUSTC_WRAPPER",
+            "HOME",
+            "PATH",
+            "PWD",
+            "TMPDIR",
+            "LANG",
+            "HARVEST_X",
+            "LD_LIBRARY_PATH",
+            "LD_",
+            "DYLD_X",
+            "1A",
+            "A-B",
+            "A.B",
+            "é",
+            &"A".repeat(128),
+            &"A".repeat(129),
+        ] {
+            assert_eq!(
+                littleguy_core::env_name_refusal(name).is_some(),
+                validate_env_name(name).is_err(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_owner_path_comes_before_the_engine_path() {
+        let mut settings = config(littleguy_core::SandboxLimits::default());
+        settings.env.path = vec!["/opt/rust/bin".into()];
+        let engine = SandboxPolicy::for_development().path_env;
+        let path = runtime(&settings).unwrap().policy().path_env.clone();
+        assert_eq!(path, format!("/opt/rust/bin:{engine}"));
+        #[cfg(feature = "jobs")]
+        {
+            let job = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+            assert_eq!(job.policy().path_env, path);
         }
     }
 
@@ -594,6 +662,27 @@ mod tests {
         assert!(limits.cpu_seconds > 30, "{limits:?}");
     }
 
+    #[cfg(all(feature = "jobs", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_job_gets_the_owner_env() {
+        use autumn_harvest::sandbox::SandboxRequest;
+        use tokio_util::sync::CancellationToken;
+        let mut settings = config(littleguy_core::SandboxLimits::default());
+        settings
+            .env
+            .vars
+            .insert(String::from("CARGO_HOME"), String::from("/opt/cargo"));
+        let runtime = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+        let out = runtime
+            .run(
+                &SandboxRequest::new("sh", "echo \"$CARGO_HOME\""),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "/opt/cargo", "{out:?}");
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn run_code_gets_the_owner_limits() {
@@ -656,6 +745,7 @@ mod tests {
                 approve: SandboxApprove::Always,
                 files,
                 limits: littleguy_core::SandboxLimits::default(),
+                env: littleguy_core::RunEnv::default(),
             })
             .unwrap();
             let out = runtime
@@ -698,6 +788,105 @@ mod tests {
             assert!(stdout.contains("usr"), "{stdout}");
             assert!(!stdout.contains("home"), "{stdout}");
             assert_eq!(status, RunStatus::Exited { code: 0 }, "{stdout}");
+        }
+
+        #[tokio::test]
+        async fn a_tool_in_a_read_only_folder_runs_by_the_owner_path_and_env() {
+            let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let tool = bin.join("greet");
+            std::fs::write(&tool, "#!/bin/sh\necho \"$GREETING from greet\"\n").unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let settings = SandboxConfig {
+                backend: SandboxBackend::Process,
+                network: false,
+                approve: SandboxApprove::Always,
+                files: SandboxFiles::Private {
+                    read_only: vec![dir.path().to_path_buf()],
+                },
+                limits: littleguy_core::SandboxLimits::default(),
+                env: littleguy_core::RunEnv {
+                    path: vec![bin.clone()],
+                    vars: [(String::from("GREETING"), String::from("hello"))].into(),
+                    toolchains: Vec::new(),
+                },
+            };
+            let runtime = super::super::runtime(&settings).unwrap();
+            let out = runtime
+                .run(
+                    &SandboxRequest::new("sh", "greet; echo \"$PATH\""),
+                    &CancellationToken::new(),
+                )
+                .await;
+            let out = match out {
+                Ok(out) => out,
+                Err(SandboxError::Unavailable(reason)) if !must_isolate() => {
+                    eprintln!("skipped: {reason}");
+                    return;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
+            let lines: Vec<&str> = out.stdout.lines().collect();
+            assert_eq!(lines.first(), Some(&"hello from greet"), "{out:?}");
+            let first = lines.get(1).and_then(|path| path.split(':').next());
+            assert_eq!(first, bin.to_str(), "{out:?}");
+        }
+
+        /// A crate with no dependencies, written by the code itself.
+        const HELLO_CRATE: &str = r#"mkdir -p hi/src && cd hi
+printf '[package]\nname = "hi"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+printf 'fn main() { println!("built in the sandbox"); }\n' > src/main.rs
+cargo build --offline -q 2>&1 && ./target/debug/hi"#;
+
+        #[tokio::test]
+        async fn the_rust_toolchain_of_the_host_builds_a_crate_in_a_private_root() {
+            if super::super::toolchain::rust(&super::super::toolchain::Host::of_daemon()).is_err() {
+                eprintln!("skipped: no Rust toolchain on this host");
+                return;
+            }
+            let settings = SandboxConfig {
+                backend: SandboxBackend::Process,
+                network: false,
+                approve: SandboxApprove::Local,
+                files: SandboxFiles::Private {
+                    read_only: Vec::new(),
+                },
+                limits: littleguy_core::SandboxLimits {
+                    default: littleguy_core::RunLimits {
+                        timeout_secs: Some(120),
+                        cpu_secs: Some(120),
+                        memory_mib: Some(2048),
+                        file_mib: Some(1024),
+                        processes: Some(256),
+                        ..littleguy_core::RunLimits::default()
+                    },
+                    ..littleguy_core::SandboxLimits::default()
+                },
+                env: littleguy_core::RunEnv {
+                    toolchains: vec![littleguy_core::Toolchain::Rust],
+                    ..littleguy_core::RunEnv::default()
+                },
+            };
+            let runtime = super::super::runtime(&settings).unwrap();
+            let out = runtime
+                .run(
+                    &SandboxRequest::new("sh", HELLO_CRATE),
+                    &CancellationToken::new(),
+                )
+                .await;
+            let out = match out {
+                Ok(out) => out,
+                Err(SandboxError::Unavailable(reason)) if !must_isolate() => {
+                    eprintln!("skipped: {reason}");
+                    return;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
+            assert_eq!(out.stdout.trim(), "built in the sandbox", "{out:?}");
+            assert_eq!(out.status, RunStatus::Exited { code: 0 }, "{out:?}");
         }
 
         #[tokio::test]

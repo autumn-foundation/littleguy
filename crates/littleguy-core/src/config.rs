@@ -276,6 +276,7 @@ use crate::ids::{IdError, OwnerName, SenderId};
 mod chat_relay;
 mod jobs;
 mod projects;
+mod run_env;
 mod schema;
 mod telemetry;
 mod user;
@@ -287,6 +288,7 @@ pub use jobs::{
 pub use projects::{
     DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectsConfig, is_project_name,
 };
+pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
     DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
@@ -2418,6 +2420,9 @@ pub struct SandboxConfig {
     pub files: SandboxFiles,
     /// The limits of each call (ADR `background-jobs`).
     pub limits: SandboxLimits,
+    /// The folders before `PATH` and the variables of each call (ADR
+    /// `sandbox-path-and-env`).
+    pub env: RunEnv,
 }
 
 /// What files the code of the `process` backend sees (ADR 0064).
@@ -2498,6 +2503,18 @@ struct RawSandbox {
     /// The limits of each `run_code` and `run_script` call.
     #[serde(default)]
     limits: SandboxLimits,
+    /// Absolute folders before the `PATH` of each call, such as the `bin`
+    /// folder of a toolchain in `read_only`.
+    path: Option<Vec<PathBuf>>,
+    /// Variables of each `run_code`, `run_script` and job call. A variable
+    /// that the call sets wins. The engine names and `LD_*` are refused.
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    /// Toolchains of the host that `lg serve` finds at start, such as
+    /// `["rust"]`. Each call gets their folders and variables, and their
+    /// files read-only with `files = "private"`.
+    #[serde(default)]
+    toolchains: Vec<Toolchain>,
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2559,12 +2576,16 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
         )));
     }
     raw.limits.check()?;
+    let mut env = run_env::run_env(raw.path, raw.env)?;
+    env.toolchains =
+        run_env::toolchains(raw.toolchains, matches!(backend, SandboxBackend::Process))?;
     Ok(SandboxConfig {
         backend,
         network: raw.network.unwrap_or(false),
         approve: raw.approve,
         files,
         limits: raw.limits,
+        env,
     })
 }
 
@@ -4396,6 +4417,60 @@ mod tests {
     }
 
     #[test]
+    fn the_sandbox_takes_a_path_and_an_env_of_the_owner() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\nfiles = \"private\"\n{rest}"
+            ))
+        };
+        let sandbox = parse(
+            "path = [\"/opt/rust/bin\"]\n[sandbox.env]\nCARGO_HOME = \"/opt/cargo\"\nRUSTFLAGS = \"-Clinker-features=-lld\"",
+        )
+        .unwrap()
+        .sandbox
+        .unwrap();
+        assert_eq!(sandbox.env.path, [PathBuf::from("/opt/rust/bin")]);
+        assert_eq!(sandbox.env.vars["CARGO_HOME"], "/opt/cargo");
+        assert_eq!(sandbox.env.vars.len(), 2);
+        let bare = parse("").unwrap().sandbox.unwrap();
+        assert!(bare.env.is_empty());
+        for bad in [
+            "path = [\"bin\"]",
+            "[sandbox.env]\nLD_LIBRARY_PATH = \"/opt/lib\"",
+            "[sandbox.env]\nPATH = \"/opt/bin\"",
+            "[sandbox.env]\nHOME = \"/root\"",
+        ] {
+            assert!(matches!(parse(bad), Err(ConfigError::Sandbox(_))), "{bad}");
+        }
+        assert!(parse("[sandbox.env]\nA = 1").is_err(), "a value is text");
+    }
+
+    #[test]
+    fn the_sandbox_names_toolchains_of_the_host() {
+        let parse = |head: &str, rest: &str| {
+            Config::parse(&format!("owner = \"mark\"\n[sandbox]\n{head}\n{rest}"))
+        };
+        let process = "backend = \"process\"\nfiles = \"private\"";
+        let sandbox = parse(process, "toolchains = [\"rust\"]")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert_eq!(sandbox.env.toolchains, [Toolchain::Rust]);
+        assert!(!sandbox.env.is_empty());
+        assert!(parse(process, "toolchains = [\"cobol\"]").is_err());
+        assert!(matches!(
+            parse(process, "toolchains = [\"rust\", \"rust\"]"),
+            Err(ConfigError::Sandbox(_))
+        ));
+        let firecracker = "backend = \"firecracker\"\ntoolchains = [\"rust\"]";
+        let section = "[sandbox.firecracker]\nfirecracker = \"/f\"\njailer = \"/j\"\nkernel = \"/k\"\nrootfs = \"/r\"\nuid = 1\ngid = 1";
+        assert!(matches!(
+            parse(firecracker, section),
+            Err(ConfigError::Sandbox(text)) if text.contains("process backend")
+        ));
+    }
+
+    #[test]
     fn private_files_hide_the_daemon_from_the_code() {
         let parse = |rest: &str| {
             Config::parse(&format!(
@@ -4459,6 +4534,7 @@ mod tests {
                 approve: SandboxApprove::Always,
                 files: SandboxFiles::Shared,
                 limits: SandboxLimits::default(),
+                env: RunEnv::default(),
             })
         );
         let trusting = Config::parse(

@@ -133,5 +133,5 @@ find the same run. One list costs about 360,000 instructions.
 
 | Path | Before | After | Fix |
 |---|---|---|---|
-| `Daemon::tick`, after 5 messages | 2,303,978 | | |
-| `Daemon::tick`, after 45 messages | 3,692,814 | | |
+| `Daemon::tick`, after 5 messages | 2,303,978 | 1,917,814 (-17%) | An idle tick drives the run that its poll check found. It lists the runs once, not twice. |
+| `Daemon::tick`, after 45 messages | 3,692,814 | 3,340,539 (-10%) | The same. The saving is one list of the runs, so it stays flat as the conversation grows. |

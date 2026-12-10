@@ -216,7 +216,6 @@ impl Kit {
         let tools = crate::tools::Tools::new(
             &config.tools,
             &self.db,
-            &self.runtime,
             crate::tools::search_key(&self.keys).as_deref(),
             fetch_log,
         )
@@ -283,10 +282,22 @@ impl Kit {
                 tools = tools.with(crate::jobs::tools(&jobs));
             }
         }
-        // The fetch counts live in the memory store (ADR 0063).
+        // The run log reads the runtime database. Its views of the tick log
+        // and the fetch counts read the memory store (ADRs 0025 and 0063),
+        // which a daemon with memory and plans off does not open.
         #[cfg(feature = "self-debug")]
-        if config.tools.runs && config.tools.web_fetch && config.memory.enabled {
-            tools = tools.with([crate::runlog::fetch_stats(&self.stores()?)]);
+        if config.tools.runs {
+            let memory = if config.memory.enabled || config.tools.plans {
+                Some(self.stores()?)
+            } else {
+                None
+            };
+            let fetches = config.tools.web_fetch && config.memory.enabled;
+            tools = tools.with(crate::runlog::tools(
+                &self.runtime,
+                memory.as_ref(),
+                fetches,
+            ));
         }
         // Notes are memory, and the file switch covers them too. A daemon
         // with memory off opens no memory file for them.

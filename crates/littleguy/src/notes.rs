@@ -3,10 +3,12 @@
 //! A note is text under a name in `memory.db`, beside the ideas and goals.
 //! A tick is refused `write_file` and `delete_file`, unless the owner sets
 //! `[tools] tick_writes = "workspace"`. Then a note in the workspace cannot
-//! be fixed unattended. These notes can: `write_note` and `delete_note` are
-//! `Internal`, as `add_idea` is, and they persist on a tick. `read_note`
-//! and `list_notes` only read. A note can hold what a page said, so both
-//! carry the `untrusted_input` label, as `list_plans` does.
+//! be fixed unattended. These notes can: `note` writes and deletes, is
+//! `Internal`, as `plan` is, and persists on a tick. `read_note` reads one
+//! note, or lists them. A note can hold what a page said, so it carries the
+//! `untrusted_input` label, as `list_plans` does. Reads and changes stay
+//! in two tools, so a run that may only read keeps `read_note` (ADR
+//! `one-tool-per-family`).
 //!
 //! `memory.db` is the record of each note. A [`NoteMirror`] gets each
 //! change after it lands there (ADR 0050). The AletheiaDB mirror keeps
@@ -123,7 +125,8 @@ fn stamped(mut entry: Value, updated_ms: i64) -> Value {
     entry
 }
 
-/// The reply of `list_notes`: every note, or the notes that match a query.
+/// The list of `read_note` with no name: every note, or the notes that
+/// match a query.
 fn list_notes(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError> {
     let notes = stores.notes()?;
     let Some(query) = input["query"].as_str().filter(|q| !q.trim().is_empty()) else {
@@ -154,47 +157,57 @@ fn list_notes(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError>
     Ok(json!({"query": query, "more": more, "matches": matches.collect::<Vec<_>>()}))
 }
 
-fn name_schema(extra: Option<(&str, &str)>) -> Value {
-    let mut properties = json!({
-        "name": {"type": "string", "description": "A short name, such as ui-punchlist."}
-    });
-    let mut required = vec!["name"];
-    if let Some((field, description)) = extra {
-        properties[field] = json!({"type": "string", "description": description});
-        required.push(field);
-    }
-    json!({"type": "object", "properties": properties, "required": required})
-}
-
-/// The four note tools over `stores`. Each change also goes to `mirror`.
+/// The two note tools over `stores`: `note` changes, `read_note` reads.
+/// Each change also goes to `mirror`.
 #[must_use]
 pub fn tools(
     stores: &Arc<SqliteStores>,
     mirror: Option<Arc<dyn NoteMirror>>,
 ) -> Vec<Arc<dyn Tool>> {
-    let write_mirror = mirror.clone();
-    let delete_mirror = mirror;
-    let write = Arc::clone(stores);
+    let change = Arc::clone(stores);
     let read = Arc::clone(stores);
-    let list = Arc::clone(stores);
-    let delete = Arc::clone(stores);
     vec![
         FnTool::new(
-            "write_note",
-            "Write a note: what you learned and will need again. It replaces a note of the \
-             same name. Notes are your own, so this works on a heartbeat too, where \
+            "note",
+            "Write or delete one of your notes. action=write saves `text` under `name`: \
+             what you learned and will need again. It replaces a note of the same name. \
+             action=delete deletes the note `name`, for example one that you joined into \
+             another. Notes are your own, so this works on a heartbeat too, where \
              write_file and delete_file are refused unless the owner lets a heartbeat \
              change the workspace. Fix a note as soon as you learn it is wrong.",
-            name_schema(Some(("text", "The whole note, in markdown."))),
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["write", "delete"]},
+                    "name": {"type": "string", "description": "A short name, such as ui-punchlist."},
+                    "text": {"type": "string", "description": "For write: the whole note, in markdown."},
+                },
+                "required": ["action", "name"],
+            }),
             move |input| {
-                let stores = Arc::clone(&write);
-                let mirror = write_mirror.clone();
+                let stores = Arc::clone(&change);
+                let mirror = mirror.clone();
                 async move {
                     let name = text(&input, "name")?;
-                    let body = text(&input, "text")?;
-                    let new = stores.write_note(name, body, Timestamp::now().as_millisecond())?;
-                    mirror_quietly(mirror.as_ref(), name.trim(), Some(body)).await;
-                    Ok(json!({"note": name.trim(), "new": new, "chars": body.chars().count()}))
+                    match text(&input, "action")? {
+                        "write" => {
+                            let body = text(&input, "text")?;
+                            let new =
+                                stores.write_note(name, body, Timestamp::now().as_millisecond())?;
+                            mirror_quietly(mirror.as_ref(), name.trim(), Some(body)).await;
+                            Ok(json!({"note": name.trim(), "new": new, "chars": body.chars().count()}))
+                        }
+                        "delete" => {
+                            let deleted = stores.delete_note(name)?;
+                            if deleted {
+                                mirror_quietly(mirror.as_ref(), name.trim(), None).await;
+                            }
+                            Ok(json!({"note": name.trim(), "deleted": deleted}))
+                        }
+                        other => Err(refuse(format!(
+                            "there is no action `{other}`. Use write or delete"
+                        ))),
+                    }
                 }
             },
         )
@@ -202,15 +215,30 @@ pub fn tools(
         .shared(),
         FnTool::new(
             "read_note",
-            "Read one of your notes by its name, with when it last changed.",
-            name_schema(None),
+            "Read one of your notes by its `name`, with when it last changed. With no name, \
+             list your notes with their sizes and when each last changed. With a `query` and \
+             no name, list only the notes that hold its words, the best first, each with a \
+             snippet, when you half remember a note.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The note to read. Leave out to list."},
+                    "query": {"type": "string", "description": "Words to look for in the list."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "The most matches of a query. Default 10."},
+                },
+            }),
             move |input| {
                 let stores = Arc::clone(&read);
                 async move {
-                    let name = text(&input, "name")?;
-                    let note = stores
-                        .note(name)?
-                        .ok_or_else(|| refuse(format!("there is no note named `{name}`")))?;
+                    let Some(name) = input["name"].as_str().filter(|name| !name.trim().is_empty())
+                    else {
+                        return list_notes(&stores, &input);
+                    };
+                    let note = stores.note(name)?.ok_or_else(|| {
+                        refuse(format!(
+                            "there is no note named `{name}`. read_note with no name lists them"
+                        ))
+                    })?;
                     Ok(stamped(
                         json!({"note": note.name, "text": note.text}),
                         note.updated_ms,
@@ -220,46 +248,6 @@ pub fn tools(
         )
         .effect(ToolEffect::ReadOnly)
         .label(labels::UNTRUSTED_INPUT)
-        .shared(),
-        FnTool::new(
-            "list_notes",
-            "List your notes with their sizes and when each last changed. With a query, list only the notes that hold its \
-             words, the best first, each with a snippet, when you half remember a note.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Words to look for. Leave out to list all."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "The most matches of a query. Default 10."},
-                },
-            }),
-            move |input| {
-                let stores = Arc::clone(&list);
-                async move {
-                    list_notes(&stores, &input)
-                }
-            },
-        )
-        .effect(ToolEffect::ReadOnly)
-        .label(labels::UNTRUSTED_INPUT)
-        .shared(),
-        FnTool::new(
-            "delete_note",
-            "Delete one of your notes, for example one that you joined into another.",
-            name_schema(None),
-            move |input| {
-                let stores = Arc::clone(&delete);
-                let mirror = delete_mirror.clone();
-                async move {
-                    let name = text(&input, "name")?;
-                    let deleted = stores.delete_note(name)?;
-                    if deleted {
-                        mirror_quietly(mirror.as_ref(), name.trim(), None).await;
-                    }
-                    Ok(json!({"note": name.trim(), "deleted": deleted}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
         .shared(),
     ]
 }
@@ -271,11 +259,11 @@ mod tests {
     /// Issue #35: the workspace is not read-only on a tick. A tick is
     /// refused the file tools that change it, which are `Write`.
     #[test]
-    fn write_note_names_the_refusal_and_not_a_read_only_workspace() {
+    fn note_names_the_refusal_and_not_a_read_only_workspace() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let write = tools(&stores, None)
             .into_iter()
-            .find(|tool| tool.name() == "write_note")
+            .find(|tool| tool.name() == "note")
             .unwrap();
         let said = write.description();
         assert!(!said.contains("read-only"), "{said}");
@@ -307,33 +295,36 @@ mod tests {
             step: 0,
             workspace: None,
         };
-        let wrote = tool("write_note")
+        let wrote = tool("note")
             .execute(
-                json!({"name": "drinks", "text": "Mark likes green tea."}),
+                json!({"action": "write", "name": "drinks", "text": "Mark likes green tea."}),
                 &ctx,
             )
             .await
             .unwrap();
         assert_eq!(wrote["new"], true);
-        tool("write_note")
-            .execute(json!({"name": "todo", "text": "Fix the docs links."}), &ctx)
+        tool("note")
+            .execute(
+                json!({"action": "write", "name": "todo", "text": "Fix the docs links."}),
+                &ctx,
+            )
             .await
             .unwrap();
-        let found = tool("list_notes")
+        let found = tool("read_note")
             .execute(json!({"query": "green tea"}), &ctx)
             .await
             .unwrap();
         assert_eq!(found["matches"][0]["note"], "drinks");
         assert_eq!(found["matches"].as_array().unwrap().len(), 1);
-        let all = tool("list_notes").execute(json!({}), &ctx).await.unwrap();
+        let all = tool("read_note").execute(json!({}), &ctx).await.unwrap();
         assert_eq!(all["notes"].as_array().unwrap().len(), 2);
         let read = tool("read_note")
             .execute(json!({"name": "drinks"}), &ctx)
             .await
             .unwrap();
         assert_eq!(read["text"], "Mark likes green tea.");
-        let gone = tool("delete_note")
-            .execute(json!({"name": "drinks"}), &ctx)
+        let gone = tool("note")
+            .execute(json!({"action": "delete", "name": "drinks"}), &ctx)
             .await
             .unwrap();
         assert_eq!(gone["deleted"], true);
@@ -343,17 +334,26 @@ mod tests {
                 .await
                 .is_err()
         );
-        for name in ["read_note", "list_notes"] {
-            assert!(
-                tool(name)
-                    .labels()
-                    .iter()
-                    .any(|l| l == labels::UNTRUSTED_INPUT)
-            );
-        }
+        assert!(
+            tool("read_note")
+                .labels()
+                .iter()
+                .any(|l| l == labels::UNTRUSTED_INPUT)
+        );
+        assert_eq!(tool("read_note").effect(), ToolEffect::ReadOnly);
+        let error = tool("note")
+            .execute(json!({"action": "rename", "name": "todo"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("write or delete"), "{error}");
+        let error = tool("read_note")
+            .execute(json!({"name": "drinks"}), &ctx)
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("lists them"), "{error}");
     }
 
-    /// `read_note` and both forms of `list_notes` name when a note last
+    /// `read_note` and both forms of its list name when a note last
     /// changed, so a stale note does not read like a fresh one.
     #[tokio::test]
     async fn each_read_of_a_note_names_when_it_last_changed() {
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(read["updated_ms"], stale);
         assert_eq!(read["updated"], "2025-01-02T03:04:05Z");
 
-        let all = tool("list_notes").execute(json!({}), &ctx).await.unwrap();
+        let all = tool("read_note").execute(json!({}), &ctx).await.unwrap();
         let all = all["notes"].as_array().unwrap();
         assert_eq!(all[0]["note"], "drinks");
         assert_eq!(all[0]["updated_ms"], fresh);
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(all[1]["note"], "todo");
         assert_eq!(all[1]["updated_ms"], stale);
 
-        let found = tool("list_notes")
+        let found = tool("read_note")
             .execute(json!({"query": "docs links"}), &ctx)
             .await
             .unwrap();
@@ -456,17 +456,17 @@ mod tests {
             recall.kinds = vec![RecallKind::Note];
             recall
         };
-        tool("write_note")
+        tool("note")
             .execute(
-                json!({"name": "drinks", "text": "Mark likes green tea."}),
+                json!({"action": "write", "name": "drinks", "text": "Mark likes green tea."}),
                 &ctx,
             )
             .await
             .unwrap();
         let hits = aletheia.recall(&recall("green tea")).await.unwrap();
         assert_eq!(hits[0].name.as_deref(), Some("drinks"));
-        tool("delete_note")
-            .execute(json!({"name": "drinks"}), &ctx)
+        tool("note")
+            .execute(json!({"action": "delete", "name": "drinks"}), &ctx)
             .await
             .unwrap();
         let hits = aletheia.recall(&recall("green tea")).await.unwrap();

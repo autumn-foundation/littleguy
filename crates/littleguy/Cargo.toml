@@ -91,8 +91,8 @@ web = ["littleguy-tools/web"]
 mcp = ["littleguy-tools/mcp"]
 # `search_notes`: the assistant finds a file of its workspace by its words.
 search-notes = ["littleguy-tools/search-notes"]
-# `write_note` and the other note tools: notes in memory.db that a tick can
-# write too (ADR 0029).
+# `note` and `read_note`: notes in memory.db that a tick can write too
+# (ADR 0029).
 notes = ["search-notes", "littleguy-stores/notes"]
 # `grep_files`: the assistant finds the lines of its workspace that match a pattern.
 grep-files = ["littleguy-tools/grep-files"]
@@ -115,8 +115,8 @@ plans = ["littleguy-stores/plans"]
 # `[heartbeat]`: the assistant wakes on its own every so often. Its precheck
 # skips a tick with no model call when no goal is due and no idea waits.
 heartbeat = ["plans"]
-# `wake_me` and `cancel_wake`: the assistant books a wake to look at
-# something again later.
+# `wake`: the assistant books a wake to look at something again later, or
+# cancels one.
 followups = ["littleguy-stores/followups"]
 # The reflection after a memory consolidation pass: the assistant files
 # ideas and drafts skills from what the pass learned.
@@ -126,7 +126,7 @@ reflection = ["plans"]
 # shows each entry that left a block (ADR `memory-makes-room`).
 memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
-# overlay, `propose_skill`, `read_skill_draft`, and the Skills tab.
+# overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab.
 skills = ["refine", "littleguy-stores/skills"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots and the armed
@@ -159,9 +159,8 @@ otel = [
     "dep:tracing-opentelemetry",
     "dep:reqwest_otlp",
 ]
-# `recent_runs`, `failed_attempts`, `model_usage`, `recent_wakes` and
-# `web_fetch_stats`: the assistant reads its own run log, tick log and
-# fetch log to debug itself.
+# `run_log` and `model_usage`: the assistant reads its own run log, tick
+# log and fetch log to debug itself.
 self-debug = ["littleguy-stores/self-debug"]
 # `lg history` and the History page: the past conversations of the web
 # and the CLI, read from the runtime database (ADR 0039).

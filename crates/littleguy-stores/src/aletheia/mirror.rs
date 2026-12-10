@@ -5,7 +5,7 @@
 //! it by its meaning. A [`Mirrored`] kind names the label of the nodes. A
 //! changed note gets a new node with a `REPLACES` edge to the old node. The
 //! old node gets `ended_ms` and loses its `live` key, as a replaced fact
-//! does. So the mirror keeps the history that `write_note` overwrites.
+//! does. So the mirror keeps the history that the `note` tool overwrites.
 //!
 //! The note tools write SQLite first, then the mirror. A crash between the
 //! two writes leaves the mirror behind. [`AletheiaStores::reconcile_notes`]

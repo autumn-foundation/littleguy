@@ -165,14 +165,14 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// The tools of `config`. The workspace lives beside `db`, and the run
-    /// log tools read `runtime`. Web search needs `search_key`, and
-    /// `web_fetch` reports each page to `fetch_log`.
+    /// The tools of `config`. The workspace lives beside `db`. Web search
+    /// needs `search_key`, and `web_fetch` reports each page to
+    /// `fetch_log`. The run log tools read the memory store too, so the
+    /// daemon adds them with the own tools of the assistant.
     #[must_use]
     pub fn new(
         config: &ToolsConfig,
         db: &Path,
-        runtime: &Path,
         search_key: Option<&str>,
         fetch_log: Option<Arc<dyn FetchLog>>,
     ) -> Self {
@@ -190,12 +190,6 @@ impl Tools {
             #[cfg(feature = "grep-files")]
             tools.push(littleguy_tools::grep_files_tool());
         }
-        #[cfg(feature = "self-debug")]
-        if config.runs {
-            tools.extend(crate::runlog::tools(runtime));
-        }
-        #[cfg(not(feature = "self-debug"))]
-        let _ = runtime;
         Self {
             tools,
             workspace: config.files.then(|| workspace_for(db)),
@@ -281,7 +275,7 @@ mod tests {
     #[test]
     fn the_config_picks_the_tools() {
         let db = Path::new("/var/lg/lg.db");
-        let all = Tools::new(&ToolsConfig::default(), db, db, Some("k"), None);
+        let all = Tools::new(&ToolsConfig::default(), db, Some("k"), None);
         let web: &[&str] = if cfg!(feature = "web") {
             &["web_fetch", "web_search"]
         } else {
@@ -294,17 +288,7 @@ mod tests {
         if cfg!(feature = "grep-files") {
             files.push("grep_files");
         }
-        let runs: &[&str] = if cfg!(feature = "self-debug") {
-            &["recent_runs", "failed_attempts", "model_usage"]
-        } else {
-            &[]
-        };
-        let expected: Vec<&str> = web
-            .iter()
-            .copied()
-            .chain(files)
-            .chain(runs.iter().copied())
-            .collect();
+        let expected: Vec<&str> = web.iter().copied().chain(files).collect();
         assert_eq!(all.names(), expected);
         assert_eq!(
             all.workspace.as_deref(),
@@ -312,7 +296,7 @@ mod tests {
         );
 
         // Without a key there is no search.
-        let keyless = Tools::new(&ToolsConfig::default(), db, db, None, None);
+        let keyless = Tools::new(&ToolsConfig::default(), db, None, None);
         assert!(!keyless.names().contains(&"web_search"));
 
         let none = ToolsConfig {
@@ -322,7 +306,7 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let empty = Tools::new(&none, db, db, Some("k"), None);
+        let empty = Tools::new(&none, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
     }
@@ -391,14 +375,7 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let tools = Tools::new(
-            &config,
-            Path::new("/var/lg/lg.db"),
-            Path::new("/var/lg/lg.db"),
-            None,
-            None,
-        )
-        .with(mcp);
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None).with(mcp);
         assert_eq!(tools.names(), ["web_fetch", "web__echo"]);
         assert_eq!(tools.all().len(), 2);
     }

@@ -2,7 +2,7 @@
 //! assistant next, and whether a heartbeat will spend a model call.
 //!
 //! The assistant wakes on its own for three reasons: a wake that it booked
-//! with `wake_me`, a slot of the morning brief and the heartbeat. A goal
+//! with `wake`, a slot of the morning brief and the heartbeat. A goal
 //! check comes due between them, and the next heartbeat runs it. Each lives
 //! in its own store or config section. The owner sees them on one list
 //! here, the soonest first.
@@ -35,7 +35,7 @@ pub const MAX_ENTRIES: usize = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// A wake that the assistant booked with `wake_me`.
+    /// A wake that the assistant booked with `wake`.
     Booked,
     /// The time when the check of an active goal comes due. It wakes
     /// nothing itself: the next heartbeat at or after it runs the check.

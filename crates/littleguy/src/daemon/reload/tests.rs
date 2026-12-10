@@ -9,10 +9,11 @@ use crate::protocol::Request;
 
 const UID: u32 = 1000;
 
-/// A model that keeps the system text of each call.
+/// A model that keeps the system text and the tool names of each call.
 #[derive(Debug, Default)]
 struct Recorder {
     systems: Mutex<Vec<String>>,
+    tools: Mutex<Vec<Vec<String>>>,
 }
 
 impl Recorder {
@@ -42,6 +43,10 @@ impl AgentModel for Recorder {
             })
             .collect();
         self.systems.lock().unwrap().push(system);
+        self.tools
+            .lock()
+            .unwrap()
+            .push(request.tools.iter().map(|tool| tool.name.clone()).collect());
         Box::pin(async {
             Ok(ChatResponse {
                 content: vec![ContentPart::Text(String::from("ok"))],
@@ -403,4 +408,40 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
     daemon.handle_request(UID, chat("m3")).await;
     assert!(!model.last_system().contains("<owner_profile>"));
     assert!(!model.last_system().contains("<owner_agents_md>"));
+}
+
+/// The most tools that the example config sends on each model call (ADR
+/// `one-tool-per-family`). Each tool costs room on every call, and a model
+/// picks worse from a long list. A tool that does not fit joins a family,
+/// or the ADR raises this budget.
+const TOOL_BUDGET: usize = 24;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_example_config_sends_a_short_tool_list_with_no_retired_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lg.toml.example");
+    let config = Config::load(&example).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, chat("m1")).await;
+    let names = model.tools.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        names.len() <= TOOL_BUDGET,
+        "{} tools, past the budget of {TOOL_BUDGET}: {names:?}",
+        names.len()
+    );
+    for retired in crate::wake::tests::RETIRED_TOOLS {
+        assert!(!names.iter().any(|name| name == retired), "{retired}");
+    }
+    #[cfg(feature = "plans")]
+    assert!(names.iter().any(|name| name == "plan"), "{names:?}");
+    #[cfg(feature = "self-debug")]
+    assert!(names.iter().any(|name| name == "run_log"), "{names:?}");
 }

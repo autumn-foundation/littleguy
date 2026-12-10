@@ -27,15 +27,49 @@ pub enum IdError {
         /// The id type.
         kind: &'static str,
     },
-    /// The text holds a byte that is not printable ASCII.
-    #[error("the {kind} holds a byte that is not printable ASCII")]
+    /// The text holds a byte that is not graphic ASCII.
+    ///
+    /// Graphic ASCII is `!` through `~`, so a space is refused too.
+    #[error("the {kind} holds a byte that is not graphic ASCII")]
     NotPrintable {
+        /// The id type.
+        kind: &'static str,
+    },
+    /// The text names a device that Windows reserves as a file name.
+    ///
+    /// A file named `nul.db` is the `nul` device with an extension, so a
+    /// tenant, owner or script called `nul` writes nothing anywhere.
+    #[error("the {kind} names a reserved device, so it cannot be a file name")]
+    Reserved {
         /// The id type.
         kind: &'static str,
     },
 }
 
-/// Checks the shape that every id shares: printable ASCII, not empty, bounded.
+/// The device names Windows refuses as a file name, with or without an
+/// extension.
+///
+/// `CON`, `PRN`, `AUX` and `NUL` exist in every directory, and `COM1` through
+/// `COM9` and `LPT1` through `LPT9` are the serial and printer ports.
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Whether `text` names a reserved device.
+///
+/// Windows ignores the extension, so `nul.db` is the `nul` device. It also
+/// ignores a trailing space or dot, and a device name after a path separator,
+/// but every id shares one shape and `/` is graphic ASCII, so only the part
+/// before the first `.` is compared.
+fn is_reserved_device(text: &str) -> bool {
+    let stem = text.split('.').next().unwrap_or(text);
+    let lower = stem.to_ascii_lowercase();
+    RESERVED_DEVICE_NAMES.contains(&lower.as_str())
+}
+
+/// Checks the shape that every id shares: graphic ASCII, not empty, bounded,
+/// and not a name Windows reserves.
 fn check(kind: &'static str, text: &str) -> Result<(), IdError> {
     if text.is_empty() {
         return Err(IdError::Empty { kind });
@@ -45,6 +79,9 @@ fn check(kind: &'static str, text: &str) -> Result<(), IdError> {
     }
     if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(IdError::NotPrintable { kind });
+    }
+    if is_reserved_device(text) {
+        return Err(IdError::Reserved { kind });
     }
     Ok(())
 }
@@ -62,7 +99,8 @@ macro_rules! id_type {
             /// # Errors
             ///
             /// Returns an error when `text` is empty, longer than
-            /// [`MAX_ID_BYTES`], or not printable ASCII.
+            /// [`MAX_ID_BYTES`], not graphic ASCII, or a reserved device
+            /// name.
             pub fn new(text: impl Into<String>) -> Result<Self, IdError> {
                 let text = text.into();
                 check($kind, &text)?;
@@ -186,6 +224,20 @@ mod tests {
             Err(IdError::NotPrintable { kind: "sender id" })
         );
         assert!(SenderId::new("x".repeat(MAX_ID_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn a_reserved_device_name_is_refused() {
+        // `nul` is the device, and `nul.db` is that device with an extension.
+        assert_eq!(OwnerName::new("nul"), Err(IdError::Reserved { kind: "owner name" }));
+        assert_eq!(OwnerName::new("nul.db"), Err(IdError::Reserved { kind: "owner name" }));
+        assert_eq!(ChannelId::new("COM1"), Err(IdError::Reserved { kind: "channel id" }));
+        assert_eq!(MessageId::new("lpt9"), Err(IdError::Reserved { kind: "message id" }));
+        // A name that merely starts like one is fine, and so is a name in
+        // which the device name is not the stem.
+        assert!(OwnerName::new("nulrich").is_ok());
+        assert!(OwnerName::new("a.nul").is_ok());
+        assert!(SenderId::new("uid:1000").is_ok());
     }
 
     #[test]

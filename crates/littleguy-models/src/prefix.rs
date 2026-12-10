@@ -18,12 +18,19 @@ pub const MEMORY_HEAD: &str = "## Memory\nYour own notes";
 /// last request that read or wrote it.
 ///
 /// A one-hour entry costs twice the input price to write, and a
-/// five-minute entry costs 1.25 times. A read costs a tenth or less.
+/// five-minute entry costs 1.25 times. A read costs 0.05 times the input
+/// price on Opus 5.5, and a tenth or less on the other models.
 /// An agent that waits more than five minutes between calls, as an owner
 /// who reads before they answer does, misses a five-minute entry and
 /// writes Tier 0 again. So a one-hour entry pays for itself at the second
 /// call that comes after five minutes and within the hour (ADR
 /// `a-frozen-prefix-for-the-cache`).
+///
+/// The hit rate is measured: each model span records
+/// `gen_ai.usage.cache_read.input_tokens`,
+/// `gen_ai.usage.cache_creation.input_tokens` and `lg.cache.miss_reason`,
+/// and the metric `lg.model.cache.tokens` sums the reads and writes (ADR
+/// `the-cache-is-measured-and-priced`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CacheTtl {
     /// The provider default of five minutes.

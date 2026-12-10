@@ -347,6 +347,56 @@ async fn a_stream_passes_each_text_delta_and_returns_the_message() -> TestResult
     Ok(())
 }
 
+/// A plain answer with the id `id` and the text `text`.
+fn answer_with_id(id: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "id": id,
+        "model": "claude-opus-5-5",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 4},
+        "diagnostics": null,
+    })
+}
+
+#[tokio::test]
+async fn a_local_endpoint_sends_no_diagnostics_unless_asked() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer_with_id("msg_1", "hello")),
+        Canned::json(200, &answer_with_id("msg_2", "hello")),
+        Canned::json(200, &answer_with_id("msg_3", "again")),
+    ])
+    .await?;
+    // A proxy may refuse a field it does not know.
+    ClaudeModel::new("sk-test")
+        .endpoint(endpoint.clone())
+        .chat(&ask("hi"))
+        .await?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .diagnostics(true);
+    model.chat(&ask("hi")).await?;
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    let requests = seen(&log)?;
+    assert!(requests[0].body.get("diagnostics").is_none());
+    assert_eq!(
+        requests[1].body["diagnostics"],
+        json!({"previous_message_id": null})
+    );
+    assert_eq!(
+        requests[2].body["diagnostics"],
+        json!({"previous_message_id": "msg_2"})
+    );
+    Ok(())
+}
+
 #[test]
 fn the_model_id_names_the_settings() {
     let model = ClaudeModel::new("sk-test");

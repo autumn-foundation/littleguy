@@ -58,7 +58,8 @@ them.
 ## Consequences
 
 - A memory edit now misses the cache only from the snapshot on. The tools
-  and Tier 0 read from the cache at about a tenth of the input price.
+  and Tier 0 read from the cache at 0.05 times the input price on Opus
+  5.5, the default model, and at a tenth or less on the other models.
 - A prompt with no snapshot is one block with the breakpoint. A prompt
   that is all snapshot is one block with none. Blank lines before a
   snapshot that has no text before it drop out.
@@ -123,11 +124,12 @@ input price.
   and the vendors that cache by themselves get no mark at all.
 
 The cost: a one-hour write costs 2 times the input price, against 1.25
-for five minutes. A read costs a tenth of the input price or less. So
-one write of an hour costs 0.75 of the input price more than a write of
-five minutes, and each call that comes more than five minutes and less
-than an hour after the last one saves 1.15 or more. One such call pays for
-the hour. An owner who writes once an hour and no more pays 0.75 extra
+for five minutes. A read costs 0.05 times the input price on Opus 5.5,
+the default model, and a tenth or less on the other models. So one write
+of an hour costs 0.75 of the input price more than a write of five
+minutes, and each call that comes more than five minutes and less than an
+hour after the last one saves 1.2 on Opus 5.5 (1.15 or more elsewhere).
+One such call pays for the hour. An owner who writes once an hour and no more pays 0.75 extra
 for each write, and `5m` is the better setting there.
 
 The heartbeat ticks every 60 minutes by default. An entry lives one hour
@@ -137,4 +139,12 @@ Ticks 60 minutes apart sit on that edge: a tick of several calls keeps
 the entry a little past the next tick, and a tick of one call does not.
 A heartbeat of 55 minutes or less keeps Tier 0 warm between ticks. This amendment
 does not change the default interval: a tick that reads the cache also
-pays for the hour of each write, and the hit rate is not measured yet.
+pays for the hour of each write.
+
+The hit rate is measured now (ADR `the-cache-is-measured-and-priced`).
+Each model span records `gen_ai.usage.cache_read.input_tokens` and
+`gen_ai.usage.cache_creation.input_tokens`, and `lg.cache.miss_reason`
+when the API says why a request missed. The histogram
+`lg.model.cache.tokens` holds the reads and writes of each call by
+`lg.cache.kind`. The ledger prices each Claude call with its exact split
+of five-minute and one-hour writes.

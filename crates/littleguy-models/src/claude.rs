@@ -23,6 +23,14 @@
 //! tool calls. Two turns with the same text in two conversations then keep
 //! their own blocks. The next request finds the turn by the same hash and
 //! sends the raw blocks. With a turn directory, the turns survive a restart.
+//!
+//! The model prices each call from its own rate table, with the exact split
+//! of five-minute and one-hour cache writes (ADR
+//! `the-cache-is-measured-and-priced`). On the first-party endpoint, each
+//! request asks for cache diagnostics. It names the response of the newest
+//! assistant turn, by the same key as the replay. A response that says why
+//! the cache missed logs the reason under the target `lg::cache` and
+//! records it on the span of the call as `lg.cache.miss_reason`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,6 +43,8 @@ use autumn_harvest_agent::{
 use serde_json::{Value, json};
 
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, system_blocks};
+use crate::price::{self, CacheWrites};
+use crate::recent::Recent;
 
 /// The default model. Only this model gets the effort and the fallback.
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -64,6 +74,35 @@ pub struct ClaudeModel {
     turns: Turns,
     /// How long the provider keeps Tier 0 in its cache.
     ttl: CacheTtl,
+    /// Whether each request asks for cache diagnostics. `None` asks only
+    /// on [`ENDPOINT`].
+    diagnostics: Option<bool>,
+    /// The cost of each recent call, by its token counts.
+    costs: Recent<UsageKey, Option<u64>>,
+    /// The response id of each recent assistant turn, by its turn key.
+    ids: Recent<String, String>,
+}
+
+/// The token counts of one call: input, output, cache reads and cache
+/// writes. The engine asks for the cost of a call by its usage alone.
+type UsageKey = (u32, u32, u32, u32);
+
+/// The most calls whose cost the model keeps. The engine asks for the
+/// cost right after the call, so a few suffice.
+const KEPT_COSTS: usize = 256;
+
+/// The most response ids that the model keeps. One conversation needs
+/// only its newest turn, so this covers many conversations.
+const KEPT_IDS: usize = 1_024;
+
+/// The token counts of `usage`, as a key.
+const fn usage_key(usage: &TokenUsage) -> UsageKey {
+    (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+    )
 }
 
 /// The key stays out of every log line.
@@ -91,6 +130,9 @@ impl ClaudeModel {
             client,
             turns: Turns::default(),
             ttl: CacheTtl::default(),
+            diagnostics: None,
+            costs: Recent::new(KEPT_COSTS),
+            ids: Recent::new(KEPT_IDS),
         }
     }
 
@@ -107,6 +149,15 @@ impl ClaudeModel {
     #[must_use]
     pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.endpoint = endpoint.into();
+        self
+    }
+
+    /// Ask for cache diagnostics on each request, or never. By default
+    /// only a request to [`ENDPOINT`] asks, because a proxy may refuse the
+    /// field. A test turns it on for a local server.
+    #[must_use]
+    pub const fn diagnostics(mut self, on: bool) -> Self {
+        self.diagnostics = Some(on);
         self
     }
 
@@ -165,14 +216,120 @@ impl ClaudeModel {
         ))
     }
 
-    /// Map a whole message body, and keep its raw turn for a replay.
+    /// The body of one request for `request`. On the first-party
+    /// endpoint it asks for cache diagnostics against the response of the
+    /// newest assistant turn.
+    fn body(&self, request: &ChatRequest) -> Value {
+        let mut body = request_body(request, &self.model, self.ttl, |before, visible| {
+            self.turns.get(before, visible)
+        });
+        if self.diagnostics.unwrap_or(self.endpoint == ENDPOINT) {
+            let previous = newest_turn_key(request).and_then(|key| self.ids.get(&key));
+            body["diagnostics"] = json!({"previous_message_id": previous});
+        }
+        body
+    }
+
+    /// Map a whole message body. Keep its raw turn for a replay, its id for
+    /// the next diagnostics and its cost for the ledger.
     fn finish(&self, request: &ChatRequest, body: &Value) -> Result<ChatResponse, AgentError> {
         let response = parse_response(body)?;
-        if let Some((key, raw)) = replayable(&turn_context(request), body) {
+        let context = turn_context(request);
+        if let Some(id) = body["id"].as_str() {
+            let key = turn_key(&context, &visible(&turn_blocks(body)));
+            self.ids.put(key, id.to_owned());
+        }
+        if let Some((key, raw)) = replayable(&context, body) {
             self.turns.put(key, raw)?;
         }
+        self.costs.put(
+            usage_key(&response.usage),
+            self.price(body, &response.usage),
+        );
+        note_cache_miss(body, &self.model);
         Ok(response)
     }
+
+    /// The cost of the call that answered `body`, with its exact cache
+    /// writes. A fallback can answer with another model, so the model that
+    /// the body names sets the rates. A model the table does not know has
+    /// no price.
+    fn price(&self, body: &Value, usage: &TokenUsage) -> Option<u64> {
+        let served = body["model"].as_str().unwrap_or(&self.model);
+        price::rates(served).map(|rates| price::cost_usd_micros(rates, usage, cache_writes(body)))
+    }
+}
+
+/// Log why the cache missed for the call that answered `body`, and record
+/// it on the current span. The span of a model call declares the field
+/// `lg.cache.miss_reason`.
+fn note_cache_miss(body: &Value, model: &str) {
+    let Some(reason) = cache_miss_reason(body) else {
+        return;
+    };
+    let missed = body["diagnostics"]["cache_miss_reason"]["cache_missed_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
+    tracing::info!(
+        target: "lg::cache",
+        reason,
+        missed_tokens = missed,
+        model,
+        "the prompt cache missed"
+    );
+    tracing::Span::current().record("lg.cache.miss_reason", reason);
+}
+
+/// Why the prompt cache missed for the call that answered `body`, as the
+/// cache diagnostics name it: `model_changed`, `system_changed`,
+/// `tools_changed` or `messages_changed`.
+///
+/// `None` when the body has no diagnostics or no miss, or when the API
+/// cannot tell: `previous_message_not_found` and `unavailable` say nothing
+/// about the request.
+#[must_use]
+pub fn cache_miss_reason(body: &Value) -> Option<&str> {
+    let reason = body["diagnostics"]["cache_miss_reason"]["type"].as_str()?;
+    (!matches!(reason, "previous_message_not_found" | "unavailable")).then_some(reason)
+}
+
+/// The cache writes of the call that answered `body`, by lifetime.
+///
+/// The usage holds `cache_creation_input_tokens` and, nested under
+/// `cache_creation`, the split into five-minute and one-hour writes. With
+/// no split, every write counts as a five-minute write.
+#[must_use]
+pub fn cache_writes(body: &Value) -> CacheWrites {
+    let usage = &body["usage"];
+    let split = &usage["cache_creation"];
+    let one_hour = count(&split["ephemeral_1h_input_tokens"]);
+    let five_minutes = if split["ephemeral_5m_input_tokens"].is_u64() {
+        count(&split["ephemeral_5m_input_tokens"])
+    } else {
+        count(&usage["cache_creation_input_tokens"]).saturating_sub(one_hour)
+    };
+    CacheWrites {
+        five_minutes,
+        one_hour,
+    }
+}
+
+/// A token count of a usage, or 0. A count past `u32::MAX` saturates.
+fn count(value: &Value) -> u32 {
+    u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
+/// The turn key of the newest assistant turn of `request`, as the replay
+/// finds it. `None` when the request holds no assistant turn.
+#[must_use]
+pub fn newest_turn_key(request: &ChatRequest) -> Option<String> {
+    let keyed = turn_context(request);
+    let index = keyed.iter().rposition(|m| m["role"] == "assistant")?;
+    let shown = keyed[index]["content"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    Some(turn_key(&keyed[..index], &shown))
 }
 
 impl AgentModel for ClaudeModel {
@@ -181,9 +338,7 @@ impl AgentModel for ClaudeModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = request_body(request, &self.model, self.ttl, |before, visible| {
-                self.turns.get(before, visible)
-            });
+            let body = self.body(request);
             let text = crate::http::read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
@@ -197,12 +352,7 @@ impl AgentModel for ClaudeModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(request_body(
-                request,
-                &self.model,
-                self.ttl,
-                |before, visible| self.turns.get(before, visible),
-            ));
+            let body = streaming_body(self.body(request));
             let mut response = self.send(&body).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();
@@ -233,6 +383,16 @@ impl AgentModel for ClaudeModel {
 
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
+    }
+
+    /// The cost that `finish` kept for a call with `usage`. A usage the
+    /// model did not see, such as the sum of two calls, gets the rates of
+    /// the model with every write at the five-minute rate.
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.costs.get(&usage_key(usage)).unwrap_or_else(|| {
+            price::rates(&self.model)
+                .map(|rates| price::cost_usd_micros(rates, usage, CacheWrites::default()))
+        })
     }
 }
 
@@ -708,8 +868,7 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
             _ => None,
         })
         .collect();
-    let count =
-        |key: &str| u32::try_from(body["usage"][key].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    let count = |key: &str| count(&body["usage"][key]);
     // The adapter counts the whole prompt, cached tokens included.
     let input = count("input_tokens")
         .saturating_add(count("cache_read_input_tokens"))
@@ -1214,6 +1373,207 @@ mod tests {
         .unwrap();
         // The harness sends the text that waits at each empty piece.
         assert_eq!(deltas, ["", "", "a", "", "", "", "", "", "", ""]);
+    }
+
+    /// An Opus 5.5 answer with each kind of token: 2000 uncached, 25000
+    /// read, 3000 written for five minutes and 8000 for an hour.
+    fn priced_body() -> Value {
+        json!({
+            "type": "message",
+            "id": "msg_priced",
+            "model": "claude-opus-5-5",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Done."}],
+            "usage": {
+                "input_tokens": 2_000,
+                "output_tokens": 1_000,
+                "cache_read_input_tokens": 25_000,
+                "cache_creation_input_tokens": 11_000,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 3_000,
+                    "ephemeral_1h_input_tokens": 8_000
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn the_split_of_cache_writes_is_read_from_the_usage() {
+        let body = priced_body();
+        assert_eq!(
+            cache_writes(&body),
+            CacheWrites {
+                five_minutes: 3_000,
+                one_hour: 8_000,
+            }
+        );
+        // The totals stay in the usage as before.
+        let usage = parse_response(&body).unwrap().usage;
+        assert_eq!(usage.input_tokens, 38_000);
+        assert_eq!(usage.cache_read_tokens, 25_000);
+        assert_eq!(usage.cache_write_tokens, 11_000);
+        // With no split, each write is a five-minute write.
+        let mut plain = body;
+        plain["usage"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_creation");
+        assert_eq!(
+            cache_writes(&plain),
+            CacheWrites {
+                five_minutes: 11_000,
+                one_hour: 0,
+            }
+        );
+        assert_eq!(cache_writes(&json!({})), CacheWrites::default());
+    }
+
+    #[test]
+    fn a_call_is_priced_with_its_exact_cache_writes() {
+        let model = ClaudeModel::new("sk-test");
+        let clone = model.clone();
+        let usage = model.finish(&request(), &priced_body()).unwrap().usage;
+        // 8000 + 5000 + 15000 + 64000 + 20000 micro dollars.
+        assert_eq!(model.cost_usd_micros(&usage), Some(112_000));
+        // A usage the model did not answer prices every write at the
+        // five-minute rate.
+        let other = TokenUsage {
+            output_tokens: 999,
+            ..usage
+        };
+        assert_eq!(
+            model.cost_usd_micros(&other),
+            Some(8_000 + 5_000 + 55_000 + 19_980)
+        );
+        // A clone shares what the model kept.
+        assert_eq!(clone.cost_usd_micros(&usage), Some(112_000));
+    }
+
+    #[test]
+    fn the_default_model_is_priced_though_its_id_names_its_settings() {
+        let model = ClaudeModel::new("sk-test");
+        assert!(model.model_id().unwrap().contains("+effort="));
+        assert_eq!(
+            model.cost_usd_micros(&TokenUsage::new(1_000, 1_000)),
+            Some(4_000 + 20_000)
+        );
+    }
+
+    #[test]
+    fn a_model_the_table_does_not_know_has_no_price() {
+        let model = ClaudeModel::new("sk-test").model("claude-haiku-9");
+        assert_eq!(model.cost_usd_micros(&TokenUsage::new(1, 1)), None);
+        let mut body = priced_body();
+        body["model"] = json!("claude-haiku-9");
+        let usage = model.finish(&request(), &body).unwrap().usage;
+        assert_eq!(model.cost_usd_micros(&usage), None);
+    }
+
+    #[test]
+    fn a_fallback_to_another_model_is_priced_at_the_rates_of_that_model() {
+        let model = ClaudeModel::new("sk-test");
+        let mut body = priced_body();
+        body["model"] = json!("claude-sonnet-5-5");
+        let usage = model.finish(&request(), &body).unwrap().usage;
+        // Half the Opus rates: 4000 + 2500 + 7500 + 32000 + 10000.
+        assert_eq!(model.cost_usd_micros(&usage), Some(56_000));
+        // A model the table does not know leaves the call unpriced, not
+        // priced at the rates of the model that was asked.
+        body["model"] = json!("claude-unknown-1");
+        body["usage"]["output_tokens"] = json!(7);
+        let usage = model.finish(&request(), &body).unwrap().usage;
+        assert_eq!(model.cost_usd_micros(&usage), None);
+    }
+
+    /// A conversation of one user message.
+    fn first_turn() -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "You are a researcher."),
+                ChatMessage::text(ChatRole::User, "Run experiment 1."),
+            ],
+            ..request()
+        }
+    }
+
+    #[test]
+    fn the_first_turn_asks_for_diagnostics_with_no_previous_message() {
+        let model = ClaudeModel::new("sk-test");
+        let body = model.body(&first_turn());
+        assert_eq!(body["diagnostics"], json!({"previous_message_id": null}));
+    }
+
+    #[test]
+    fn the_next_step_names_the_response_of_the_newest_assistant_turn() {
+        let model = ClaudeModel::new("sk-test");
+        // A plain answer with no thinking block keeps its id too.
+        let answer = json!({
+            "type": "message",
+            "id": "msg_1",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Done."}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        model.finish(&first_turn(), &answer).unwrap();
+        let mut next = first_turn();
+        next.messages
+            .push(ChatMessage::text(ChatRole::Assistant, "Done."));
+        next.messages
+            .push(ChatMessage::text(ChatRole::User, "And now?"));
+        let body = model.body(&next);
+        assert_eq!(body["diagnostics"]["previous_message_id"], "msg_1");
+        // Another conversation with the same answer text finds no id.
+        let mut other = next.clone();
+        other.messages[1] = ChatMessage::text(ChatRole::User, "Run experiment 2.");
+        assert_eq!(
+            model.body(&other)["diagnostics"]["previous_message_id"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_proxy_endpoint_gets_no_diagnostics_unless_asked() {
+        let proxy = ClaudeModel::new("sk-test").endpoint("http://127.0.0.1:1/v1/messages");
+        assert!(proxy.body(&first_turn()).get("diagnostics").is_none());
+        let forced = ClaudeModel::new("sk-test")
+            .endpoint("http://127.0.0.1:1/v1/messages")
+            .diagnostics(true);
+        assert!(forced.body(&first_turn()).get("diagnostics").is_some());
+        let off = ClaudeModel::new("sk-test").diagnostics(false);
+        assert!(off.body(&first_turn()).get("diagnostics").is_none());
+    }
+
+    #[test]
+    fn the_miss_reason_is_read_from_the_body() {
+        let miss = |reason: Value| json!({"diagnostics": {"cache_miss_reason": reason}});
+        let changed = miss(json!({"type": "messages_changed", "cache_missed_input_tokens": 900}));
+        assert_eq!(cache_miss_reason(&changed), Some("messages_changed"));
+        assert_eq!(
+            cache_miss_reason(&miss(json!({"type": "system_changed"}))),
+            Some("system_changed")
+        );
+        for silent in ["previous_message_not_found", "unavailable"] {
+            assert_eq!(cache_miss_reason(&miss(json!({"type": silent}))), None);
+        }
+        assert_eq!(cache_miss_reason(&miss(Value::Null)), None);
+        assert_eq!(cache_miss_reason(&json!({"diagnostics": null})), None);
+        assert_eq!(cache_miss_reason(&json!({})), None);
+    }
+
+    #[test]
+    fn the_miss_reason_is_read_from_the_start_of_a_stream() {
+        let (body, _) = streamed(&[
+            json!({"type": "message_start", "message": {"type": "message", "role": "assistant",
+                "id": "msg_s", "content": [], "stop_reason": null,
+                "usage": {"input_tokens": 40, "output_tokens": 1},
+                "diagnostics": {"cache_miss_reason":
+                    {"type": "tools_changed", "cache_missed_input_tokens": 40}}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            json!({"type": "message_stop"}),
+        ])
+        .unwrap();
+        assert_eq!(cache_miss_reason(&body), Some("tools_changed"));
+        assert_eq!(body["id"], "msg_s");
     }
 
     #[test]

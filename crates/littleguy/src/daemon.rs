@@ -8810,6 +8810,8 @@ mod tests {
         any(feature = "discord", feature = "sandbox", feature = "clock")
     ))]
     mod batch;
+    #[cfg(feature = "claude")]
+    mod claude;
     #[cfg(all(
         feature = "memory-cleanup",
         any(feature = "discord", feature = "sandbox")

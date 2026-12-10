@@ -631,6 +631,9 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
         count(&usage["completion_tokens"]),
     );
     tokens.cache_read_tokens = count(&usage["prompt_tokens_details"]["cached_tokens"]);
+    // OpenRouter counts the prompt tokens that a call wrote to the cache of
+    // a provider that caches at a mark, such as Anthropic.
+    tokens.cache_write_tokens = count(&usage["prompt_tokens_details"]["cache_write_tokens"]);
     Ok(ChatResponse {
         content,
         stop_reason,
@@ -1164,6 +1167,20 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 30);
         assert_eq!(response.usage.output_tokens, 7);
         assert_eq!(response.usage.cache_read_tokens, 20);
+        assert_eq!(response.usage.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn openrouter_cache_writes_are_read_from_the_prompt_details() {
+        let body = json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 3_000, "completion_tokens": 5,
+                      "prompt_tokens_details": {"cached_tokens": 1_000, "cache_write_tokens": 1_800}},
+        });
+        let usage = parse_response(&body).unwrap().usage;
+        assert_eq!(usage.input_tokens, 3_000);
+        assert_eq!(usage.cache_read_tokens, 1_000);
+        assert_eq!(usage.cache_write_tokens, 1_800);
     }
 
     #[test]

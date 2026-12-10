@@ -107,7 +107,10 @@ async fn a_one_shot_daemon_does_not_wait_on_a_call_that_cannot_retry() {
     let Response::NoAnswer { reason } = response else {
         panic!("a failed op answered");
     };
-    assert!(reason.contains("the provider is down"), "{reason}");
+    assert!(
+        reason.contains("the provider is down"),
+        "the reason names the provider"
+    );
     assert_eq!(model.calls(), 1);
     assert!(started.elapsed() < Duration::from_secs(2));
 }

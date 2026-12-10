@@ -73,6 +73,24 @@ fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
     model
 }
 
+/// `model` with the recap of a context reset, when the build has the
+/// `compaction` feature and the config has a `[compaction]` section. The
+/// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
+#[cfg(feature = "compaction")]
+fn recapped(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    if config.compaction.is_some() {
+        crate::recap::wrap(model)
+    } else {
+        model
+    }
+}
+
+/// A build without the `compaction` feature has no reset to recap.
+#[cfg(not(feature = "compaction"))]
+fn recapped(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// The sender id of `user` on `service`.
 ///
 /// # Errors
@@ -250,8 +268,11 @@ pub fn harness(
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
-    let model = masked(
-        crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+    let model = recapped(
+        masked(
+            crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+            config,
+        ),
         config,
     );
     // Each tool cuts its own result, by a setting of the owner such as
@@ -263,8 +284,11 @@ pub fn harness(
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            masked(
-                crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+            recapped(
+                masked(
+                    crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                    config,
+                ),
                 config,
             ),
         );

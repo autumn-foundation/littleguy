@@ -1577,6 +1577,15 @@ may keep its progress notes and its memory, and it stays read-only. The
 `compaction` feature builds it.
 [ADR 0043](docs/adr/0043-compaction.md) explains the design.
 
+The notes are all that the assistant keeps of an op after a reset. So
+littleguy asks them to keep what failed, not only what was found. The
+`save_progress` tool asks for each approach that failed, and why. The save
+turn before a reset counts the failed calls of the op by tool, such as
+"`web_fetch` twice", so the assistant does not try a dead end again after
+the reset. The count holds no error text. The assistant reads the errors
+themselves in its window
+([ADR: a recap keeps what failed](docs/adr/a-recap-keeps-what-failed.md)).
+
 A `[research]` section gives the assistant the `sweep` tool. One call
 takes an instruction and a list of `{label, source}` items. The engine
 reads each source in a read-only `research` run of its own and gives back

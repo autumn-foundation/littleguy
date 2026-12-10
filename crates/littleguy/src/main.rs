@@ -45,6 +45,8 @@ mod connect;
 mod daemon;
 #[cfg(feature = "durability")]
 mod durability;
+#[cfg(feature = "fact-overwrite")]
+mod facts;
 mod features;
 mod fnv;
 mod guard;

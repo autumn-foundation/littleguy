@@ -65,7 +65,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "otel", "ahead", "lately"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "otel", "ahead", "lately"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -176,6 +176,10 @@ semantic-reasoning = ["aletheia", "littleguy-stores/semantic-reasoning"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).
 council = ["plans", "skills", "littleguy-stores/council"]
+# A newer memory fact replaces the older one of the same subject and
+# relation. The AletheiaDB store keeps the older one as history (ADR
+# `a-newer-fact-replaces-the-older`). It adds no crate.
+fact-overwrite = []
 # `[compaction]`: near the request cap, the assistant saves progress notes,
 # and the engine resets the window to the task and the notes (ADR 0043).
 # The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no

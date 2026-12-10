@@ -318,8 +318,16 @@ knows it.
 
 Each answer also goes into an episode log. Each night a consolidation pass
 reads the new episodes, asks the model for durable facts, and adds each one
-to the `memory` block, such as `mark likes tea [episodes: ...]`. An idle
+to the `memory` block, such as `mark | likes | tea [episodes: ...]`. An idle
 night costs no model call.
+
+The block keeps one current fact for each subject and relation. The pass
+sees the current facts, and a fact with the subject and the relation of a
+known fact replaces it: `Mark | lives in | Rome` replaces `Mark | lives in |
+Paris`. AletheiaDB keeps the older fact as history, so `recall` still finds
+it and `as_of` shows it on a past day. The `fact-overwrite` feature does
+this, and it is on by default
+([ADR](docs/adr/a-newer-fact-replaces-the-older.md)).
 
 ```toml
 [memory]

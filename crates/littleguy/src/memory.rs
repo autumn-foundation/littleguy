@@ -116,6 +116,30 @@ pub enum Stores {
     ),
 }
 
+impl Stores {
+    /// The store of the memory blocks, to read them.
+    #[cfg(feature = "fact-overwrite")]
+    #[must_use]
+    pub fn store(&self) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+        match self {
+            Self::Sqlite(stores) => stores.clone(),
+            #[cfg(feature = "aletheia")]
+            Self::Aletheia(stores, _) => stores.clone(),
+        }
+    }
+}
+
+/// The memory scope of the assistant of `owner`, as the engine names it:
+/// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
+#[cfg(any(feature = "aletheia", feature = "fact-overwrite"))]
+#[must_use]
+pub fn assistant_scope(owner: &str) -> autumn_harvest_agent::memory::MemoryScope {
+    autumn_harvest_agent::memory::MemoryScope::new(format!(
+        "agent:{}/{owner}",
+        littleguy_core::ASSISTANT_KIND
+    ))
+}
+
 /// The store that `config` asks for. With no `backend`, a build with the
 /// `aletheia` feature takes AletheiaDB, with or without `[durability]`
 /// (ADR `aletheiadb-memory-is-durable`). A build without it takes SQLite.
@@ -157,14 +181,32 @@ pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
 pub fn harness(harness: AgentHarness, stores: Stores, db: &Path) -> AgentHarness {
     let harness = match stores {
         Stores::Sqlite(stores) => harness
-            .memory(recorded(stores.clone(), &stores))
+            .memory(superseding(recorded(stores.clone(), &stores)))
             .episodes(stores),
         #[cfg(feature = "aletheia")]
         Stores::Aletheia(stores, log) => harness
-            .memory(recorded(stores.clone(), &log))
+            .memory(superseding(recorded(stores.clone(), &log)))
             .episodes(stores),
     };
     harness.directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+}
+
+/// `memory`, in which a newer fact replaces the older one of its subject
+/// and relation (ADR `a-newer-fact-replaces-the-older`). It wraps the
+/// record, so the record keeps each fact that a newer one replaces.
+#[cfg(feature = "fact-overwrite")]
+fn superseding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    crate::facts::wrap_store(memory)
+}
+
+/// A build without the feature adds each fact as it comes.
+#[cfg(not(feature = "fact-overwrite"))]
+fn superseding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    memory
 }
 
 /// `memory`, with a record in `log` of each entry that leaves a block

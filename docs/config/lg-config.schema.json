@@ -1403,6 +1403,22 @@
             "integer",
             "null"
           ]
+        },
+        "warm_first": {
+          "description": "Whether the first call of a wave of source runs warms the prompt\ncache before the others start. The others then read the tools and\nthe system prompt from the cache. When unset, it is on.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "warm_wait_secs": {
+          "description": "The longest time, in seconds, that a source run waits for the first\ncall of its wave. When unset, it is 120.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"

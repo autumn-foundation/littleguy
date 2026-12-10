@@ -103,6 +103,8 @@ mod tools;
 mod trace;
 mod unread;
 mod wake;
+#[cfg(feature = "research")]
+mod warm;
 mod web;
 
 use std::path::{Path, PathBuf};

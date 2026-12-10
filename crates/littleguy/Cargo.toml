@@ -187,8 +187,10 @@ council = ["plans", "skills", "littleguy-stores/council"]
 # crate.
 compaction = []
 # `[research]`: the `sweep` tool reads many sources in read-only `research`
-# runs and returns one short row per source (ADR 0044). It adds no crate.
-research = []
+# runs and returns one short row per source (ADR 0044). The first call of a
+# wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It
+# adds `sha2` for the key of the prefix.
+research = ["dep:sha2"]
 # `[refine]` and `lg refine`: profile overlays that the model proposes and
 # the owner activates. It adds no crate.
 refine = []
@@ -253,6 +255,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 

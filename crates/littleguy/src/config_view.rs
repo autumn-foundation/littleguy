@@ -192,6 +192,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_steps_per_item": section.max_steps_per_item.map(std::num::NonZeroU32::get),
             "concurrency": section.concurrency.get(),
             "max_items": section.max_items.map(std::num::NonZeroU32::get),
+            "warm_first": section.warm_first,
+            "warm_wait_secs": section.warm_wait.as_secs(),
         })),
         "refine": config.refine.as_ref().map(|refine| json!({"messages": refine.messages})),
         "skills": {
@@ -386,6 +388,8 @@ mod tests {
         assert_eq!(value["research"]["max_tokens_per_call"], 640_000);
         assert_eq!(value["research"]["concurrency"], 8);
         assert_eq!(value["research"]["max_tokens_per_item"], Value::Null);
+        assert_eq!(value["research"]["warm_first"], true);
+        assert_eq!(value["research"]["warm_wait_secs"], 120);
     }
 
     #[test]

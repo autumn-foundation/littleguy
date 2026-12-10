@@ -213,7 +213,10 @@
 //! With no value, the call has no ceiling. `max_tokens_per_item` and
 //! `max_steps_per_item` bound each source run. `concurrency`
 //! runs that many sources at the same time, 1 by default. `max_items`
-//! bounds the sources of one call.
+//! bounds the sources of one call. With a `concurrency` over 1, the first
+//! call of each wave goes alone and warms the cache for the others (ADR
+//! `a-leader-warms-the-cache`). `warm_first = false` turns that off, and a
+//! follower waits `warm_wait_secs` at most, 120 by default.
 //!
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
@@ -2046,7 +2049,19 @@ pub struct ResearchConfig {
     pub concurrency: std::num::NonZeroU32,
     /// The most sources of one call. `None` keeps the engine bound.
     pub max_items: Option<std::num::NonZeroU32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start (ADR `a-leader-warms-the-cache`).
+    /// On by default.
+    pub warm_first: bool,
+    /// The longest time that a source run waits for the first call of its
+    /// wave. [`DEFAULT_WARM_WAIT_SECS`] by default.
+    pub warm_wait: std::time::Duration,
 }
+
+/// The seconds that a source run waits at most for the first call of its
+/// wave, when `[research]` sets no `warm_wait_secs`. A slow first answer
+/// then costs a wave this much time at most.
+pub const DEFAULT_WARM_WAIT_SECS: u64 = 120;
 
 /// The settings of the research tool (ADR 0044). Every bound is the
 /// owner's, and no bound has a default of its own (ADR 0034).
@@ -2064,6 +2079,13 @@ struct RawResearch {
     concurrency: Option<u32>,
     /// The most sources of one call. When unset, it keeps the engine bound.
     max_items: Option<u32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start. The others then read the tools and
+    /// the system prompt from the cache. When unset, it is on.
+    warm_first: Option<bool>,
+    /// The longest time, in seconds, that a source run waits for the first
+    /// call of its wave. When unset, it is 120.
+    warm_wait_secs: Option<u32>,
 }
 
 /// A bound that is unset, or at least 1.
@@ -2102,6 +2124,11 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
         max_steps_per_item: at_least_one(raw.max_steps_per_item, "max_steps_per_item")?,
         concurrency,
         max_items,
+        warm_first: raw.warm_first.unwrap_or(true),
+        warm_wait: std::time::Duration::from_secs(
+            at_least_one(raw.warm_wait_secs, "warm_wait_secs")?
+                .map_or(DEFAULT_WARM_WAIT_SECS, |secs| u64::from(secs.get())),
+        ),
     })
 }
 
@@ -5393,6 +5420,27 @@ mod tests {
             "one source at a time, as in the engine"
         );
         assert_eq!(set.max_items, None, "the engine bound");
+        assert!(set.warm_first, "a leader warms the cache by default");
+        assert_eq!(
+            set.warm_wait,
+            std::time::Duration::from_secs(DEFAULT_WARM_WAIT_SECS)
+        );
+        assert_eq!(DEFAULT_WARM_WAIT_SECS, 120);
+    }
+
+    #[test]
+    fn the_research_section_reads_the_warm_switch_and_wait() {
+        let set =
+            Config::parse("owner = \"mark\"\n[research]\nwarm_first = false\nwarm_wait_secs = 30")
+                .unwrap()
+                .research
+                .unwrap();
+        assert!(!set.warm_first);
+        assert_eq!(set.warm_wait, std::time::Duration::from_secs(30));
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[research]\nwarm_wait_secs = 0"),
+            Err(ConfigError::ResearchZero("warm_wait_secs"))
+        ));
     }
 
     #[test]

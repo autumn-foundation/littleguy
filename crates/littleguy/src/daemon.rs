@@ -87,6 +87,26 @@ fn steady(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
     model
 }
 
+/// `model` with the first calls of a research wave behind one leader, when
+/// the build has the `research` feature and `[research]` turns it on (ADR
+/// `a-leader-warms-the-cache`). It wraps the provider of the main model
+/// only, so its key is the prefix as sent. The batch model has no gate: a
+/// batch call does not stream, and it waits for its batch anyway.
+#[cfg(feature = "research")]
+fn warmed(model: &Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    let model = Arc::clone(model);
+    match config.research.as_ref().and_then(crate::warm::wait_of) {
+        Some(wait) => crate::warm::wrap(model, wait),
+        None => model,
+    }
+}
+
+/// A build without the `research` feature runs no research wave.
+#[cfg(not(feature = "research"))]
+fn warmed(model: &Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    Arc::clone(model)
+}
+
 /// `model` with the recap of a context reset, when the build has the
 /// `compaction` feature and the config has a `[compaction]` section. The
 /// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
@@ -296,10 +316,11 @@ pub fn harness(
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066). The steady head sits inside the mask, so
     // the mask reads the whole window (ADR `the-window-moves-in-halves`).
+    // The gate of a research wave wraps the live provider alone.
     let model = recapped(
         masked(
             steady(
-                crate::owner_profile::wrap(provider(&models.main), &config.user),
+                crate::owner_profile::wrap(provider(&warmed(&models.main, config)), &config.user),
                 config,
             ),
             config,

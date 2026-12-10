@@ -563,12 +563,25 @@ async fn a_slack_approver_decides_with_a_button() {
 /// A tool that reads outside text, as a web page does.
 #[derive(Debug)]
 struct Page {
+    name: &'static str,
     labels: Vec<String>,
+}
+
+impl Page {
+    /// A tool `name` with the `untrusted_input` label.
+    fn outside(name: &'static str) -> Self {
+        Self {
+            name,
+            labels: vec![String::from(
+                autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
+            )],
+        }
+    }
 }
 
 impl autumn_harvest_agent::Tool for Page {
     fn name(&self) -> &'static str {
-        "page"
+        self.name
     }
 
     fn description(&self) -> &'static str {
@@ -610,19 +623,25 @@ fn open_trusting(db: &Path, backend: &Arc<CountingBackend>, rule_of_two: bool) -
 
 /// A daemon with `config` and the `page` tool.
 fn open_trusting_with(db: &Path, backend: &Arc<CountingBackend>, config: &Config) -> Daemon {
+    open_with_mcp(db, backend, config, vec![Arc::new(Page::outside("page"))])
+}
+
+/// A daemon with `config` and the MCP tools `mcp`, as `lg serve` opens it
+/// after it connected the MCP servers of the config.
+fn open_with_mcp(
+    db: &Path,
+    backend: &Arc<CountingBackend>,
+    config: &Config,
+    mcp: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
+) -> Daemon {
     let runtime = crate::sandbox::runtime_on(
         Arc::clone(backend) as Arc<dyn SandboxBackend>,
         config.sandbox.as_ref().unwrap(),
     )
     .unwrap();
-    let page = Page {
-        labels: vec![String::from(
-            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
-        )],
-    };
     let extras = Extras {
         sandbox: Some(runtime),
-        mcp: vec![Arc::new(page)],
+        mcp,
         ..Extras::default()
     };
     Daemon::open_with(
@@ -809,6 +828,70 @@ async fn the_mark_of_outside_text_survives_a_restart() {
     );
 }
 
+/// A daemon with `approve = "untrusted"` and the MCP server `browser`,
+/// whose tools bring outside text.
+fn browser_config() -> Config {
+    let mut config = sandbox_config(None, 3600);
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Untrusted;
+    }
+    config.mcp = vec![littleguy_core::McpServer {
+        id: String::from("browser"),
+        transport: littleguy_core::McpTransport::Stdio {
+            command: String::from("/nonexistent/lg-browser-mcp"),
+            args: Vec::new(),
+            env: Vec::new(),
+        },
+        labels: vec![String::from(
+            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
+        )],
+        effect: autumn_harvest_agent::ToolEffect::ReadOnly,
+        tools: None,
+        timeout_secs: 30,
+    }];
+    config
+}
+
+/// ADR 0033 says the mark of outside text holds across a restart, and ADR
+/// 0036 says it belongs to the conversation. `lg serve` starts with no
+/// tools of an MCP server that does not answer at start
+/// (`tools::mcp_tools`). The page of that server is still in the
+/// transcript, and the model still reads it. So the code that it steers
+/// still waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mark_holds_after_a_restart_when_the_server_of_the_page_is_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+    let config = browser_config();
+    let mut daemon = open_with_mcp(
+        &db,
+        &backend,
+        &config,
+        vec![Arc::new(Page::outside("browser__fetch"))],
+    );
+    let read = daemon
+        .handle_request(UID, request("d-1", "use browser__fetch"))
+        .await;
+    assert!(matches!(read, Response::Reply { .. }), "a read never waits");
+    drop(daemon);
+
+    // The browser server does not answer at the next start.
+    let mut again = open_with_mcp(&db, &backend, &config, Vec::new());
+    let after = again
+        .handle_request(UID, request("d-3", "run echo hi"))
+        .await;
+    assert!(
+        matches!(after, Response::Waiting { .. }),
+        "the page is still in the transcript, so the code waits: {after:?}"
+    );
+    assert_eq!(
+        backend.runs.load(Ordering::SeqCst),
+        0,
+        "no code ran unasked"
+    );
+}
+
 /// A model that a page steers. It reads the page when the owner says
 /// `use page`, and runs code when the owner says `run <code>`. After the
 /// first `run_code` result of an op, it calls `run_code` once more, as a
@@ -911,11 +994,7 @@ fn open_steered(db: &Path, backend: &Arc<CountingBackend>) -> Daemon {
         config.sandbox.as_ref().unwrap(),
     )
     .unwrap();
-    let page = Page {
-        labels: vec![String::from(
-            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
-        )],
-    };
+    let page = Page::outside("page");
     let extras = Extras {
         sandbox: Some(runtime),
         mcp: vec![Arc::new(page)],
@@ -1076,11 +1155,7 @@ fn open_reviewed(db: &Path, backend: &Arc<CountingBackend>, reviewer: &Arc<Revie
         config.sandbox.as_ref().unwrap(),
     )
     .unwrap();
-    let page = Page {
-        labels: vec![String::from(
-            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
-        )],
-    };
+    let page = Page::outside("page");
     let extras = Extras {
         sandbox: Some(runtime),
         mcp: vec![Arc::new(page)],
@@ -1224,11 +1299,7 @@ async fn without_auto_the_reviewer_is_never_asked() {
     .unwrap();
     let extras = Extras {
         sandbox: Some(runtime),
-        mcp: vec![Arc::new(Page {
-            labels: vec![String::from(
-                autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
-            )],
-        })],
+        mcp: vec![Arc::new(Page::outside("page"))],
         reviewer: Some(Arc::clone(&reviewer) as Arc<dyn AgentModel>),
         ..Extras::default()
     };
@@ -1386,11 +1457,7 @@ async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
         env: littleguy_core::RunEnv::default(),
     });
     let runtime = crate::sandbox::runtime(config.sandbox.as_ref().unwrap(), &[]).unwrap();
-    let page = Page {
-        labels: vec![String::from(
-            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
-        )],
-    };
+    let page = Page::outside("page");
     let extras = Extras {
         sandbox: Some(runtime),
         mcp: vec![Arc::new(page)],

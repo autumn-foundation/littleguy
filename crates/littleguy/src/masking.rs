@@ -1,0 +1,467 @@
+//! Old tool results leave each model call of the assistant (ADR
+//! `old-tool-results-are-masked`).
+//!
+//! The window of a durable assistant keeps every tool result of every
+//! earlier message until a context reset. A page that the assistant fetched
+//! three messages ago still costs its full size in each later call, and a
+//! long window recalls worse. A model wrapper replaces each large result
+//! with a short placeholder once the model answered the message that called
+//! it.
+//!
+//! The mask moves only when a message ends. An op is one message: the model
+//! calls tools in rounds, and it answers with no tool call at the end. So
+//! the last answer with no tool call is the boundary. Each result before it
+//! belongs to a message that ended. Inside an op, no new answer comes, so
+//! each request of the op masks the same results, and the provider cache
+//! holds. A steer of the owner adds a user message but no answer, so it
+//! does not move the mask either.
+//!
+//! The wrapper changes only what the provider sees. The engine keeps each
+//! result in its history, its transcript and its replay. A skill body and
+//! the restored progress notes stay, because the model needs them for the
+//! rest of the window.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{
+    AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
+    ContentPart, TokenUsage,
+};
+
+/// The tools whose results always stay in full. A skill body is standing
+/// know-how for the whole window. The restored notes are the memory of a
+/// context reset.
+const KEPT_TOOLS: [&str; 2] = [
+    autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+    autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
+];
+
+/// The longest tool name that a placeholder repeats.
+const MAX_NAME_CHARS: usize = 64;
+
+/// The placeholder of a result of `chars` characters from the tool `name`.
+fn placeholder(name: Option<&str>, chars: usize) -> String {
+    // A tool name comes from the model. Only a plain name goes into the
+    // text, so the placeholder cannot carry other words.
+    let tool = name
+        .filter(|name| {
+            !name.is_empty()
+                && name.chars().count() <= MAX_NAME_CHARS
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+        .map_or_else(|| String::from("a tool"), |name| format!("`{name}`"));
+    format!(
+        "[littleguy hid this result of {tool} from an earlier message to save room: \
+         {chars} characters. Call the tool again if you need it.]"
+    )
+}
+
+/// The index of the last assistant message with no tool call: the answer
+/// that ended the last finished message.
+fn boundary(messages: &[ChatMessage]) -> Option<usize> {
+    messages.iter().rposition(|message| {
+        message.role == ChatRole::Assistant
+            && !message
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::ToolCall { .. }))
+    })
+}
+
+/// `messages` with each tool result of more than `over` characters before
+/// the last answer replaced by a placeholder, or `None` when no result
+/// changes.
+///
+/// Only the text of a result changes. Each message keeps its place, its
+/// role and its call id, so the API still pairs each call with its result.
+#[must_use]
+pub fn masked(messages: &[ChatMessage], over: usize) -> Option<Vec<ChatMessage>> {
+    let end = boundary(messages)?;
+    let names: HashMap<&str, &str> = messages[..end]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            ContentPart::ToolCall { id, name, .. } => Some((id.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut out: Option<Vec<ChatMessage>> = None;
+    for (index, message) in messages[..end].iter().enumerate() {
+        if message.role != ChatRole::Tool {
+            continue;
+        }
+        for (slot, part) in message.content.iter().enumerate() {
+            let ContentPart::ToolResult {
+                tool_call_id,
+                content,
+            } = part
+            else {
+                continue;
+            };
+            let name = names.get(tool_call_id.as_str()).copied();
+            if name.is_some_and(|name| KEPT_TOOLS.contains(&name)) {
+                continue;
+            }
+            let chars = content.chars().count();
+            if chars <= over {
+                continue;
+            }
+            let copy = out.get_or_insert_with(|| messages.to_vec());
+            copy[index].content[slot] = ContentPart::ToolResult {
+                tool_call_id: tool_call_id.clone(),
+                content: placeholder(name, chars),
+            };
+        }
+    }
+    out
+}
+
+/// `model` with old tool results masked over `over` characters. With
+/// `None`, masking is off and the model is returned as it is.
+#[must_use]
+pub fn wrap(model: Arc<dyn AgentModel>, over: Option<usize>) -> Arc<dyn AgentModel> {
+    match over {
+        None => model,
+        Some(over) => Arc::new(Masked { inner: model, over }),
+    }
+}
+
+/// A model that masks old tool results in each request.
+#[derive(Debug)]
+struct Masked {
+    /// The model that answers.
+    inner: Arc<dyn AgentModel>,
+    /// The size in characters over which a result is masked.
+    over: usize,
+}
+
+impl Masked {
+    /// `request` with old results masked, or `None` when nothing changes.
+    fn masked(&self, request: &ChatRequest) -> Option<ChatRequest> {
+        masked(&request.messages, self.over).map(|messages| ChatRequest {
+            messages,
+            ..request.clone()
+        })
+    }
+}
+
+impl AgentModel for Masked {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            match self.masked(request) {
+                Some(request) => self.inner.chat(&request).await,
+                None => self.inner.chat(request).await,
+            }
+        })
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        self.inner.model_id()
+    }
+
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.inner.cost_usd_micros(usage)
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            match self.masked(request) {
+                Some(request) => self.inner.chat_stream(&request, on_delta).await,
+                None => self.inner.chat_stream(request, on_delta).await,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use autumn_harvest_agent::StopReason;
+    use serde_json::json;
+
+    use super::*;
+
+    fn call(id: &str, name: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: json!({}),
+            }],
+        }
+    }
+
+    fn result(id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.into(),
+                content: content.into(),
+            }],
+        }
+    }
+
+    fn text_of_result(message: &ChatMessage) -> &str {
+        match &message.content[0] {
+            ContentPart::ToolResult { content, .. } => content,
+            other => panic!("not a result: {other:?}"),
+        }
+    }
+
+    /// Two messages: the first ended with an answer, the second is in its
+    /// tool rounds.
+    fn two_messages(page: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text(ChatRole::System, "You are littleguy."),
+            ChatMessage::text(ChatRole::User, "Read the page."),
+            call("c1", "web_fetch"),
+            result("c1", page),
+            ChatMessage::text(ChatRole::Assistant, "It says hello."),
+            ChatMessage::text(ChatRole::User, "Read it again."),
+            call("c2", "web_fetch"),
+            result("c2", page),
+        ]
+    }
+
+    #[test]
+    fn a_large_result_of_an_ended_message_becomes_a_placeholder() {
+        let page = "x".repeat(2000);
+        let out = masked(&two_messages(&page), 1000).unwrap();
+        assert_eq!(
+            text_of_result(&out[3]),
+            "[littleguy hid this result of `web_fetch` from an earlier message to save room: \
+             2000 characters. Call the tool again if you need it.]"
+        );
+        assert_eq!(
+            text_of_result(&out[7]),
+            page,
+            "the current message keeps it"
+        );
+        assert_eq!(out.len(), 8);
+        let mut kept = out;
+        kept[3] = two_messages(&page)[3].clone();
+        assert_eq!(kept, two_messages(&page), "only that result changes");
+    }
+
+    #[test]
+    fn a_small_result_and_a_window_with_no_answer_stay() {
+        assert!(masked(&two_messages("short"), 1000).is_none());
+        assert!(masked(&two_messages(&"x".repeat(1000)), 1000).is_none());
+        let mut open = two_messages(&"x".repeat(5000));
+        open.truncate(4);
+        assert!(masked(&open, 10).is_none(), "no message has ended");
+    }
+
+    #[test]
+    fn the_mask_moves_only_when_a_message_ends() {
+        let page = "x".repeat(2000);
+        let mut window = two_messages(&page);
+        let first = masked(&window, 1000).unwrap();
+        // Another tool round and a steer of the owner.
+        window.push(call("c3", "web_fetch"));
+        window.push(result("c3", &page));
+        window.push(ChatMessage::text(ChatRole::User, "Also the footer."));
+        let second = masked(&window, 1000).unwrap();
+        assert_eq!(
+            first[..],
+            second[..first.len()],
+            "the prefix stays the same"
+        );
+        assert_eq!(text_of_result(&second[7]), page);
+        // The answer ends the message. The next request masks its results.
+        window.push(ChatMessage::text(ChatRole::Assistant, "Done."));
+        let third = masked(&window, 1000).unwrap();
+        assert_ne!(text_of_result(&third[7]), page);
+        assert_ne!(text_of_result(&third[9]), page);
+    }
+
+    #[test]
+    fn a_skill_body_and_restored_notes_stay_in_full() {
+        let body = "x".repeat(5000);
+        let window = vec![
+            call("s1", "load_skill"),
+            result("s1", &body),
+            call("n1", "save_progress"),
+            result("n1", &body),
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+        ];
+        assert!(masked(&window, 10).is_none());
+    }
+
+    #[test]
+    fn a_result_with_no_call_or_an_odd_tool_name_says_a_tool() {
+        let window = vec![
+            call("c1", "name with words"),
+            result("c1", &"x".repeat(50)),
+            result("orphan", &"y".repeat(50)),
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+        ];
+        let out = masked(&window, 10).unwrap();
+        for index in [1, 2] {
+            assert!(
+                text_of_result(&out[index]).starts_with("[littleguy hid this result of a tool ")
+            );
+        }
+    }
+
+    #[test]
+    fn many_results_in_one_message_each_get_their_own_placeholder() {
+        let window = vec![
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![
+                    ContentPart::ToolCall {
+                        id: "a".into(),
+                        name: "read_file".into(),
+                        arguments: json!({}),
+                    },
+                    ContentPart::ToolCall {
+                        id: "b".into(),
+                        name: "load_skill".into(),
+                        arguments: json!({}),
+                    },
+                ],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![
+                    ContentPart::ToolResult {
+                        tool_call_id: "a".into(),
+                        content: "é".repeat(30),
+                    },
+                    ContentPart::ToolResult {
+                        tool_call_id: "b".into(),
+                        content: "s".repeat(30),
+                    },
+                ],
+            },
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+        ];
+        let out = masked(&window, 20).unwrap();
+        let ContentPart::ToolResult { content, .. } = &out[1].content[0] else {
+            panic!("not a result");
+        };
+        assert!(content.contains("`read_file`") && content.contains(" 30 characters"));
+        assert_eq!(out[1].content[1], window[1].content[1]);
+    }
+
+    /// A model that keeps each request it gets.
+    #[derive(Debug, Default)]
+    struct Seen {
+        requests: Mutex<Vec<ChatRequest>>,
+    }
+
+    impl AgentModel for Seen {
+        fn chat<'a>(
+            &'a self,
+            request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(request.clone());
+                Ok(ChatResponse {
+                    content: vec![ContentPart::Text("ok".into())],
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    fn request(messages: Vec<ChatMessage>) -> ChatRequest {
+        ChatRequest {
+            messages,
+            tools: Vec::new(),
+            max_tokens: Some(7),
+            temperature: None,
+            draw: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wrapper_masks_what_the_model_sees_and_keeps_the_rest() {
+        let seen = Arc::new(Seen::default());
+        let model = wrap(Arc::clone(&seen) as Arc<dyn AgentModel>, Some(1000));
+        let page = "x".repeat(2000);
+        let sent = request(two_messages(&page));
+        model.chat(&sent).await.unwrap();
+        model.chat_stream(&sent, &|_| {}).await.unwrap();
+        let requests = seen.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        for got in &requests {
+            assert_ne!(text_of_result(&got.messages[3]), page);
+            assert_eq!(got.max_tokens, Some(7));
+        }
+        assert_eq!(
+            text_of_result(&sent.messages[3]),
+            page,
+            "the engine keeps it"
+        );
+    }
+
+    #[tokio::test]
+    async fn masking_off_returns_the_model_as_it_is() {
+        let seen = Arc::new(Seen::default());
+        let model = wrap(Arc::clone(&seen) as Arc<dyn AgentModel>, None);
+        let page = "x".repeat(2000);
+        model.chat(&request(two_messages(&page))).await.unwrap();
+        let requests = seen.requests.lock().unwrap().clone();
+        assert_eq!(text_of_result(&requests[0].messages[3]), page);
+    }
+
+    /// One message of a random window.
+    fn any_message() -> impl proptest::strategy::Strategy<Value = ChatMessage> {
+        use proptest::prelude::*;
+        let ids = prop::sample::select(vec!["a", "b", "c"]);
+        let names = prop::sample::select(vec!["web_fetch", "load_skill", "save_progress"]);
+        prop_oneof![
+            (ids.clone(), names).prop_map(|(id, name)| call(id, name)),
+            (ids, 0..40usize).prop_map(|(id, size)| result(id, &"x".repeat(size))),
+            Just(ChatMessage::text(ChatRole::Assistant, "answer")),
+            Just(ChatMessage::text(ChatRole::User, "ask")),
+        ]
+    }
+
+    proptest::proptest! {
+        /// Masking keeps the shape of the window, changes only large
+        /// results before the last answer, and does nothing a second time.
+        #[test]
+        fn masking_keeps_the_shape_and_is_stable(
+            window in proptest::collection::vec(any_message(), 0..16),
+            over in 0..30usize,
+        ) {
+            let Some(out) = masked(&window, over) else {
+                return Ok(());
+            };
+            proptest::prop_assert_eq!(out.len(), window.len());
+            let end = boundary(&window).unwrap();
+            proptest::prop_assert_eq!(&out[end..], &window[end..]);
+            for (got, was) in out.iter().zip(&window) {
+                proptest::prop_assert_eq!(got.role, was.role);
+                proptest::prop_assert_eq!(got.content.len(), was.content.len());
+                for (part, before) in got.content.iter().zip(&was.content) {
+                    if part != before {
+                        let ContentPart::ToolResult { content, .. } = before else {
+                            return Err(proptest::test_runner::TestCaseError::fail("not a result"));
+                        };
+                        proptest::prop_assert!(content.chars().count() > over);
+                    }
+                }
+            }
+            // A placeholder is over `over` only when it is masked again.
+            let again = masked(&out, over.max(200));
+            proptest::prop_assert!(again.is_none());
+        }
+    }
+}

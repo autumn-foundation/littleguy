@@ -53,6 +53,8 @@ mod harvest;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
+#[cfg(feature = "masking")]
+mod masking;
 mod memory;
 mod memory_health;
 #[cfg(feature = "aletheia")]

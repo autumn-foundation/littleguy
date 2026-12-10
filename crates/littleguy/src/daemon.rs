@@ -59,6 +59,20 @@ use crate::wake::Wake;
 /// The channel id of the local socket.
 pub const CLI_CHANNEL: &str = "cli";
 
+/// `model` with the old tool results of each request masked, when the
+/// build has the `masking` feature and the config does not turn it off
+/// (ADR `old-tool-results-are-masked`).
+#[cfg(feature = "masking")]
+fn masked(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    crate::masking::wrap(model, config.mask_over())
+}
+
+/// A build without the `masking` feature sends each result in full.
+#[cfg(not(feature = "masking"))]
+fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// The sender id of `user` on `service`.
 ///
 /// # Errors
@@ -236,7 +250,10 @@ pub fn harness(
     }
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066).
-    let model = crate::owner_profile::wrap(Arc::clone(&models.main), &config.user);
+    let model = masked(
+        crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+        config,
+    );
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
     let mut harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
@@ -246,7 +263,10 @@ pub fn harness(
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+            masked(
+                crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                config,
+            ),
         );
     }
     let unattended = models.unattended();

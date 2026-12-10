@@ -1,10 +1,10 @@
 ---
-status: idea
+status: done
 ---
 
-Old tool results are masked: the tool results of an earlier op leave the
-window as a short placeholder at the start of the next op, so a long
-conversation costs less and rots less. The mask moves only at an op
-boundary, so the cache holds inside an op. It needs the engine, which
-keeps the history
-([ADR: a frozen prefix for the cache](../adr/a-frozen-prefix-for-the-cache.md))
+Old tool results are masked: a tool result of more than
+`mask_tool_results_over` characters (1000 by default) leaves each model
+call as a placeholder once the model answered the message that called
+it. The mask moves only when a message ends, so the cache holds inside
+an op. A skill body and the restored notes stay in full
+([ADR: old tool results are masked](../adr/old-tool-results-are-masked.md))

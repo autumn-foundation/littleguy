@@ -934,7 +934,8 @@ files = "private"
 approve = "local"
 read_only = [
   "/home/sprite/.rustup",          # the toolchain
-  "/home/sprite/.cargo",           # the crates that the Sprite holds
+  "/home/sprite/.cargo/registry",  # the crates that the Sprite holds
+  "/home/sprite/.cargo/git",       # the git crates that the Sprite holds
   "/home/sprite/src/myproject",    # the project
 ]
 path = ["/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]
@@ -957,10 +958,18 @@ has no `/proc`, so three parts of the toolchain need help:
 - The `lld` of the toolchain does not start. `RUSTFLAGS` links with the
   system `cc`.
 
+Mount only `registry` and `git` of the cargo home, never the whole
+folder. `credentials.toml` holds the registry tokens of the owner, and
+each call can read what `read_only` names. The rustup proxies in
+`.cargo/bin` also stay out. Cargo looks for a subcommand there before the
+`PATH`, and a proxy fails.
+
 The build reads only crates that the Sprite has already, since the code
-has no network. `cargo fetch` on the Sprite gets a new one. `rustdoc` and
-`clippy-driver` still need `/proc`, so doc tests and `cargo clippy` fail
-until the engine mounts one (autumn-harvest #3082).
+has no network. `cargo fetch` on the Sprite gets a new one. `cargo clippy`,
+`cargo fmt` and `rustdoc` still need `/proc`, so they and doc tests fail
+until the engine mounts one (autumn-harvest #3082). Clippy runs as a
+wrapper of `cargo check`:
+`RUSTC_WORKSPACE_WRAPPER="$(dirname "$RUSTC")/clippy-driver" cargo check --offline`.
 The engine refuses `LD_*` names and the names that it sets itself (`HOME`,
 `PATH`, `PWD`, `TMPDIR`, `LANG`), so the config check refuses them too.
 [ADR: Sandbox path and env](docs/adr/sandbox-path-and-env.md) explains

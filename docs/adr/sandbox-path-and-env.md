@@ -61,7 +61,11 @@ by path:
 [sandbox]
 backend = "process"
 files = "private"
-read_only = ["/home/sprite/.rustup", "/home/sprite/.cargo"]
+read_only = [
+  "/home/sprite/.rustup",
+  "/home/sprite/.cargo/registry",
+  "/home/sprite/.cargo/git",
+]
 path = ["/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]
 
 [sandbox.env]
@@ -74,12 +78,19 @@ RUSTFLAGS = "-Clinker-features=-lld"
 `CARGO_HOME` can stay read-only for an offline build of crates that the
 Sprite already holds. `RUSTFLAGS` links with the system `cc`.
 
+The recipe mounts `registry` and `git` of the cargo home, not the whole
+folder. `credentials.toml` holds the registry tokens of the owner, and
+each call can read each `read_only` path. The rustup proxies in
+`.cargo/bin` also stay out: cargo looks for a subcommand there before the
+`PATH`, and a proxy fails without `/proc`.
+
 ## Consequences
 
 - An agent runs `cargo build --offline` and `cargo test --offline` with
   no setup in its script.
-- `rustdoc` and `clippy-driver` still need `$ORIGIN`, so doc tests and
-  `cargo clippy` fail in the new root. A `/proc` in the new root fixes
+- `rustdoc`, `cargo clippy` and `cargo fmt` still need `/proc`, so they
+  and doc tests fail in the new root. Clippy runs as
+  `RUSTC_WORKSPACE_WRAPPER="$(dirname "$RUSTC")/clippy-driver" cargo check`. A `/proc` in the new root fixes
   them and the rustup proxies. That is an engine change:
   autumn-harvest #3082.
 - The owner env is trusted text of the owner, like the rest of the

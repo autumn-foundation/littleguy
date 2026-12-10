@@ -14,7 +14,14 @@
 //! a heartbeat tick, may call each one. The texts can hold what a research
 //! read, so `list_plans` carries the `untrusted_input` label.
 //!
-//! `wake_me` books a wake: a look at something again at a later time
+//! Each tool in the request costs room on every model call, so one tool
+//! holds each family of changes, with an `action` (ADR
+//! `one-tool-per-family`). `plan` files, researches and concludes ideas,
+//! and proposes and works on goals. `list_plans` lists them all, and with
+//! a `draft` it reads one skill draft in full. Reads and changes stay in
+//! two tools: a run that may only read keeps `list_plans`.
+//!
+//! `wake` books a wake: a look at something again at a later time
 //! (ADR 0023). The daemon aims the engine timer at the next one.
 //!
 //! `propose_skill` drafts a skill: a `SKILL.md` that the owner accepts or
@@ -26,21 +33,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use autumn_harvest_agent::Tool;
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::flow::labels;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{AgentError, ErrorKind};
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use jiff::Timestamp;
@@ -49,12 +46,7 @@ use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
 use littleguy_stores::plans::{Goal, Idea, Note};
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use serde_json::{Value, json};
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
@@ -63,7 +55,7 @@ fn now_ms() -> i64 {
 }
 
 /// An epoch millisecond as RFC 3339, in UTC.
-#[cfg(any(feature = "plans", feature = "followups", feature = "self-debug"))]
+#[cfg(any(feature = "plans", feature = "followups"))]
 fn time(ms: Option<i64>) -> Value {
     ms.and_then(crate::stamp::from_millis)
         .map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
@@ -170,7 +162,7 @@ impl Default for WakeLinks {
     }
 }
 
-/// The longest wait that `wake_me` takes, in minutes.
+/// The longest wait that `wake` books, in minutes.
 #[cfg(feature = "followups")]
 const MAX_WAKE_MINUTES: i64 = littleguy_stores::wakes::MAX_AHEAD_MS / 60_000;
 
@@ -203,12 +195,18 @@ fn list_plans_description() -> String {
             " An active goal is yours to work on; a goal with `due` true needs a check now. \
              A proposed goal waits for the owner to accept it. An idea is something to plan \
              and research. `ideas` holds the open ones; `answered_ideas` names the newest \
-             that you concluded with conclude_idea, so you do not file them again.",
+             that you concluded, so you do not file them again. Change them with plan.",
         );
     }
     if cfg!(feature = "followups") {
         text.push_str(
-            " A wake with `due` true is one you booked with wake_me, and its time has come.",
+            " A wake with `due` true is one you booked with wake, and its time has come.",
+        );
+    }
+    if cfg!(feature = "skills") {
+        text.push_str(
+            " With `draft`, it reads that one skill draft in full in place of the list: read a \
+             draft before you revise it, since a revision replaces its whole text.",
         );
     }
     text
@@ -229,22 +227,15 @@ pub fn tools(
         #[cfg(feature = "skills")]
         skills,
     )));
-    // The goal and idea tools come right after `list_plans`.
+    // The goal and idea tool comes right after `list_plans`.
     #[cfg(feature = "plans")]
-    let tools = tools.chain(goal_tools(stores));
-    #[cfg(feature = "self-debug")]
-    let tools = tools.chain(std::iter::once(recent_wakes(stores)));
+    let tools = tools.chain(std::iter::once(plan_tool(stores)));
     #[cfg(feature = "skills")]
-    let tools = tools.chain([read_skill_draft(stores), propose_skill(stores, skills)]);
+    let tools = tools.chain(std::iter::once(propose_skill(stores, skills)));
     #[cfg(feature = "followups")]
-    let tools = tools.chain(wake_tools(stores, wakes));
+    let tools = tools.chain(std::iter::once(wake_tool(stores, wakes)));
     // A build with none of the tool groups has no tools here.
-    #[cfg(not(any(
-        feature = "plans",
-        feature = "followups",
-        feature = "skills",
-        feature = "self-debug"
-    )))]
+    #[cfg(not(any(feature = "plans", feature = "followups", feature = "skills")))]
     let _ = stores;
     tools.collect()
 }
@@ -258,15 +249,27 @@ fn list_plans(
     let list = Arc::clone(stores);
     #[cfg(feature = "skills")]
     let shelf = skills.clone();
+    #[cfg(feature = "skills")]
+    let schema = json!({"type": "object", "properties": {
+        "draft": {"type": "integer", "description": "The id of a skill draft to read in full."},
+    }});
+    #[cfg(not(feature = "skills"))]
+    let schema = json!({"type": "object", "properties": {}});
     FnTool::new(
         "list_plans",
         list_plans_description(),
-        json!({"type": "object", "properties": {}}),
-        move |_input| {
+        schema,
+        move |input| {
             let stores = Arc::clone(&list);
             #[cfg(feature = "skills")]
             let shelf = shelf.clone();
             async move {
+                #[cfg(feature = "skills")]
+                if !input["draft"].is_null() {
+                    return read_skill_draft(&stores, id(&input, "draft")?);
+                }
+                #[cfg(not(feature = "skills"))]
+                let _ = input;
                 #[cfg(any(feature = "plans", feature = "followups"))]
                 let now = now_ms();
                 let listing = json!({});
@@ -338,45 +341,25 @@ fn list_plans(
     .shared()
 }
 
-/// `read_skill_draft`: the whole text of one waiting draft.
+/// One waiting draft in full, for `list_plans` with a `draft`.
 ///
 /// `list_plans` lists each draft without its body, since a body can be long
 /// and the listing is read every tick. A revision replaces the whole
-/// draft, so this tool lets the assistant read a draft before it revises it.
+/// draft, so the assistant reads a draft before it revises it.
 /// `load_skill` reads the skills folder only, and a draft has no file there.
 #[cfg(feature = "skills")]
-fn read_skill_draft(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
-    let read = Arc::clone(stores);
-    FnTool::new(
-        "read_skill_draft",
-        "Read one waiting skill draft in full: its name, description and body. list_plans \
-         lists the drafts and their ids. Read a draft before you revise it, since a \
-         revision replaces its whole text.",
-        object(
-            &json!({"id": {"type": "integer", "description": "The id of the draft, from list_plans."}}),
-            &["id"],
-        ),
-        move |input| {
-            let stores = Arc::clone(&read);
-            async move {
-                let draft = id(&input, "id")?;
-                let found = stores.skill_draft(draft)?.ok_or_else(|| {
-                    refuse(format!(
-                        "no skill draft {draft} waits. list_plans lists the waiting drafts"
-                    ))
-                })?;
-                Ok(json!({
-                    "skill_draft": found.id,
-                    "name": found.name,
-                    "description": found.description,
-                    "body": found.body,
-                }))
-            }
-        },
-    )
-    .effect(ToolEffect::ReadOnly)
-    .label(labels::UNTRUSTED_INPUT)
-    .shared()
+fn read_skill_draft(stores: &SqliteStores, draft: i64) -> Result<Value, AgentError> {
+    let found = stores.skill_draft(draft)?.ok_or_else(|| {
+        refuse(format!(
+            "no skill draft {draft} waits. list_plans with no draft lists the waiting drafts"
+        ))
+    })?;
+    Ok(json!({
+        "skill_draft": found.id,
+        "name": found.name,
+        "description": found.description,
+        "body": found.body,
+    }))
 }
 
 /// `propose_skill`: a draft that the owner accepts or declines.
@@ -392,7 +375,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          shorter. It does nothing until the owner accepts it on the Skills tab; tell them \
          you drafted it. Check list_plans first: a draft with the name of a skill or of a \
          waiting draft revises it, and replaces its whole text. Read a waiting draft with \
-         read_skill_draft before you revise it. A name close to another one is refused, so \
+         list_plans and its `draft` id before you revise it. A name close to another one is refused, so \
          revise that one, or name it in not_a_duplicate_of when yours is a different skill.",
         object(
             &json!({
@@ -464,257 +447,177 @@ fn active_skills(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// `recent_wakes`: the tick log, newest first.
-#[cfg(feature = "self-debug")]
-fn recent_wakes(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
-    let ticks = Arc::clone(stores);
-    FnTool::new(
-        "recent_wakes",
-        "List the newest times that you woke on your own, newest first: heartbeats, briefs, \
-         reflections and the wakes you booked. Each says when it was due, when it ended, \
-         and how it went: skipped by the precheck with no model call, or the tools it called \
-         and the start of its answer. Your run log cannot show these, because every op runs \
-         inside one long run.",
-        json!({
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "minimum": 1, "description": "The most rows. Default 20."},
-            },
-        }),
-        move |input| {
-            let stores = Arc::clone(&ticks);
+/// `wake`: books a wake, or cancels one.
+#[cfg(feature = "followups")]
+fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
+    let shared = (Arc::clone(stores), wakes.clone());
+    FnTool::with_context(
+        "wake",
+        "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
+         and look at something again, for example a deploy, a reply or a page. Say what to \
+         look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
+         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need.",
+        object(
+            &json!({
+                "action": {"type": "string", "enum": ["book", "cancel"]},
+                "in_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_WAKE_MINUTES,
+                    "description": "For book: how long to wait.",
+                },
+                "about": {"type": "string", "description": "For book: what to look at, and why."},
+                "wake": {"type": "integer", "description": "For cancel: the id of the wake."},
+            }),
+            &["action"],
+        ),
+        move |input, ctx| {
+            let (stores, links) = shared.clone();
             async move {
-                let limit = input["limit"]
-                    .as_u64()
-                    .and_then(|limit| u32::try_from(limit).ok())
-                    .unwrap_or(20)
-                    .max(1);
-                let rows = stores.recent_ticks(limit)?;
-                Ok(json!({"ticks": rows.iter().map(|tick| json!({
-                    "kind": tick.kind,
-                    "due": time(Some(tick.due_ms)),
-                    "ended": time(Some(tick.seen_ms)),
-                    "outcome": tick.outcome,
-                })).collect::<Vec<_>>()}))
+                match text(&input, "action")? {
+                    "book" => {
+                        let minutes = input["in_minutes"]
+                            .as_i64()
+                            .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
+                        let now = now_ms();
+                        let at = now.saturating_add(minutes.saturating_mul(60_000));
+                        let id = stores.add_wake(
+                            &call_key(&ctx),
+                            at,
+                            text(&input, "about")?,
+                            now,
+                            links.last_person_ms.load(Ordering::SeqCst),
+                        )?;
+                        links.changed.store(true, Ordering::SeqCst);
+                        Ok(json!({"wake": id, "at": time(Some(at))}))
+                    }
+                    "cancel" => {
+                        let wake = id(&input, "wake")?;
+                        let cancelled = stores.cancel_wake(wake)?;
+                        links.changed.store(true, Ordering::SeqCst);
+                        Ok(json!({"wake": wake, "cancelled": cancelled}))
+                    }
+                    other => Err(unknown_action(other, &["book", "cancel"])),
+                }
             }
         },
     )
-    .effect(ToolEffect::ReadOnly)
-    // A tick answer can repeat what a page said (ADR 0028).
-    .label(labels::UNTRUSTED_INPUT)
+    .effect(ToolEffect::Internal)
     .shared()
 }
 
-/// The tools that book and cancel a wake.
-#[cfg(feature = "followups")]
-fn wake_tools(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Vec<Arc<dyn Tool>> {
-    let book = (Arc::clone(stores), wakes.clone());
-    let cancel = (Arc::clone(stores), wakes.clone());
-    vec![
-        FnTool::with_context(
-            "wake_me",
-            "Book a wake: you wake on your own later and look at something again, for example \
-             a deploy, a reply or a page. Say what to look at. The wake shows in list_plans. \
-             It runs read-only, as a heartbeat does.",
-            object(
-                &json!({
-                    "in_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_WAKE_MINUTES},
-                    "about": {"type": "string", "description": "What to look at, and why."},
-                }),
-                &["in_minutes", "about"],
-            ),
-            move |input, ctx| {
-                let (stores, links) = book.clone();
-                async move {
-                    let minutes = input["in_minutes"]
-                        .as_i64()
-                        .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
-                    let now = now_ms();
-                    let at = now.saturating_add(minutes.saturating_mul(60_000));
-                    let id = stores.add_wake(
-                        &call_key(&ctx),
-                        at,
-                        text(&input, "about")?,
-                        now,
-                        links.last_person_ms.load(Ordering::SeqCst),
-                    )?;
-                    links.changed.store(true, Ordering::SeqCst);
-                    Ok(json!({"wake": id, "at": time(Some(at))}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::new(
-            "cancel_wake",
-            "Cancel a wake that you booked and no longer need.",
-            object(&json!({"wake": {"type": "integer"}}), &["wake"]),
-            move |input| {
-                let (stores, links) = cancel.clone();
-                async move {
-                    let wake = id(&input, "wake")?;
-                    let cancelled = stores.cancel_wake(wake)?;
-                    links.changed.store(true, Ordering::SeqCst);
-                    Ok(json!({"wake": wake, "cancelled": cancelled}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-    ]
+/// The refusal of an `action` that a tool does not have.
+#[cfg(any(feature = "plans", feature = "followups"))]
+fn unknown_action(action: &str, known: &[&str]) -> AgentError {
+    refuse(format!(
+        "there is no action `{action}`. Use one of: {}",
+        known.join(", ")
+    ))
 }
 
-/// The tools that file and research ideas, and propose and work on goals.
+/// The actions of `plan`. Each one keeps the name of the tool that it
+/// replaced, so a prompt that names one still reads (ADR
+/// `one-tool-per-family`).
 #[cfg(feature = "plans")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "five tools, each a schema and a short body, read best in one list"
-)]
-fn goal_tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
-    let file = Arc::clone(stores);
-    let research = Arc::clone(stores);
-    let conclude = Arc::clone(stores);
-    let propose = Arc::clone(stores);
-    let progress = Arc::clone(stores);
-    vec![
-        FnTool::with_context(
-            "add_idea",
-            "File an idea: something worth planning or researching that might become a goal. \
-             File one when the owner mentions something worth exploring, or when you notice \
-             one yourself.",
-            object(
-                &json!({
-                    "title": {"type": "string", "description": "A short name."},
-                    "body": {"type": "string", "description": "What the idea is, and why it might matter."},
-                }),
-                &["title", "body"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&file);
-                async move {
-                    let id = stores.add_idea(
-                        &call_key(&ctx),
-                        text(&input, "title")?,
-                        text(&input, "body")?,
-                        now_ms(),
-                    )?;
-                    Ok(json!({"idea": id}))
+pub const PLAN_ACTIONS: [&str; 5] = [
+    "add_idea",
+    "research_idea",
+    "conclude_idea",
+    "propose_goal",
+    "goal_progress",
+];
+
+/// `plan`: files, researches and concludes ideas, and proposes and works on
+/// goals. Each call does one `action`.
+#[cfg(feature = "plans")]
+fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
+    let shared = Arc::clone(stores);
+    FnTool::with_context(
+        "plan",
+        "Change your ideas and goals. One action per call:\n\
+         - add_idea (title, body): file an idea, something worth planning or researching \
+         that might become a goal. File one when the owner mentions something worth \
+         exploring, or when you notice one yourself.\n\
+         - research_idea (idea, note): add a research note to an open idea: what you found, \
+         what is still unknown, and what it would take.\n\
+         - conclude_idea (idea, note): conclude an open idea that your research answered \
+         and that needs no goal. The note says the answer. The idea leaves the open list \
+         of list_plans; the owner sees it under Answered on the Workspace page and can \
+         reopen it. To act on an idea, propose a goal instead.\n\
+         - propose_goal (title, why, check_every_minutes, from_idea): propose a goal, a \
+         thing to do. It does nothing until the owner accepts it on the Workspace page; \
+         tell them you proposed it. Name the idea it comes from, if any. Ask for checks \
+         when the goal means watching something over time.\n\
+         - goal_progress (goal, note, finished): note progress on an active goal, or a \
+         check that found nothing new. A goal with checks is due again one interval \
+         later. Set `finished` when the goal is done.",
+        object(
+            &json!({
+                "action": {"type": "string", "enum": PLAN_ACTIONS},
+                "title": {"type": "string", "description": "add_idea, propose_goal: a short name."},
+                "body": {"type": "string", "description": "add_idea: what the idea is, and why it might matter."},
+                "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
+                "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
+                "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
+                "check_every_minutes": {"type": "integer", "minimum": 1, "description": "propose_goal: how often to check on it, if at all."},
+                "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
+                "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
+                "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
+            }),
+            &["action"],
+        ),
+        move |input, ctx| {
+            let stores = Arc::clone(&shared);
+            async move {
+                let key = call_key(&ctx);
+                let now = now_ms();
+                match text(&input, "action")? {
+                    "add_idea" => {
+                        let id = stores.add_idea(
+                            &key,
+                            text(&input, "title")?,
+                            text(&input, "body")?,
+                            now,
+                        )?;
+                        Ok(json!({"idea": id}))
+                    }
+                    "research_idea" => {
+                        let idea = id(&input, "idea")?;
+                        stores.research_idea(&key, idea, text(&input, "note")?, now)?;
+                        Ok(json!({"idea": idea, "noted": true}))
+                    }
+                    "conclude_idea" => {
+                        let idea = id(&input, "idea")?;
+                        stores.conclude_idea(&key, idea, text(&input, "note")?, now)?;
+                        Ok(json!({"idea": idea, "status": "answered"}))
+                    }
+                    "propose_goal" => {
+                        let every = input["check_every_minutes"]
+                            .as_i64()
+                            .map(|minutes| minutes.saturating_mul(60));
+                        let goal = stores.propose_goal(
+                            &key,
+                            text(&input, "title")?,
+                            text(&input, "why")?,
+                            every,
+                            input["from_idea"].as_i64(),
+                            now,
+                        )?;
+                        Ok(json!({"goal": goal, "status": "proposed"}))
+                    }
+                    "goal_progress" => {
+                        let goal = id(&input, "goal")?;
+                        let finished = input["finished"].as_bool().unwrap_or(false);
+                        stores.goal_progress(&key, goal, text(&input, "note")?, finished, now)?;
+                        Ok(json!({"goal": goal, "finished": finished}))
+                    }
+                    other => Err(unknown_action(other, &PLAN_ACTIONS)),
                 }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "research_idea",
-            "Add a research note to an open idea: what you found, what is still unknown, and \
-             what it would take.",
-            object(
-                &json!({
-                    "idea": {"type": "integer"},
-                    "note": {"type": "string"},
-                }),
-                &["idea", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&research);
-                async move {
-                    let idea = id(&input, "idea")?;
-                    stores.research_idea(&call_key(&ctx), idea, text(&input, "note")?, now_ms())?;
-                    Ok(json!({"idea": idea, "noted": true}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "conclude_idea",
-            "Conclude an open idea that your research answered and that needs no goal. The \
-             note says the answer. The idea leaves the open list of list_plans; the owner sees \
-             it under Answered on the Workspace page and can reopen it. To act on an idea, \
-             propose a goal instead.",
-            object(
-                &json!({
-                    "idea": {"type": "integer"},
-                    "note": {"type": "string", "description": "The answer, and why the idea needs no more work."},
-                }),
-                &["idea", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&conclude);
-                async move {
-                    let idea = id(&input, "idea")?;
-                    stores.conclude_idea(&call_key(&ctx), idea, text(&input, "note")?, now_ms())?;
-                    Ok(json!({"idea": idea, "status": "answered"}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "propose_goal",
-            "Propose a goal: a thing to do. It does nothing until the owner accepts it on the \
-             Workspace page; tell them you proposed it. Name the idea it comes from, if any. \
-             Ask for checks when the goal means watching something over time.",
-            object(
-                &json!({
-                    "title": {"type": "string", "description": "A short name."},
-                    "why": {"type": "string", "description": "Why it matters, and what done looks like."},
-                    "check_every_minutes": {"type": "integer", "minimum": 1, "description": "How often to check on it, if at all."},
-                    "from_idea": {"type": "integer"},
-                }),
-                &["title", "why"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&propose);
-                async move {
-                    let every = input["check_every_minutes"]
-                        .as_i64()
-                        .map(|minutes| minutes.saturating_mul(60));
-                    let goal = stores.propose_goal(
-                        &call_key(&ctx),
-                        text(&input, "title")?,
-                        text(&input, "why")?,
-                        every,
-                        input["from_idea"].as_i64(),
-                        now_ms(),
-                    )?;
-                    Ok(json!({"goal": goal, "status": "proposed"}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "goal_progress",
-            "Note progress on an active goal, or a check that found nothing new. A goal with \
-             checks is due again one interval later. Set `finished` when the goal is done.",
-            object(
-                &json!({
-                    "goal": {"type": "integer"},
-                    "note": {"type": "string"},
-                    "finished": {"type": "boolean"},
-                }),
-                &["goal", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&progress);
-                async move {
-                    let goal = id(&input, "goal")?;
-                    let finished = input["finished"].as_bool().unwrap_or(false);
-                    stores.goal_progress(
-                        &call_key(&ctx),
-                        goal,
-                        text(&input, "note")?,
-                        finished,
-                        now_ms(),
-                    )?;
-                    Ok(json!({"goal": goal, "finished": finished}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-    ]
+            }
+        },
+    )
+    .effect(ToolEffect::Internal)
+    .shared()
 }
 
 #[cfg(test)]
@@ -736,16 +639,90 @@ mod tests {
         }
     }
 
-    /// Calls `add_idea` in `ctx`, and returns the id of the idea.
+    /// Calls `plan` with action `add_idea` in `ctx`, and returns the id of
+    /// the idea.
     #[cfg(feature = "plans")]
     async fn add_idea(stores: &Arc<SqliteStores>, title: &str, ctx: &ToolContext) -> i64 {
-        let tools = goal_tools(stores);
-        let tool = tools.iter().find(|tool| tool.name() == "add_idea").unwrap();
-        let answer = tool
-            .execute(json!({"title": title, "body": "why"}), ctx)
+        let answer = plan_tool(stores)
+            .execute(
+                json!({"action": "add_idea", "title": title, "body": "why"}),
+                ctx,
+            )
             .await
             .unwrap();
         answer["idea"].as_i64().unwrap()
+    }
+
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn plan_files_researches_concludes_proposes_and_progresses() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let call = |n: &str| ctx(n, 0);
+        let idea = add_idea(&stores, "Links", &call("c0")).await;
+        let other = add_idea(&stores, "Cache", &call("c1")).await;
+        let noted = plan
+            .execute(
+                json!({"action": "research_idea", "idea": idea, "note": "3 broken."}),
+                &call("c2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(noted["noted"], true);
+        let researched = stores.plans().unwrap();
+        let found = researched.ideas.iter().find(|row| row.id == idea).unwrap();
+        assert_eq!(found.notes[0].text, "3 broken.");
+        let goal = plan
+            .execute(
+                json!({"action": "propose_goal", "title": "Fix links", "why": "Dead ends.",
+                       "check_every_minutes": 60, "from_idea": idea}),
+                &call("c3"),
+            )
+            .await
+            .unwrap()["goal"]
+            .as_i64()
+            .unwrap();
+        stores.accept_goal(goal, now_ms()).unwrap();
+        let done = plan
+            .execute(
+                json!({"action": "goal_progress", "goal": goal, "note": "Fixed.", "finished": true}),
+                &call("c4"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done["finished"], true);
+        let answered = plan
+            .execute(
+                json!({"action": "conclude_idea", "idea": other, "note": "No need."}),
+                &call("c5"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered["status"], "answered");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.answered.len(), 1);
+        assert_eq!(plans.answered[0].id, other);
+    }
+
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn plan_refuses_an_unknown_action_and_a_missing_field() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let error = plan
+            .execute(json!({"action": "drop_goal", "goal": 1}), &ctx("c0", 0))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("add_idea, research_idea"),
+            "{error}"
+        );
+        let error = plan
+            .execute(json!({"action": "add_idea", "title": "T"}), &ctx("c1", 0))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("`body`"), "{error}");
+        assert_eq!(stores.plans().unwrap().ideas.len(), 0);
     }
 
     // Echo clone class `tool-call-key`: a retried call keeps its key, so the
@@ -769,6 +746,78 @@ mod tests {
         assert_ne!(add_idea(&stores, "B", &ctx("call_0", 1)).await, first);
     }
 
+    /// A context with no plans feature to need it.
+    #[cfg(any(feature = "followups", feature = "skills"))]
+    fn bare(call: &str) -> autumn_harvest_agent::ToolContext {
+        autumn_harvest_agent::ToolContext {
+            run_id: autumn_harvest_agent::RunId::new("run-1"),
+            call_id: call.to_owned(),
+            session_id: None,
+            step: 0,
+            workspace: None,
+        }
+    }
+
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn wake_books_and_cancels_and_tells_the_daemon() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let links = WakeLinks::default();
+        links.changed.store(false, Ordering::SeqCst);
+        let wake = wake_tool(&stores, &links);
+        let booked = wake
+            .execute(
+                json!({"action": "book", "in_minutes": 10, "about": "check CI"}),
+                &bare("c0"),
+            )
+            .await
+            .unwrap();
+        assert!(links.changed.swap(false, Ordering::SeqCst));
+        let pending = stores.pending_wakes().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].about, "check CI");
+        let id = booked["wake"].as_i64().unwrap();
+        let cancelled = wake
+            .execute(json!({"action": "cancel", "wake": id}), &bare("c1"))
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(links.changed.load(Ordering::SeqCst));
+        assert_eq!(stores.pending_wakes().unwrap().len(), 0);
+        let error = wake
+            .execute(json!({"action": "snooze"}), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("book, cancel"), "{error}");
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn list_plans_reads_one_draft_in_full_with_its_id() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let id = stores
+            .add_skill_draft("k", "triage-inbox", "When mail piles up.", "Step one.", 1)
+            .unwrap();
+        let list = list_plans(&stores, &SkillsDir::default());
+        let listed = list.execute(json!({}), &bare("c0")).await.unwrap();
+        assert_eq!(listed["skill_drafts"][0]["name"], "triage-inbox");
+        assert!(listed["skill_drafts"][0].get("body").is_none());
+        let draft = list
+            .execute(json!({"draft": id}), &bare("c1"))
+            .await
+            .unwrap();
+        assert_eq!(draft["body"], "Step one.");
+        assert!(
+            draft.get("skill_drafts").is_none(),
+            "a draft in place of the list"
+        );
+        let error = list
+            .execute(json!({"draft": id + 1}), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("no skill draft"), "{error}");
+    }
+
     #[test]
     fn every_tool_is_safe_unattended_and_none_accepts() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
@@ -780,27 +829,6 @@ mod tests {
             &SkillsDir::default(),
         );
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-        let goals: &[&str] = if cfg!(feature = "plans") {
-            &[
-                "add_idea",
-                "research_idea",
-                "conclude_idea",
-                "propose_goal",
-                "goal_progress",
-            ]
-        } else {
-            &[]
-        };
-        let skills: &[&str] = if cfg!(feature = "skills") {
-            &["read_skill_draft", "propose_skill"]
-        } else {
-            &[]
-        };
-        let wakes: &[&str] = if cfg!(feature = "followups") {
-            &["wake_me", "cancel_wake"]
-        } else {
-            &[]
-        };
         let lists = cfg!(any(
             feature = "plans",
             feature = "followups",
@@ -809,10 +837,9 @@ mod tests {
         let want: Vec<&str> = lists
             .then_some("list_plans")
             .into_iter()
-            .chain(goals.iter().copied())
-            .chain(cfg!(feature = "self-debug").then_some("recent_wakes"))
-            .chain(skills.iter().copied())
-            .chain(wakes.iter().copied())
+            .chain(cfg!(feature = "plans").then_some("plan"))
+            .chain(cfg!(feature = "skills").then_some("propose_skill"))
+            .chain(cfg!(feature = "followups").then_some("wake"))
             .collect();
         assert_eq!(names, want);
         for tool in &tools {
@@ -821,13 +848,19 @@ mod tests {
                 "{} must run on a read-only tick",
                 tool.name()
             );
+            for retired in crate::wake::tests::RETIRED_TOOLS {
+                assert!(
+                    !tool.description().contains(retired),
+                    "{} names {retired}",
+                    tool.name()
+                );
+            }
         }
-        // `list_plans` shows text that a research read, `read_skill_draft` a
-        // draft that a tainted run wrote, and `recent_wakes` the answers of
-        // ticks, so all three are untrusted.
-        for tool in tools.iter().filter(|tool| {
-            ["list_plans", "read_skill_draft", "recent_wakes"].contains(&tool.name())
-        }) {
+        // `list_plans` shows text that a research read and a draft that a
+        // tainted run wrote, so it is untrusted. It only reads, so a run
+        // that may only read keeps it.
+        for tool in tools.iter().filter(|tool| tool.name() == "list_plans") {
+            assert_eq!(tool.effect(), autumn_harvest_agent::ToolEffect::ReadOnly);
             assert!(
                 tool.labels()
                     .iter()

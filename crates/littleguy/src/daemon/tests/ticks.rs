@@ -80,7 +80,7 @@ async fn noon(dir: &Path, config: &Config, outside: &Outside) -> (Daemon, HandCl
             UID,
             request(
                 "p-1",
-                r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
             ),
         )
         .await;
@@ -238,7 +238,7 @@ async fn a_duplicate_message_names_no_run() {
             UID,
             request(
                 "p-1",
-                r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
             ),
         )
         .await;

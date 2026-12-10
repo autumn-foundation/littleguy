@@ -344,7 +344,7 @@ read and any fact the store refused, and files
 store skips a fact that the block holds already, so the prompt counts what
 was sent, not what changed. A pass that ended without a mark says so, since
 its episodes wait for the next pass. A pass that sent no fact wakes no
-reflection, and `recent_wakes` says why. `pass_episodes = 8` under
+reflection, and the `wakes` view of `run_log` says why. `pass_episodes = 8` under
 `[memory]` sets how many episodes one pass reads
 ([ADR 0030](docs/adr/0030-a-reflection-hears-what-the-pass-did.md)), and
 `pass_tokens` can cap the output of its model call. By default a pass has
@@ -501,14 +501,17 @@ explains the design.
 ## Tools
 
 The assistant can read a public web page, search the web, and keep files
-in its own workspace. Each tool is on by default:
+in its own workspace. Each tool is on by default. Each tool costs room on every model call, so
+one tool holds each family of changes, with an `action`, and the example
+config sends 20 tools
+([ADR](docs/adr/one-tool-per-family.md)):
 
 ```toml
 [tools]
 web_fetch = true                # read one http or https page as text
 web_search = true               # needs LG_BRAVE_API_KEY
 files = true                    # read_file, write_file, list_files, delete_file, search_notes, grep_files
-runs = true                     # recent_runs, failed_attempts, model_usage, web_fetch_stats
+runs = true                     # run_log, model_usage
 plans = true                    # goals and ideas; see below
 fetch_max_chars = 20000         # one page of text; `offset` reads on
 tick_writes = "none"            # "workspace": a heartbeat may change its files
@@ -523,7 +526,7 @@ tick_writes = "none"            # "workspace": a heartbeat may change its files
   covers the IPv4 check. It does not use an HTTP proxy.
 - `web_fetch` runs no JavaScript. When a script builds the page, the
   result says `thin` and carries the meta tags and JSON data that the
-  server sent. `web_fetch_stats` counts the thin pages of a window, so
+  server sent. The `fetches` view of `run_log` counts the thin pages of a window, so
   you can ask littleguy whether it needs a browser
   ([ADR 0063](docs/adr/0063-thin-pages-before-a-browser.md)).
 - `web_search` uses the [Brave Search API](https://brave.com/search/api/).
@@ -532,11 +535,12 @@ tick_writes = "none"            # "workspace": a heartbeat may change its files
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
   survive a restart. A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
-  whose path it forgot. It reads no note: `list_notes` with a query
+  whose path it forgot. It reads no note: `read_note` with a query
   searches those. It only reads, so a heartbeat may use it. It comes
   with the `search-notes` feature, on by default.
-- Notes are littleguy's own memory of what it learned: `write_note`,
-  `read_note`, `list_notes` (with a query to search) and `delete_note`.
+- Notes are littleguy's own memory of what it learned: `note` writes and
+  deletes one, and `read_note` reads one, or lists them (with a query to
+  search).
   They live in `memory.db`, not in the workspace, so a heartbeat can write
   them too, where `write_file` and `delete_file` are refused. You read them on the
   **Notes** tab of the Workspace page.
@@ -553,17 +557,19 @@ tick_writes = "none"            # "workspace": a heartbeat may change its files
   gives the `length` of the whole text in characters, and an `offset`
   starts a window further in. An offset past the end gives an empty text
   and the length.
-- `runs` lets the assistant debug itself: its newest runs and how each
-  ended, the model and tool calls that failed and why, and its model
-  usage (tokens, cost and latency) over a window. Each tool runs one fixed
-  query on `lg.db`, read only, and reads no message. `config_summary`
+- `runs` lets the assistant debug itself. `run_log` shows one view per
+  call: its newest runs and how each ended, the model and tool calls that
+  failed and why, the times it woke on its own, and the thin pages of
+  `web_fetch`. `model_usage` sums its model calls (tokens, cost and
+  latency) over a window. Each view runs one fixed query, read only, and
+  reads no message. `config_summary`
   shows littleguy the config that the daemon loaded and the features of
   the build, so it can tell a part that is off from one that is broken. It
   is an allow list of fields: no user id, prompt, path, URL or key, only
   whether a key is set.
   [ADR 0019](docs/adr/0019-the-assistant-reads-its-own-runs.md) explains
-  the design. These tools and `recent_wakes` come with the `self-debug`
-  feature, which is on by default.
+  the design. These tools come with the `self-debug` feature, which is on
+  by default.
 
 ## Goals and ideas
 
@@ -573,20 +579,22 @@ or when it notices one, and it adds research notes to it. When an idea is
 worth doing, it proposes a goal. A proposed goal does nothing until you
 accept it on the **Goals** tab of the Workspace page, as a refine overlay does nothing until
 you activate it. An accepted goal can ask for a check every so often, and
-littleguy notes its progress and marks it done.
+littleguy notes its progress and marks it done. One tool, `plan`, does each
+of these changes, with an `action`: `add_idea`, `research_idea`,
+`conclude_idea`, `propose_goal` and `goal_progress`.
 
 When its research answers an idea that needs no goal, littleguy concludes
-it with `conclude_idea` and a note that says the answer. The idea leaves
+it with the action `conclude_idea` and a note that says the answer. The idea leaves
 the open list, so a tick no longer reads it again, and a heartbeat with
 only answered ideas costs no model call. It waits under **Answered** on the
 **Ideas** tab, where you reopen or drop it.
 [ADR 0041](docs/adr/0041-an-answered-idea-leaves-the-open-list.md) explains
 the design.
 
-littleguy can also book a **wake** with `wake_me`: "look at the deploy
+littleguy can also book a **wake** with `wake`: "look at the deploy
 again in 20 minutes". At that time it wakes on its own, read-only, looks,
 and tells you only what you should know. It can book at most 10 wakes in a
-row before you write again. `recent_wakes` shows each time it
+row before you write again. The `wakes` view of `run_log` shows each time it
 woke on its own (heartbeats, briefs, reflections and booked wakes) and how
 it went: the tools it called and the start of its answer;
 [ADR 0025](docs/adr/0025-the-tick-log.md) and [ADR 0028](docs/adr/0028-the-tick-log-says-what-a-tick-did.md). [ADR 0023](docs/adr/0023-wakes-that-the-assistant-books.md)

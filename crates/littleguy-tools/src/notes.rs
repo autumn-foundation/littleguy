@@ -3,7 +3,7 @@
 //! The assistant can read a file only when it knows the path. This tool
 //! scans the workspace for the words of a query and returns the files that
 //! hold them, with a short snippet each. It reads no note of `memory.db`.
-//! `list_notes` with a query ranks those, with the same [`rank`] (issue
+//! `read_note` with a query ranks those, with the same [`rank`] (issue
 //! #35). It is a linear scan with no index:
 //! a workspace of a few hundred short notes is far below the size where an
 //! index earns its keep. It only reads, so a heartbeat tick may call it.

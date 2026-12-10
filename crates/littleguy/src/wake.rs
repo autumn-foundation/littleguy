@@ -27,7 +27,7 @@
 //!   Its tick asks the precheck too. It runs only while its pass is
 //!   pending ([`PendingPass`]), so one pass costs one model call at most.
 //! - **A follow-up** wakes at the next wake that the assistant booked with
-//!   `wake_me` (ADR 0023). Its prompt is fixed: the text of the wake stays
+//!   `wake` (ADR 0023). Its prompt is fixed: the text of the wake stays
 //!   in the store, where `list_plans` shows it.
 //!
 //! When a one-shot wake ran and nothing else is planned, the plan turns the
@@ -90,29 +90,31 @@ pub const FOLLOWUP_KEY: &str = "followup:";
 /// The instruction of a follow-up tick. It is fixed: the text that the
 /// model wrote stays in the store, so it never becomes a user message.
 #[cfg(feature = "followups")]
-pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake_me is due. Call \
+pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake is due. Call \
      list_plans: each wake with `due` true says what to look at. Look, and note what you \
-     found on the goal or idea it concerns. Book another wake only if you must look again. \
+     found on the goal or idea it concerns with plan. Book another wake only if you must look again. \
      Reply with exactly HEARTBEAT_OK unless the owner should know something now.";
 
 /// What a reflection tick does with the facts that its prompt lists. The
 /// prompt says what the pass did first ([`crate::reflection`]).
 #[cfg(all(feature = "reflection", feature = "skills"))]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
-     researching that is not an idea yet, file one with add_idea. Add what you now know \
-     to a related open idea with research_idea. Do not file an idea that exists. Propose \
-     a goal only when an idea is clearly worth doing. When what you now know answers an \
-     open idea that needs no goal, conclude it with conclude_idea. If you found a way of \
+     researching that is not an idea yet, file one with plan action add_idea. Add what \
+     you now know to a related open idea with action research_idea. Do not file an idea \
+     that exists. Propose a goal only when an idea is clearly worth doing. When what you \
+     now know answers an open idea that needs no goal, conclude it with action \
+     conclude_idea. If you found a way of \
      doing something that you will need again, draft a skill with propose_skill. Reply \
      with exactly HEARTBEAT_OK unless the owner should know something now.";
 
 /// What a reflection tick does, in a build without skills.
 #[cfg(all(feature = "reflection", not(feature = "skills")))]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
-     researching that is not an idea yet, file one with add_idea. Add what you now know \
-     to a related open idea with research_idea. Do not file an idea that exists. Propose \
-     a goal only when an idea is clearly worth doing. When what you now know answers an \
-     open idea that needs no goal, conclude it with conclude_idea. Reply with exactly \
+     researching that is not an idea yet, file one with plan action add_idea. Add what \
+     you now know to a related open idea with action research_idea. Do not file an idea \
+     that exists. Propose a goal only when an idea is clearly worth doing. When what you \
+     now know answers an open idea that needs no goal, conclude it with action \
+     conclude_idea. Reply with exactly \
      HEARTBEAT_OK unless the owner should know something now.";
 
 /// The prefix of the op key that arms one brief slot.
@@ -952,13 +954,58 @@ impl Precheck for Due {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use littleguy_core::QuietHours;
     use littleguy_core::config::{
         DEFAULT_BRIEF_PROMPT, DEFAULT_BRIEF_SCHEDULE, DEFAULT_HEARTBEAT_PROMPT, HeartbeatDelivery,
     };
 
     use super::*;
+
+    /// The tools that one tool per family replaced (ADR
+    /// `one-tool-per-family`). The goal and idea tools live on as actions
+    /// of `plan`, so their names may still show.
+    pub const RETIRED_TOOLS: [&str; 10] = [
+        "wake_me",
+        "cancel_wake",
+        "read_skill_draft",
+        "recent_runs",
+        "failed_attempts",
+        "recent_wakes",
+        "web_fetch_stats",
+        "write_note",
+        "delete_note",
+        "list_notes",
+    ];
+
+    #[test]
+    fn no_prompt_names_a_retired_tool_or_a_bare_plan_action() {
+        let prompts = [DEFAULT_HEARTBEAT_PROMPT, DEFAULT_BRIEF_PROMPT];
+        #[cfg(feature = "followups")]
+        let prompts = [prompts.as_slice(), &[FOLLOWUP_PROMPT]].concat();
+        #[cfg(feature = "reflection")]
+        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT]].concat();
+        for prompt in prompts {
+            for retired in RETIRED_TOOLS {
+                assert!(!prompt.contains(retired), "{retired} in {prompt}");
+            }
+            // An action of `plan` is named as one, so the model calls `plan`.
+            for action in [
+                "add_idea",
+                "research_idea",
+                "conclude_idea",
+                "goal_progress",
+            ] {
+                for (at, _) in prompt.match_indices(action) {
+                    let before = &prompt[..at];
+                    assert!(
+                        before.ends_with("plan action ") || before.ends_with("action "),
+                        "{action} is not named as an action of plan in {prompt}"
+                    );
+                }
+            }
+        }
+    }
 
     fn brief(schedule: &str, timezone: &str) -> BriefConfig {
         BriefConfig {

@@ -1343,7 +1343,7 @@ async fn the_owner_reads_the_notes_of_littleguy_on_the_notes_tab() {
         .ask(Request::Chat {
             message_id: String::from("n-1"),
             text: String::from(
-                r##"use write_note {"name": "ui-punchlist", "text": "# Punch list\n\n- Tabs <b>count</b>."}"##,
+                r##"use note {"action": "write", "name": "ui-punchlist", "text": "# Punch list\n\n- Tabs <b>count</b>."}"##,
             ),
         })
         .await
@@ -1418,11 +1418,11 @@ async fn the_owner_accepts_a_proposed_goal_on_the_goals_tab() {
     for (id, text) in [
         (
             "p-1",
-            r#"use add_idea {"title": "Docs links", "body": "They <b>rot</b>."}"#,
+            r#"use plan {"action": "add_idea", "title": "Docs links", "body": "They <b>rot</b>."}"#,
         ),
         (
             "p-2",
-            r#"use propose_goal {"title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
+            r#"use plan {"action": "propose_goal", "title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
         ),
     ] {
         let answer = rig
@@ -1513,11 +1513,11 @@ async fn the_owner_reopens_an_answered_idea_on_the_ideas_tab() {
     for (id, text) in [
         (
             "a-1",
-            r#"use add_idea {"title": "Docs links", "body": "Do they rot?"}"#,
+            r#"use plan {"action": "add_idea", "title": "Docs links", "body": "Do they rot?"}"#,
         ),
         (
             "a-2",
-            r#"use conclude_idea {"idea": 1, "note": "No: all links resolve."}"#,
+            r#"use plan {"action": "conclude_idea", "idea": 1, "note": "No: all links resolve."}"#,
         ),
     ] {
         let answer = rig

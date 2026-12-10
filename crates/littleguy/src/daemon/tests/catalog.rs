@@ -70,8 +70,8 @@ async fn discover_tools_finds_a_server_tool() {
         )
         .await;
     let text = reply_text(&reply);
-    assert!(text.contains("\"send\""), "{text}");
-    assert!(text.contains("external"), "{text}");
+    assert!(text.contains("\"send\""));
+    assert!(text.contains("external"));
     assert_eq!(sends.load(Ordering::SeqCst), 0);
 }
 
@@ -84,8 +84,8 @@ async fn describe_tool_shows_the_schema_of_a_server_tool() {
         .handle_request(UID, request("c-1", r#"use describe_tool {"name": "send"}"#))
         .await;
     let text = reply_text(&reply);
-    assert!(text.contains("input_schema"), "{text}");
-    assert!(text.contains("external"), "{text}");
+    assert!(text.contains("input_schema"));
+    assert!(text.contains("external"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,6 +130,6 @@ async fn an_inexact_execute_tool_call_runs_nothing() {
         .handle_request(UID, request("c-1", r#"use execute_tool {"name": "send"}"#))
         .await;
     let text = reply_text(&reply);
-    assert!(text.contains("Give {} for no arguments"), "{text}");
+    assert!(text.contains("Give {} for no arguments"));
     assert_eq!(sends.load(Ordering::SeqCst), 0);
 }

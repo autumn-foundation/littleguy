@@ -80,6 +80,21 @@
         }
       ]
     },
+    "ModelCacheTtl": {
+      "description": "How long the frozen system prompt stays in the cache of the provider,\nin `[model]` (ADR `a-frozen-prefix-for-the-cache`).",
+      "oneOf": [
+        {
+          "const": "5m",
+          "description": "Five minutes, the provider default. A write costs 1.25 times the\ninput price.",
+          "type": "string"
+        },
+        {
+          "const": "1h",
+          "description": "One hour. A write costs twice the input price.",
+          "type": "string"
+        }
+      ]
+    },
     "ModelConfig": {
       "additionalProperties": false,
       "description": "The models of the agent, from `[model]` (ADR 0060).\n\nEach key that is set wins over its flag and its variable. So a control\nplane that writes the config picks the model of each agent. The API\nkeys stay in the environment.",
@@ -118,6 +133,17 @@
             "string",
             "null"
           ]
+        },
+        "prefix_cache_ttl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelCacheTtl"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How long the provider keeps the frozen system prompt in its cache,\nas `--prefix-cache-ttl`: `1h` or `5m`. Empty is `1h`. An hour\ncosts more to write and fits an owner who answers minutes apart\n(ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on\nOpenRouter, only."
         },
         "provider": {
           "anyOf": [

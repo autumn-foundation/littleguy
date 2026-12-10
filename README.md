@@ -60,6 +60,15 @@ OpenRouter gets its `reasoning` object, where `none` turns reasoning off:
 cargo run --bin lg -- serve --model openrouter --model-name <vendor>/<model> --reasoning low
 ```
 
+Claude keeps the frozen start of the system prompt in its cache for an
+hour, direct or on OpenRouter. A cache write of an hour costs twice the
+input price, against 1.25 times for five minutes, and pays for itself at
+the second message that comes more than five minutes after the last one.
+`--prefix-cache-ttl 5m` (or `LG_PREFIX_CACHE_TTL`, or `[model]
+prefix_cache_ttl`) keeps the five-minute default, for an owner who writes
+once an hour or less
+([ADR](docs/adr/a-frozen-prefix-for-the-cache.md)).
+
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it

@@ -1182,6 +1182,25 @@ pub struct ModelConfig {
     /// the heartbeat interval, 20 at most. 25 at most.
     #[schemars(range(min = 1, max = 25))]
     pub batch_wait_minutes: Option<u32>,
+    /// How long the provider keeps the frozen system prompt in its cache,
+    /// as `--prefix-cache-ttl`: `1h` or `5m`. Empty is `1h`. An hour
+    /// costs more to write and fits an owner who answers minutes apart
+    /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
+    /// OpenRouter, only.
+    pub prefix_cache_ttl: Option<ModelCacheTtl>,
+}
+
+/// How long the frozen system prompt stays in the cache of the provider,
+/// in `[model]` (ADR `a-frozen-prefix-for-the-cache`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+pub enum ModelCacheTtl {
+    /// Five minutes, the provider default. A write costs 1.25 times the
+    /// input price.
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// One hour. A write costs twice the input price.
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// Which model calls go through the batch API, in `[model]` (ADR
@@ -5882,6 +5901,32 @@ mod tests {
         assert!(empty.to_string().contains("model.name"), "{empty}");
         assert!(parse("[model]\nprovider = \"gemini\"").is_err());
         assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
+    }
+
+    #[test]
+    fn the_model_section_takes_a_prefix_cache_ttl_of_an_hour_or_five_minutes() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"));
+        assert_eq!(parse("").unwrap().model.prefix_cache_ttl, None);
+        assert_eq!(
+            parse("prefix_cache_ttl = \"1h\"")
+                .unwrap()
+                .model
+                .prefix_cache_ttl,
+            Some(ModelCacheTtl::OneHour)
+        );
+        assert_eq!(
+            parse("prefix_cache_ttl = \"5m\"")
+                .unwrap()
+                .model
+                .prefix_cache_ttl,
+            Some(ModelCacheTtl::FiveMinutes)
+        );
+        for bad in ["\"2h\"", "\"1H\"", "60"] {
+            assert!(
+                parse(&format!("prefix_cache_ttl = {bad}")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

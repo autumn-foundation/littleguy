@@ -144,6 +144,13 @@ A heartbeat of 55 minutes or less keeps Tier 0 warm between ticks. This amendmen
 does not change the default interval: a tick that reads the cache also
 pays for the hour of each write.
 
+Correction, 2026-12-10: a tick kept Tier 0 warm for the chats only with
+`[compaction]`. With no `[compaction]`, a tick got no memory tool, so its
+tools differed from the tools of a chat at byte 0. A tick then kept warm
+only the entry of the ticks. ADR `a-tick-shows-the-chat-tools` gives a
+tick the tools of a chat, so the claim holds with or without
+`[compaction]`.
+
 The hit rate is measured now (ADR `the-cache-is-measured-and-priced`).
 Each model span records `gen_ai.usage.cache_read.input_tokens` and
 `gen_ai.usage.cache_creation.input_tokens`, and `lg.cache.miss_reason`

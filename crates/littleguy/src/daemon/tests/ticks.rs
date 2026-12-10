@@ -52,28 +52,48 @@ fn tick_config(writes: TickWrites, prompt: &str) -> Config {
 }
 
 fn open_at(dir: &Path, config: &Config, outside: &Outside, clock: &HandClock) -> Daemon {
+    open_on(
+        dir,
+        config,
+        outside,
+        clock,
+        Arc::new(MemoryModel::default()),
+    )
+}
+
+/// [`open_at`] with `model` as the provider model.
+fn open_on(
+    dir: &Path,
+    config: &Config,
+    outside: &Outside,
+    clock: &HandClock,
+    model: Arc<dyn AgentModel>,
+) -> Daemon {
     let extras = Extras {
         mcp: outside.tools(),
         ..Extras::default()
     };
     let hand = clock.clone();
-    Daemon::open_with(
-        &dir.join("lg.db"),
-        config,
-        Arc::new(MemoryModel::default()),
-        UID,
-        false,
-        extras,
-    )
-    .unwrap()
-    .with_clock(move || hand.now())
+    Daemon::open_with(&dir.join("lg.db"), config, model, UID, false, extras)
+        .unwrap()
+        .with_clock(move || hand.now())
 }
 
 /// A daemon at noon whose heartbeat is armed for 13:00, with an idea that
 /// gives the heartbeat work.
 async fn noon(dir: &Path, config: &Config, outside: &Outside) -> (Daemon, HandClock) {
+    noon_on(dir, config, outside, Arc::new(MemoryModel::default())).await
+}
+
+/// [`noon`] with `model` as the provider model.
+async fn noon_on(
+    dir: &Path,
+    config: &Config,
+    outside: &Outside,
+    model: Arc<dyn AgentModel>,
+) -> (Daemon, HandClock) {
     let clock = HandClock::at("2026-11-14T12:00:00Z");
-    let mut daemon = open_at(dir, config, outside, &clock);
+    let mut daemon = open_on(dir, config, outside, &clock, model);
     daemon.tick().await.unwrap();
     daemon
         .handle_request(
@@ -293,4 +313,157 @@ async fn a_named_tool_leaves_each_other_tool_refused() {
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick ran a tool that no one named");
+}
+
+/// A model that keeps each request that it gets, and answers as
+/// [`MemoryModel`].
+#[derive(Debug, Default)]
+struct Kept {
+    inner: MemoryModel,
+    requests: std::sync::Mutex<Vec<autumn_harvest_agent::ChatRequest>>,
+}
+
+impl Kept {
+    fn requests(&self) -> Vec<autumn_harvest_agent::ChatRequest> {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `request` is a request of a tick: a user turn starts with
+    /// the mark of a tick.
+    fn of_a_tick(request: &autumn_harvest_agent::ChatRequest) -> bool {
+        request
+            .messages
+            .iter()
+            .filter(|message| message.role == autumn_harvest_agent::ChatRole::User)
+            .any(|message| crate::wake::is_tick(&MemoryModel::text(message)))
+    }
+
+    /// The first request of a tick, and the first request of a chat op
+    /// with tools.
+    fn tick_and_chat(
+        &self,
+    ) -> (
+        autumn_harvest_agent::ChatRequest,
+        autumn_harvest_agent::ChatRequest,
+    ) {
+        let requests = self.requests();
+        let tick = requests.iter().find(|request| Self::of_a_tick(request));
+        let chat = requests
+            .iter()
+            .find(|request| !request.tools.is_empty() && !Self::of_a_tick(request));
+        (
+            tick.expect("a tick called the model").clone(),
+            chat.expect("a chat called the model").clone(),
+        )
+    }
+}
+
+impl AgentModel for Kept {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.clone());
+        self.inner.chat(request)
+    }
+}
+
+/// With no `[compaction]`, a tick gets no memory tool from the engine. The
+/// tools of a tick still match the tools of a chat byte for byte, so the
+/// two share the cache from byte 0 (ADR `a-tick-shows-the-chat-tools`).
+#[cfg(feature = "claude")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_sends_the_tools_of_a_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::None, "check in");
+    config.compaction = None;
+    let model = Arc::new(Kept::default());
+    let (mut daemon, clock) = noon_on(
+        dir.path(),
+        &config,
+        &outside,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    )
+    .await;
+    run_the_tick(&mut daemon, &clock).await;
+    let (tick, chat) = model.tick_and_chat();
+    let tools = |request: &autumn_harvest_agent::ChatRequest| {
+        littleguy_models::claude::request_body(
+            request,
+            "claude-opus-5-5",
+            littleguy_models::CacheTtl::OneHour,
+            |_, _| None,
+        )["tools"]
+            .to_string()
+    };
+    assert_eq!(
+        chat.tools[0].name,
+        autumn_harvest_agent::memory::MEMORY_TOOL,
+        "a chat carries the memory tool first"
+    );
+    assert_eq!(tools(&tick), tools(&chat));
+}
+
+/// The memory tool that a tick sees does not run there. The engine knows
+/// no memory tool in a run with no memory scope, so the call fails and
+/// writes nothing. A read-only tick refuses the unknown tool in the
+/// decision. A tick that may write its workspace refuses it at the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_that_calls_memory_writes_nothing() {
+    for (writes, refusal) in [
+        (TickWrites::None, "this run may only call known tools"),
+        (TickWrites::Workspace, "unknown tool"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = Outside::default();
+        let mut config = tick_config(writes, "remember a tick wrote this");
+        config.compaction = None;
+        let model = Arc::new(Kept::default());
+        let (mut daemon, clock) = noon_on(
+            dir.path(),
+            &config,
+            &outside,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+        )
+        .await;
+        run_the_tick(&mut daemon, &clock).await;
+        drop(daemon);
+        assert!(
+            notes(&dir.path().join("lg.db")).is_empty(),
+            "the tick wrote with {writes:?}"
+        );
+        // The tick saw the tool, called it, and read a refusal.
+        let requests = model.requests();
+        let tick = requests
+            .iter()
+            .find(|request| Kept::of_a_tick(request))
+            .expect("a tick called the model");
+        assert_eq!(
+            tick.tools[0].name,
+            autumn_harvest_agent::memory::MEMORY_TOOL
+        );
+        let refused = requests
+            .iter()
+            .filter(|request| Kept::of_a_tick(request))
+            .flat_map(|request| &request.messages)
+            .flat_map(|message| &message.content)
+            .any(|part| {
+                matches!(
+                    part,
+                    autumn_harvest_agent::ContentPart::ToolResult { content, .. }
+                        if content.contains(refusal)
+                )
+            });
+        assert!(refused, "the tick read no refusal with {writes:?}");
+    }
 }

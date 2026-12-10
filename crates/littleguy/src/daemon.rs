@@ -280,13 +280,26 @@ pub fn harness(
     if keep_notes || writes || tidy {
         profile = tick_base(profile, keep_notes || tidy, writes);
     }
+    // With a memory store, a chat carries the memory tool first. A tick
+    // shows it too, so the two share the cache from byte 0. It sits next
+    // to the provider, under every wrapper that reads the request (ADR
+    // `a-tick-shows-the-chat-tools`).
+    let shows_memory = memory.is_some();
+    let provider = |model: &Arc<dyn AgentModel>| {
+        let model = Arc::clone(model);
+        if shows_memory {
+            crate::same_tools::wrap(model)
+        } else {
+            model
+        }
+    };
     // The profile stays out of the system prompt, so a refine overlay
     // cannot drop it (ADR 0066). The steady head sits inside the mask, so
     // the mask reads the whole window (ADR `the-window-moves-in-halves`).
     let model = recapped(
         masked(
             steady(
-                crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+                crate::owner_profile::wrap(provider(&models.main), &config.user),
                 config,
             ),
             config,
@@ -305,7 +318,7 @@ pub fn harness(
             recapped(
                 masked(
                     steady(
-                        crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                        crate::owner_profile::wrap(provider(batch), &config.user),
                         config,
                     ),
                     config,

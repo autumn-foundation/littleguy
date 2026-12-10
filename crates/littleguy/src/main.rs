@@ -84,6 +84,7 @@ mod reflection;
 mod research;
 #[cfg(feature = "self-debug")]
 mod runlog;
+mod same_tools;
 mod sandbox;
 #[cfg(feature = "scripts")]
 mod scripts;

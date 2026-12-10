@@ -30,8 +30,9 @@ use tokio::time::Instant;
 const FRESH: Duration = Duration::from_secs(270);
 
 /// The smallest prefix that waits, in bytes of the tools and the system
-/// text. A provider caches no prefix under about 1024 tokens, so a smaller
-/// one gains nothing from a wait.
+/// text. The current Claude models cache no prefix under 512 tokens, about
+/// 2048 bytes. Older models and other providers need more. So a smaller
+/// prefix gains nothing from a wait.
 const MIN_PREFIX_BYTES: usize = 2048;
 
 /// The most prefixes that the wrapper tracks at one time.

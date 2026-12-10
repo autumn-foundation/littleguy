@@ -7,18 +7,24 @@
 //! from the tools of a chat at byte 0, and the two share no cache.
 //!
 //! This wrapper puts the definition of the engine memory tool first in a
-//! request with tools and no memory tool. The tools of a tick then match
+//! request with tools, a memory snapshot and no memory tool. The tools of a tick then match
 //! the tools of a chat byte for byte. The tool does not run in the tick:
 //! the engine knows no memory tool in a run with no memory scope, so the
 //! call fails and writes nothing. The read-only rule of a tick refuses an
 //! unknown tool too.
+//!
+//! A run with no memory scope, such as a research source run, has no
+//! memory snapshot. It does not share a prompt with a chat, so it gains
+//! nothing from the tool and keeps its own tools.
 
 use std::sync::Arc;
 
 use autumn_harvest_agent::memory::{MEMORY_TOOL, MemoryTool};
 use autumn_harvest_agent::{
-    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, TokenUsage, ToolDefinition,
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart,
+    TokenUsage, ToolDefinition,
 };
+use littleguy_models::prefix::split_snapshot;
 
 /// `model` with the memory tool in each request that has tools.
 #[must_use]
@@ -40,18 +46,36 @@ struct SameTools {
 
 impl SameTools {
     /// `request` with the memory tool first, or `None` when it has no
-    /// tools or has the memory tool already. `None` sends the request as
-    /// it is, with no copy.
+    /// tools, no memory snapshot or the memory tool already. `None` sends
+    /// the request as it is, with no copy.
     fn shown(&self, request: &ChatRequest) -> Option<ChatRequest> {
         // A pass with no tools, such as a consolidation, keeps its own
         // prefix: it shares no cache with a chat anyway.
-        if request.tools.is_empty() || request.tools.iter().any(|tool| tool.name == MEMORY_TOOL) {
+        if request.tools.is_empty()
+            || request.tools.iter().any(|tool| tool.name == MEMORY_TOOL)
+            || !remembers(request)
+        {
             return None;
         }
         let mut shown = request.clone();
         shown.tools.insert(0, self.memory.clone());
         Some(shown)
     }
+}
+
+/// Whether the system text of `request` holds a memory snapshot. Only a
+/// run with a memory scope gets one, and only such a run shares a prompt
+/// with a chat.
+fn remembers(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role == ChatRole::System)
+        .flat_map(|message| &message.content)
+        .any(|part| match part {
+            ContentPart::Text(text) => !split_snapshot(text).1.is_empty(),
+            _ => false,
+        })
 }
 
 impl AgentModel for SameTools {
@@ -94,7 +118,8 @@ mod tests {
     use std::sync::Mutex;
 
     use autumn_harvest_agent::memory::{InMemoryMemoryStore, MemoryScope};
-    use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart, StopReason, Tool};
+    use autumn_harvest_agent::{ChatMessage, StopReason, Tool};
+    use littleguy_models::prefix::MEMORY_HEAD;
 
     use super::*;
 
@@ -134,7 +159,13 @@ mod tests {
 
     fn request(tools: Vec<ToolDefinition>) -> ChatRequest {
         ChatRequest {
-            messages: vec![ChatMessage::text(ChatRole::User, "check in")],
+            messages: vec![
+                ChatMessage::text(
+                    ChatRole::System,
+                    format!("You are littleguy.\n\n{MEMORY_HEAD} in a block."),
+                ),
+                ChatMessage::text(ChatRole::User, "check in"),
+            ],
             tools,
             max_tokens: Some(64),
             temperature: None,
@@ -178,6 +209,14 @@ mod tests {
         // A memory tool anywhere counts.
         let late = request(vec![tool("read_file"), chat_memory()]);
         assert!(same().shown(&late).is_none());
+    }
+
+    #[test]
+    fn a_run_with_no_memory_snapshot_goes_as_it_is() {
+        // A research source run has no memory scope, so no snapshot.
+        let mut source = request(vec![tool("web_fetch")]);
+        source.messages[0] = ChatMessage::text(ChatRole::System, "You read one source.");
+        assert!(same().shown(&source).is_none());
     }
 
     #[test]

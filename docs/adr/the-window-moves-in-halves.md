@@ -48,8 +48,10 @@ more than the engine keeps. It can only hide more from the front.
 - **The anchor is the digest of its text.** It is the SHA-256 of the text
   parts of its user message. The wrapper keeps one anchor per Tier 0 of
   the system prompt, for a few Tier 0 texts. The memory snapshot is not
-  in the key, so a memory edit keeps the anchor. An agent with another
-  system prompt, such as a tick, keeps its own.
+  in the key, so a memory edit keeps the anchor. A tick shares Tier 0 and
+  the window with the chats, and only its snapshot head differs, so it
+  shares their anchor. An agent with another system prompt, such as a
+  research worker, keeps its own.
 - **A fresh start sends the whole window once.** With no anchor yet, the
   first place becomes the anchor and nothing is cut. When the engine drops
   it, the jump rule takes over.
@@ -76,8 +78,12 @@ more than the engine keeps. It can only hide more from the front.
 - A reload builds a new harness and so a new wrapper. The first op after
   it sends the whole window, as a fresh start does.
 - Two user messages with the same text match the same anchor. The earliest
-  copy wins. The clock line at the head of each message makes such a pair
-  rare.
+  copy wins. A copy holds only while it keeps half a window, so a late
+  copy never shrinks the window when the engine drops the first one. A
+  jump picks only a text that no earlier place repeats, so the head does
+  not move back at the next request. The clock line at the head of each
+  message makes such a pair rare, but a tick with no clock repeats its
+  text.
 - A jump changes the context before each earlier assistant turn. The Claude
   adapter keys a thinking block by that context, so the turns before the
   jump go without their thinking blocks once. The API takes an earlier turn

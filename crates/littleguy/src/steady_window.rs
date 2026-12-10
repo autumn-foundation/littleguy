@@ -18,7 +18,8 @@
 //! The wrapper never cuts inside the current op, and it cuts only at a user
 //! message. So no tool result loses its call. The anchor is the digest of
 //! the text of its user message, per Tier 0 of the system prompt, so a
-//! memory edit keeps it and another agent keeps its own. The wrapper
+//! memory edit and the read-only head of a tick keep it, and an agent with
+//! another system prompt keeps its own. The wrapper
 //! changes only what the provider sees. The engine keeps its window.
 
 use std::collections::{HashSet, VecDeque};
@@ -31,7 +32,7 @@ use autumn_harvest_agent::{
 use sha2::{Digest as _, Sha256};
 
 /// The most anchors that the wrapper keeps, one per Tier 0. A few agents
-/// share a model: the assistant and its ticks.
+/// with different system prompts can share a model.
 const ANCHORS: usize = 8;
 
 /// A SHA-256 digest.
@@ -159,14 +160,6 @@ fn plan(messages: &[ChatMessage], half: usize, stored: Option<Digest>) -> Plan {
             store: Some(first),
         };
     };
-    // A text can come twice. The earliest copy wins, so the head never
-    // jumps ahead of the anchor.
-    if let Some(&(at, _)) = places.iter().find(|(_, anchor)| *anchor == stored) {
-        return Plan {
-            cut: Some(at),
-            store: None,
-        };
-    }
     // The history ends with the last answer, which the places come before.
     let end = boundary(messages).map_or(0, |end| end + 1);
     let kept = |at: usize| {
@@ -175,11 +168,33 @@ fn plan(messages: &[ChatMessage], half: usize, stored: Option<Digest>) -> Plan {
             .filter(|message| message.role != ChatRole::System)
             .count()
     };
+    // A text can come twice, such as a tick with no clock. The earliest
+    // copy wins, so the head never jumps ahead of the anchor. A copy holds
+    // only while it keeps half a window: when the engine dropped the copy
+    // that the anchor was, a late copy must not shrink the window. The
+    // first place is the head of the history, so it always holds.
+    if let Some(&(at, _)) = places.iter().find(|(_, anchor)| *anchor == stored)
+        && (at == places[0].0 || kept(at) >= half)
+    {
+        return Plan {
+            cut: Some(at),
+            store: None,
+        };
+    }
+    // A jump picks the latest place that keeps half a window and whose text
+    // no earlier place repeats. The next request then finds the anchor at
+    // the same place, and the head does not move back.
     places
         .iter()
+        .enumerate()
         .rev()
-        .find(|(at, _)| kept(*at) >= half)
-        .map_or_else(Plan::default, |&(at, anchor)| Plan {
+        .find(|&(index, &(at, anchor))| {
+            kept(at) >= half
+                && places[..index]
+                    .iter()
+                    .all(|(_, earlier)| *earlier != anchor)
+        })
+        .map_or_else(Plan::default, |(_, &(at, anchor))| Plan {
             cut: Some(at),
             store: Some(anchor),
         })

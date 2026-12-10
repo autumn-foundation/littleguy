@@ -40,12 +40,16 @@ and the next request missed the whole cache.
 
 - **A tick shows the memory tool of a chat.** A model wrapper,
   `same_tools`, puts the definition of the engine memory tool first in
-  each request that has tools and no tool named `memory`. The definition
+  each request that has tools, a memory snapshot in its system text and
+  no tool named `memory`. The definition
   is `autumn_harvest_agent::memory::MemoryTool::definition()`, the same
   name, description and schema that the engine sends for a chat. So the
   tools of a tick equal the tools of a chat byte for byte. A request with
   no tools, such as a consolidation pass, and a request that has the
-  memory tool already go on as they are, with no copy.
+  memory tool already go on as they are, with no copy. So does a run with
+  no memory scope, such as a research source run: the engine gives it no
+  snapshot, its prompt shares nothing with a chat, and the tool would
+  only cost it a step.
 - **The wrapper sits next to the provider model.** It wraps the main
   model and the batch model, under the owner profile and under every
   other wrapper that reads a request. So the steady window, the mask and

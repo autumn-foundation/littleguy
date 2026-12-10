@@ -46,8 +46,8 @@ call starts.
   shortest provider cache, less a margin of 30 seconds. Each answer moves
   the time forward, as a cache read does.
 - **A small prefix never waits.** A prefix under 2048 bytes of tools and
-  system text goes at once. A provider caches no prefix under about 1024
-  tokens, so a wait gains nothing.
+  system text goes at once. The current Claude models cache no prefix
+  under 512 tokens, about 2048 bytes, so a wait gains nothing.
 - **The wrapper changes only timing.** It sends each request as it got it.
 - **It sits next to the provider of the main model.** The key is then the
   prefix as sent, with the tools that ADR `a-tick-shows-the-chat-tools`

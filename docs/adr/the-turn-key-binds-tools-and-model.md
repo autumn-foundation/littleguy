@@ -69,8 +69,9 @@ without end.
 - **A turn file that cannot be written does not fail the call.** The
   memory keeps the turn first. `finish` logs a warning for the file and
   returns the answer.
-- **The memory keeps 1024 turns and drops the oldest first.** The window
-  of 40 messages holds at most 20 assistant turns of one conversation,
+- **The memory keeps 1024 turns and drops the oldest first.** The default
+  window of 80 messages holds about 40 assistant turns of one
+  conversation, more inside one long tool loop,
   and a turn holds a signed block of some kilobytes. So 1024 turns cover
   many conversations in little memory, and the turn directory holds the
   rest. Within one conversation an older turn comes first, so the memory
@@ -97,8 +98,8 @@ without end.
   oldest first only past 1024 turns in memory and a week on disk, so this
   is rare. It buys a replay that is never refused.
 - The key hashes the tool schemas once for each assistant turn of a
-  request. The engine window keeps that to at most 20 copies of the tool
-  bytes.
+  request. The engine window keeps that to about 40 copies of the tool
+  bytes by default.
 - The digest of each kept turn costs one pass over the messages of its
   request, and the replay one pass in all.
 - A model alias that moves to a new snapshot keeps its key. The blocks of

@@ -121,8 +121,9 @@ const KEPT_COSTS: usize = 256;
 /// only its newest turn, so this covers many conversations.
 const KEPT_IDS: usize = 1_024;
 
-/// The most raw turns that the model keeps in memory. The engine keeps a
-/// window of 40 messages, so one conversation replays at most 20 turns.
+/// The most raw turns that the model keeps in memory. The default window
+/// of 80 messages holds about 40 turns of one conversation, more inside one
+/// long tool loop.
 /// A turn holds a signed thinking block of some kilobytes, so the cap
 /// keeps the memory small. The turn directory holds the rest.
 const KEPT_TURNS: usize = 1_024;

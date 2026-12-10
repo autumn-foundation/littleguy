@@ -518,6 +518,69 @@ fn the_plan_follows_the_anchor_rules() {
 }
 
 #[test]
+fn a_repeated_text_never_cuts_below_half_a_window() {
+    let user = |text: &str| ChatMessage::text(ChatRole::User, text);
+    let answer = |text: &str| ChatMessage::text(ChatRole::Assistant, text);
+    // A tick with no clock sends the same text each time. The engine
+    // dropped the copy that the anchor was, and a late copy stays.
+    let messages = vec![
+        ChatMessage::text(ChatRole::System, "Tier 0"),
+        user("a"),
+        answer("1"),
+        user("b"),
+        answer("2"),
+        user("tick"),
+        answer("3"),
+        user("now"),
+    ];
+    let tick = digest(["tick"]);
+    // The late copy keeps 2 messages. Half a window is 4, so the head
+    // jumps by the rule for a dropped anchor instead.
+    assert_eq!(
+        plan(&messages, 4, Some(tick)),
+        Plan {
+            cut: Some(3),
+            store: Some(digest(["b"]))
+        }
+    );
+    // A copy that keeps half a window is a fine place to cut.
+    assert_eq!(
+        plan(&messages, 2, Some(tick)),
+        Plan {
+            cut: Some(5),
+            store: None
+        }
+    );
+}
+
+#[test]
+fn a_jump_picks_a_text_that_no_earlier_place_repeats() {
+    let user = |text: &str| ChatMessage::text(ChatRole::User, text);
+    let answer = |text: &str| ChatMessage::text(ChatRole::Assistant, text);
+    let messages = vec![
+        user("ok"),
+        answer("1"),
+        user("b"),
+        answer("2"),
+        user("ok"),
+        answer("3"),
+        user("now"),
+    ];
+    // The latest place that keeps 2 is the second "ok". A stored "ok"
+    // finds the first copy, so the head would move back at the next
+    // request. The jump picks "b" instead, which stays put.
+    let jump = plan(&messages, 2, Some(digest(["gone"])));
+    assert_eq!(
+        jump,
+        Plan {
+            cut: Some(2),
+            store: Some(digest(["b"]))
+        }
+    );
+    assert_eq!(plan(&messages, 2, jump.store).cut, Some(2));
+}
+
+#[test]
 fn a_call_that_waits_for_its_result_is_no_place_to_cut() {
     let messages = vec![
         call("x"),

@@ -860,10 +860,11 @@ disposable.** With these two settings:
 - The code can read the environment of `lg` through `/proc`, with the
   model keys in it, and reach the socket of `lg`. The backend leaves out
   each `LG_*` variable, each variable whose name ends as a key, a token
-  or a password does (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN` and the
-  like), and each variable that the config names, such as a `bearer_env`
-  or the `env` list of an MCP server. That only keeps them out of the
-  code's own environment.
+  or a password does (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN`,
+  `_HEADERS` and the like), and each variable that the config names, such
+  as a `bearer_env` or the `env` list of an MCP server. That only keeps
+  them out of the code's own environment. A secret under another name,
+  such as the password in a `DATABASE_URL`, reaches the code.
 
 `backend = "host"` runs each call in `work_dir`, and the files there stay
 between calls. The code file and the `files` of a call go to a scratch
@@ -1194,8 +1195,9 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
   child, and it lives on, so a task can leave a service running for the
   checker that comes after it. A process that a wrapper started before it
   became `lg run` with `exec` (`sh -c 'Xvfb & exec lg run ...'`) lives on
-  too. A task that `--timeout` or a signal cuts sends its telemetry
-  before it exits, and waits at most five seconds for it.
+  too. Each task sends its telemetry before it exits, and waits at most
+  five seconds for it. A signal during that wait ends the task at once,
+  with the status of the signal.
 - **What it never starts.** No chat, camel route, San Mateo, hook, config
   watcher or ticker. So it refuses, by name, a config with `[durability]`,
   `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`, `[san_mateo]`

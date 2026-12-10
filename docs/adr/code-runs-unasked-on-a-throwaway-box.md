@@ -52,12 +52,16 @@ of `lg`, behind the `host-code` feature:
 - The code gets the environment of `lg`, without each `LG_*` and
   `HARVEST_*` variable, each house key and model key that `lg` knows,
   each variable whose name ends in `_KEY`, `_APIKEY`, `_TOKEN`, `_PAT`,
-  `_SECRET`, `_PASSWORD`, `_PASSWD`, `_CREDENTIALS`, `_AUTH` or `_DSN`,
-  and each variable that the config names for a secret or for an MCP
-  server. `Config::secret_vars` lists those: the tokens of `[hooks]`, the
-  bearer of `[chat_relay]`, the bucket keys and the fleet token of
-  `[durability]`, the `key_env` of `[memory.embeddings]`, the `env` list
-  and the `bearer_env` of each `[[mcp.server]]`, the bearer and the client
+  `_SECRET`, `_PASSWORD`, `_PASSWD`, `_CREDENTIALS`, `_AUTH`, `_DSN` or
+  `_HEADERS`, and each variable that the config names for a secret or
+  for an MCP server. `_HEADERS` covers `OTEL_EXPORTER_OTLP_HEADERS` and
+  each `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS`: the exporters of
+  `[telemetry]` add them to each export, and a collector such as
+  Honeycomb takes its API key there. `Config::secret_vars` lists the
+  names of the config: the tokens of `[hooks]`, the bearer of
+  `[chat_relay]`, the bucket keys and the fleet token of `[durability]`,
+  the `key_env` of `[memory.embeddings]`, the `env` list and the
+  `bearer_env` of each `[[mcp.server]]`, the bearer and the client
   secrets of `[san_mateo]`, and the bearer of `[telemetry]`. A name of
   the config can end in anything, such as `bearer_env = "ZERG_MCP"`, so
   the ends alone would miss it. Then `PATH` (the `path` of the owner
@@ -98,8 +102,10 @@ workspace.
   `/proc/<pid>/environ`, with the model keys in it. It can reach `lg.sock`
   as the same user, so the socket check of ADR 0032 counts it as the
   owner. The withheld variables only keep the keys out of the code's own
-  environment. Use these settings only where the machine or the container
-  is disposable.
+  environment. A secret under a name that no end and no config covers,
+  such as the password in a `DATABASE_URL`, reaches the code. `lg` does
+  not read such a variable, and the code of a task may need it. Use these
+  settings only where the machine or the container is disposable.
 - A call has no CPU, memory, process or file limit. A fork bomb or a full
   disk hits the container, not only the call.
 - A process that leaves the process group, such as a daemon that calls

@@ -129,6 +129,14 @@ that exit, so the task kills its processes itself first:
   exit, so `lg run` waits at most five seconds for the flush, then
   leaves.
 
+A task that returns, with an answer or a failure, sends its telemetry
+within the same five seconds. A drop at the return would wait for each
+export with no bound. The listener of the signals still runs then, and
+nothing reads it, so `SIGINT`, `SIGTERM` and `SIGHUP` would do nothing. So the
+flush runs on a thread of its own here too, and `lg run` listens for the
+signals while it waits. A signal then ends the process at once, with its
+status. A start that fails after the exporters started does the same.
+
 The wall clock of a `run_code` call is a timer of `lg` itself. Without
 these kills, a call that the cap cut would run on with no limit at all.
 

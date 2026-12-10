@@ -156,6 +156,10 @@ fn each_secret_of_lg_is_withheld() {
         "PROXY_AUTH",
         "SENTRY_DSN",
         "DB_PASSWD",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
         "PWD",
     ] {
         assert!(is_withheld(OsStr::new(name)), "{name}");

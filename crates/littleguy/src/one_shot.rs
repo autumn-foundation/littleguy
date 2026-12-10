@@ -64,7 +64,9 @@ pub struct RunArgs {
 ///
 /// A task that `--timeout` or a signal cuts ends the process here, with
 /// status 1 or the status of the signal, after it killed the processes
-/// that it started, wrote the trajectory and sent its telemetry.
+/// that it started, wrote the trajectory and sent its telemetry. A task
+/// that returns sends its telemetry within the same bound, and a signal
+/// meanwhile ends the process with the status of the signal.
 ///
 /// # Errors
 ///
@@ -87,10 +89,10 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
-    // The exporters send what waits when the task returns, or before a
-    // cut task leaves.
-    let telemetry = crate::start_telemetry(&config)?;
     let place = Place::new(args.serve.db.clone())?;
+    // The exporters send what waits at each way out of the task from here,
+    // within a bound.
+    let telemetry = crate::start_telemetry(&config)?;
     // From here a signal stops the task, and the task cleans up first.
     let mut alarm = stop::Alarm::listen();
     // The model comes from the config, then the flags, as for `lg serve`.
@@ -110,6 +112,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         Err(error) => {
             // An MCP server may have started before the step that failed.
             stop::kill_children(&inherited);
+            drop(place);
+            stop::send_telemetry(telemetry, &mut alarm).await;
             return Err(error);
         }
     };
@@ -167,6 +171,9 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Err(cut) = done.outcome {
         stop::leave(cut.status(), telemetry);
     }
+    // A drop at the return would wait for each export with no bound, and
+    // the listener would swallow each signal meanwhile.
+    stop::send_telemetry(telemetry, &mut alarm).await;
     Ok(ending.failure.is_none() && written)
 }
 

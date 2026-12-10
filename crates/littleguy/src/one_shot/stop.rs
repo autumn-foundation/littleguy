@@ -8,7 +8,8 @@
 //! each other child of `lg`, such as an MCP server. A child that `lg` had
 //! before the task began, such as a service that a wrapper started before
 //! it became `lg` with `exec`, lives on. The telemetry goes out last,
-//! within a bound.
+//! within a bound. A task that returns sends it within the same bound, and
+//! a signal still stops it then.
 
 use std::path::Path;
 use std::time::Duration;
@@ -222,26 +223,70 @@ impl Stat {
     }
 }
 
-/// How long a cut task waits for its telemetry to go out. One export may
-/// take ten seconds, and a flush sends the spans, the logs and the metrics
-/// one after the other. A collector that does not answer must not hold the
-/// exit that long.
+/// How long a task waits for its telemetry to go out, at its end or at a
+/// cut. One export may take ten seconds, and a flush sends the spans, the
+/// logs and the metrics one after the other. A collector that does not
+/// answer must not hold the exit that long.
 const FLUSH_BOUND: Duration = Duration::from_secs(5);
 
-/// Drops `telemetry` on a thread of its own, which sends what waits, and
-/// waits up to `bound` for the end. Returns whether the drop ended in
-/// time. A drop that runs on dies with the process.
-fn flush<T: Send + 'static>(telemetry: T, bound: Duration) -> bool {
-    let (done, ended) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
+/// Drops `telemetry` on a thread of its own, which sends what waits, then
+/// calls `ended`. A thread that does not start drops `telemetry` here,
+/// with no bound, and drops `ended` uncalled.
+fn drop_apart<T: Send + 'static>(telemetry: T, ended: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
         .name(String::from("lg-flush"))
         .spawn(move || {
             drop(telemetry);
-            let _ = done.send(());
+            ended();
         });
-    // A thread that does not start drops `telemetry` here, with no bound,
-    // and sends nothing.
-    spawned.is_ok() && ended.recv_timeout(bound).is_ok()
+}
+
+/// Drops `telemetry` apart and waits up to `bound` for the end. Returns
+/// whether the drop ended in time. A drop that runs on dies with the
+/// process.
+fn flush<T: Send + 'static>(telemetry: T, bound: Duration) -> bool {
+    let (done, ended) = std::sync::mpsc::channel();
+    drop_apart(telemetry, move || {
+        let _ = done.send(());
+    });
+    ended.recv_timeout(bound).is_ok()
+}
+
+/// Drops `telemetry` apart and waits up to `bound` for the end, unless
+/// `signal` comes first. Returns whether the drop ended in time, or the
+/// signal.
+async fn flush_unless<T: Send + 'static>(
+    telemetry: T,
+    bound: Duration,
+    signal: impl Future<Output = Signal>,
+) -> Result<bool, Signal> {
+    let (done, ended) = tokio::sync::oneshot::channel();
+    drop_apart(telemetry, move || {
+        let _ = done.send(());
+    });
+    tokio::select! {
+        ended = tokio::time::timeout(bound, ended) => Ok(matches!(ended, Ok(Ok(())))),
+        signal = signal => Err(signal),
+    }
+}
+
+/// Sends what `telemetry` holds at the end of a task that returns, within
+/// [`FLUSH_BOUND`]. The listener of `alarm` still holds the signals then,
+/// so a signal that comes meanwhile ends the process at once, with its
+/// status.
+pub async fn send_telemetry<T: Send + 'static>(telemetry: T, alarm: &mut Alarm) {
+    match flush_unless(telemetry, FLUSH_BOUND, alarm.next()).await {
+        Ok(true) => {}
+        Ok(false) => late(),
+        Err(signal) => {
+            eprintln!(
+                "lg run: {} stopped the task before its telemetry went out",
+                signal.name()
+            );
+            write_output();
+            std::process::exit(signal.status())
+        }
+    }
 }
 
 /// Ends the process with `status` at once, after `telemetry` sent what
@@ -256,17 +301,27 @@ pub fn leave<T: Send + 'static>(status: i32, telemetry: T) -> ! {
 /// [`FLUSH_BOUND`], then writes the output. Returns whether the drop
 /// ended in time.
 fn before_leaving<T: Send + 'static>(telemetry: T) -> bool {
-    use std::io::Write as _;
     let flushed = flush(telemetry, FLUSH_BOUND);
     if !flushed {
-        eprintln!(
-            "lg run: the telemetry did not go out within {} s",
-            FLUSH_BOUND.as_secs()
-        );
+        late();
     }
+    write_output();
+    flushed
+}
+
+/// Says that the telemetry did not go out within [`FLUSH_BOUND`].
+fn late() {
+    eprintln!(
+        "lg run: the telemetry did not go out within {} s",
+        FLUSH_BOUND.as_secs()
+    );
+}
+
+/// Writes what stdout and stderr still hold.
+fn write_output() {
+    use std::io::Write as _;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    flushed
 }
 
 #[cfg(test)]
@@ -411,6 +466,55 @@ mod tests {
             started.elapsed()
         );
         assert!(!done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_task_that_returns_waits_for_its_telemetry_within_the_bound() {
+        let done = Arc::new(AtomicBool::new(false));
+        let telemetry = Flushes {
+            done: Arc::clone(&done),
+            takes: Duration::ZERO,
+        };
+        let quiet = std::future::pending();
+        assert_eq!(
+            flush_unless(telemetry, Duration::from_secs(5), quiet).await,
+            Ok(true)
+        );
+        assert!(done.load(Ordering::SeqCst));
+        let hangs = Flushes {
+            done: Arc::new(AtomicBool::new(false)),
+            takes: Duration::from_secs(30),
+        };
+        let started = std::time::Instant::now();
+        let quiet = std::future::pending();
+        assert_eq!(
+            flush_unless(hangs, Duration::from_millis(50), quiet).await,
+            Ok(false)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_during_the_flush_stops_the_wait() {
+        let hangs = Flushes {
+            done: Arc::new(AtomicBool::new(false)),
+            takes: Duration::from_secs(30),
+        };
+        let started = std::time::Instant::now();
+        let signal = std::future::ready(Signal::Terminate);
+        assert_eq!(
+            flush_unless(hangs, Duration::from_secs(20), signal).await,
+            Err(Signal::Terminate)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

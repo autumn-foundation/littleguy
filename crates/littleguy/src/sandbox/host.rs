@@ -72,7 +72,11 @@ pub const SECRET_NAMES: [&str; 13] = [
 /// The ends of a variable name that can hold a secret. They catch a secret
 /// of the environment that no config names, such as a token that a tool
 /// of the box reads. The names of the config go too: see [`child_env`].
-pub const SECRET_SUFFIXES: [&str; 10] = [
+/// `_HEADERS` holds the headers of a request, and those carry keys: the
+/// exporters of `[telemetry]` add `OTEL_EXPORTER_OTLP_HEADERS` and each
+/// `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS` to each export, and a collector
+/// such as Honeycomb takes its API key there.
+pub const SECRET_SUFFIXES: [&str; 11] = [
     "_KEY",
     "_APIKEY",
     "_TOKEN",
@@ -83,6 +87,7 @@ pub const SECRET_SUFFIXES: [&str; 10] = [
     "_CREDENTIALS",
     "_AUTH",
     "_DSN",
+    "_HEADERS",
 ];
 
 /// How long the capture of a stream waits for its end after the process

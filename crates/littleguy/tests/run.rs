@@ -744,3 +744,78 @@ mod on_a_provider {
         Ok(())
     }
 }
+
+/// A task whose telemetry goes to a collector that takes each connection
+/// and never answers.
+#[cfg(feature = "otel")]
+mod with_a_silent_collector {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Starts the collector and returns a config that sends to it.
+    fn silent_config(place: &Place) -> TestResult<PathBuf> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        std::thread::spawn(move || {
+            // Each connection stays open, so each export waits for its
+            // own timeout.
+            let held: Vec<_> = listener.incoming().collect();
+            drop(held);
+        });
+        place.config(&format!(
+            "owner = \"tester\"\n[memory]\nenabled = false\n[telemetry]\nendpoint = \"{endpoint}\"\n"
+        ))
+    }
+
+    #[test]
+    fn a_task_that_answers_waits_for_its_telemetry_within_the_bound() -> TestResult {
+        let place = Place::new()?;
+        let config = silent_config(&place)?;
+        let started = Instant::now();
+        let output = place
+            .lg()
+            .arg("--config")
+            .arg(&config)
+            .arg("hello")
+            .output()?;
+        let took = started.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output)?, "littleguy (offline): you said 'hello'");
+        assert!(
+            stderr(&output).contains("the telemetry did not go out within 5 s"),
+            "{output:?}"
+        );
+        assert!(took < Duration::from_secs(12), "{took:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_while_the_telemetry_goes_out_stops_the_task() -> TestResult {
+        let place = Place::new()?;
+        let config = silent_config(&place)?;
+        let mut child = place
+            .lg()
+            .arg("--config")
+            .arg(&config)
+            .arg("hello")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        // The answer comes before the telemetry goes out.
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().ok_or("no stdout")?).read_line(&mut line)?;
+        assert_eq!(line.trim(), "littleguy (offline): you said 'hello'");
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("no pid")?;
+        let sent = Instant::now();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        let output = child.wait_with_output()?;
+        let took = sent.elapsed();
+        assert_eq!(output.status.code(), Some(143), "{output:?}");
+        assert!(stderr(&output).contains("SIGTERM"), "{output:?}");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        Ok(())
+    }
+}

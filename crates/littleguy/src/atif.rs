@@ -67,13 +67,25 @@ impl Info {
 pub enum Op {
     /// The most recent op: its run id comes from the newest state of the
     /// agent, as `<incarnation>:s<segments - 1>`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "lg run exports the op of its message; only the tests take the last op"
+        )
+    )]
     Last,
+    /// The most recent op, when the message with this id started it. The
+    /// op signal before the run carries the message id. A message that
+    /// opened no run, such as one that met a call that waits or a message
+    /// id that ran before, has no op: the last op is an earlier one.
+    Message(String),
     /// The op with this run id, `<incarnation>:s<segment>`.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "lg run exports the last op; only the tests name a run"
+            reason = "lg run exports the op of its message; only the tests name a run"
         )
     )]
     Run(String),
@@ -87,8 +99,9 @@ pub enum Op {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read, when the agent has no
-/// state that names its last op, or when no model turn of the op is in the
-/// history.
+/// state that names its last op, when no model turn of the op is in the
+/// history, or when the last op is not the op of the message of
+/// [`Op::Message`].
 pub fn export(db: &Path, agent: &str, op: Op, info: &Info) -> Result<Trajectory> {
     let record = load::record(db, agent, op)?;
     Ok(trajectory(&record, info))

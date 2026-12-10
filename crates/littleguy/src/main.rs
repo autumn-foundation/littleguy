@@ -1693,7 +1693,14 @@ async fn shared_extras(
 ) -> Result<daemon::Extras> {
     #[cfg(any(feature = "auto-approve", feature = "council", feature = "batch"))]
     let secret = |var: &str| keys.get(var);
-    let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
+    // The code of the host backend never gets a variable that the config
+    // names for a secret.
+    let secrets = config.secret_vars();
+    let sandbox = config
+        .sandbox
+        .as_ref()
+        .map(|section| sandbox::runtime(section, &secrets))
+        .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;

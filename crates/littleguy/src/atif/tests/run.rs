@@ -236,6 +236,14 @@ async fn each_op_exports_its_own_system_user_tool_and_answer_steps() {
     let again = export(&db, &agent, Op::Run(run), &info).unwrap();
     assert_eq!(again, first);
 
+    // The last op by its message id is the last op. An older message is
+    // not the last op, so it has no trajectory.
+    let by_id = export(&db, &agent, Op::Message(String::from("m-2")), &info).unwrap();
+    assert_eq!(by_id, second);
+    let error = export(&db, &agent, Op::Message(String::from("m-1")), &info).unwrap_err();
+    assert!(format!("{error:#}").contains("m-1"), "{error:#}");
+    assert!(format!("{error:#}").contains("m-2"), "{error:#}");
+
     // The file holds the trajectory.
     let path = dir.path().join("logs").join("trajectory.json");
     write(&path, &second).unwrap();
@@ -252,6 +260,8 @@ async fn an_agent_with_no_op_or_an_unknown_run_has_no_trajectory() {
     let agent = daemon.assistant().as_str().to_owned();
     let info = Info::littleguy();
     let error = export(&db, &agent, Op::Last, &info).unwrap_err();
+    assert!(format!("{error:#}").contains("no run"), "{error:#}");
+    let error = export(&db, &agent, Op::Message(String::from("m-1")), &info).unwrap_err();
     assert!(format!("{error:#}").contains("no run"), "{error:#}");
     ask(&mut daemon, "m-1", "hello").await;
     let error = export(&db, &agent, Op::Run(String::from("x:s9")), &info).unwrap_err();

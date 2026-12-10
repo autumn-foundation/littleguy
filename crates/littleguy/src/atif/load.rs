@@ -47,8 +47,9 @@ const STATE_SNAPSHOT: &str = autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT;
 /// # Errors
 ///
 /// Returns an error when the file cannot be read, when the agent has no
-/// state that names its last op, or when no model turn of the run is in
-/// the history.
+/// state that names its last op, when no model turn of the run is in the
+/// history, or when the run of [`Op::Message`] is not the op of its
+/// message.
 pub fn record(db: &Path, agent: &str, op: Op) -> Result<RunRecord> {
     let reader =
         SqliteReader::open(db).with_context(|| format!("opening {} to read", db.display()))?;
@@ -60,9 +61,10 @@ pub fn record(db: &Path, agent: &str, op: Op) -> Result<RunRecord> {
     if history.execs.is_empty() {
         bail!("the database holds no run of the agent {agent}");
     }
-    let run_id = match op {
-        Op::Run(run_id) => run_id,
-        Op::Last => history.last_run(agent)?,
+    let (run_id, message) = match op {
+        Op::Run(run_id) => (run_id, None),
+        Op::Last => (history.last_run(agent)?, None),
+        Op::Message(message) => (history.last_run(agent)?, Some(message)),
     };
     // An op runs in one execution: the engine takes its checkpoint after
     // the op. The walk still takes each execution that names the run.
@@ -90,6 +92,16 @@ pub fn record(db: &Path, agent: &str, op: Op) -> Result<RunRecord> {
         scan.read(history.events(exec)?, &ledger);
     }
     let mut record = scan.finish();
+    // The last op belongs to a message only when the op signal before its
+    // run carries the id of that message.
+    if let Some(message) = message
+        && record.message_id.as_deref() != Some(message.as_str())
+    {
+        bail!(
+            "the last op of the agent {agent} is not the op of the message {message}: it is the run {run_id} of the message {}",
+            record.message_id.as_deref().unwrap_or("with no id")
+        );
+    }
     if record.system.is_none() {
         // A delta window starts on the window of an earlier op, so its
         // system prompt is in the last full window before it.

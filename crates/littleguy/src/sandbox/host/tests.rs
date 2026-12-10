@@ -45,6 +45,7 @@ impl Host {
             work.path().to_path_buf(),
             scratch.path().to_path_buf(),
             parent,
+            &[],
         );
         let runtime =
             crate::sandbox::runtime_on(Arc::new(backend), &config(work.path(), limits)).unwrap();
@@ -150,6 +151,11 @@ fn each_secret_of_lg_is_withheld() {
         "GITHUB_TOKEN",
         "AWS_SECRET_ACCESS_KEY",
         "DB_PASSWORD",
+        "GITHUB_PAT",
+        "STRIPE_APIKEY",
+        "PROXY_AUTH",
+        "SENTRY_DSN",
+        "DB_PASSWD",
         "PWD",
     ] {
         assert!(is_withheld(OsStr::new(name)), "{name}");
@@ -165,6 +171,57 @@ fn each_secret_of_lg_is_withheld() {
     ] {
         assert!(!is_withheld(OsStr::new(name)), "{name}");
     }
+}
+
+#[test]
+fn each_variable_that_the_config_names_for_a_secret_is_withheld() {
+    let config = littleguy_core::Config::parse(
+        "owner = \"m\"\n\
+         [[mcp.server]]\nid = \"zerg\"\nurl = \"https://zerg.example/mcp\"\nbearer_env = \"ZERG_MCP\"\n\
+         [[mcp.server]]\nid = \"db\"\ncommand = \"db-mcp\"\nenv = [\"MCP_DB\"]\n",
+    )
+    .unwrap();
+    let secrets = config.secret_vars();
+    let pair = |name: &str| (OsString::from(name), OsString::from("v"));
+    let parent = ["ZERG_MCP", "MCP_DB", "PATH", "HOME", "LANG", "CARGO_HOME"].map(pair);
+    let names: Vec<OsString> = child_env(parent, &secrets)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        ["PATH", "HOME", "LANG", "CARGO_HOME"].map(OsString::from)
+    );
+    // A name of the config is withheld in any case, as the others are.
+    let lower = child_env([pair("zerg_mcp")], &secrets);
+    assert_eq!(lower, Vec::new());
+}
+
+#[tokio::test]
+async fn the_runtime_withholds_each_variable_that_it_is_given() {
+    let name = ["CARGO_MANIFEST_DIR", "HOME", "USER"]
+        .into_iter()
+        .find(|name| std::env::var_os(name).is_some())
+        .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let settings = config(work.path(), RunLimits::default());
+    let shown = format!("echo \"${{{name}-unset}}\"");
+    let run = |secrets: Vec<String>| {
+        let runtime = crate::sandbox::runtime(&settings, &secrets).unwrap();
+        let shown = shown.clone();
+        async move {
+            runtime
+                .run(
+                    &SandboxRequest::new("sh", &shown),
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+                .stdout
+        }
+    };
+    assert_ne!(run(Vec::new()).await.trim(), "unset");
+    assert_eq!(run(vec![String::from(name)]).await.trim(), "unset");
 }
 
 #[cfg(feature = "sealed-keys")]
@@ -218,6 +275,7 @@ async fn the_code_gets_the_path_of_lg_after_the_owner_path() {
         work.path().to_path_buf(),
         std::env::temp_dir(),
         std::env::vars_os(),
+        &[],
     );
     let runtime = crate::sandbox::runtime_on(Arc::new(backend), &settings).unwrap();
     let host_path = std::env::var("PATH").unwrap();
@@ -395,6 +453,7 @@ async fn a_missing_runtime_command_is_a_denial() {
         host.work.path().to_path_buf(),
         host.scratch.path().to_path_buf(),
         Vec::new(),
+        &[],
     );
     let mut plan = SandboxPolicy::for_development()
         .with_network(NetworkPolicy::Allow)
@@ -417,6 +476,7 @@ async fn a_plan_with_no_network_is_refused() {
         host.work.path().to_path_buf(),
         host.scratch.path().to_path_buf(),
         Vec::new(),
+        &[],
     );
     let plan = SandboxPolicy::for_development()
         .plan(&SandboxRequest::new("sh", "true"))
@@ -435,7 +495,7 @@ async fn a_plan_with_no_network_is_refused() {
 async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
     let work = tempfile::tempdir().unwrap();
     let settings = config(work.path(), RunLimits::default());
-    let runtime = crate::sandbox::runtime(&settings).unwrap();
+    let runtime = crate::sandbox::runtime(&settings, &[]).unwrap();
     assert_eq!(runtime.isolation(), IsolationLevel::Process);
     assert_eq!(runtime.policy().network, NetworkPolicy::Allow);
     let out = runtime
@@ -450,7 +510,9 @@ async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
         work.path().canonicalize().unwrap().to_str().unwrap()
     );
     let missing = config(&work.path().join("nope"), RunLimits::default());
-    let error = crate::sandbox::runtime(&missing).unwrap_err().to_string();
+    let error = crate::sandbox::runtime(&missing, &[])
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("not a folder"), "{error}");
 }
 
@@ -501,6 +563,7 @@ async fn close_kills_each_call_that_runs_removes_its_scratch_and_refuses_the_nex
         work.path().to_path_buf(),
         scratch.path().to_path_buf(),
         std::env::vars_os(),
+        &[],
     )
     .on(live);
     let runtime = crate::sandbox::runtime_on(

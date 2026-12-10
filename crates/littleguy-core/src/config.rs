@@ -278,6 +278,7 @@ mod jobs;
 mod projects;
 mod run_env;
 mod schema;
+mod secret_vars;
 mod telemetry;
 mod user;
 

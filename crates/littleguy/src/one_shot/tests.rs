@@ -280,3 +280,29 @@ fn the_model_of_a_trajectory_names_its_provider() {
         format!("offline:{}", littleguy_models::offline::OFFLINE_MODEL_ID)
     );
 }
+
+#[cfg(feature = "trajectory")]
+#[test]
+fn only_an_answer_before_the_op_means_that_the_task_ran_no_op() {
+    for response in [
+        Response::Busy { approval: 1 },
+        Response::Duplicate { last_answer: None },
+        Response::Dropped,
+    ] {
+        assert!(ran_no_op(Ok(&response)), "{response:?}");
+    }
+    // These ran an op, or may have: the export checks its message id.
+    for response in [
+        reply("ok"),
+        Response::Waiting { approval: 1 },
+        Response::Error {
+            message: String::from("x"),
+        },
+        Response::NoAnswer {
+            reason: String::from("x"),
+        },
+    ] {
+        assert!(!ran_no_op(Ok(&response)), "{response:?}");
+    }
+    assert!(!ran_no_op(Err(&Cut::Timeout(1))));
+}

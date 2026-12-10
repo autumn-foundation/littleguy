@@ -859,8 +859,11 @@ disposable.** With these two settings:
   that runs as you, with the network.
 - The code can read the environment of `lg` through `/proc`, with the
   model keys in it, and reach the socket of `lg`. The backend leaves out
-  each `LG_*` variable and each variable that can hold a key or a token,
-  but that only keeps them out of the code's own environment.
+  each `LG_*` variable, each variable whose name ends as a key, a token
+  or a password does (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN` and the
+  like), and each variable that the config names, such as a `bearer_env`
+  or the `env` list of an MCP server. That only keeps them out of the
+  code's own environment.
 
 `backend = "host"` runs each call in `work_dir`, and the files there stay
 between calls. The code file and the `files` of a call go to a scratch
@@ -1169,8 +1172,10 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
   and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
   ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails
-  or times out. A trajectory that cannot be written logs a warning and
-  does not change the exit status.
+  or times out. The file holds only the op of this task: a task that ran
+  no op of its own, such as one on a `--db` where a call of an earlier
+  task waits, writes no file. A trajectory that is not written says why
+  on stderr and does not change the exit status.
 - **Output.** The answer goes to stdout. The log goes to stderr, and its
   last line sums the op up: how it stopped, the tool rounds, the tokens
   and the time.
@@ -1187,7 +1192,10 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
   started: each `run_code` call with its process group, and each MCP
   server. A process that a call detaches with `setsid` is no longer its
   child, and it lives on, so a task can leave a service running for the
-  checker that comes after it.
+  checker that comes after it. A process that a wrapper started before it
+  became `lg run` with `exec` (`sh -c 'Xvfb & exec lg run ...'`) lives on
+  too. A task that `--timeout` or a signal cuts sends its telemetry
+  before it exits, and waits at most five seconds for it.
 - **What it never starts.** No chat, camel route, San Mateo, hook, config
   watcher or ticker. So it refuses, by name, a config with `[durability]`,
   `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`, `[san_mateo]`

@@ -165,7 +165,7 @@ pub const fn give(
 ///
 /// Always.
 #[cfg(not(feature = "sandbox"))]
-pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
+pub fn runtime(_config: &SandboxConfig, _secrets: &[String]) -> Result<Runtime> {
     anyhow::bail!(crate::features::missing("[sandbox]", "sandbox"))
 }
 
@@ -177,7 +177,7 @@ pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
 ///
 /// Returns an error when the backend does not start, for example a missing
 /// Firecracker binary or image, or when the backend cannot meet the policy.
-pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
+pub fn runtime(config: &SandboxConfig, secrets: &[String]) -> Result<Arc<SandboxRuntime>> {
     let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     if config.approve == SandboxApprove::Dangerous {
         tracing::warn!(
@@ -187,14 +187,15 @@ pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)))?,
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
     };
     runtime_on(backend, config)
 }
 
 #[cfg(all(feature = "host-code", target_os = "linux"))]
-/// The `host` backend in `dir`, the work folder.
-fn host_backend(dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+/// The `host` backend in `dir`, the work folder. The code never gets the
+/// variables of `secrets`, which the config names for its secrets.
+fn host_backend(dir: Option<PathBuf>, secrets: &[String]) -> Result<Arc<dyn Backend>> {
     let dir =
         dir.context("the host backend needs a work_dir, and lg cannot read its current folder")?;
     if !dir.is_dir() {
@@ -207,18 +208,18 @@ fn host_backend(dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
         work_dir = %dir.display(),
         "the host backend runs code as lg itself, with the network and no isolation; the code can read the environment of lg and reach its socket"
     );
-    Ok(Arc::new(host::HostBackend::new(dir)))
+    Ok(Arc::new(host::HostBackend::new(dir, secrets)))
 }
 
 #[cfg(all(feature = "sandbox", not(feature = "host-code")))]
 /// Refuses the `host` backend, because this build has no `host-code`.
-fn host_backend(_dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+fn host_backend(_dir: Option<PathBuf>, _secrets: &[String]) -> Result<Arc<dyn Backend>> {
     anyhow::bail!(crate::features::missing("backend = \"host\"", "host-code"))
 }
 
 #[cfg(all(feature = "host-code", not(target_os = "linux")))]
 /// Refuses the `host` backend: it runs only on Linux.
-fn host_backend(_dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+fn host_backend(_dir: Option<PathBuf>, _secrets: &[String]) -> Result<Arc<dyn Backend>> {
     anyhow::bail!(only_on_linux("host"))
 }
 
@@ -663,7 +664,7 @@ mod tests {
         let mut settings = config(littleguy_core::SandboxLimits::default());
         settings.env.path = vec!["/opt/rust/bin".into()];
         let engine = SandboxPolicy::for_development().path_env;
-        let path = runtime(&settings).unwrap().policy().path_env.clone();
+        let path = runtime(&settings, &[]).unwrap().policy().path_env.clone();
         assert_eq!(path, format!("/opt/rust/bin:{engine}"));
         #[cfg(feature = "jobs")]
         {
@@ -685,7 +686,7 @@ mod tests {
                 ..RunLimits::default()
             },
         };
-        let runtime = runtime(&config(limits)).unwrap();
+        let runtime = runtime(&config(limits), &[]).unwrap();
         let policy = runtime.policy();
         assert_eq!(policy.default_limits.cpu_seconds, 120);
         assert_eq!(policy.default_limits.max_file_bytes, 512 << 20);
@@ -789,7 +790,7 @@ mod tests {
             },
             max: RunLimits::default(),
         };
-        let runtime = runtime(&config(limits)).unwrap();
+        let runtime = runtime(&config(limits), &[]).unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
@@ -832,14 +833,17 @@ mod tests {
         /// The output of `cat path; ls /`, or `None` when the host refuses
         /// the private file system. A refused run fails closed: no code runs.
         async fn cat(files: SandboxFiles, path: &str) -> Option<(RunStatus, String)> {
-            let runtime = super::super::runtime(&SandboxConfig {
-                backend: SandboxBackend::Process,
-                network: false,
-                approve: SandboxApprove::Always,
-                files,
-                limits: littleguy_core::SandboxLimits::default(),
-                env: littleguy_core::RunEnv::default(),
-            })
+            let runtime = super::super::runtime(
+                &SandboxConfig {
+                    backend: SandboxBackend::Process,
+                    network: false,
+                    approve: SandboxApprove::Always,
+                    files,
+                    limits: littleguy_core::SandboxLimits::default(),
+                    env: littleguy_core::RunEnv::default(),
+                },
+                &[],
+            )
             .unwrap();
             let out = runtime
                 .run(
@@ -907,7 +911,7 @@ mod tests {
                     toolchains: Vec::new(),
                 },
             };
-            let runtime = super::super::runtime(&settings).unwrap();
+            let runtime = super::super::runtime(&settings, &[]).unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", "greet; echo \"$PATH\""),
@@ -963,7 +967,7 @@ cargo build --offline -q 2>&1 && ./target/debug/hi"#;
                     ..littleguy_core::RunEnv::default()
                 },
             };
-            let runtime = super::super::runtime(&settings).unwrap();
+            let runtime = super::super::runtime(&settings, &[]).unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", HELLO_CRATE),

@@ -50,9 +50,17 @@ of `lg`, behind the `host-code` feature:
 - The code runs as the user of `lg`, in `work_dir`, or in the folder that
   `lg` starts in. The files there stay between calls.
 - The code gets the environment of `lg`, without each `LG_*` and
-  `HARVEST_*` variable, each house key and model key that `lg` knows, and
-  each variable whose name ends in `_KEY`, `_TOKEN`, `_SECRET`,
-  `_PASSWORD` or `_CREDENTIALS`. Then `PATH` (the `path` of the owner
+  `HARVEST_*` variable, each house key and model key that `lg` knows,
+  each variable whose name ends in `_KEY`, `_APIKEY`, `_TOKEN`, `_PAT`,
+  `_SECRET`, `_PASSWORD`, `_PASSWD`, `_CREDENTIALS`, `_AUTH` or `_DSN`,
+  and each variable that the config names for a secret or for an MCP
+  server. `Config::secret_vars` lists those: the tokens of `[hooks]`, the
+  bearer of `[chat_relay]`, the bucket keys and the fleet token of
+  `[durability]`, the `key_env` of `[memory.embeddings]`, the `env` list
+  and the `bearer_env` of each `[[mcp.server]]`, the bearer and the client
+  secrets of `[san_mateo]`, and the bearer of `[telemetry]`. A name of
+  the config can end in anything, such as `bearer_env = "ZERG_MCP"`, so
+  the ends alone would miss it. Then `PATH` (the `path` of the owner
   before the `PATH` of `lg`), `PWD`, `[sandbox.env]` and the variables of
   the call.
 - The code file and the other files of the call go to a private scratch

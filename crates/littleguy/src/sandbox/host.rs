@@ -69,11 +69,21 @@ pub const SECRET_NAMES: [&str; 13] = [
     "ZERG_MCP_TOKEN",
 ];
 
-/// The ends of a variable name that can hold a secret. The config can name
-/// any variable for a secret, such as a hook token or an MCP key, and this
-/// backend does not see the config. So it drops each name with such an
-/// end.
-pub const SECRET_SUFFIXES: [&str; 5] = ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIALS"];
+/// The ends of a variable name that can hold a secret. They catch a secret
+/// of the environment that no config names, such as a token that a tool
+/// of the box reads. The names of the config go too: see [`child_env`].
+pub const SECRET_SUFFIXES: [&str; 10] = [
+    "_KEY",
+    "_APIKEY",
+    "_TOKEN",
+    "_PAT",
+    "_SECRET",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIALS",
+    "_AUTH",
+    "_DSN",
+];
 
 /// How long the capture of a stream waits for its end after the process
 /// group died. A process that left the group can hold the pipe open.
@@ -211,14 +221,26 @@ pub fn is_withheld(name: &OsStr) -> bool {
         || SECRET_SUFFIXES.iter().any(|end| upper.ends_with(end))
 }
 
-/// The environment of the code: `parent` without each withheld name.
+/// The environment of the code: `parent` without each withheld name, and
+/// without each name of `secrets`. The config can name any variable for a
+/// secret, such as the bearer of an MCP server, so `secrets` holds each
+/// name that it reads as one ([`littleguy_core::Config::secret_vars`]).
+/// The case of a name does not count.
 #[must_use]
 pub fn child_env(
     parent: impl IntoIterator<Item = (OsString, OsString)>,
+    secrets: &[String],
 ) -> Vec<(OsString, OsString)> {
+    let named = |name: &OsStr| {
+        name.to_str().is_some_and(|name| {
+            secrets
+                .iter()
+                .any(|secret| secret.eq_ignore_ascii_case(name))
+        })
+    };
     parent
         .into_iter()
-        .filter(|(name, _)| !is_withheld(name))
+        .filter(|(name, _)| !is_withheld(name) && !named(name))
         .collect()
 }
 
@@ -238,25 +260,27 @@ pub struct HostBackend {
 
 impl HostBackend {
     /// A backend that runs code in `work_dir`, with the environment of this
-    /// process without its secrets, and a scratch folder under the system
-    /// temp folder.
+    /// process without its secrets and without the variables of `secrets`,
+    /// and a scratch folder under the system temp folder.
     #[must_use]
-    pub fn new(work_dir: PathBuf) -> Self {
-        Self::with_env(work_dir, std::env::temp_dir(), std::env::vars_os())
+    pub fn new(work_dir: PathBuf, secrets: &[String]) -> Self {
+        Self::with_env(work_dir, std::env::temp_dir(), std::env::vars_os(), secrets)
     }
 
     /// A backend that runs code in `work_dir`, with the scratch folders
-    /// under `scratch_root` and `parent` as the environment of `lg`.
+    /// under `scratch_root` and `parent` as the environment of `lg`. The
+    /// code never gets a variable of `secrets`.
     #[must_use]
     pub fn with_env(
         work_dir: PathBuf,
         scratch_root: PathBuf,
         parent: impl IntoIterator<Item = (OsString, OsString)>,
+        secrets: &[String],
     ) -> Self {
         Self {
             work_dir,
             scratch_root,
-            env: child_env(parent),
+            env: child_env(parent, secrets),
             live: &LIVE,
         }
     }

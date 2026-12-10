@@ -5,9 +5,13 @@
 //! because the runtime would wait at the exit for a call that blocks its
 //! thread. No drop runs then. So the task kills its own processes first:
 //! each call of the host backend with its group and scratch folder, and
-//! each other child of `lg`, such as an MCP server.
+//! each other child of `lg`, such as an MCP server. A child that `lg` had
+//! before the task began, such as a service that a wrapper started before
+//! it became `lg` with `exec`, lives on. The telemetry goes out last,
+//! within a bound.
 
 use std::path::Path;
+use std::time::Duration;
 
 use rustix::process::{Pid, Signal as Kill};
 use tokio::signal::unix::{Signal as Stream, SignalKind, signal};
@@ -92,17 +96,52 @@ async fn arrival(stream: Option<&mut Stream>) -> Option<()> {
     }
 }
 
+/// The children that `lg` had before the task started anything, by pid
+/// and start time. A wrapper can start a service, then become `lg` with
+/// `exec`, as `sh -c 'Xvfb & exec lg run ...'` does. The service is a
+/// child of `lg`, but `lg` did not start it, so no sweep kills it. The
+/// start time tells a process apart from a later one that reuses its pid.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inherited(Vec<(i32, u64)>);
+
+impl Inherited {
+    /// The children of this process now. Take it before the task starts a
+    /// process.
+    pub fn take() -> Self {
+        Self::of(
+            Path::new("/proc"),
+            rustix::process::getpid().as_raw_nonzero().get(),
+        )
+    }
+
+    /// The children of `parent` in the process table at `proc`.
+    fn of(proc: &Path, parent: i32) -> Self {
+        Self(
+            children(proc, parent)
+                .into_iter()
+                .map(|child| (child.pid, child.start))
+                .collect(),
+        )
+    }
+
+    /// Whether `child` was a child of `lg` before the task started.
+    fn holds(&self, child: &Child) -> bool {
+        self.0.contains(&(child.pid, child.start))
+    }
+}
+
 /// Kills each process that the task started and that still runs: each
 /// call of the host backend, with its group and its scratch folder, and
 /// each other child of `lg` with the group that it leads. A child that
 /// shares the group of `lg` dies alone, so `lg` and the shell that started
-/// it live on. A process that left its group with `setsid` and is no child
+/// it live on. A child of `inherited` lives on: `lg` had it before the
+/// task began. A process that left its group with `setsid` and is no child
 /// of `lg` any more lives on.
-pub fn kill_children() {
+pub fn kill_children(inherited: &Inherited) {
     #[cfg(all(feature = "host-code", target_os = "linux"))]
     crate::sandbox::host::close();
     let me = rustix::process::getpid();
-    for (pid, group) in children(Path::new("/proc"), me.as_raw_nonzero().get()) {
+    for (pid, group) in to_kill(Path::new("/proc"), me.as_raw_nonzero().get(), inherited) {
         let Some(child) = Pid::from_raw(pid) else {
             continue;
         };
@@ -115,9 +154,30 @@ pub fn kill_children() {
     }
 }
 
-/// Each child of `parent` in the process table at `proc`, as its pid and
-/// its group. A table that cannot be read has no children.
-fn children(proc: &Path, parent: i32) -> Vec<(i32, i32)> {
+/// Each child of `parent` in the process table at `proc` that is not in
+/// `inherited`, as its pid and its group.
+fn to_kill(proc: &Path, parent: i32, inherited: &Inherited) -> Vec<(i32, i32)> {
+    children(proc, parent)
+        .into_iter()
+        .filter(|child| !inherited.holds(child))
+        .map(|child| (child.pid, child.group))
+        .collect()
+}
+
+/// One child in the process table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Child {
+    /// The pid.
+    pid: i32,
+    /// The process group.
+    group: i32,
+    /// The start time, in clock ticks after the boot.
+    start: u64,
+}
+
+/// Each child of `parent` in the process table at `proc`. A table that
+/// cannot be read has no children.
+fn children(proc: &Path, parent: i32) -> Vec<Child> {
     let Ok(entries) = std::fs::read_dir(proc) else {
         return Vec::new();
     };
@@ -126,71 +186,231 @@ fn children(proc: &Path, parent: i32) -> Vec<(i32, i32)> {
         .filter_map(|entry| {
             let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
             let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
-            let (of, group) = parent_and_group(&stat)?;
-            (of == parent).then_some((pid, group))
+            let fields = Stat::parse(&stat)?;
+            (fields.parent == parent).then_some(Child {
+                pid,
+                group: fields.group,
+                start: fields.start,
+            })
         })
         .collect()
 }
 
-/// The parent and the group of a process, from the text of its
-/// `/proc/<pid>/stat`. The name of the process sits in parentheses and can
-/// hold any byte, so the fields count from the last `)`.
-fn parent_and_group(stat: &str) -> Option<(i32, i32)> {
-    let (_, rest) = stat.rsplit_once(')')?;
-    let mut fields = rest.split_whitespace().skip(1);
-    let parent = fields.next()?.parse().ok()?;
-    let group = fields.next()?.parse().ok()?;
-    Some((parent, group))
+/// The fields of `/proc/<pid>/stat` that a sweep reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stat {
+    /// The parent, field 4.
+    parent: i32,
+    /// The process group, field 5.
+    group: i32,
+    /// The start time, field 22, in clock ticks after the boot.
+    start: u64,
 }
 
-/// Ends the process with `status` at once, after its output is written.
-/// The runtime would wait at a normal exit for a call that still blocks a
-/// thread.
-pub fn leave(status: i32) -> ! {
+impl Stat {
+    /// The fields of the text of a `/proc/<pid>/stat`. The name of the
+    /// process sits in parentheses and can hold any byte, so the fields
+    /// count from the last `)`. The state, field 3, comes first after it.
+    fn parse(stat: &str) -> Option<Self> {
+        let (_, rest) = stat.rsplit_once(')')?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        Some(Self {
+            parent: fields.get(1)?.parse().ok()?,
+            group: fields.get(2)?.parse().ok()?,
+            start: fields.get(22 - 3)?.parse().ok()?,
+        })
+    }
+}
+
+/// How long a cut task waits for its telemetry to go out. One export may
+/// take ten seconds, and a flush sends the spans, the logs and the metrics
+/// one after the other. A collector that does not answer must not hold the
+/// exit that long.
+const FLUSH_BOUND: Duration = Duration::from_secs(5);
+
+/// Drops `telemetry` on a thread of its own, which sends what waits, and
+/// waits up to `bound` for the end. Returns whether the drop ended in
+/// time. A drop that runs on dies with the process.
+fn flush<T: Send + 'static>(telemetry: T, bound: Duration) -> bool {
+    let (done, ended) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(String::from("lg-flush"))
+        .spawn(move || {
+            drop(telemetry);
+            let _ = done.send(());
+        });
+    // A thread that does not start drops `telemetry` here, with no bound,
+    // and sends nothing.
+    spawned.is_ok() && ended.recv_timeout(bound).is_ok()
+}
+
+/// Ends the process with `status` at once, after `telemetry` sent what
+/// waits and the output is written. The runtime would wait at a normal
+/// exit for a call that still blocks a thread.
+pub fn leave<T: Send + 'static>(status: i32, telemetry: T) -> ! {
+    before_leaving(telemetry);
+    std::process::exit(status)
+}
+
+/// What [`leave`] does before the exit: it drops `telemetry` within
+/// [`FLUSH_BOUND`], then writes the output. Returns whether the drop
+/// ended in time.
+fn before_leaving<T: Send + 'static>(telemetry: T) -> bool {
     use std::io::Write as _;
+    let flushed = flush(telemetry, FLUSH_BOUND);
+    if !flushed {
+        eprintln!(
+            "lg run: the telemetry did not go out within {} s",
+            FLUSH_BOUND.as_secs()
+        );
+    }
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-    std::process::exit(status)
+    flushed
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
+    /// A stat line of `pid`, named `name`, with `parent`, `group` and the
+    /// start time `start`, as Linux writes it.
+    fn stat(pid: i32, name: &str, parent: i32, group: i32, start: u64) -> String {
+        format!(
+            "{pid} ({name}) S {parent} {group} {group} 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 {start} 1000 10"
+        )
+    }
+
     #[test]
-    fn the_parent_and_the_group_count_from_the_last_parenthesis() {
+    fn the_fields_count_from_the_last_parenthesis() {
+        let parsed = Stat::parse(&stat(42, "sh", 7, 42, 900));
         assert_eq!(
-            parent_and_group("42 (sh) S 7 42 42 0 -1 4194560"),
-            Some((7, 42))
+            parsed,
+            Some(Stat {
+                parent: 7,
+                group: 42,
+                start: 900
+            })
         );
+        let odd = Stat::parse(&stat(43, "a) b (c", 7, 9, 5));
         assert_eq!(
-            parent_and_group("43 (a) b (c) S 7 9 9 0"),
-            Some((7, 9)),
+            odd.map(|odd| (odd.parent, odd.group, odd.start)),
+            Some((7, 9, 5)),
             "a name with a parenthesis and spaces"
         );
-        assert_eq!(parent_and_group("44 (sh"), None);
-        assert_eq!(parent_and_group("45 (sh) S x 9"), None);
+        assert_eq!(Stat::parse("44 (sh"), None);
+        assert_eq!(Stat::parse("45 (sh) S x 9"), None);
+        assert_eq!(Stat::parse("46 (sh) S 7 9 9 0"), None, "no start time");
+    }
+
+    /// Writes the process table `entries` to `proc`.
+    fn table(proc: &Path, entries: &[(i32, String)]) {
+        for (pid, stat) in entries {
+            let dir = proc.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("stat"), stat).unwrap();
+        }
     }
 
     #[test]
     fn the_children_of_a_process_come_from_its_table() {
         let proc = tempfile::tempdir().unwrap();
-        for (pid, stat) in [
-            ("10", "10 (lg) S 1 10 10"),
-            ("11", "11 (sh) S 10 11 11"),
-            ("12", "12 (mcp) S 10 10 10"),
-            ("13", "13 (sleep) S 11 11 11"),
-        ] {
-            std::fs::create_dir(proc.path().join(pid)).unwrap();
-            std::fs::write(proc.path().join(pid).join("stat"), stat).unwrap();
-        }
+        table(
+            proc.path(),
+            &[
+                (10, stat(10, "lg", 1, 10, 1)),
+                (11, stat(11, "sh", 10, 11, 2)),
+                (12, stat(12, "mcp", 10, 10, 3)),
+                (13, stat(13, "sleep", 11, 11, 4)),
+            ],
+        );
         // An entry that is no process is passed over.
         std::fs::create_dir(proc.path().join("self")).unwrap();
         std::fs::create_dir(proc.path().join("14")).unwrap();
-        let mut found = children(proc.path(), 10);
+        let mut found = to_kill(proc.path(), 10, &Inherited::default());
         found.sort_unstable();
         assert_eq!(found, vec![(11, 11), (12, 10)]);
-        assert_eq!(children(&proc.path().join("none"), 10), Vec::new());
+        assert_eq!(
+            to_kill(&proc.path().join("none"), 10, &Inherited::default()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_child_that_lg_had_at_its_start_lives_on() {
+        let proc = tempfile::tempdir().unwrap();
+        // A wrapper started 11, a service that leads its group, and 12,
+        // then became lg as 10.
+        table(
+            proc.path(),
+            &[
+                (10, stat(10, "lg", 1, 10, 1)),
+                (11, stat(11, "Xvfb", 10, 11, 2)),
+                (12, stat(12, "sleep", 10, 10, 3)),
+            ],
+        );
+        let inherited = Inherited::of(proc.path(), 10);
+        let mut held = inherited.0.clone();
+        held.sort_unstable();
+        assert_eq!(held, vec![(11, 2), (12, 3)]);
+        // Then the task starts an MCP server, 13. The process 12 ends, and
+        // a call of the task gets its pid again.
+        table(
+            proc.path(),
+            &[
+                (13, stat(13, "mcp", 10, 13, 50)),
+                (12, stat(12, "code", 10, 10, 60)),
+            ],
+        );
+        let mut found = to_kill(proc.path(), 10, &inherited);
+        found.sort_unstable();
+        assert_eq!(found, vec![(12, 10), (13, 13)], "11 lives on");
+    }
+
+    /// Telemetry whose drop sets a flag after `takes`, as a flush does.
+    struct Flushes {
+        done: Arc<AtomicBool>,
+        takes: Duration,
+    }
+
+    impl Drop for Flushes {
+        fn drop(&mut self) {
+            std::thread::sleep(self.takes);
+            self.done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_way_out_flushes_the_telemetry() {
+        let done = Arc::new(AtomicBool::new(false));
+        let telemetry = Flushes {
+            done: Arc::clone(&done),
+            takes: Duration::ZERO,
+        };
+        assert!(before_leaving(telemetry));
+        assert!(done.load(Ordering::SeqCst));
+        // A build or a config with no telemetry has nothing to flush.
+        assert!(before_leaving(None::<Flushes>));
+    }
+
+    #[test]
+    fn a_flush_that_hangs_does_not_hold_the_exit() {
+        let done = Arc::new(AtomicBool::new(false));
+        let telemetry = Flushes {
+            done: Arc::clone(&done),
+            takes: Duration::from_secs(30),
+        };
+        let started = std::time::Instant::now();
+        assert!(!flush(telemetry, Duration::from_millis(50)));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!done.load(Ordering::SeqCst));
     }
 
     #[test]

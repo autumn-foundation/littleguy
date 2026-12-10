@@ -115,6 +115,19 @@ that exit, so the task kills its processes itself first:
 - Each other child of `lg` dies too, with the group that it leads, such
   as an MCP server or a call of the process backend. The children come
   from `/proc`.
+- A child that `lg` had before the task began lives on. A wrapper can
+  start a service and then become `lg` with `exec`, as
+  `sh -c 'Xvfb & exec lg run ...'` does. The service is a child of `lg`,
+  but the task did not start it. So `lg run` takes the children that it
+  has at its very start, before any MCP server or call, by pid and start
+  time (field 22 of `/proc/<pid>/stat`), and no sweep touches them. The
+  start time tells such a child apart from a later process of the task
+  that reuses its pid.
+- The telemetry goes out last. No drop runs at that exit, so the guard of
+  the exporters drops first, on a thread of its own. An export can take
+  ten seconds, and a collector that does not answer must not hold the
+  exit, so `lg run` waits at most five seconds for the flush, then
+  leaves.
 
 The wall clock of a `run_code` call is a timer of `lg` itself. Without
 these kills, a call that the cap cut would run on with no limit at all.
@@ -156,13 +169,23 @@ the tokens are the totals of the assistant, which are the totals of the
 task on a fresh database.
 
 **The trajectory is written after the op**, also after a failure or the
-cap, when `--trajectory` names a file. It is the last op of the assistant
-in ATIF, with the model as `<provider>:<model>`, the reasoning effort, the
-message id as the session and `{"command": "lg run"}` in the extra of the
-agent. The export runs on a blocking thread. An op in flight has no state
-after it yet, so the exporter takes the run that a model turn or a tool
-call of the newest execution names: each op ends its execution. A failed
-export logs a warning and does not change the exit status.
+cap, when `--trajectory` names a file. It is the op of the message of the
+task in ATIF, with the model as `<provider>:<model>`, the reasoning
+effort, the message id as the session and `{"command": "lg run"}` in the
+extra of the agent. The export runs on a blocking thread. An op in flight
+has no state after it yet, so the exporter takes the run that a model
+turn or a tool call of the newest execution names: each op ends its
+execution.
+
+**The file only ever holds the op of this task.** On a shared `--db`,
+the last op of the assistant can be the op of an earlier task: a task
+that meets a call that waits from an earlier op, a message id that ran
+before, or an op that fails before the engine opens its segment, opens
+no run of its own. So the exporter takes `Op::Message`: the last op, only
+when the op signal before its run carries the message id of the task. A
+task whose daemon answered before it sent the op (busy, duplicate or
+dropped) skips the export. Either way, no file is written, and stderr
+says why. A failed export does not change the exit status.
 
 **`lg run` never starts** a socket, the pages or the hooks, the ticker, a
 chat, a camel route, San Mateo, the config watcher, the memory upkeep, the

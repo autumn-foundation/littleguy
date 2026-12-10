@@ -64,7 +64,7 @@ pub struct RunArgs {
 ///
 /// A task that `--timeout` or a signal cuts ends the process here, with
 /// status 1 or the status of the signal, after it killed the processes
-/// that it started and wrote the trajectory.
+/// that it started, wrote the trajectory and sent its telemetry.
 ///
 /// # Errors
 ///
@@ -72,6 +72,9 @@ pub struct RunArgs {
 /// that `lg run` does not start, a missing key, or a database that another
 /// daemon holds. A task that starts and fails is `Ok(false)`.
 pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
+    // The children that a wrapper started before it became `lg` are not
+    // the processes of the task. So no sweep kills them.
+    let inherited = stop::Inherited::take();
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
     if let Some(id) = &args.message_id {
@@ -84,8 +87,9 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
-    // The exporters send what waits when the task returns.
-    let _telemetry = crate::start_telemetry(&config)?;
+    // The exporters send what waits when the task returns, or before a
+    // cut task leaves.
+    let telemetry = crate::start_telemetry(&config)?;
     let place = Place::new(args.serve.db.clone())?;
     // From here a signal stops the task, and the task cleans up first.
     let mut alarm = stop::Alarm::listen();
@@ -95,17 +99,17 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let daemon = tokio::select! {
         opened = open(&config, &serve, &place.db, uid) => opened,
         signal = alarm.next() => {
-            stop::kill_children();
+            stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
             drop(place);
-            stop::leave(signal.status());
+            stop::leave(signal.status(), telemetry);
         }
     };
     let daemon = match daemon {
         Ok(daemon) => daemon,
         Err(error) => {
             // An MCP server may have started before the step that failed.
-            stop::kill_children();
+            stop::kill_children(&inherited);
             return Err(error);
         }
     };
@@ -119,7 +123,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let done = finish(daemon, uid, request, args.timeout, &mut alarm).await;
     if done.outcome.is_err() {
         // The call that the cut caught dies at the cut, not at its limit.
-        stop::kill_children();
+        stop::kill_children(&inherited);
     }
     let ending = Ending::of(
         done.outcome.as_ref(),
@@ -128,21 +132,30 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     );
     #[cfg(feature = "trajectory")]
     if let Some(path) = args.trajectory {
-        let info = crate::atif::Info {
-            model_name: Some(model_label(&serve)),
-            reasoning_effort: serve.reasoning.and_then(|effort| {
-                clap::ValueEnum::to_possible_value(&effort).map(|value| value.get_name().to_owned())
-            }),
-            session_id: Some(message_id),
-            extra: Some(serde_json::json!({"command": "lg run"})),
-            ..crate::atif::Info::littleguy()
-        };
-        write_trajectory(path, place.db.clone(), agent, info).await;
+        if ran_no_op(done.outcome.as_ref()) {
+            eprintln!(
+                "lg run: no trajectory in {}: the task ran no op of its own",
+                path.display()
+            );
+        } else {
+            let info = crate::atif::Info {
+                model_name: Some(model_label(&serve)),
+                reasoning_effort: serve.reasoning.and_then(|effort| {
+                    clap::ValueEnum::to_possible_value(&effort)
+                        .map(|value| value.get_name().to_owned())
+                }),
+                session_id: Some(message_id.clone()),
+                extra: Some(serde_json::json!({"command": "lg run"})),
+                ..crate::atif::Info::littleguy()
+            };
+            let op = crate::atif::Op::Message(message_id);
+            write_trajectory(path, place.db.clone(), agent, op, info).await;
+        }
     }
     #[cfg(not(feature = "trajectory"))]
     let _ = (agent, message_id);
     // An MCP server, or a call that the cut op started since, goes now.
-    stop::kill_children();
+    stop::kill_children(&inherited);
     let written = report(
         &ending,
         done.state.as_ref(),
@@ -152,7 +165,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     // The temp folder goes last, after the trajectory read it.
     drop(place);
     if let Err(cut) = done.outcome {
-        stop::leave(cut.status());
+        stop::leave(cut.status(), telemetry);
     }
     Ok(ending.failure.is_none() && written)
 }
@@ -399,24 +412,40 @@ const CLAUDE_DEFAULT: &str = littleguy_models::claude::DEFAULT_MODEL;
 #[cfg(all(feature = "trajectory", not(feature = "claude")))]
 const CLAUDE_DEFAULT: &str = "";
 
-/// Writes the trajectory of the last op of `agent` in `db` to `path`, on a
-/// blocking thread. A failure logs a warning: the task ended as it ended.
+/// Whether the op of a task that ended with `outcome` never ran: the
+/// daemon answered before it sent the op. A call that waits from an
+/// earlier op, a message id that ran before and a dropped message open no
+/// run, so the last op of the assistant is an op of another task.
 #[cfg(feature = "trajectory")]
-async fn write_trajectory(path: PathBuf, db: PathBuf, agent: String, info: crate::atif::Info) {
+const fn ran_no_op(outcome: Result<&Response, &Cut>) -> bool {
+    matches!(
+        outcome,
+        Ok(Response::Busy { .. } | Response::Duplicate { .. } | Response::Dropped)
+    )
+}
+
+/// Writes the trajectory of `op` of `agent` in `db` to `path`, on a
+/// blocking thread. `op` is the op of the message of the task, so the file
+/// never holds the op of another task. A failure writes no file and says
+/// why on stderr: the task ended as it ended.
+#[cfg(feature = "trajectory")]
+async fn write_trajectory(
+    path: PathBuf,
+    db: PathBuf,
+    agent: String,
+    op: crate::atif::Op,
+    info: crate::atif::Info,
+) {
     let shown = path.display().to_string();
     let written = tokio::task::spawn_blocking(move || {
-        let trajectory = crate::atif::export(&db, &agent, crate::atif::Op::Last, &info)?;
+        let trajectory = crate::atif::export(&db, &agent, op, &info)?;
         crate::atif::write(&path, &trajectory)
     })
     .await;
     match written {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(path = shown, error = %format!("{error:#}"), "the trajectory was not written");
-        }
-        Err(error) => {
-            tracing::warn!(path = shown, %error, "the trajectory export stopped");
-        }
+        Ok(Err(error)) => eprintln!("lg run: no trajectory in {shown}: {error:#}"),
+        Err(error) => eprintln!("lg run: no trajectory in {shown}: the export stopped: {error}"),
     }
 }
 

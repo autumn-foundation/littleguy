@@ -63,6 +63,9 @@ the whole op:
   assistant, and keeps the turns and calls whose input names the run id,
   in history order. `Op::Last` takes the newest state of the agent: its
   last op is `<incarnation>:s<segments - 1>`. `Op::Run` names a run id.
+  `Op::Message` takes the last op only when the op signal before its run
+  carries the given message id, so a caller never gets the op of another
+  message. `lg run` exports that.
 - **The steps:**
   1. a system step with the system prompt of the first whole window of
      the op. A first window that is a delta has no system prompt, so the
@@ -116,4 +119,5 @@ the whole op:
 - A delegated child and a research sweep run in their own executions.
   Their steps are not embedded as subagent trajectories yet.
 - An op that fails before it opens its segment leaves the segment count
-  as it was, so `Op::Last` names the op before it.
+  as it was, so `Op::Last` names the op before it. `Op::Message` refuses
+  that op: its message id is not the one asked for.

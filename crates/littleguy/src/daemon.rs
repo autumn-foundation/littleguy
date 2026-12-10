@@ -978,7 +978,7 @@ impl Daemon {
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(crate::sandbox::runtime)
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
             .transpose()?;
         let extras = Extras {
             sandbox,

@@ -34,10 +34,17 @@ impl Place {
         self.dir.path().join(name)
     }
 
-    /// `lg run` with this place as its whole world. Each `LG_*` variable
-    /// of the test process goes, so an outer setting cannot leak in.
+    /// `lg run` with this place as its whole world.
     fn lg(&self) -> Command {
-        let mut command = Command::new(LG);
+        let mut command = self.command(LG);
+        command.arg("run");
+        command
+    }
+
+    /// `program` with this place as its whole world. Each `LG_*` variable
+    /// of the test process goes, so an outer setting cannot leak in.
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
             if (text.starts_with("LG_") && text != "LG_SQL_STRICT") || text.starts_with("XDG_") {
@@ -45,7 +52,6 @@ impl Place {
             }
         }
         command
-            .arg("run")
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_DATA_HOME", self.path("data"))
@@ -216,6 +222,40 @@ fn an_answer_that_cannot_be_written_fails_the_task() -> TestResult {
     assert!(text.contains("the answer"), "{text}");
     assert!(!text.contains("panicked"), "{text}");
     assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// Whether the process `pid` runs: it is in the table and no zombie.
+fn runs(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+            .is_some_and(|state| state != "Z")
+    })
+}
+
+#[test]
+fn a_process_that_a_wrapper_started_before_lg_lives_on() -> TestResult {
+    // A wrapper starts a service, then becomes lg with `exec`. The service
+    // is a child of lg from the start, but lg did not start it.
+    let place = Place::new()?;
+    let file = place.path("work/service.pid");
+    let output = place
+        .command("sh")
+        .arg("-c")
+        .arg("sleep 300 </dev/null >/dev/null 2>&1 & echo $! > \"$1\"; exec \"$0\" run hello")
+        .arg(LG)
+        .arg(&file)
+        .output()?;
+    let pid: i32 = std::fs::read_to_string(&file)?.trim().parse()?;
+    let alive = runs(pid);
+    if let Some(service) = rustix::process::Pid::from_raw(pid) {
+        let _ = rustix::process::kill_process(service, rustix::process::Signal::KILL);
+    }
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stdout(&output)?, "littleguy (offline): you said 'hello'");
+    assert!(alive, "lg killed the service of its wrapper");
     Ok(())
 }
 
@@ -470,6 +510,53 @@ mod on_a_provider {
             "{result}"
         );
         assert_eq!(steps[3]["message"], "Made made.txt.");
+        Ok(())
+    }
+
+    /// A second task on a shared `--db` runs no op while a call of the
+    /// first one waits. Its trajectory file would name the op of the first
+    /// task under its own session, so it writes none.
+    #[cfg(feature = "trajectory")]
+    #[test]
+    fn a_task_that_runs_no_op_writes_no_trajectory_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Code(json!({"runtime": "sh", "code": "echo hi"})),
+            Canned::Text("Done."),
+        ])?;
+        let text = coding_config(&place.path("work"))
+            .replace("approve = \"dangerous\"", "approve = \"always\"");
+        let config = place.config(&text)?;
+        let db = place.path("shared.db");
+        let task = |id: &str, file: &Path| {
+            let mut command = on_provider(&place, &provider.base, &config);
+            command
+                .arg("--db")
+                .arg(&db)
+                .arg("--trajectory")
+                .arg(file)
+                .args(["--message-id", id, "make the file"]);
+            command
+        };
+        let first = place.path("a.json");
+        let output = task("task-a", &first).output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("waits"), "{output:?}");
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&first)?)?;
+        assert_eq!(written["session_id"], "task-a");
+
+        let second = place.path("b.json");
+        let output = task("task-b", &second).output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = stderr(&output);
+        assert!(text.contains("earlier op"), "{text}");
+        assert!(
+            !second.exists(),
+            "the second task wrote the trajectory of the first: {}",
+            std::fs::read_to_string(&second)?
+        );
+        assert!(text.contains("no trajectory"), "{text}");
+        assert_eq!(provider.requests()?.len(), 1, "the second task ran no op");
         Ok(())
     }
 

@@ -123,3 +123,15 @@ of the run, so an idle tick replayed the conversation twice.
 |---|---|---|---|
 | `Daemon::tick`, after 5 messages | 3,682,617 | 2,254,564 (-39%) | The tick polls only when another run runs or a wake is due. Else the drive alone moves the assistant. |
 | `Daemon::tick`, after 45 messages | 6,523,301 | 3,694,467 (-43%) | The same. |
+
+### The idle tick: one lookup of the assistant's run
+
+The fourth pass, 2026-12-10, read the idle tick again. An idle tick lists
+the running runs to decide whether to poll. When only the assistant runs,
+that list already holds its run. Then the drive lists the runs again to
+find the same run. One list costs about 360,000 instructions.
+
+| Path | Before | After | Fix |
+|---|---|---|---|
+| `Daemon::tick`, after 5 messages | 2,303,978 | | |
+| `Daemon::tick`, after 45 messages | 3,692,814 | | |

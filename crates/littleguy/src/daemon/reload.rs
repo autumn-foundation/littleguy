@@ -732,7 +732,13 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
 /// Refuses a section that this build leaves out, so a reload fails as the
 /// start does (ADR 0026).
 #[cfg_attr(
-    all(feature = "compaction", feature = "research", feature = "scripts"),
+    all(
+        feature = "compaction",
+        feature = "research",
+        feature = "scripts",
+        feature = "clock",
+        feature = "masking"
+    ),
     expect(
         clippy::unnecessary_wraps,
         clippy::missing_const_for_fn,
@@ -751,6 +757,17 @@ fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "scripts"))]
     if config.scripts.is_some() {
         anyhow::bail!(crate::features::missing("[scripts]", "scripts"));
+    }
+    #[cfg(not(feature = "clock"))]
+    if config.clock == Some(true) {
+        anyhow::bail!(crate::features::missing("clock = true", "clock"));
+    }
+    #[cfg(not(feature = "masking"))]
+    if config.mask_tool_results_over.is_some_and(|over| over > 0) {
+        anyhow::bail!(crate::features::missing(
+            "mask_tool_results_over",
+            "masking"
+        ));
     }
     let _ = config;
     Ok(())

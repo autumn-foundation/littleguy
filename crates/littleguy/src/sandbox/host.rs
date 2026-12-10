@@ -18,6 +18,10 @@
 //! exits, its wall clock runs out, or it is cancelled. Then the whole
 //! process group dies, so no child outlives the call.
 //!
+//! Each call that runs is on a list of this process. `lg run` stops them
+//! all with [`close`] when its `--timeout` or a signal cuts the task: it
+//! ends the process at once, so no drop would kill them.
+//!
 //! Nothing here is a boundary. The code can read the environment of `lg`
 //! through `/proc` and reach its socket. Use it only on a throwaway box.
 
@@ -28,6 +32,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest::sandbox::capture::{CapturedText, StreamCapture};
@@ -84,6 +89,111 @@ const CHUNK_BYTES: usize = 8192;
 /// share a name.
 static SCRATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// The calls of this process that run now.
+static LIVE: Live = Live::new();
+
+/// Stops each call of the host backend that runs now in this process, and
+/// refuses each call after it. Each process group of a call dies, and each
+/// scratch folder goes. `lg run` calls it when it cuts a task and ends
+/// the process at once, where no drop runs.
+pub fn close() {
+    LIVE.close();
+}
+
+/// The process groups and the scratch folders of the calls that run now,
+/// and whether new calls may start.
+#[derive(Debug)]
+struct Live {
+    /// The state behind its lock.
+    inner: Mutex<LiveCalls>,
+}
+
+/// What [`Live`] holds.
+#[derive(Debug)]
+struct LiveCalls {
+    /// No new call starts.
+    closed: bool,
+    /// The process group of each call that runs.
+    groups: Vec<Pid>,
+    /// The scratch folder of each call that runs.
+    scratch: Vec<PathBuf>,
+}
+
+impl Live {
+    /// An open list with no call on it.
+    const fn new() -> Self {
+        Self {
+            inner: Mutex::new(LiveCalls {
+                closed: false,
+                groups: Vec::new(),
+                scratch: Vec::new(),
+            }),
+        }
+    }
+
+    /// The list. A call that panicked with the lock held leaves a list
+    /// that is still right, so a poisoned lock is taken as it is.
+    fn lock(&self) -> MutexGuard<'_, LiveCalls> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Kills each group and removes each scratch folder on the list, and
+    /// closes the list.
+    fn close(&self) {
+        let mut calls = self.lock();
+        calls.closed = true;
+        for group in calls.groups.drain(..) {
+            // A group that is gone is fine.
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        }
+        for dir in calls.scratch.drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Puts the group `group` on the list. On a closed list, it kills the
+    /// group at once.
+    fn track(&self, group: Pid) {
+        let mut calls = self.lock();
+        if calls.closed {
+            let _ = rustix::process::kill_process_group(group, Signal::KILL);
+        } else {
+            calls.groups.push(group);
+        }
+    }
+
+    /// Takes the group `group` off the list.
+    fn forget(&self, group: Pid) {
+        self.lock().groups.retain(|known| *known != group);
+    }
+
+    /// Makes the scratch folder `path` and puts it on the list. A closed
+    /// list refuses it, so no call starts after [`Live::close`].
+    fn make_scratch(&self, path: &Path) -> Result<(), SandboxError> {
+        let mut calls = self.lock();
+        if calls.closed {
+            return Err(SandboxError::Cancelled);
+        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|e| {
+                SandboxError::Unavailable(format!(
+                    "could not make the scratch folder {}: {e}",
+                    path.display()
+                ))
+            })?;
+        calls.scratch.push(path.to_path_buf());
+        drop(calls);
+        Ok(())
+    }
+
+    /// Takes the scratch folder `path` off the list.
+    fn forget_scratch(&self, path: &Path) {
+        self.lock().scratch.retain(|known| known != path);
+    }
+}
+
 /// Whether the code never gets the variable `name` from the environment of
 /// `lg`: each `LG_*` and `HARVEST_*` name, each name of [`SECRET_NAMES`],
 /// each name with an end of [`SECRET_SUFFIXES`], and each name that is not
@@ -122,6 +232,8 @@ pub struct HostBackend {
     scratch_root: PathBuf,
     /// The environment of the code, before `PATH`, `PWD` and the plan.
     env: Vec<(OsString, OsString)>,
+    /// The list of the calls that run.
+    live: &'static Live,
 }
 
 impl HostBackend {
@@ -145,7 +257,16 @@ impl HostBackend {
             work_dir,
             scratch_root,
             env: child_env(parent),
+            live: &LIVE,
         }
+    }
+
+    /// This backend with its calls on `live` rather than the list of the
+    /// process, so a test can close it alone.
+    #[cfg(test)]
+    const fn on(mut self, live: &'static Live) -> Self {
+        self.live = live;
+        self
     }
 
     /// The bytes that the inherited variables take in one exec: each
@@ -177,7 +298,7 @@ impl HostBackend {
         if cancel.is_cancelled() {
             return Err(SandboxError::Cancelled);
         }
-        let scratch = Scratch::create(&self.scratch_root, run_id)?;
+        let scratch = Scratch::create(&self.scratch_root, run_id, self.live)?;
         write_files(scratch.path(), &plan)?;
         let argv = argv_in(&plan, scratch.path());
         let ran = self.spawn_and_wait(&argv, &plan, &cancel).await;
@@ -251,11 +372,12 @@ impl HostBackend {
         let mut child = command.spawn().map_err(|e| spawn_error(program, &e))?;
         // The child leads a new group, so its pid is the group id. A
         // dropped future kills the group too.
-        let mut group = Group(
+        let mut group = Group::of(
             child
                 .id()
                 .and_then(|pid| i32::try_from(pid).ok())
                 .and_then(Pid::from_raw),
+            self.live,
         );
         if let Some(mut pipe) = child.stdin.take() {
             let stdin = plan.stdin.clone();
@@ -269,7 +391,7 @@ impl HostBackend {
         let stop = CancellationToken::new();
         let stdout = tokio::spawn(drain(child.stdout.take(), cap, stop.clone()));
         let stderr = tokio::spawn(drain(child.stderr.take(), cap, stop.clone()));
-        let leader = group.0;
+        let leader = group.leader;
         let end = tokio::select! {
             reaped = main_exit(&mut child, leader) => End::Exited(reaped),
             () = tokio::time::sleep(plan.limits.wall_clock()) => End::TimedOut,
@@ -402,15 +524,32 @@ async fn main_exit(
     }
 }
 
-/// The process group of a run. A drop kills it.
-struct Group(Option<Pid>);
+/// The process group of a run, on the list of the calls that run. A drop
+/// kills it.
+struct Group {
+    /// The id of the group, which is the pid of its leader, until it dies.
+    leader: Option<Pid>,
+    /// The list that the group is on.
+    live: &'static Live,
+}
 
 impl Group {
-    /// Sends `SIGKILL` to each process of the group, once.
+    /// The group that `leader` leads, put on `live`.
+    fn of(leader: Option<Pid>, live: &'static Live) -> Self {
+        if let Some(group) = leader {
+            live.track(group);
+        }
+        Self { leader, live }
+    }
+
+    /// Sends `SIGKILL` to each process of the group, once, and takes the
+    /// group off the list. The leader is not reaped yet, so its pid still
+    /// names the group.
     fn kill(&mut self) {
-        if let Some(group) = self.0.take() {
+        if let Some(group) = self.leader.take() {
             // A group that is gone is fine.
             let _ = rustix::process::kill_process_group(group, Signal::KILL);
+            self.live.forget(group);
         }
     }
 }
@@ -467,12 +606,14 @@ fn spawn_error(program: &str, error: &std::io::Error) -> SandboxError {
     }
 }
 
-/// The private scratch folder of one call. A drop removes it.
-struct Scratch(PathBuf);
+/// The private scratch folder of one call, on the list of the calls that
+/// run. A drop removes it.
+struct Scratch(PathBuf, &'static Live);
 
 impl Scratch {
-    /// Makes a new folder with mode 0700 under `root`, named for `run_id`.
-    fn create(root: &Path, run_id: &str) -> Result<Self, SandboxError> {
+    /// Makes a new folder with mode 0700 under `root`, named for `run_id`,
+    /// and puts it on `live`. A closed list refuses it.
+    fn create(root: &Path, run_id: &str, live: &'static Live) -> Result<Self, SandboxError> {
         let name: String = run_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -480,16 +621,8 @@ impl Scratch {
             .collect();
         let count = SCRATCH_COUNT.fetch_add(1, Ordering::Relaxed);
         let path = root.join(format!("lg-host-{name}-{count}"));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|e| {
-                SandboxError::Unavailable(format!(
-                    "could not make the scratch folder {}: {e}",
-                    path.display()
-                ))
-            })?;
-        Ok(Self(path))
+        live.make_scratch(&path)?;
+        Ok(Self(path, live))
     }
 
     /// The folder.
@@ -514,6 +647,7 @@ impl Drop for Scratch {
                 "the host backend could not remove a scratch folder"
             );
         }
+        self.1.forget_scratch(&self.0);
     }
 }
 

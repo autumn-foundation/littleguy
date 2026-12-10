@@ -1160,11 +1160,13 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
   in a private folder (`0700`) under the temp folder, so it starts a new
   conversation. The folder goes at the end, also when the task fails.
   With `--db`, the database stays; a second run with the same
-  `--message-id` on it runs nothing again.
+  `--message-id` on it runs nothing again. `LG_DB` does not apply: only
+  `--db` names a database, so a task never lands in the conversation of
+  `lg serve` by accident.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. `--max-steps` caps the tool rounds and wins over
-  `max_steps` of the config. `--timeout <secs>` caps the whole task, each
-  model and tool call included. `--trajectory <file>` writes the op as an
+  `max_steps` of the config. `--timeout <secs>` caps the op, each model
+  and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
   ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails
   or times out. A trajectory that cannot be written logs a warning and
@@ -1175,8 +1177,17 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
 - **Exit status.** `0` when the op completed with an answer. `1` when it
   did not: no answer, an error of the model, an early stop such as
   `--max-steps` (the part of the answer still goes to stdout), a call that
-  waits for an approval (`lg run` cannot approve one), or `--timeout`. `2`
-  when the task could not start, such as a bad config or a missing key.
+  waits for an approval (`lg run` cannot approve one), `--timeout`, or an
+  answer that cannot be written to stdout. `2` when the task could not
+  start, such as a bad config, a missing key or a database that another
+  `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
+  `--timeout` does, and the status is 128 and the number of the signal,
+  such as `143` for `SIGTERM`.
+- **Processes.** Before it exits, `lg run` kills each process that it
+  started: each `run_code` call with its process group, and each MCP
+  server. A process that a call detaches with `setsid` is no longer its
+  child, and it lives on, so a task can leave a service running for the
+  checker that comes after it.
 - **What it never starts.** No chat, camel route, San Mateo, hook, config
   watcher or ticker. So it refuses, by name, a config with `[durability]`,
   `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`, `[san_mateo]`
@@ -1221,14 +1232,15 @@ files = false                      # the files are in /app: run_code reads and w
 ```
 
 The command line, as the manifest of the Harness Leaderboard would run it,
-with the key of the meter in `OPENAI_API_KEY`:
+with the key of the meter in `OPENAI_API_KEY`. The task comes on stdin,
+because Linux caps one argument at 128 KiB:
 
 ```sh
 lg run --config /installed-agent/lg.toml \
   --model openai --base-url "$METER_URL" --model-name "$MODEL" \
   --reasoning high \
   --trajectory /logs/agent/trajectory.json \
-  "$(cat /task/instruction.md)"
+  - < /task/instruction.md
 ```
 
 **This is dangerous outside a disposable container**: each call runs as

@@ -27,8 +27,11 @@ pub const DEFAULT_OWNER: &str = "lg";
 
 /// The arguments of `lg run`.
 #[derive(Debug, clap::Args)]
-#[command(mut_arg("db", |db| db.help(
-    "The database. Defaults to a fresh one in a private temp folder, which goes at the end"
+// `LG_DB` names the database of `lg serve`. A task reads only `--db`, so
+// it never lands in the conversation of the owner by accident.
+#[command(mut_arg("db", |db| db.env(None::<&str>).help(
+    "The database. Defaults to a fresh one in a private temp folder, which goes at the end. \
+     `LG_DB` does not apply"
 )))]
 pub struct RunArgs {
     /// The model, the config and the database, as `lg serve` takes them.
@@ -46,8 +49,9 @@ pub struct RunArgs {
     #[cfg(feature = "trajectory")]
     #[arg(long)]
     pub trajectory: Option<PathBuf>,
-    /// The most seconds that the whole task takes, each model call and
-    /// each tool call included. A task past it stops and fails.
+    /// The most seconds that the op of the task takes, each model call and
+    /// each tool call included. A task past it stops and fails, and the
+    /// code that it runs dies.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout: Option<u64>,
     /// The most tool rounds of the task. It wins over `max_steps` of the
@@ -57,6 +61,10 @@ pub struct RunArgs {
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
+///
+/// A task that `--timeout` or a signal cuts ends the process here, with
+/// status 1 or the status of the signal, after it killed the processes
+/// that it started and wrote the trajectory.
 ///
 /// # Errors
 ///
@@ -79,18 +87,28 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     // The exporters send what waits when the task returns.
     let _telemetry = crate::start_telemetry(&config)?;
     let place = Place::new(args.serve.db.clone())?;
-    crate::check_free(&place.db)?;
+    // From here a signal stops the task, and the task cleans up first.
+    let mut alarm = stop::Alarm::listen();
     // The model comes from the config, then the flags, as for `lg serve`.
     let serve = crate::with_model(&args.serve, &config.model);
-    let keys = Arc::new(house_keys::HouseKeys::load(
-        &place.db,
-        house_keys::process_env(),
-    )?);
-    let model = crate::build_model(&serve, &place.db, |var| keys.get(var))?;
-    let extras = crate::shared_extras(&config, &serve, &place.db, &keys, None).await?;
     let uid = rustix::process::getuid().as_raw();
-    let daemon =
-        daemon::Daemon::open_with(&place.db, &config, model, uid, false, extras)?.finishing_ops();
+    let daemon = tokio::select! {
+        opened = open(&config, &serve, &place.db, uid) => opened,
+        signal = alarm.next() => {
+            stop::kill_children();
+            eprintln!("lg run: {} stopped the task before it began", signal.name());
+            drop(place);
+            stop::leave(signal.status());
+        }
+    };
+    let daemon = match daemon {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            // An MCP server may have started before the step that failed.
+            stop::kill_children();
+            return Err(error);
+        }
+    };
     let agent = daemon.assistant().as_str().to_owned();
     let message_id = args.message_id.unwrap_or_else(client::fresh_message_id);
     let request = Request::Chat {
@@ -98,11 +116,14 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         text: task,
     };
     let started = Instant::now();
-    let done = finish(daemon, uid, request, args.timeout).await;
+    let done = finish(daemon, uid, request, args.timeout, &mut alarm).await;
+    if done.outcome.is_err() {
+        // The call that the cut caught dies at the cut, not at its limit.
+        stop::kill_children();
+    }
     let ending = Ending::of(
-        done.response.as_ref(),
+        done.outcome.as_ref(),
         done.state.as_ref(),
-        args.timeout,
         done.call.as_deref(),
     );
     #[cfg(feature = "trajectory")]
@@ -120,73 +141,110 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     }
     #[cfg(not(feature = "trajectory"))]
     let _ = (agent, message_id);
-    report(&ending, done.state.as_ref(), started.elapsed());
+    // An MCP server, or a call that the cut op started since, goes now.
+    stop::kill_children();
+    let written = report(
+        &ending,
+        done.state.as_ref(),
+        started.elapsed(),
+        &mut std::io::stdout().lock(),
+    );
     // The temp folder goes last, after the trajectory read it.
     drop(place);
-    if done.cut {
-        // The op that the cap cut still blocks a thread of the runtime in
-        // a model or tool call, and the runtime would wait for it at the
-        // exit. So the process ends here, with all its output written.
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        std::process::exit(1);
+    if let Err(cut) = done.outcome {
+        stop::leave(cut.status());
     }
-    Ok(ending.failure.is_none())
+    Ok(ending.failure.is_none() && written)
+}
+
+/// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
+/// finished before its answer.
+///
+/// # Errors
+///
+/// Returns an error when another daemon holds `db`, a key is missing, or a
+/// part of the daemon does not open.
+async fn open(config: &Config, serve: &ServeArgs, db: &Path, uid: u32) -> Result<daemon::Daemon> {
+    crate::check_free(db)?;
+    let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
+    let model = crate::build_model(serve, db, |var| keys.get(var))?;
+    let extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    Ok(daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops())
+}
+
+/// Why a task stopped before its op ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// The op ran past `--timeout`, this many seconds.
+    Timeout(u64),
+    /// A signal stopped the task.
+    Signal(stop::Signal),
+}
+
+impl Cut {
+    /// The exit status of the cut task.
+    const fn status(self) -> i32 {
+        match self {
+            Self::Timeout(_) => 1,
+            Self::Signal(signal) => signal.status(),
+        }
+    }
 }
 
 /// What one op left: its answer, the state of the assistant after it, and
 /// the call that waits for an approval.
 struct Done {
-    /// The answer. `None` when `--timeout` cut the op.
-    response: Option<Response>,
+    /// The answer, or why the task stopped before it. A cut op still runs.
+    outcome: Result<Response, Cut>,
     /// The state of the assistant after the op, when it is known.
     state: Option<AgentState>,
     /// The call that waits, in words.
     call: Option<String>,
-    /// `--timeout` cut the op, which still runs.
-    cut: bool,
 }
 
-/// Runs `request` on `daemon` to its end, or until `timeout` seconds pass,
-/// then closes the daemon.
+/// Runs `request` on `daemon` to its end, or until `timeout` seconds pass
+/// or `alarm` rings, then closes the daemon.
 ///
 /// The engine runs each model and tool call with `block_in_place`, so a
 /// drive holds its thread until the call returns. A timer around the drive
 /// on the same task never fires in that time. So the op runs on a task of
-/// its own, and this task waits for it or for the cap.
+/// its own, and this task waits for it, the cap or a signal.
 async fn finish(
     mut daemon: daemon::Daemon,
     uid: u32,
     request: Request,
     timeout: Option<u64>,
+    alarm: &mut stop::Alarm,
 ) -> Done {
     let op = tokio::spawn(async move {
         let response = daemon.handle_request(uid, request).await;
         (daemon, response)
     });
-    let joined = match timeout {
-        Some(secs) => match tokio::time::timeout(Duration::from_secs(secs), op).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                return Done {
-                    response: None,
-                    state: None,
-                    call: None,
-                    cut: true,
-                };
-            }
-        },
-        None => op.await,
+    let cap = async {
+        match timeout {
+            Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let cut = |cut: Cut| Done {
+        outcome: Err(cut),
+        state: None,
+        call: None,
+    };
+    let joined = tokio::select! {
+        joined = op => joined,
+        () = cap => return cut(Cut::Timeout(timeout.unwrap_or_default())),
+        signal = alarm.next() => return cut(Cut::Signal(signal)),
     };
     let (mut daemon, response) = match joined {
         Ok(joined) => joined,
         Err(error) => {
             return Done {
-                response: Some(Response::Error {
+                outcome: Ok(Response::Error {
                     message: format!("the op stopped: {error}"),
                 }),
                 state: None,
                 call: None,
-                cut: false,
             };
         }
     };
@@ -207,19 +265,27 @@ async fn finish(
     // The runtime and its lock go now. Nothing else of the daemon runs.
     drop(daemon);
     Done {
-        response: Some(response),
+        outcome: Ok(response),
         state,
         call,
-        cut: false,
     }
 }
 
-/// Prints the answer to stdout, and why the task failed and one line on
-/// the op to stderr.
-fn report(ending: &Ending, state: Option<&AgentState>, took: Duration) {
-    if let Some(text) = &ending.answer {
-        println!("{text}");
-    }
+/// Writes the answer to `out`, and why the task failed and one line on the
+/// op to stderr. Returns whether the answer was written: an answer that
+/// cannot reach stdout, such as on a full disk, fails the task.
+fn report(
+    ending: &Ending,
+    state: Option<&AgentState>,
+    took: Duration,
+    out: &mut impl std::io::Write,
+) -> bool {
+    let written = ending.answer.as_ref().is_none_or(|text| {
+        writeln!(out, "{text}")
+            .and_then(|()| out.flush())
+            .inspect_err(|error| eprintln!("lg run: the answer was not written to stdout: {error}"))
+            .is_ok()
+    });
     if let Some(failure) = &ending.failure {
         eprintln!("lg run: {failure}");
     }
@@ -231,6 +297,7 @@ fn report(ending: &Ending, state: Option<&AgentState>, took: Duration) {
         ending.stop,
         took.as_secs_f64()
     );
+    written
 }
 
 /// The text of the task: `task`, or all of `stdin` when `task` is `-`.
@@ -376,13 +443,12 @@ struct Ending {
 }
 
 impl Ending {
-    /// The ending of a task that answered `response`, or `None` after
-    /// `timeout` seconds. `state` is the assistant after the op. `call`
-    /// names a call that waits for an approval.
+    /// The ending of a task that answered `response`, or that `response`
+    /// says was cut. `state` is the assistant after the op. `call` names a
+    /// call that waits for an approval.
     fn of(
-        response: Option<&Response>,
+        response: Result<&Response, &Cut>,
         state: Option<&AgentState>,
-        timeout: Option<u64>,
         call: Option<&str>,
     ) -> Self {
         let stop = state.and_then(|state| state.last_stop);
@@ -400,15 +466,22 @@ impl Ending {
                  Set the approve mode of [sandbox] so that no call waits"
             )
         };
-        let Some(response) = response else {
-            return Self {
-                answer: None,
-                failure: Some(format!(
-                    "the task ran past --timeout {}s and stopped",
-                    timeout.unwrap_or_default()
-                )),
-                stop: String::from("timed out"),
-            };
+        let response = match response {
+            Ok(response) => response,
+            Err(Cut::Timeout(secs)) => {
+                return Self {
+                    answer: None,
+                    failure: Some(format!("the task ran past --timeout {secs}s and stopped")),
+                    stop: String::from("timed out"),
+                };
+            }
+            Err(Cut::Signal(signal)) => {
+                return Self {
+                    answer: None,
+                    failure: Some(format!("the signal {} stopped the task", signal.name())),
+                    stop: format!("stopped by {}", signal.name()),
+                };
+            }
         };
         match response {
             Response::Reply { text, .. } => match stop {
@@ -502,5 +575,6 @@ fn fresh_dir(base: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+mod stop;
 #[cfg(test)]
 mod tests;

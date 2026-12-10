@@ -131,27 +131,22 @@ fn the_sections_that_act_on_ticks_alone_or_in_the_op_pass() {
 #[test]
 fn a_completed_reply_is_the_only_success() {
     let done = Ending::of(
-        Some(&reply("Fixed.")),
+        Ok(&reply("Fixed.")),
         Some(&state(Some(AgentStop::Completed))),
-        None,
         None,
     );
     assert_eq!(done.answer.as_deref(), Some("Fixed."));
     assert_eq!(done.failure, None);
     assert_eq!(done.stop, "completed");
     // A reply with no stop on record still counts.
-    assert_eq!(
-        Ending::of(Some(&reply("ok")), None, None, None).failure,
-        None
-    );
+    assert_eq!(Ending::of(Ok(&reply("ok")), None, None).failure, None);
 }
 
 #[test]
 fn a_reply_that_stopped_early_prints_its_text_and_fails() {
     let early = Ending::of(
-        Some(&reply("Half done.\n\n(I stopped early: ...)")),
+        Ok(&reply("Half done.\n\n(I stopped early: ...)")),
         Some(&state(Some(AgentStop::StepsExhausted))),
-        None,
         None,
     );
     assert!(early.answer.is_some());
@@ -162,7 +157,7 @@ fn a_reply_that_stopped_early_prints_its_text_and_fails() {
 #[test]
 fn every_other_answer_fails() {
     let failure = |response: Response| {
-        Ending::of(Some(&response), Some(&state(None)), None, None)
+        Ending::of(Ok(&response), Some(&state(None)), None)
             .failure
             .unwrap()
     };
@@ -182,8 +177,7 @@ fn every_other_answer_fails() {
     assert!(failure(Response::Duplicate { last_answer: None }).contains("--message-id"));
     assert!(failure(Response::Busy { approval: 4 }).contains("#4"));
     let waits = Ending::of(
-        Some(&Response::Waiting { approval: 3 }),
-        None,
+        Ok(&Response::Waiting { approval: 3 }),
         None,
         Some("`run_code` (rm -rf /)"),
     );
@@ -197,10 +191,46 @@ fn every_other_answer_fails() {
 
 #[test]
 fn a_task_past_its_timeout_fails_and_says_so() {
-    let late = Ending::of(None, Some(&state(None)), Some(30), None);
+    let late = Ending::of(Err(&Cut::Timeout(30)), Some(&state(None)), None);
     assert_eq!(late.answer, None);
     assert!(late.failure.unwrap().contains("--timeout 30s"));
     assert_eq!(late.stop, "timed out");
+    assert_eq!(Cut::Timeout(30).status(), 1);
+}
+
+#[test]
+fn a_task_that_a_signal_stopped_fails_with_the_status_of_the_signal() {
+    let cut = Cut::Signal(stop::Signal::Terminate);
+    let stopped = Ending::of(Err(&cut), None, None);
+    assert_eq!(stopped.answer, None);
+    assert!(stopped.failure.unwrap().contains("SIGTERM"));
+    assert_eq!(stopped.stop, "stopped by SIGTERM");
+    assert_eq!(cut.status(), 143);
+}
+
+/// A stdout that takes nothing, as a full disk does.
+struct Full;
+
+impl std::io::Write for Full {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::from_raw_os_error(28))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_answer_that_cannot_be_written_is_a_failure() {
+    let done = Ending::of(Ok(&reply("Fixed.")), None, None);
+    let mut out = Vec::new();
+    assert!(report(&done, None, Duration::ZERO, &mut out));
+    assert_eq!(out, b"Fixed.\n");
+    assert!(!report(&done, None, Duration::ZERO, &mut Full));
+    // With no answer to write, nothing fails to be written.
+    let late = Ending::of(Err(&Cut::Timeout(1)), None, None);
+    assert!(report(&late, None, Duration::ZERO, &mut Full));
 }
 
 #[test]

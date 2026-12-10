@@ -151,8 +151,10 @@ enum Command {
     /// The answer goes to stdout and the log to stderr. The exit status is
     /// 0 when the task ended with an answer, 1 when it did not (an error, a
     /// call that waits for an approval, an early stop or `--timeout`), and
-    /// 2 when it could not start. Without `--db`, it runs on a fresh
-    /// database in a private temp folder that goes at the end.
+    /// 2 when it could not start. `SIGINT`, `SIGTERM` and `SIGHUP` stop it
+    /// as `--timeout` does, with 128 and the number of the signal. Without
+    /// `--db`, it runs on a fresh database in a private temp folder that
+    /// goes at the end.
     Run(one_shot::RunArgs),
     /// Let the stranger who got `code` talk to the assistant.
     Pair {
@@ -1433,8 +1435,12 @@ struct Owner {
 fn check_free(db: &Path) -> Result<()> {
     if db.exists() {
         drop(
-            autumn_harvest_sqlite::FileWriterLock::acquire(db)
-                .with_context(|| format!("another lg serve holds the lock of {}", db.display()))?,
+            autumn_harvest_sqlite::FileWriterLock::acquire(db).with_context(|| {
+                format!(
+                    "another lg serve or lg run holds the lock of {}",
+                    db.display()
+                )
+            })?,
         );
     }
     Ok(())

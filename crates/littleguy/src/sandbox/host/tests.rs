@@ -490,3 +490,63 @@ fn the_host_backend_runs_no_jobs() {
     .unwrap_err();
     assert!(error.to_string().contains("no jobs"), "{error}");
 }
+
+#[tokio::test]
+async fn close_kills_each_call_that_runs_removes_its_scratch_and_refuses_the_next() {
+    // A list of its own, so the close reaches no other test.
+    let live: &'static Live = Box::leak(Box::new(Live::new()));
+    let work = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let backend = HostBackend::with_env(
+        work.path().to_path_buf(),
+        scratch.path().to_path_buf(),
+        std::env::vars_os(),
+    )
+    .on(live);
+    let runtime = crate::sandbox::runtime_on(
+        Arc::new(backend),
+        &config(work.path(), RunLimits::default()),
+    )
+    .unwrap();
+    let running = Arc::clone(&runtime);
+    let call = tokio::spawn(async move {
+        running
+            .run(
+                &SandboxRequest::new(
+                    "sh",
+                    "(sleep 30) & echo $! > child.pid; echo $$ > main.pid; sleep 30",
+                ),
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    let pids = [work.path().join("main.pid"), work.path().join("child.pid")];
+    let started = std::time::Instant::now();
+    while !pids.iter().all(|pid| pid.exists()) {
+        assert!(started.elapsed() < Duration::from_secs(10), "no call ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 1);
+    live.close();
+    // The scratch folder goes at once, not when the call returns.
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    let out = tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!out.success(), "{out:?}");
+    for pid in &pids {
+        let pid = std::fs::read_to_string(pid).unwrap();
+        assert!(is_dead(&pid), "the process {pid} still runs");
+    }
+    // No call starts after the close.
+    let next = runtime
+        .run(
+            &SandboxRequest::new("sh", "echo late > late.txt"),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(matches!(next, Err(SandboxError::Cancelled)), "{next:?}");
+    assert!(!work.path().join("late.txt").exists());
+}

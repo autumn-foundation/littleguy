@@ -77,7 +77,9 @@ the house keys beside the database go there too. A guard removes the
 folder at the end, after the trajectory was read, also when the task
 fails. So each task starts a new conversation, never meets the lock of a
 running `lg serve`, and leaves nothing behind. An explicit `--db` stays.
-`check_free` runs first either way, as for `lg serve`.
+`LG_DB` does not apply to `lg run`: it names the database of `lg serve`,
+and a shell that exports it would put each task in the conversation of
+the owner. `check_free` runs first either way, as for `lg serve`.
 
 **The model and the extras build as for `lg serve`.** One function,
 `shared_extras`, builds the sandbox, the scripts and the jobs runtimes, the
@@ -100,11 +102,36 @@ answers after the first drive, and its ticker finishes the op. The gap of
 change can set the flag there too.
 
 **The op runs on a task of its own, under `--timeout`.** The command waits
-for that task or for the cap. A task past the cap stops: the trajectory
-is written, the temp folder goes, and the process exits with status 1 at
-once, because the runtime would wait at the exit for the call that still
-blocks its thread. A `run_code` process that the cap cut then runs until
-its own limit, `[sandbox.limits]`.
+for that task, for the cap or for a signal. A task past the cap stops:
+its processes die, the trajectory is written, the temp folder goes, and
+the process exits with status 1 at once, because the runtime would wait
+at the exit for the call that still blocks its thread. No drop runs at
+that exit, so the task kills its processes itself first:
+
+- The host backend keeps a list of the calls that run, with their process
+  groups and scratch folders. `host::close` kills each group, removes
+  each scratch folder and refuses each later call, so the op that still
+  runs cannot start new code before the exit.
+- Each other child of `lg` dies too, with the group that it leads, such
+  as an MCP server or a call of the process backend. The children come
+  from `/proc`.
+
+The wall clock of a `run_code` call is a timer of `lg` itself. Without
+these kills, a call that the cap cut would run on with no limit at all.
+
+**A signal stops a task as the cap does.** `lg run` catches `SIGINT`,
+`SIGTERM` and `SIGHUP` once its temp folder exists. During the start, a
+signal kills the processes that started, removes the folder and exits.
+During the op, it does what the cap does, trajectory included. The status
+is 128 and the number of the signal, as a shell reports it: `130`, `143`
+or `129`. `SIGKILL` cannot be caught: it leaves the temp folder and the
+processes of the call behind.
+
+**A process that a call detaches with `setsid` lives on.** It is no
+longer in the group of the call, and no longer a child of `lg`, so no
+kill above reaches it, at the end of a call or of the task. This is the
+one way that a task leaves a service running for the checker that runs
+after it. In a container that goes after the task, that is harmless.
 
 **The exit status says how the op ended**, read from the state of the
 assistant, because the ok flag of `lg chat` is too lax:
@@ -118,6 +145,10 @@ assistant, because the ok flag of `lg chat` is too lax:
   `--timeout`.
 - `2`: the task could not start: a bad config, a refused section, a
   missing key, a database that another daemon holds.
+- `129`, `130` or `143`: a signal stopped the task.
+
+An answer that cannot be written to stdout, such as on a full disk, is
+`1`, never a panic.
 
 The answer goes to stdout and the log to stderr. The last line of stderr
 names the stop, the tool rounds, the tokens and the time. The rounds and
@@ -137,8 +168,8 @@ export logs a warning and does not change the exit status.
 chat, a camel route, San Mateo, the config watcher, the memory upkeep, the
 council or a background job. The daemon goes before the process ends, and
 its runtime lock with it. The MCP servers of `[[mcp.server]]` start as in
-`lg serve`. A server that runs as a child sees its stdin close when `lg`
-exits.
+`lg serve`. A server that runs as a child dies before `lg` exits, on
+each path: `lg run` kills each child that it still has.
 
 ## Consequences
 
@@ -149,7 +180,8 @@ exits.
   on `--db` continues the conversation there, one op at a time.
 - The refused sections are a list to keep: a new section whose service
   runs outside an op joins it, with a test.
-- A task cut by `--timeout` exits at once, and a call that it cut can
-  outlive it. In a container that goes after the task, that is harmless.
+- A task cut by `--timeout` or a signal exits at once, and the code of
+  the call that it cut dies with it. Only a process that left with
+  `setsid` lives on.
 - The engine could expose a way to cancel a drive, or run a call without
   `block_in_place`. Then the cap could cancel the call too.

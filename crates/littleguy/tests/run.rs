@@ -171,6 +171,54 @@ fn a_section_that_lg_run_does_not_start_is_refused() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_database_that_another_lg_holds_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let db = place.path("held.db");
+    std::fs::write(&db, b"")?;
+    let lock = autumn_harvest_sqlite::FileWriterLock::acquire(&db)?;
+    let output = place.lg().arg("--db").arg(&db).arg("hello").output()?;
+    drop(lock);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        stderr(&output).contains("another lg serve or lg run holds the lock"),
+        "{output:?}"
+    );
+    assert_eq!(stdout(&output)?, "");
+    Ok(())
+}
+
+#[test]
+fn the_database_of_lg_db_is_not_read() -> TestResult {
+    // `LG_DB` names the database of `lg serve`. A task without `--db`
+    // starts fresh, so it never reads or writes the database of the owner.
+    let place = Place::new()?;
+    let owned = place.path("owner.db");
+    let output = place.lg().env("LG_DB", &owned).arg("hello").output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!owned.exists(), "the task opened the database of LG_DB");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn an_answer_that_cannot_be_written_fails_the_task() -> TestResult {
+    let place = Place::new()?;
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let output = place
+        .lg()
+        .arg("hello")
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.contains("the answer"), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
 /// The tasks on a fake OpenAI-compatible provider. A coding task runs its
 /// code on the host.
 #[cfg(all(feature = "openai", feature = "host-code"))]
@@ -502,6 +550,110 @@ mod on_a_provider {
         }
         #[cfg(not(feature = "trajectory"))]
         let _ = trajectory;
+        Ok(())
+    }
+
+    /// Whether the process whose pid is in the file `pid` is gone, or a zombie
+    /// that no longer runs. It waits up to two seconds for the end.
+    fn is_dead(pid: &std::path::Path) -> TestResult<bool> {
+        let pid = std::fs::read_to_string(pid)?;
+        let stat = format!("/proc/{}/stat", pid.trim());
+        for _ in 0..200 {
+            let dead = std::fs::read_to_string(&stat).map_or(true, |stat| {
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next())
+                    == Some("Z")
+            });
+            if dead {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(false)
+    }
+
+    /// Code that writes the pid of its main process and of a background
+    /// child to the work folder, then waits for the child.
+    const STAYS: &str = "echo $$ > main.pid; (sleep 300) & echo $! > child.pid; wait";
+
+    /// Waits until the code of [`STAYS`] wrote both pids in `work`.
+    fn wait_for_pids(work: &Path) -> TestResult {
+        let started = Instant::now();
+        while !(work.join("main.pid").exists() && work.join("child.pid").exists()) {
+            if started.elapsed() > Duration::from_secs(20) {
+                return Err("the code never ran".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_past_its_timeout_kills_its_code_and_leaves_nothing() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Code(json!({"runtime": "sh", "code": STAYS})),
+            Canned::Text("Done."),
+        ])?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let output = on_provider(&place, &provider.base, &config)
+            .args(["--timeout", "2", "go"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("--timeout"), "{output:?}");
+        for pid in ["main.pid", "child.pid"] {
+            assert!(is_dead(&place.path("work").join(pid))?, "{pid} still runs");
+        }
+        // The scratch folder of the call goes with the temp database.
+        assert_eq!(place.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_stops_the_task_and_cleans_up() -> TestResult {
+        for (signal, status) in [
+            (rustix::process::Signal::TERM, 143),
+            (rustix::process::Signal::INT, 130),
+        ] {
+            let place = Place::new()?;
+            let provider = Provider::start(vec![
+                Canned::Code(json!({"runtime": "sh", "code": STAYS})),
+                Canned::Text("Done."),
+            ])?;
+            let config = place.config(&coding_config(&place.path("work")))?;
+            let trajectory = place.path("trajectory.json");
+            let mut command = on_provider(&place, &provider.base, &config);
+            #[cfg(feature = "trajectory")]
+            command.arg("--trajectory").arg(&trajectory);
+            let child = command
+                .arg("go")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            wait_for_pids(&place.path("work"))?;
+            let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("no pid")?;
+            rustix::process::kill_process(pid, signal)?;
+            let output = child.wait_with_output()?;
+            assert_eq!(output.status.code(), Some(status), "{output:?}");
+            assert!(stderr(&output).contains("signal"), "{output:?}");
+            for pid in ["main.pid", "child.pid"] {
+                assert!(is_dead(&place.path("work").join(pid))?, "{pid} still runs");
+            }
+            assert_eq!(place.leftovers()?, Vec::<String>::new());
+            #[cfg(feature = "trajectory")]
+            {
+                let written: Value = serde_json::from_str(&std::fs::read_to_string(&trajectory)?)?;
+                assert!(
+                    written["steps"]
+                        .as_array()
+                        .is_some_and(|steps| steps.iter().any(|step| step["source"] == "user")),
+                    "{written}"
+                );
+            }
+            #[cfg(not(feature = "trajectory"))]
+            let _ = trajectory;
+        }
         Ok(())
     }
 }

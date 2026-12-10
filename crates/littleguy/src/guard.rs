@@ -48,6 +48,11 @@ pub const UNTRUSTED_CODE_REASON: &str =
 /// longer sees still holds them. A clear of the transcript keeps the labels
 /// of the workspace and of the memory notes, so one file that the assistant
 /// wrote after a page would hold them forever.
+///
+/// A call of a tool that this daemon does not know counts as outside text.
+/// A restart can lose a tool: an MCP server that does not answer at start
+/// brings none, and a config or a build can drop or rename one. Its result
+/// is still in the transcript, and the model still reads it.
 #[derive(Debug, Default)]
 pub struct Untrusted {
     seen: AtomicBool,
@@ -58,7 +63,23 @@ pub struct Untrusted {
     /// never removes from it, so a call of a tool that a reload turned off
     /// still counts.
     tools: Mutex<BTreeSet<String>>,
+    /// The tools that bring no outside text. A name in both sets brings
+    /// outside text.
+    clean: Mutex<BTreeSet<String>>,
 }
+
+/// The tools that the engine adds to the harness itself, and `run_code`.
+/// None brings outside text that the mark counts. A sweep returns the
+/// answer of a quarantined run (ADR 0044).
+const ENGINE_TOOLS: [&str; 7] = [
+    autumn_harvest_agent::memory::MEMORY_TOOL,
+    autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+    autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
+    autumn_harvest_agent::sweep_tool::SWEEP_TOOL,
+    autumn_harvest_agent::mesh::DELEGATE_TOOL,
+    autumn_harvest_agent::followup::FOLLOWUP_TOOL,
+    crate::sandbox::TOOL,
+];
 
 impl Untrusted {
     /// Whether the conversation holds untrusted input.
@@ -78,24 +99,32 @@ impl Untrusted {
         &self.colleague
     }
 
-    /// Learns which of `tools` bring outside text.
+    /// Learns which of `tools` bring outside text, and which do not.
     pub fn learn(&self, tools: &[Arc<dyn Tool>]) {
-        let mut names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-        names.extend(
-            tools
-                .iter()
-                .filter(|tool| brings_outside_text(tool.as_ref()))
-                .map(|tool| tool.name().to_owned()),
-        );
+        let (outside, clean): (Vec<_>, Vec<_>) = tools
+            .iter()
+            .partition(|tool| brings_outside_text(tool.as_ref()));
+        self.tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(outside.iter().map(|tool| tool.name().to_owned()));
+        self.clean
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(clean.iter().map(|tool| tool.name().to_owned()));
     }
 
     /// Sets the mark from `transcript`, at the start of an op.
     pub fn reset(&self, transcript: &[ChatMessage]) {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
+        let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks = |name: &String| {
+            names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
+        };
         let seen = transcript
             .iter()
             .flat_map(|message| &message.content)
-            .any(|part| matches!(part, ContentPart::ToolCall { name, .. } if names.contains(name)));
+            .any(|part| matches!(part, ContentPart::ToolCall { name, .. } if marks(name)));
         self.seen.store(seen, Ordering::SeqCst);
     }
 }
@@ -848,6 +877,26 @@ mod tests {
         mark.learn(&[tool("note", ToolEffect::Write, &[])]);
         mark.reset(&[call("web")]);
         assert!(mark.seen(), "a call of a tool that is off now still counts");
+    }
+
+    #[test]
+    fn a_call_of_a_tool_that_the_daemon_does_not_know_counts() {
+        let mark = Untrusted::default();
+        mark.learn(&[tool("note", ToolEffect::Write, &[])]);
+        mark.reset(&[call("note"), call(crate::sandbox::TOOL)]);
+        assert!(!mark.seen(), "known clean tools leave no mark");
+        mark.reset(&[call(autumn_harvest_agent::memory::MEMORY_TOOL)]);
+        assert!(!mark.seen(), "an engine tool leaves no mark");
+        mark.reset(&[call("browser__fetch")]);
+        assert!(mark.seen(), "a tool that went away still counts");
+        mark.learn(&[tool(
+            "browser__fetch",
+            ToolEffect::ReadOnly,
+            &[UNTRUSTED_INPUT],
+        )]);
+        mark.learn(&[tool("browser__fetch", ToolEffect::ReadOnly, &[])]);
+        mark.reset(&[call("browser__fetch")]);
+        assert!(mark.seen(), "a name that once brought outside text counts");
     }
 
     #[test]

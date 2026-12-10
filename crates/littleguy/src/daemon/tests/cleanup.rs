@@ -329,7 +329,7 @@ async fn a_block_at_ninety_percent_makes_room_with_no_pass() {
     tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
     let prompt = model.prompt.lock().unwrap().clone();
     assert!(prompt.contains("(91%). It is nearly full."), "{prompt}");
-    assert!(prompt.contains("write_note"), "no label: detail may move");
+    assert!(prompt.contains("note tool"), "no label: detail may move");
     assert!(prompt.contains("HEARTBEAT_OK"));
     assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
     assert_eq!(stores.memory_left(10).unwrap().len(), 2);

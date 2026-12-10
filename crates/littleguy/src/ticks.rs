@@ -416,7 +416,7 @@ mod tests {
             tool("web_fetch", ToolEffect::ReadOnly, false).as_ref()
         ));
         assert!(tick_may_call(
-            tool("write_note", ToolEffect::Internal, false).as_ref()
+            tool("note", ToolEffect::Internal, false).as_ref()
         ));
         assert!(tick_may_call(
             tool("write_file", ToolEffect::Write, true).as_ref()

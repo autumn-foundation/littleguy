@@ -140,7 +140,7 @@ async fn noon(dir: &Path, base: &str) -> (Daemon, HandClock) {
             UID,
             request(
                 "p-1",
-                r#"use add_idea {"title": "Docs", "body": "Links rot."}"#,
+                r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
             ),
         )
         .await;

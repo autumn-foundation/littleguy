@@ -222,6 +222,42 @@ async fn a_new_chat_sender_is_allowed_after_a_reload() {
     assert!(daemon.config_allowed.contains(&sender));
 }
 
+/// A reload turns the catalog off and on again. The next model call sends
+/// each tool, then the core and the meta tools again.
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_turns_the_catalog_off_and_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone());
+    let last = |model: &Recorder| model.tools.lock().unwrap().last().cloned().unwrap();
+    daemon.handle_request(UID, chat("m1")).await;
+    let on = last(&model);
+    assert!(on.iter().any(|name| name == "execute_tool"), "{on:?}");
+    write(&file, "[tools]\ncatalog = false");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    daemon.handle_request(UID, chat("m2")).await;
+    let off = last(&model);
+    assert!(!off.iter().any(|name| name == "execute_tool"), "{off:?}");
+    assert!(off.len() > on.len(), "{off:?}");
+    write(&file, "");
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.handle_request(UID, chat("m3")).await;
+    assert_eq!(last(&model), on);
+}
+
 #[test]
 fn the_answer_names_each_section() {
     let current = Config::parse("owner = \"mark\"").unwrap();

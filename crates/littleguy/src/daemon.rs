@@ -74,14 +74,15 @@ fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
 }
 
 /// `model` behind the lens of the catalog of `tools`, when the build has
-/// the `catalog` feature and the config turns it on (ADR
-/// `tools-behind-a-catalog`).
+/// the `catalog` feature (ADR `tools-behind-a-catalog`). With the catalog
+/// off, the lens only restores a marked history.
 #[cfg(feature = "catalog")]
 fn lensed(model: Arc<dyn AgentModel>, tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
     crate::catalog::wrap(model, tools.catalog())
 }
 
-/// A build without the `catalog` feature sends each tool.
+/// A build without the `catalog` feature sends each tool. It has no lens,
+/// so it cannot restore a history that a build with the catalog marked.
 #[cfg(not(feature = "catalog"))]
 fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
     model

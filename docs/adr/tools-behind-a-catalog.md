@@ -78,6 +78,9 @@ taints the run.
   form `{"name": .., "arguments": {..}}`. It leaves each other call as it
   is, and `execute_tool` returns the reason. A direct call of a hidden
   tool has no mark, so the history shows it as it is.
+  The lens wraps the model even with the catalog off. A reload can turn
+  the catalog off after a run used it, and the lens still restores each
+  marked call. A build without the feature has no lens.
 - **Guidance stays visible.** A refine overlay can change the description
   of a tool. The lens hides a tool only when the request shows the same
   definition as the catalog. So the model reads the guidance.

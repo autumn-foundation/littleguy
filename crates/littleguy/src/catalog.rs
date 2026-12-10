@@ -655,17 +655,15 @@ pub fn unwrapped(
         .collect()
 }
 
-/// `model` behind the lens of `catalog`. With no catalog, it returns
-/// `model` unchanged.
+/// `model` behind the lens of `catalog`. With no catalog, the lens hides
+/// and unwraps nothing. It still restores a marked history, because a
+/// reload can turn the catalog off after a run used it.
 #[must_use]
 pub fn wrap(model: Arc<dyn AgentModel>, catalog: Option<Arc<Catalog>>) -> Arc<dyn AgentModel> {
-    match catalog {
-        None => model,
-        Some(catalog) => Arc::new(Lens {
-            inner: model,
-            catalog,
-        }),
-    }
+    Arc::new(Lens {
+        inner: model,
+        catalog: catalog.unwrap_or_default(),
+    })
 }
 
 /// A model that sees the catalog through the meta tools.

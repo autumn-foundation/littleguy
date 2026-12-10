@@ -704,6 +704,34 @@ async fn with_no_catalog_the_wrapper_changes_nothing() {
     assert_eq!(inner.requests.lock().unwrap()[0], engine);
 }
 
+/// A reload can turn the catalog off after a run used it. The history then
+/// still holds marked calls, and the provider must see them as the model
+/// sent them.
+#[tokio::test]
+async fn with_no_catalog_the_wrapper_still_restores_a_marked_history() {
+    let inner = recorder();
+    let model = wrap(Arc::clone(&inner) as Arc<dyn AgentModel>, None);
+    let engine = request(vec![
+        assistant(vec![call(&marked("c1"), "mail_send", json!({}))]),
+        result(&marked("c1")),
+    ]);
+    let answer = model.chat(&engine).await.unwrap();
+    // With no catalog, the lens unwraps nothing.
+    assert_eq!(answer.content, inner.answer);
+    let seen = inner.requests.lock().unwrap()[0].clone();
+    assert_eq!(
+        seen.messages[0].content,
+        [call(
+            "c1",
+            EXECUTE_TOOL,
+            json!({"name": "mail_send", "arguments": {}})
+        )]
+    );
+    assert_eq!(seen.messages[1], result("c1"));
+    // Each tool stays in the list.
+    assert_eq!(seen.tools, engine.tools);
+}
+
 #[test]
 fn the_wrapper_gives_the_id_and_the_cost_of_the_inner_model() {
     let model = wrap(recorder() as Arc<dyn AgentModel>, Some(catalog()));

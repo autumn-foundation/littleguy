@@ -217,6 +217,10 @@ impl Tools {
         if !config.catalog_on() {
             return self;
         }
+        let unmatched = crate::catalog::unmatched(&self.list, &config.catalog_keep);
+        if !unmatched.is_empty() {
+            tracing::warn!(names = ?unmatched, "[tools] catalog_keep names no tool");
+        }
         let catalog = crate::catalog::Catalog::new(&self.list, &config.catalog_keep);
         if catalog.is_empty() {
             return self;
@@ -341,6 +345,20 @@ mod tests {
         let empty = Tools::new(&none, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
+    }
+
+    /// When each tool is kept, the catalog is empty. So no meta tool joins
+    /// the list, and the lens has nothing to do.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_list_with_each_tool_kept_gets_no_catalog() {
+        let mut config = ToolsConfig::default();
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = tools.names().iter().map(ToString::to_string).collect();
+        let before = tools.names().len();
+        let tools = tools.catalogued(&config);
+        assert_eq!(tools.names().len(), before);
+        assert!(tools.catalog().is_none());
     }
 
     #[cfg(not(feature = "mcp"))]

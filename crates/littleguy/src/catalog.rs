@@ -9,9 +9,13 @@
 //! changes only what the provider sees:
 //!
 //! - It removes each catalog tool from the tool list.
-//! - It writes each catalog call in the history as an `execute_tool` call.
-//! - It writes each good `execute_tool` call in the answer as the inner
-//!   call, before the engine reads it.
+//! - It writes each valid `execute_tool` call in the answer as the inner
+//!   call, before the engine reads it. It marks the call id.
+//! - It writes each marked call in the history as the `execute_tool` call
+//!   that the model sent. It removes each mark.
+//!
+//! So the next request shows each call exactly as the model sent it. The
+//! Claude adapter needs this to replay a thinking block.
 //!
 //! So the engine checks the inner tool: its effect, its labels, the
 //! approval gate and the tick caps. The kernel in
@@ -34,6 +38,9 @@ pub const DEFAULT_LIMIT: usize = 20;
 
 /// The most matches of one `discover_tools` call.
 pub const MAX_LIMIT: usize = 100;
+
+/// The fewest characters of a query word that matches a description.
+pub const MIN_TEXT_WORD: usize = 3;
 
 /// The most characters of one summary.
 pub const MAX_SUMMARY_CHARS: usize = 160;
@@ -66,7 +73,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The catalog of `tools`, less the core, the meta tools and `keep`.
+    /// The catalog of `tools`, without the core tools, the meta tools and
+    /// the `keep` tools.
     #[must_use]
     pub fn new(tools: &[Arc<dyn Tool>], keep: &[String]) -> Self {
         let kept: BTreeSet<String> = CORE_TOOLS
@@ -78,7 +86,8 @@ impl Catalog {
         let entries = tools
             .iter()
             .filter(|tool| !kept.contains(tool.name()) && !kernel::is_meta(tool.name()))
-            // The engine runs the first tool of a name. So does the catalog.
+            // The engine runs the first tool of a name. The catalog also keeps
+            // only the first tool of a name.
             .filter(|tool| seen.insert(tool.name().to_owned()))
             .map(|tool| Entry {
                 definition: tool.definition(),
@@ -107,19 +116,40 @@ impl Catalog {
         self.entries.iter().find(|entry| entry.name() == name)
     }
 
-    /// Whether the lens hides `name` from the provider.
-    fn hides(&self, name: &str) -> bool {
+    /// Whether the lens hides `definition` from the provider. A refine
+    /// overlay can change the description of a tool. Then the definition
+    /// differs from the catalog, and the tool stays in the list.
+    fn hides(&self, definition: &ToolDefinition) -> bool {
+        let name = definition.name.as_str();
         kernel::hides(
             true,
-            self.contains(name),
+            self.get(name)
+                .is_some_and(|entry| entry.definition == *definition),
             self.kept.contains(name),
             kernel::is_meta(name),
         )
     }
 
+    /// Whether the run knows `name`: a catalog tool or a kept tool.
+    fn knows(&self, name: &str) -> bool {
+        self.contains(name) || self.kept.contains(name)
+    }
+
+    /// `name` in backticks when the run knows it, else "the tool". The
+    /// model gives the name. So only a known name goes into a littleguy
+    /// message.
+    fn quoted(&self, name: &str) -> String {
+        if self.knows(name) && crate::tool_name::is_plain(name) {
+            format!("`{name}`")
+        } else {
+            String::from("the tool")
+        }
+    }
+
     /// The entries that match `query`, best first. A word in the name
-    /// counts two, and a word in the description counts one. A query with
-    /// no word matches each entry, in order.
+    /// counts two, and a word in the description counts one. A word of one
+    /// or two letters matches only a name, because most descriptions hold
+    /// it. A query with no word matches each entry, in order.
     #[must_use]
     pub fn find(&self, query: &str) -> Vec<&Entry> {
         let words: Vec<String> = query
@@ -140,7 +170,10 @@ impl Catalog {
                     .iter()
                     .map(|word| {
                         2 * usize::from(name.contains(word.as_str()))
-                            + usize::from(text.contains(word.as_str()))
+                            + usize::from(
+                                word.chars().count() >= MIN_TEXT_WORD
+                                    && text.contains(word.as_str()),
+                            )
                     })
                     .sum();
                 (score, entry)
@@ -159,6 +192,16 @@ impl Catalog {
     }
 }
 
+/// The names of `keep` that match no tool of `tools`. A typo in
+/// `[tools] catalog_keep` keeps nothing, so the start warns of it.
+#[must_use]
+pub fn unmatched<'a>(tools: &[Arc<dyn Tool>], keep: &'a [String]) -> Vec<&'a str> {
+    keep.iter()
+        .map(String::as_str)
+        .filter(|name| !tools.iter().any(|tool| tool.name() == *name))
+        .collect()
+}
+
 /// The first sentence of `description`, at most [`MAX_SUMMARY_CHARS`]
 /// characters.
 #[must_use]
@@ -171,16 +214,6 @@ pub fn summary(description: &str) -> String {
 /// A tool error with `message`.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
-}
-
-/// `name` in backticks when it is plain, else "the tool". A name comes
-/// from the model, so only a plain name goes into text of littleguy.
-fn quoted(name: &str) -> String {
-    if crate::tool_name::is_plain(name) {
-        format!("`{name}`")
-    } else {
-        String::from("the tool")
-    }
 }
 
 /// The text field `key` of `input`, when it is there.
@@ -260,9 +293,9 @@ impl Tool for Discover {
     }
 
     fn description(&self) -> &'static str {
-        "Find a tool that is not in your tool list. Many tools wait in a catalog \
-         to save room, and a prompt can name one of them. Give words to match \
-         in the name and the description, or no query to list all. Returns the \
+        "Find a tool that is not in your tool list. Many tools are in a catalog. \
+         A prompt can name a catalog tool. Give words to find in the name and \
+         the description. Give no query to list all tools. The result shows the \
          name, a summary and the effect of each match."
     }
 
@@ -272,7 +305,7 @@ impl Tool for Discover {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Words to find. Leave it out to list all tools.",
+                    "description": "Words to find. Give no query to list all tools.",
                 },
                 "limit": {
                     "type": "integer",
@@ -314,12 +347,12 @@ impl Describe {
             if self.catalog.kept.contains(name) {
                 return Err(refuse(format!(
                     "{} is in your tool list. Call it by its own name.",
-                    quoted(name)
+                    self.catalog.quoted(name)
                 )));
             }
             return Err(refuse(format!(
                 "{} is not in the catalog. Call {DISCOVER_TOOLS} to find a tool.",
-                quoted(name)
+                self.catalog.quoted(name)
             )));
         };
         Ok(json!({
@@ -375,7 +408,7 @@ impl Tool for Describe {
 }
 
 /// `execute_tool`: the call that the model makes. The lens unwraps each
-/// good call before the engine reads it. So the engine runs this tool only
+/// valid call before the engine reads it. So the engine runs this tool only
 /// for a call that the lens did not unwrap, and the tool says why.
 #[derive(Debug)]
 struct Execute {
@@ -388,17 +421,30 @@ impl Execute {
             return refuse("`name` must be text: the name of a catalog tool");
         };
         if kernel::is_meta(name) {
-            return refuse(format!("call {} by its own name", quoted(name)));
+            return refuse(format!("call `{name}` by its own name"));
         }
-        if arguments(input).is_none() {
-            return refuse("`arguments` must be a JSON object");
+        if self.catalog.kept.contains(name) {
+            return refuse(format!(
+                "{} is in your tool list. Call it by its own name.",
+                self.catalog.quoted(name)
+            ));
         }
-        if self.catalog.contains(name) || self.catalog.kept.contains(name) {
-            return refuse(format!("{} is not open to this run", quoted(name)));
+        if !self.catalog.contains(name) {
+            return refuse(format!(
+                "the catalog has no tool {}. Call {DISCOVER_TOOLS} to find a tool.",
+                self.catalog.quoted(name)
+            ));
+        }
+        if !matches!(input.get("arguments"), Some(Value::Object(_))) {
+            return refuse("`arguments` must be a JSON object. Give {} for no arguments.");
+        }
+        if exact(input).is_none() {
+            return refuse("give only `name` and `arguments`");
         }
         refuse(format!(
-            "no tool {} in the catalog. Call {DISCOVER_TOOLS} to find a tool.",
-            quoted(name)
+            "this run cannot use {} through {EXECUTE_TOOL}. If it is in your \
+             tool list, call it by its own name.",
+            self.catalog.quoted(name)
         ))
     }
 }
@@ -409,9 +455,9 @@ impl Tool for Execute {
     }
 
     fn description(&self) -> &'static str {
-        "Call one catalog tool. Give its name, and its arguments as an object \
-         that matches its input schema. The tool runs with its own rules: an \
-         approval, a cap or a refusal applies as if you called it by name."
+        "Call one catalog tool. Give its name. Give its arguments as an object \
+         that matches its input schema. The rules of the tool apply: an \
+         approval, a cap or a refusal. They are the same as for a call by name."
     }
 
     fn input_schema(&self) -> Value {
@@ -421,10 +467,10 @@ impl Tool for Execute {
                 "name": {"type": "string", "description": "The name of the catalog tool."},
                 "arguments": {
                     "type": "object",
-                    "description": "The input of the tool, as its input schema says.",
+                    "description": "The input of the tool, as its input schema says. Give {} for no input.",
                 },
             },
-            "required": ["name"],
+            "required": ["name", "arguments"],
         })
     }
 
@@ -445,19 +491,18 @@ impl Tool for Execute {
     }
 }
 
-/// The `arguments` of an `execute_tool` input as an object. A missing
-/// value is an empty object. A text value is decoded, because some models
-/// send the object as text. `None` means it is not an object.
-fn arguments(input: &Value) -> Option<Map<String, Value>> {
-    match input.get("arguments") {
-        None | Some(Value::Null) => Some(Map::new()),
-        Some(Value::Object(object)) => Some(object.clone()),
-        Some(Value::String(text)) => match serde_json::from_str(text) {
-            Ok(Value::Object(object)) => Some(object),
-            _ => None,
-        },
-        Some(_) => None,
+/// The inner name and arguments of an `execute_tool` input in the exact
+/// form: the keys `name` and `arguments` only, and `arguments` an object.
+/// The lens can then write the same input back into the history. `None`
+/// means another form.
+fn exact(input: &Value) -> Option<(&str, &Map<String, Value>)> {
+    let object = input.as_object()?;
+    if object.len() != 2 {
+        return None;
     }
+    let name = object.get("name")?.as_str()?;
+    let arguments = object.get("arguments")?.as_object()?;
+    Some((name, arguments))
 }
 
 /// Whether `tools` offers the three meta tools.
@@ -468,20 +513,58 @@ pub fn lens_on(tools: &[ToolDefinition]) -> bool {
         .all(|meta| tools.iter().any(|tool| tool.name == *meta))
 }
 
+/// The names that the lens hides from `request`.
+fn hidden<'a>(request: &'a ChatRequest, catalog: &Catalog) -> BTreeSet<&'a str> {
+    if !lens_on(&request.tools) {
+        return BTreeSet::new();
+    }
+    request
+        .tools
+        .iter()
+        .filter(|tool| catalog.hides(tool))
+        .map(|tool| tool.name.as_str())
+        .collect()
+}
+
+/// `part` as the provider sees it. A marked call becomes the
+/// `execute_tool` call that the model sent. A marked result loses the
+/// mark. Each other part stays.
+fn shown_part(part: &ContentPart) -> Option<ContentPart> {
+    match part {
+        ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+        } => kernel::unmarked(id).map(|id| ContentPart::ToolCall {
+            id: id.to_owned(),
+            name: EXECUTE_TOOL.to_owned(),
+            arguments: json!({"name": name, "arguments": arguments}),
+        }),
+        ContentPart::ToolResult {
+            tool_call_id,
+            content,
+        } => kernel::unmarked(tool_call_id).map(|id| ContentPart::ToolResult {
+            tool_call_id: id.to_owned(),
+            content: content.clone(),
+        }),
+        ContentPart::Text(_) => None,
+    }
+}
+
 /// `request` as the provider sees it, or `None` when nothing changes. The
-/// rewrite is a pure function of `request`, so the provider cache holds.
+/// rewrite is a pure function of `request`, so the provider cache stays
+/// valid. The marks come off even with the lens off, so the provider never
+/// sees one.
 #[must_use]
 pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
-    if !lens_on(&request.tools) {
-        return None;
-    }
+    let hidden = hidden(request, catalog);
     let tools: Vec<ToolDefinition> = request
         .tools
         .iter()
-        .filter(|tool| !catalog.hides(&tool.name))
+        .filter(|tool| !hidden.contains(tool.name.as_str()))
         .cloned()
         .collect();
-    let mut changed = tools.len() != request.tools.len();
+    let mut changed = !hidden.is_empty();
     let messages: Vec<ChatMessage> = request
         .messages
         .iter()
@@ -490,20 +573,14 @@ pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
             content: message
                 .content
                 .iter()
-                .map(|part| match part {
-                    ContentPart::ToolCall {
-                        id,
-                        name,
-                        arguments,
-                    } if catalog.hides(name) => {
-                        changed = true;
-                        ContentPart::ToolCall {
-                            id: id.clone(),
-                            name: EXECUTE_TOOL.to_owned(),
-                            arguments: json!({"name": name, "arguments": arguments}),
-                        }
-                    }
-                    other => other.clone(),
+                .map(|part| {
+                    shown_part(part).map_or_else(
+                        || part.clone(),
+                        |seen| {
+                            changed = true;
+                            seen
+                        },
+                    )
                 })
                 .collect(),
         })
@@ -515,9 +592,15 @@ pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
     })
 }
 
-/// `part` as the engine reads it: an `execute_tool` call of an offered
-/// tool becomes the call of that tool. Each other part stays.
-fn unwrap_part(part: ContentPart, lens: bool, offered: &BTreeSet<&str>) -> ContentPart {
+/// `part` as the engine reads it: an exact `execute_tool` call of a hidden,
+/// offered tool becomes the call of that tool, with a marked id. Each
+/// other part stays.
+fn unwrap_part(
+    part: ContentPart,
+    lens: bool,
+    offered: &BTreeSet<&str>,
+    hidden: &BTreeSet<&str>,
+) -> ContentPart {
     let ContentPart::ToolCall {
         id,
         name,
@@ -526,21 +609,20 @@ fn unwrap_part(part: ContentPart, lens: bool, offered: &BTreeSet<&str>) -> Conte
     else {
         return part;
     };
-    let inner = (name == EXECUTE_TOOL)
-        .then(|| input.get("name").and_then(Value::as_str))
-        .flatten();
-    if let Some(inner) = inner {
-        let object = arguments(&input);
+    if name == EXECUTE_TOOL {
+        let form = exact(&input);
+        let inner = form.map_or("", |(inner, _)| inner);
         if kernel::unwraps(
             lens,
             offered.contains(inner),
-            kernel::is_meta(inner),
-            object.is_some(),
-        ) {
+            hidden.contains(inner),
+            form.is_some(),
+        ) && let Some((inner, arguments)) = form
+        {
             return ContentPart::ToolCall {
-                id,
+                id: kernel::marked(&id),
                 name: inner.to_owned(),
-                arguments: Value::Object(object.unwrap_or_default()),
+                arguments: Value::Object(arguments.clone()),
             };
         }
     }
@@ -551,25 +633,30 @@ fn unwrap_part(part: ContentPart, lens: bool, offered: &BTreeSet<&str>) -> Conte
     }
 }
 
-/// `content` of an answer to `request`, with each good `execute_tool` call
+/// `content` of an answer to `request`, with each valid `execute_tool` call
 /// unwrapped. `request` is the request of the engine, so it offers each
 /// tool of the run.
 #[must_use]
-pub fn unwrapped(content: Vec<ContentPart>, request: &ChatRequest) -> Vec<ContentPart> {
+pub fn unwrapped(
+    content: Vec<ContentPart>,
+    request: &ChatRequest,
+    catalog: &Catalog,
+) -> Vec<ContentPart> {
     let lens = lens_on(&request.tools);
     let offered: BTreeSet<&str> = request
         .tools
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
+    let hidden = hidden(request, catalog);
     content
         .into_iter()
-        .map(|part| unwrap_part(part, lens, &offered))
+        .map(|part| unwrap_part(part, lens, &offered, &hidden))
         .collect()
 }
 
-/// `model` behind the lens of `catalog`. With no catalog, the model is
-/// returned as it is.
+/// `model` behind the lens of `catalog`. With no catalog, it returns
+/// `model` unchanged.
 #[must_use]
 pub fn wrap(model: Arc<dyn AgentModel>, catalog: Option<Arc<Catalog>>) -> Arc<dyn AgentModel> {
     match catalog {
@@ -591,10 +678,10 @@ struct Lens {
 }
 
 impl Lens {
-    /// The answer of the engine: `response` with each good call unwrapped.
-    fn answer(response: ChatResponse, request: &ChatRequest) -> ChatResponse {
+    /// The answer of the engine: `response` with each valid call unwrapped.
+    fn answer(&self, response: ChatResponse, request: &ChatRequest) -> ChatResponse {
         ChatResponse {
-            content: unwrapped(response.content, request),
+            content: unwrapped(response.content, request, &self.catalog),
             ..response
         }
     }
@@ -610,7 +697,7 @@ impl AgentModel for Lens {
                 Some(seen) => self.inner.chat(&seen).await,
                 None => self.inner.chat(request).await,
             }?;
-            Ok(Self::answer(response, request))
+            Ok(self.answer(response, request))
         })
     }
 
@@ -632,7 +719,7 @@ impl AgentModel for Lens {
                 Some(seen) => self.inner.chat_stream(&seen, on_delta).await,
                 None => self.inner.chat_stream(request, on_delta).await,
             }?;
-            Ok(Self::answer(response, request))
+            Ok(self.answer(response, request))
         })
     }
 }

@@ -784,6 +784,17 @@ fn refuse_left_out(config: &Config) -> Result<()> {
             "masking"
         ));
     }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
+    }
     let _ = config;
     Ok(())
 }

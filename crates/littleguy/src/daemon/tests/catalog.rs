@@ -106,44 +106,30 @@ async fn with_the_catalog_off_there_is_no_execute_tool() {
     assert_eq!(reply_text(&direct), "got: done");
 }
 
-/// A tick may not act outside. A call through `execute_tool` meets the
-/// same rule as a call by name.
-#[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+/// A catalog tool answers by its own name too, for example when a tool
+/// result names it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tick_cannot_act_outside_through_execute_tool() {
+async fn a_catalog_tool_still_answers_by_its_own_name() {
     let dir = tempfile::tempdir().unwrap();
     let sends = Arc::new(AtomicUsize::new(0));
-    let mut config = heartbeat_config();
-    if let Some(beat) = config.heartbeat.as_mut() {
-        beat.prompt = String::from(EXECUTE_SEND);
-    }
-    let clock = HandClock::at("2026-11-14T12:00:00Z");
-    let hand = clock.clone();
-    let mut daemon = open_with_send(dir.path(), &config, &sends).with_clock(move || hand.now());
-    daemon.tick().await.unwrap();
-    // An idea gives the heartbeat work.
-    daemon
-        .handle_request(
-            UID,
-            request(
-                "p-1",
-                r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
-            ),
-        )
-        .await;
-    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-    clock.set("2026-11-14T13:00:01Z");
-    for _ in 0..20 {
-        daemon.tick().await.unwrap();
-        if !stores.recent_ticks(8).unwrap().is_empty() {
-            break;
-        }
-    }
-    assert!(!stores.recent_ticks(8).unwrap().is_empty(), "the tick ran");
-    assert_eq!(sends.load(Ordering::SeqCst), 0, "the tick sent");
-    // A person still sends through the catalog.
+    let mut daemon = open_with_send(dir.path(), &config(), &sends);
     let reply = daemon
-        .handle_request(UID, request("p-2", EXECUTE_SEND))
+        .handle_request(UID, request("c-1", "use send {}"))
         .await;
     assert_eq!(reply_text(&reply), "got: done");
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+/// A call that is not in the exact form runs no tool. The model reads why.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inexact_execute_tool_call_runs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mut daemon = open_with_send(dir.path(), &config(), &sends);
+    let reply = daemon
+        .handle_request(UID, request("c-1", r#"use execute_tool {"name": "send"}"#))
+        .await;
+    let text = reply_text(&reply);
+    assert!(text.contains("Give {} for no arguments"), "{text}");
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
 }

@@ -25,21 +25,40 @@ pub fn hides(lens_on: bool, in_catalog: bool, kept: bool, meta: bool) -> (r: boo
 }
 
 // mirror: crates/littleguy-core/src/catalog.rs unwraps
-pub fn unwraps(lens_on: bool, offered: bool, meta: bool, object: bool) -> (r: bool)
+pub fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) -> (r: bool)
     ensures
         // An unwrap never reaches a tool that the run does not offer. So
         // the lens never widens a run.
         r ==> offered,
-        // An unwrap never targets a meta tool. So a call cannot loop.
-        r ==> !meta,
-        // An unwrap always passes an object to the inner tool.
-        r ==> object,
+        // An unwrap reaches only a tool that the lens hides. `hides`
+        // proves that such a tool is not a meta tool, so a call cannot
+        // loop.
+        r ==> hidden,
+        // An unwrap needs the exact form `{name, arguments: {..}}`. So the
+        // history can show the call again as the model sent it.
+        r ==> exact,
         // With the lens off, the engine sees each call as it is.
         !lens_on ==> !r,
 {
     // mirror-begin unwraps
-    lens_on && offered && !meta && object
+    lens_on && offered && hidden && exact
     // mirror-end unwraps
+}
+
+// An unwrap that uses the verdict of `hides` never reaches a core tool or
+// a meta tool.
+pub proof fn an_unwrap_reaches_only_a_catalog_tool(
+    lens_on: bool,
+    offered: bool,
+    in_catalog: bool,
+    kept: bool,
+    meta: bool,
+    exact: bool,
+)
+    ensures
+        (lens_on && offered && (lens_on && in_catalog && !kept && !meta) && exact)
+            ==> in_catalog && !kept && !meta,
+{
 }
 
 } // verus!

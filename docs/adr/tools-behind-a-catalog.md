@@ -10,7 +10,7 @@ and integrations can still add tools with no limit.
 
 The example config sends about 20 tools on each model call. Each MCP
 server adds all of its tools. Each tool costs room on every call, and a
-model picks worse from a long list. The provider caches the tools before
+model selects a tool less accurately from a long list. The provider caches the tools before
 the system prompt, so a new MCP tool also makes Tier 0 miss the cache
 (ADR `a-frozen-prefix-for-the-cache`).
 
@@ -33,10 +33,12 @@ taints the run.
 - **A model lens.** A model wrapper, `catalog::Lens`, changes only what
   the provider sees:
   - It removes each catalog tool from the tool list of the request.
-  - It writes each call of a catalog tool in the history as an
-    `execute_tool` call.
-  - It writes each `execute_tool` call in the answer as a call of the
-    inner tool, before the engine reads the answer.
+  - It writes each valid `execute_tool` call in the answer as a call of
+    the inner tool, before the engine reads the answer. It adds a mark to
+    the call id (`UNWRAP_MARK`).
+  - It writes each call with the mark in the history as the
+    `execute_tool` call that the model sent, and it removes the mark. The
+    provider never sees a mark.
 
   So the engine sees the inner tool. Its effect, its labels, the approval
   gate, the tick caps, the idempotency key and the transcript stay exact.
@@ -49,53 +51,76 @@ taints the run.
   | `describe_tool` | `name` | The description, the input schema, the effect and the labels. |
   | `execute_tool` | `name`, `arguments` | The result of the inner tool. |
 
-  The `execute_tool` tool runs no tool itself. The lens unwraps each good
-  call first. The engine runs `execute_tool` only for a call that the lens
+  The `execute_tool` tool runs no tool itself. The lens unwraps each
+  valid call first. The engine runs `execute_tool` only for a call that the lens
   did not unwrap. It then returns the reason as an error.
 - **The core stays in each call.** The catalog holds each tool of
-  `crate::tools::Tools`, less the core. The core is the tools that a
-  built-in prompt names (`plan`, `list_plans`, `wake`, `propose_skill`),
-  the tools that most messages use (`read_file`, `write_file`,
-  `web_search`, `web_fetch`), and `now`, the clock of a long run (ADR
-  0065). The engine tools (`memory`, `load_skill`,
+  `crate::tools::Tools`, without the core tools, the `catalog_keep`
+  tools and the meta tools.
+  - Built-in prompts name `plan`, `list_plans`, `wake` and
+    `propose_skill`.
+  - Most messages use `read_file`, `write_file`, `web_search` and
+    `web_fetch`.
+  - `now` gives the current time during a long run (ADR 0065).
+
+  The engine tools (`memory`, `load_skill`,
   `save_progress`) and the tools of the guard and research (`run_code`,
   `sweep`) never join the catalog.
 - **The lens hides only what a run can find again.** It acts only when the
   request offers all three meta tools. A sub-run with a narrow mandate
   then sees its tools as before.
 - **The lens never widens a run.** It unwraps a call only to a tool that
-  the request offers. It never unwraps to a meta tool, and never a call
-  whose `arguments` is not an object.
+  the request offers and that the lens hides. So it never unwraps to a
+  core tool or a meta tool.
+- **The history shows each call as the model sent it.** The Claude adapter
+  replays a thinking block only when the next request shows the turn
+  exactly (`claude::turn_context`). So the lens unwraps only the exact
+  form `{"name": .., "arguments": {..}}`. It leaves each other call as it
+  is, and `execute_tool` returns the reason. A direct call of a hidden
+  tool has no mark, so the history shows it as it is.
+- **Guidance stays visible.** A refine overlay can change the description
+  of a tool. The lens hides a tool only when the request shows the same
+  definition as the catalog. So the model reads the guidance.
 - **The rewrite is a pure function of the request.** Two requests with one
-  history get one rewrite, so the provider cache holds.
+  history get one rewrite, so the provider cache stays valid.
 - **A proof.** `littleguy-core::catalog` holds the two verdicts.
   `formal/verus/src/catalog.rs` proves that a hidden tool is always a
   catalog tool, never a core tool and never a meta tool. It also proves
-  that an unwrap targets only an offered tool that is not a meta tool.
+  that an unwrap targets only an offered tool that the lens hides, in the
+  exact form.
 - **Config.** `[tools] catalog` turns the catalog on or off. It is on by
   default. `[tools] catalog_keep` names more tools for the core. A
   cargo feature, `catalog`, is on by default (ADR 0026). A build without
-  it refuses each of the two keys.
+  it refuses each of the two keys, at start and at a reload. A kept name
+  that matches no tool gives a warning at start.
 - **`config_summary` shows the catalog**: on or off, and the kept names.
 
 ## Consequences
 
 - The tool list stays the same when an MCP server adds tools. The tools
   block and Tier 0 stay in the cache.
-- `TOOL_BUDGET` now counts the core and the meta tools only.
+- A new budget, `CORE_BUDGET` (16), counts the core, the meta tools and
+  the engine tools. `TOOL_BUDGET` (24) still counts each tool of the
+  daemon.
 - The first call of a catalog tool in a message costs one or two more
   model rounds: `discover_tools`, then maybe `describe_tool`.
 - A tool description is in a tool result, not in the tools block. The
-  meta tools carry no label, as the tools block carried none. A server
+  meta tools carry no label. The tools block also has no label. A server
   description is clipped at connect (`MAX_DESCRIPTION_CHARS`).
 - The engine keeps the inner call in its history. The transcript, the
   history page, recall and the run log show the real tool name.
-- A model can still call a catalog tool by its own name. The engine runs
-  it. The lens writes that call as `execute_tool` in the next request.
+- A model can still call a catalog tool by its own name, for example when
+  a tool result names it. The engine runs it. The history shows the call
+  as it is.
 - The masking wrapper and the recap wrapper sit outside the lens. They see
-  the real tool names.
-- A `describe_tool` result over the mask size is masked when its message
-  ends. The model calls `describe_tool` again in a later message.
+  the real tool names. A mask placeholder names the real tool. The model
+  can call it by that name, and the engine runs it.
+- Masking hides a `describe_tool` result over the mask size when its
+  message ends. The model calls `describe_tool` again in a later message.
+- `discover_tools` scores each query word once for each tool, and a word
+  of one or two letters matches only a name. An MCP server can still fill
+  its descriptions with many words. The `[id]` prefix, the effect and the
+  approvals still apply, as in a full tool list.
 
 ## Planning
 
@@ -120,12 +145,15 @@ breaks the three names that Mark asked for.
 
 ### Reverse brainstorm
 
-How can this fail? Each risk has its counter and its test.
+How can this fail? Each risk has its counter. The tests cover each
+counter.
 
 | Risk | Counter |
 |---|---|
 | `execute_tool` runs the inner tool and skips the policy. | It runs no tool. The lens unwraps before the engine. |
 | An unwrap reaches a tool that the mandate does not give. | Unwrap only to a tool that the request offers. |
+| The history differs from the answer, so the thinking block is lost. | Unwrap only the exact form. A mark on the id finds each unwrapped call. A test checks the Claude turn key. |
+| A refine overlay changes a tool description, and the lens hides it. | Hide a tool only when its definition is the same as in the catalog. |
 | A run with no `discover_tools` loses its hidden tools. | The lens acts only when all three meta tools are offered. |
 | A hidden tool is not in the catalog. | Hide only catalog names. |
 | The history rewrite changes between requests. | A pure function. A test rewrites twice. |
@@ -134,7 +162,7 @@ How can this fail? Each risk has its counter and its test.
 | `arguments` is not an object. | No unwrap. The tool returns the reason. |
 | Masking sees `execute_tool` and not the real name. | The lens sits inside masking. |
 | A built-in prompt names a hidden tool. | The core holds each such tool. A test checks it. |
-| A typo in `catalog_keep`. | The config checks each name. |
+| A typo in `catalog_keep`. | The config checks the form of each name. The start warns of a name with no tool. |
 | The batch model sees all tools. | The lens wraps the batch model too. |
 | A stream answer skips the unwrap. | `chat_stream` unwraps too. |
 

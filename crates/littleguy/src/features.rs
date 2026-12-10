@@ -220,7 +220,25 @@ pub fn missing(what: &str, feature: &str) -> String {
 ///
 /// Returns an error that names each section and its missing feature.
 pub fn check(config: &Config) -> Result<()> {
-    let needs = [
+    let problems: Vec<String> = needs(config)
+        .into_iter()
+        .filter(|(used, _, feature)| *used && !has(feature))
+        .map(|(_, section, feature)| missing(section, feature))
+        .collect();
+    if !problems.is_empty() {
+        bail!(
+            "{}. Build lg with those features, or remove the sections",
+            problems.join("; ")
+        );
+    }
+    log_switched_off(config);
+    Ok(())
+}
+
+/// Each part of `config` that needs a feature: whether `config` uses it,
+/// its name in the config, and the feature.
+fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
             config
@@ -289,18 +307,11 @@ pub fn check(config: &Config) -> Result<()> {
             "[memory.embeddings]",
             "openai",
         ),
-    ];
-    let problems: Vec<String> = needs
-        .into_iter()
-        .filter(|(used, _, feature)| *used && !has(feature))
-        .map(|(_, section, feature)| missing(section, feature))
-        .collect();
-    if !problems.is_empty() {
-        bail!(
-            "{}. Build lg with those features, or remove the sections",
-            problems.join("; ")
-        );
-    }
+    ]
+}
+
+/// Logs each switch that this build turns off.
+fn log_switched_off(config: &Config) {
     if !has("reflection") && config.memory.enabled && config.memory.reflect {
         tracing::info!(
             "the reflection after consolidation is off: this lg is built without the `reflection` feature"
@@ -322,7 +333,6 @@ pub fn check(config: &Config) -> Result<()> {
     if !has("web") && (config.tools.web_fetch || config.tools.web_search) {
         tracing::info!("the web tools are off: this lg is built without the `web` feature");
     }
-    Ok(())
 }
 
 #[cfg(test)]

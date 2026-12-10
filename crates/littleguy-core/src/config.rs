@@ -1620,10 +1620,11 @@ pub struct ToolsConfig {
     /// The tools that a tick may call beyond its workspace, each with the
     /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
     pub tick_calls: BTreeMap<String, u32>,
-    /// Put the tools that are not core behind the meta tools (ADR
-    /// `tools-behind-a-catalog`). `None` is the default: on.
+    /// Whether the tools that are not core wait behind the meta tools (ADR
+    /// `tools-behind-a-catalog`). `None` means on.
     pub catalog: Option<bool>,
-    /// More tools that stay in each model call, past the core.
+    /// More tools that stay in each model call, in addition to the core
+    /// tools.
     pub catalog_keep: Vec<String>,
 }
 
@@ -1698,11 +1699,11 @@ struct RawTools {
     /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
     /// needs `tick_writes = "workspace"`.
     tick_calls: Option<BTreeMap<String, u32>>,
-    /// Put the tools that are not core behind `discover_tools`,
+    /// Whether the tools that are not core wait behind `discover_tools`,
     /// `describe_tool` and `execute_tool`. It is on by default.
     catalog: Option<bool>,
-    /// More tools that stay in each model call, past the core, such as
-    /// `run_log`.
+    /// More tools that stay in each model call, in addition to the core
+    /// tools, such as `run_log`.
     catalog_keep: Option<Vec<String>>,
 }
 

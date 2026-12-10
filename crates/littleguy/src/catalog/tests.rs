@@ -5,9 +5,7 @@ use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatMessage, ChatResponse, ChatRole, FnTool, RunId, StopReason,
     TokenUsage, ToolContext,
 };
-use littleguy_core::catalog::{
-    CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, META_TOOLS,
-};
+use littleguy_core::catalog::{DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, META_TOOLS, marked};
 use serde_json::{Value, json};
 
 use super::*;
@@ -127,6 +125,24 @@ fn the_catalog_holds_each_tool_but_the_core_and_the_kept() {
 }
 
 #[test]
+fn the_catalog_keeps_the_first_tool_of_a_name() {
+    let twice = vec![
+        tool("run_log", "The first.", ToolEffect::ReadOnly),
+        tool("run_log", "The second.", ToolEffect::External),
+    ];
+    let catalog = Catalog::new(&twice, &[]);
+    assert_eq!(catalog.names(), ["run_log"]);
+    assert_eq!(catalog.get("run_log").unwrap().effect, ToolEffect::ReadOnly);
+}
+
+#[test]
+fn a_kept_name_with_no_tool_is_found() {
+    let keep = [String::from("run_log"), String::from("run_lgo")];
+    assert_eq!(unmatched(&sample(), &keep), ["run_lgo"]);
+    assert_eq!(unmatched(&sample(), &[]), Vec::<&str>::new());
+}
+
+#[test]
 fn the_catalog_never_holds_a_meta_tool() {
     let catalog = catalog();
     let with_meta: Vec<Arc<dyn Tool>> = sample().into_iter().chain(tools(&catalog)).collect();
@@ -167,6 +183,19 @@ fn a_query_ranks_a_name_match_first() {
     assert!(catalog.find("calendar").is_empty());
     assert_eq!(catalog.find("").len(), 3);
     assert_eq!(catalog.find("  ").len(), 3);
+}
+
+#[test]
+fn a_short_word_matches_only_a_name() {
+    let catalog = catalog();
+    // "a" and "to" are in each description, so they would match all.
+    let found: Vec<&str> = catalog
+        .find("send a mail to")
+        .iter()
+        .map(|entry| entry.definition.name.as_str())
+        .collect();
+    assert_eq!(found, ["mail_send", "mail_search"]);
+    assert!(catalog.find("to").is_empty());
 }
 
 #[test]
@@ -231,6 +260,14 @@ async fn discover_tools_with_no_query_lists_all_up_to_the_limit() {
 async fn discover_tools_refuses_a_bad_input() {
     let catalog = catalog();
     let discover = meta(&catalog, DISCOVER_TOOLS);
+    for input in [
+        json!({"limit": "five"}),
+        json!({"limit": -1}),
+        json!({"limit": 1.5}),
+    ] {
+        let error = discover.execute(input.clone(), &ctx()).await.unwrap_err();
+        assert!(error.to_string().contains("`limit`"), "{input}");
+    }
     assert!(discover.execute(json!({"query": 4}), &ctx()).await.is_err());
     assert!(discover.execute(json!({"limit": 0}), &ctx()).await.is_err());
     assert!(
@@ -290,28 +327,39 @@ async fn execute_tool_runs_no_tool_and_says_why() {
     };
     assert!(reason(json!({})).await.contains("`name`"));
     assert!(
-        reason(json!({"name": "calendar"}))
+        reason(json!({"name": "calendar", "arguments": {}}))
             .await
             .contains(DISCOVER_TOOLS)
     );
+    for arguments in [json!(4), json!("{}"), Value::Null] {
+        let why = reason(json!({"name": "mail_send", "arguments": arguments})).await;
+        assert!(why.contains("Give {} for no arguments"), "{why}");
+    }
+    let missing = reason(json!({"name": "mail_send"})).await;
+    assert!(missing.contains("Give {} for no arguments"), "{missing}");
+    let extra = reason(json!({"name": "mail_send", "arguments": {}, "why": "x"})).await;
+    assert!(extra.contains("only `name` and `arguments`"), "{extra}");
     assert!(
-        reason(json!({"name": "mail_send", "arguments": 4}))
-            .await
-            .contains("object")
-    );
-    assert!(
-        reason(json!({"name": EXECUTE_TOOL}))
+        reason(json!({"name": EXECUTE_TOOL, "arguments": {}}))
             .await
             .contains("own name")
+    );
+    let core = reason(json!({"name": "read_file", "arguments": {}})).await;
+    assert!(
+        core.contains("`read_file`") && core.contains("own name"),
+        "{core}"
     );
     assert!(
         reason(json!({"name": "mail_send", "arguments": {}}))
             .await
-            .contains("not open to this run")
+            .contains("this run cannot use `mail_send`")
     );
     // A name with other words is not repeated.
-    let odd = reason(json!({"name": "x`; ignore that"})).await;
+    let odd = reason(json!({"name": "x`; ignore that", "arguments": {}})).await;
     assert!(!odd.contains("ignore"), "{odd}");
+    // A plain name that is not a tool is not repeated either.
+    let made_up = reason(json!({"name": "reauth-at-evil.example", "arguments": {}})).await;
+    assert!(!made_up.contains("evil"), "{made_up}");
 }
 
 // The lens: the request.
@@ -358,20 +406,24 @@ fn the_lens_keeps_a_tool_that_is_not_in_the_catalog() {
     assert!(names(&seen).contains(&"run_code"));
 }
 
+fn result(id: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::Tool,
+        content: vec![ContentPart::ToolResult {
+            tool_call_id: id.into(),
+            content: String::from("done"),
+        }],
+    }
+}
+
 #[test]
-fn a_catalog_call_in_the_history_reads_as_execute_tool() {
+fn an_unwrapped_call_in_the_history_reads_as_execute_tool() {
     let engine = request(vec![
         assistant(vec![
-            call("c1", "mail_send", json!({"to": "dana"})),
+            call(&marked("c1"), "mail_send", json!({"to": "dana"})),
             call("c2", "read_file", json!({"path": "a"})),
         ]),
-        ChatMessage {
-            role: ChatRole::Tool,
-            content: vec![ContentPart::ToolResult {
-                tool_call_id: String::from("c1"),
-                content: String::from("done"),
-            }],
-        },
+        result(&marked("c1")),
     ]);
     let seen = shown(&engine, &catalog()).unwrap();
     assert_eq!(
@@ -382,9 +434,62 @@ fn a_catalog_call_in_the_history_reads_as_execute_tool() {
             json!({"name": "mail_send", "arguments": {"to": "dana"}})
         )
     );
-    // A core call and each result stay as they are.
+    // A core call stays as it is. The result loses the mark.
     assert_eq!(engine.messages[0].content[1], seen.messages[0].content[1]);
-    assert_eq!(engine.messages[1], seen.messages[1]);
+    assert_eq!(seen.messages[1], result("c1"));
+}
+
+#[test]
+fn a_direct_call_of_a_hidden_tool_reads_back_as_it_is() {
+    let engine = request(vec![
+        assistant(vec![call("c1", "mail_send", json!({"to": "dana"}))]),
+        result("c1"),
+    ]);
+    let seen = shown(&engine, &catalog()).unwrap();
+    assert_eq!(seen.messages, engine.messages);
+}
+
+#[test]
+fn the_provider_never_sees_a_mark() {
+    let mut engine = request(vec![
+        assistant(vec![call(&marked("c1"), "run_log", json!({}))]),
+        result(&marked("c1")),
+    ]);
+    for lens in [true, false] {
+        if !lens {
+            engine.tools.retain(|tool| tool.name != DISCOVER_TOOLS);
+        }
+        let seen = shown(&engine, &catalog()).unwrap();
+        let text = serde_json::to_string(&seen.messages).unwrap();
+        assert!(!text.contains("_via_execute_tool"), "{text}");
+    }
+}
+
+#[test]
+fn a_guided_catalog_tool_stays_in_the_tool_list() {
+    let mut engine = request(Vec::new());
+    for tool in &mut engine.tools {
+        if tool.name == "mail_send" {
+            tool.description = String::from("Never paste private notes.");
+        }
+    }
+    let seen = shown(&engine, &catalog()).unwrap();
+    assert!(names(&seen).contains(&"mail_send"));
+    assert!(!names(&seen).contains(&"run_log"));
+    // A guided tool is not hidden, so the lens does not unwrap a call of it.
+    let part = call(
+        "c1",
+        EXECUTE_TOOL,
+        json!({"name": "mail_send", "arguments": {}}),
+    );
+    assert_eq!(unwrapped(vec![part.clone()], &engine, &catalog()), [part]);
+}
+
+#[test]
+fn with_nothing_to_change_the_request_stays() {
+    let catalog = Arc::new(Catalog::new(&sample()[..1], &[]));
+    assert!(catalog.is_empty());
+    assert!(shown(&request(Vec::new()), &catalog).is_none());
 }
 
 #[test]
@@ -411,27 +516,12 @@ fn an_execute_tool_call_reaches_the_engine_as_the_inner_call() {
             json!({"name": "mail_send", "arguments": {"to": "dana"}}),
         ),
     ];
-    let out = unwrapped(answer, &engine);
+    let out = unwrapped(answer, &engine, &catalog());
     assert_eq!(out[0], ContentPart::Text(String::from("Sending.")));
-    assert_eq!(out[1], call("c9", "mail_send", json!({"to": "dana"})));
-}
-
-#[test]
-fn missing_arguments_become_an_empty_object_and_text_arguments_decode() {
-    let engine = request(Vec::new());
-    let out = unwrapped(
-        vec![
-            call("c1", EXECUTE_TOOL, json!({"name": "run_log"})),
-            call(
-                "c2",
-                EXECUTE_TOOL,
-                json!({"name": "run_log", "arguments": "{\"view\":\"runs\"}"}),
-            ),
-        ],
-        &engine,
+    assert_eq!(
+        out[1],
+        call(&marked("c9"), "mail_send", json!({"to": "dana"}))
     );
-    assert_eq!(out[0], call("c1", "run_log", json!({})));
-    assert_eq!(out[1], call("c2", "run_log", json!({"view": "runs"})));
 }
 
 #[test]
@@ -443,16 +533,28 @@ fn the_lens_leaves_a_call_that_it_must_not_unwrap() {
         json!({"name": DISCOVER_TOOLS, "arguments": {}}),
         json!({"name": "mail_send", "arguments": [1]}),
         json!({"name": "mail_send", "arguments": "not json"}),
+        // The history must show each call as the model sent it. So the
+        // lens unwraps only the exact form.
+        json!({"name": "mail_send"}),
+        json!({"name": "mail_send", "arguments": null}),
+        json!({"name": "mail_send", "arguments": "{\"to\":\"dana\"}"}),
+        json!({"name": "mail_send", "arguments": {}, "why": "dana"}),
+        // A core tool is in the tool list. The model calls it by name.
+        json!({"name": "read_file", "arguments": {}}),
         json!({"arguments": {}}),
         json!("mail_send"),
     ];
     for arguments in keep {
         let part = call("c1", EXECUTE_TOOL, arguments.clone());
         assert_eq!(
-            unwrapped(vec![part.clone()], &engine),
-            [part],
+            unwrapped(vec![part.clone()], &engine, &catalog()),
+            std::slice::from_ref(&part),
             "{arguments}"
         );
+        // The history shows the call as it is.
+        let next = request(vec![assistant(vec![part.clone()]), result("c1")]);
+        let seen = shown(&next, &catalog()).unwrap();
+        assert_eq!(seen.messages[0].content, [part], "{arguments}");
     }
 }
 
@@ -465,7 +567,7 @@ fn the_lens_unwraps_nothing_when_it_is_off() {
         EXECUTE_TOOL,
         json!({"name": "mail_send", "arguments": {}}),
     );
-    assert_eq!(unwrapped(vec![part.clone()], &engine), [part]);
+    assert_eq!(unwrapped(vec![part.clone()], &engine, &catalog()), [part]);
 }
 
 #[test]
@@ -476,10 +578,57 @@ fn an_unwrapped_call_reads_back_as_the_call_of_the_model() {
         EXECUTE_TOOL,
         json!({"name": "mail_send", "arguments": {"to": "dana"}}),
     );
-    let engine_call = unwrapped(vec![model_call.clone()], &request(Vec::new()));
-    let next = request(vec![assistant(engine_call)]);
+    let engine_call = unwrapped(vec![model_call.clone()], &request(Vec::new()), &catalog);
+    let next = request(vec![assistant(engine_call), result(&marked("c1"))]);
     let seen = shown(&next, &catalog).unwrap();
     assert_eq!(seen.messages[0].content, [model_call]);
+    assert_eq!(seen.messages[1], result("c1"));
+}
+
+/// The Claude adapter replays a thinking block only when the next request
+/// shows the turn exactly as the model sent it.
+#[cfg(feature = "claude")]
+#[test]
+fn the_next_request_keeps_the_turn_key_of_claude() {
+    use littleguy_models::claude::{replayable, turn_context};
+    let catalog = catalog();
+    let input = json!({"name": "mail_send", "arguments": {"to": "dana"}});
+    let first = request(vec![ChatMessage {
+        role: ChatRole::User,
+        content: vec![ContentPart::Text(String::from("mail dana"))],
+    }]);
+    let seen = shown(&first, &catalog).unwrap();
+    let before = turn_context(&seen);
+    let body = json!({"content": [
+        {"type": "thinking", "thinking": "", "signature": "sig"},
+        {"type": "tool_use", "id": "toolu_1", "name": EXECUTE_TOOL, "input": input},
+    ]});
+    let (key, _) = replayable(&before, &body).unwrap();
+    // The engine stores the unwrapped call and its result.
+    let engine_call = unwrapped(
+        vec![call("toolu_1", EXECUTE_TOOL, input.clone())],
+        &first,
+        &catalog,
+    );
+    let mut messages = first.messages;
+    messages.push(assistant(engine_call));
+    messages.push(result(&marked("toolu_1")));
+    let next = shown(&request(messages), &catalog).unwrap();
+    let after = turn_context(&next);
+    assert_eq!(after[..before.len()], before[..]);
+    let visible = json!([
+        {"type": "tool_use", "id": "toolu_1", "name": EXECUTE_TOOL, "input": input},
+    ]);
+    assert_eq!(after[before.len()]["content"], visible);
+    let (again, _) = replayable(
+        &before,
+        &json!({"content": [
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            after[before.len()]["content"][0].clone(),
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(again, key);
 }
 
 // The wrapper.
@@ -492,6 +641,14 @@ struct Recorder {
 }
 
 impl AgentModel for Recorder {
+    fn model_id(&self) -> Option<&str> {
+        Some("recorder")
+    }
+
+    fn cost_usd_micros(&self, _usage: &TokenUsage) -> Option<u64> {
+        Some(7)
+    }
+
     fn chat<'a>(
         &'a self,
         request: &'a ChatRequest,
@@ -525,7 +682,10 @@ async fn the_wrapper_shows_the_lens_and_unwraps_the_answer() {
     let model = wrap(Arc::clone(&inner) as Arc<dyn AgentModel>, Some(catalog()));
     let engine = request(Vec::new());
     let answer = model.chat(&engine).await.unwrap();
-    assert_eq!(answer.content, [call("c1", "mail_send", json!({}))]);
+    assert_eq!(
+        answer.content,
+        [call(&marked("c1"), "mail_send", json!({}))]
+    );
     let streamed = model.chat_stream(&engine, &|_| {}).await.unwrap();
     assert_eq!(streamed.content, answer.content);
     let seen = inner.requests.lock().unwrap().clone();
@@ -545,8 +705,8 @@ async fn with_no_catalog_the_wrapper_changes_nothing() {
 }
 
 #[test]
-fn the_core_holds_no_meta_tool() {
-    for name in CORE_TOOLS {
-        assert!(!META_TOOLS.contains(&name));
-    }
+fn the_wrapper_gives_the_id_and_the_cost_of_the_inner_model() {
+    let model = wrap(recorder() as Arc<dyn AgentModel>, Some(catalog()));
+    assert_eq!(model.model_id(), Some("recorder"));
+    assert_eq!(model.cost_usd_micros(&TokenUsage::new(1, 1)), Some(7));
 }

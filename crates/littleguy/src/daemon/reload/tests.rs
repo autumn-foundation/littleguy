@@ -189,6 +189,12 @@ fn a_reload_refuses_a_switch_that_this_build_leaves_out() {
     assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "clock"));
     config.clock = Some(false);
     assert!(refuse_left_out(&config).is_ok(), "the clock may be off");
+    config.tools.catalog = Some(true);
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
+    config.tools.catalog = Some(false);
+    assert!(refuse_left_out(&config).is_ok(), "the catalog may be off");
+    config.tools.catalog_keep = vec![String::from("run_log")];
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -510,7 +516,9 @@ fn named_tools(text: &str) -> BTreeSet<String> {
             .checked_sub(1)
             .and_then(|before| words.get(before))
             .is_some_and(|before| {
-                before.eq_ignore_ascii_case("call") || before.eq_ignore_ascii_case("with")
+                ["call", "with", "use"]
+                    .iter()
+                    .any(|verb| before.eq_ignore_ascii_case(verb))
             });
         if after || word.starts_with('`') || bare.contains('_') {
             named.insert(bare.to_owned());
@@ -547,9 +555,12 @@ async fn each_tool_that_a_built_in_prompt_names_stays_in_the_call() {
     for core in ["list_plans", "plan"] {
         assert!(named.contains(core), "{core}: {named:?}");
     }
-    for name in hidden {
-        assert!(!named.contains(name), "a prompt names hidden `{name}`");
+    for name in &hidden {
+        assert!(!named.contains(*name), "a prompt names hidden `{name}`");
     }
+    // A hidden tool that a prompt or a result names still runs by its own
+    // name. `a_catalog_tool_still_answers_by_its_own_name` shows it.
+    assert!(named_tools("Use recall first.").contains("recall"));
 }
 
 #[cfg(feature = "catalog")]

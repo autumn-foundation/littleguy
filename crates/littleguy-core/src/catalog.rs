@@ -12,7 +12,8 @@
 //!
 //! `formal/verus/src/catalog.rs` proves that a hidden tool is always a
 //! catalog tool, and never a core or meta tool. It also proves that an
-//! unwrap reaches only an offered tool that is not a meta tool. Each body
+//! unwrap reaches only an offered tool that the lens hides, in the exact
+//! form. Each body
 //! between the mirror markers matches the proof. `verus_mirror` fails when
 //! they drift.
 
@@ -28,9 +29,9 @@ pub const EXECUTE_TOOL: &str = "execute_tool";
 /// The three meta tools.
 pub const META_TOOLS: [&str; 3] = [DISCOVER_TOOLS, DESCRIBE_TOOL, EXECUTE_TOOL];
 
-/// The tools that stay in each call. A built-in prompt names the tools of
-/// plans. Most messages use the files and the web. `now` gives a fresh
-/// reading of the clock inside a long run (ADR 0065).
+/// The tools that stay in each call. Built-in prompts name `plan` and
+/// `list_plans`. Most messages use the files and the web. `now` gives the
+/// current time during a long run (ADR 0065).
 pub const CORE_TOOLS: [&str; 9] = [
     "read_file",
     "write_file",
@@ -50,7 +51,7 @@ pub fn is_meta(name: &str) -> bool {
 }
 
 /// Whether `name` can be a tool name: 1 to 64 letters, digits, `_` or
-/// `-`. Every provider takes such a name.
+/// `-`. Every provider accepts this name.
 #[must_use]
 pub fn is_tool_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
@@ -80,17 +81,37 @@ pub const fn hides(lens_on: bool, in_catalog: bool, kept: bool, meta: bool) -> b
 ///
 /// - `lens_on`: the request offers the three meta tools.
 /// - `offered`: the request offers the inner tool.
-/// - `meta`: the inner tool is a meta tool.
-/// - `object`: the `arguments` of the call is a JSON object.
+/// - `hidden`: the lens hides the inner tool, as [`hides`] decides.
+/// - `exact`: the input has the keys `name` and `arguments` only, and
+///   `arguments` is a JSON object. So the history can show the call again
+///   as the model sent it.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "each bool is one fact of the verdict, as the Verus proof states it"
 )]
-pub const fn unwraps(lens_on: bool, offered: bool, meta: bool, object: bool) -> bool {
+pub const fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) -> bool {
     // mirror-begin unwraps
-    lens_on && offered && !meta && object
+    lens_on && offered && hidden && exact
     // mirror-end unwraps
+}
+
+/// The mark at the end of the id of an unwrapped call. The lens adds it
+/// when it unwraps a call. The lens removes it before the provider reads
+/// the id. It uses only the characters of a provider id.
+pub const UNWRAP_MARK: &str = "_via_execute_tool";
+
+/// `id` with [`UNWRAP_MARK`].
+#[must_use]
+pub fn marked(id: &str) -> String {
+    format!("{id}{UNWRAP_MARK}")
+}
+
+/// The id of the model when `id` has [`UNWRAP_MARK`], else `None`.
+#[must_use]
+pub fn unmarked(id: &str) -> Option<&str> {
+    id.strip_suffix(UNWRAP_MARK)
+        .filter(|model| !model.is_empty())
 }
 
 #[cfg(test)]
@@ -113,23 +134,32 @@ mod tests {
     #[test]
     fn with_the_lens_off_nothing_is_hidden_or_unwrapped() {
         assert!(!hides(false, true, false, false));
-        assert!(!unwraps(false, true, false, true));
+        assert!(!unwraps(false, true, true, true));
     }
 
     #[test]
-    fn the_lens_unwraps_a_call_of_an_offered_tool() {
-        assert!(unwraps(true, true, false, true));
+    fn the_lens_unwraps_an_exact_call_of_an_offered_hidden_tool() {
+        assert!(unwraps(true, true, true, true));
     }
 
     #[test]
     fn the_lens_never_unwraps_to_a_tool_that_the_run_lacks() {
-        assert!(!unwraps(true, false, false, true));
+        assert!(!unwraps(true, false, true, true));
     }
 
     #[test]
-    fn the_lens_never_unwraps_to_a_meta_tool_or_bad_arguments() {
-        assert!(!unwraps(true, true, true, true));
-        assert!(!unwraps(true, true, false, false));
+    fn the_lens_never_unwraps_to_a_shown_tool_or_an_inexact_call() {
+        assert!(!unwraps(true, true, false, true));
+        assert!(!unwraps(true, true, true, false));
+    }
+
+    #[test]
+    fn a_mark_goes_on_and_comes_off() {
+        assert_eq!(marked("toolu_1"), "toolu_1_via_execute_tool");
+        assert_eq!(unmarked(&marked("toolu_1")), Some("toolu_1"));
+        assert_eq!(unmarked("toolu_1"), None);
+        assert_eq!(unmarked(UNWRAP_MARK), None);
+        assert!(is_tool_name(UNWRAP_MARK));
     }
 
     #[test]
@@ -156,21 +186,32 @@ mod tests {
     }
 
     proptest! {
+        /// An unwrap that takes the verdict of `hides` reaches only an
+        /// offered catalog tool. It never reaches a core or a meta tool.
         #[test]
-        fn the_verdicts_keep_the_proved_bounds(
+        fn an_unwrap_reaches_only_an_offered_catalog_tool(
             lens in any::<bool>(),
             catalog in any::<bool>(),
             kept in any::<bool>(),
             meta in any::<bool>(),
             offered in any::<bool>(),
-            object in any::<bool>(),
+            exact in any::<bool>(),
         ) {
-            if hides(lens, catalog, kept, meta) {
-                prop_assert!(lens && catalog && !kept && !meta);
+            let hidden = hides(lens, catalog, kept, meta);
+            if unwraps(lens, offered, hidden, exact) {
+                prop_assert!(catalog && offered && exact);
+                prop_assert!(!kept && !meta);
             }
-            if unwraps(lens, offered, meta, object) {
-                prop_assert!(lens && offered && !meta && object);
+            if !lens {
+                prop_assert!(!hidden && !unwraps(lens, offered, hidden, exact));
             }
+        }
+
+        /// The mark round-trips for each id.
+        #[test]
+        fn a_mark_round_trips(id in "[A-Za-z0-9_-]{1,40}") {
+            let mark = marked(&id);
+            prop_assert_eq!(unmarked(&mark), Some(id.as_str()));
         }
     }
 }

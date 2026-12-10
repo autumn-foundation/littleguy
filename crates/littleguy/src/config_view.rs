@@ -395,6 +395,20 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_shows_the_catalog_and_the_kept_tools() {
+        let plain = Config::parse("owner = \"mark\"").unwrap();
+        let value = summary(&plain, &boot());
+        assert_eq!(value["tools"]["catalog"], cfg!(feature = "catalog"));
+        assert_eq!(value["tools"]["catalog_keep"], serde_json::json!([]));
+        let mut off = plain;
+        off.tools.catalog = Some(false);
+        off.tools.catalog_keep = vec![String::from("run_log")];
+        let value = summary(&off, &boot());
+        assert_eq!(value["tools"]["catalog"], false);
+        assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
+    }
+
+    #[test]
     fn an_absent_section_is_null_and_differs_from_off() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
         let value = summary(&plain, &boot());

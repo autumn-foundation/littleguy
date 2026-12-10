@@ -15,7 +15,8 @@ use super::*;
 
 /// A server that plays OpenRouter. It answers each batch at once, with
 /// the text `batched`, and each live call with `live`. It keeps the method
-/// and path of each request.
+/// and path of each request. For a batch, it then keeps a line `TOOLS`
+/// with the tool names that the batch sends.
 async fn open_router() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
@@ -40,6 +41,17 @@ async fn open_router() -> (String, Arc<Mutex<Vec<String>>>) {
                     if let Some(id) = body["requests"][0]["custom_id"].as_str() {
                         ids.push(id.to_owned());
                     }
+                    let tools = body["requests"][0]["body"]["tools"]
+                        .as_array()
+                        .map(|tools| {
+                            tools
+                                .iter()
+                                .filter_map(|tool| tool["function"]["name"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    log.lock().unwrap().push(format!("TOOLS {tools}"));
                     json!({"id": format!("batch_{}", ids.len()), "status": "validating"})
                 }
                 ("GET", path) if path.starts_with("batches/batch_") => {
@@ -175,6 +187,17 @@ async fn a_heartbeat_tick_goes_by_batch_and_a_chat_stays_live() {
     );
     let counts = stores.batch_counts(0).unwrap();
     assert_eq!(counts.taken, 1, "{counts:?}");
+    // The batch model sits behind the catalog lens too.
+    #[cfg(feature = "catalog")]
+    {
+        let tools = seen
+            .iter()
+            .find_map(|line| line.strip_prefix("TOOLS "))
+            .unwrap_or_default();
+        let names: Vec<&str> = tools.split(',').collect();
+        assert!(names.contains(&"execute_tool"), "{tools}");
+        assert!(!names.contains(&"config_summary"), "{tools}");
+    }
 }
 
 #[tokio::test]

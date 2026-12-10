@@ -2054,6 +2054,15 @@
       ],
       "description": "The jobs that run outside a turn, when the config has the section."
     },
+    "mask_tool_results_over": {
+      "description": "Hide a tool result of more than this many characters once the model\nanswered the message that called it (ADR\n`old-tool-results-are-masked`). When unset, it is 1000. 0 sends each\nresult in full.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "max_request_bytes": {
       "description": "The cap of one model request, in bytes. When unset, it keeps the engine cap\nof 2 MiB. A request\nover the cap is not sent, and the op stops.",
       "format": "uint64",

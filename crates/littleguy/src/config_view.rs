@@ -89,6 +89,16 @@ fn hhmm(minutes: u16) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+/// The size over which an old tool result is masked, or `None` when the
+/// build or the config sends each result in full.
+fn masks_over(config: &Config) -> Option<usize> {
+    if cfg!(feature = "masking") {
+        config.mask_over()
+    } else {
+        None
+    }
+}
+
 /// Whether the environment variable `name` holds a value. Only that.
 fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
@@ -132,6 +142,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "user_about_chars": config.user.about.as_ref().map(|about| about.chars().count()),
             "user_agents_md_chars": config.user.agents_md.as_ref().map(|rules| rules.chars().count()),
             "clock": config.clock_on(),
+            // null is off.
+            "mask_tool_results_over": masks_over(config),
         },
         "tools": {
             "web_fetch": config.tools.web_fetch,

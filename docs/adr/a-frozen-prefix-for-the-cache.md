@@ -24,7 +24,7 @@ Its recipe has five parts. littleguy already does most of them:
 |---|---|
 | A frozen Tier 0 | The owner profile goes first (ADR 0066). The clock line goes in each message, not in the system prompt (ADR 0065). The engine reads the memory snapshot once per segment. |
 | Skill bodies as tool results | The system prompt lists only the name and summary of each skill. `load_skill` returns a body as a tool result (ADR 0024). |
-| Mask old tool payloads | Not done. A context reset drops the tool results of an op (ADR 0043), and the engine bounds each result to about a sixth of the request cap. |
+| Mask old tool payloads | Not done here (ADR `old-tool-results-are-masked` adds it). A context reset drops the tool results of an op (ADR 0043), and the engine bounds each result to about a sixth of the request cap. |
 | A recap that keeps state | `save_progress` notes survive a reset (ADR 0043). |
 | Overwrite dated facts | The `memory` tool replaces and removes entries, and the nightly pass rewrites the blocks. |
 
@@ -67,7 +67,7 @@ them.
 - The breakpoint keeps the default lifetime of five minutes. A tick an
   hour apart still writes the cache again. A longer lifetime costs more
   per write, so it waits for a measure of the hit rate.
-- Masking old tool payloads stays open (roadmap
-  `old-tool-results-are-masked`). It changes the history that the engine
-  keeps, so it belongs in the engine, and a mask that moves on each
-  request would break the cache that this ADR keeps.
+- Masking old tool payloads stays open here. A mask that moves on each
+  request would break the cache that this ADR keeps. ADR
+  `old-tool-results-are-masked` builds one that moves only when a message
+  ends.

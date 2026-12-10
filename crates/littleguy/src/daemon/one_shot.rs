@@ -74,6 +74,23 @@ impl Daemon {
         self
     }
 
+    /// Readies a one-shot daemon for its op, as the first tick and each
+    /// job of `lg serve` do. `lg run` calls it once, after the open and
+    /// before the op. It reads the marks from the transcript, so a drive
+    /// before the op on a shared `--db` keeps the rules. It puts the skills
+    /// of the folder in the overlay, which only a tick or a skill request
+    /// does otherwise. It drives no run and fires no schedule.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read the state.
+    pub async fn ready_one_shot(&mut self) -> Result<()> {
+        self.know_marks().await?;
+        #[cfg(feature = "skills")]
+        self.sync_skills().await;
+        Ok(())
+    }
+
     /// Settles the op of the assistant `id` after its first drive, which
     /// returned `run`, for `requester`. Returns the request number of a
     /// call that waits for an approval. A daemon that finishes its ops

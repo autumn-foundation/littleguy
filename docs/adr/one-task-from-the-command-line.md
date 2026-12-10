@@ -56,6 +56,19 @@ config file and no `USER`, the owner is `lg`. With no `HOME`, there is no
 default file, so the task runs on the defaults. The text of
 `LG_CONFIG_TOML` is parsed in memory: `lg serve` writes it to its data
 folder, where a running daemon reloads it, and a task must not change it.
+So that text names no folder. A config file does: the folders beside it
+work as in `lg serve`. The skills folder defaults to `skills/` beside the
+file and the scripts folder to `scripts/`, unless `[skills]` or
+`[scripts]` names one, and a relative `[projects] dir` starts there.
+`lg run` arms no config watcher, so it never reloads or writes the file.
+
+**The daemon readies itself once before the op**, as the first tick and
+each job of `lg serve` do. It reads the marks of outside text and of a
+colleague from the transcript, so a drive before the op on a shared
+`--db` keeps the rules. It puts the skills of the folder in the overlay:
+only a tick or a skill request does that otherwise, and `lg run` never
+ticks. It drives no run and fires no schedule. The roll to a new profile
+needs no step here: each message rolls the run itself.
 
 **A section whose service `lg run` never starts is refused by name**, as a
 config section of a missing feature is (ADR 0026), rather than ignored:

@@ -560,6 +560,50 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// The skills folder beside the config file reaches the assistant as
+    /// under `lg serve`, though `lg run` never ticks: the first request
+    /// lists the skill. The task changes no file beside the config.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_skill_beside_the_config_file_reaches_the_first_request() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Text("Done.")])?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n")?;
+        let skill = place.path("skills/triage-inbox/SKILL.md");
+        std::fs::create_dir_all(skill.parent().ok_or("no folder")?)?;
+        std::fs::write(
+            &skill,
+            "---\nname: triage-inbox\ndescription: \"How the owner sorts mail.\"\n---\n\n1. Subjects first.\n",
+        )?;
+        let before = std::fs::read_to_string(&config)?;
+        let output = on_provider(&place, &provider.base, &config)
+            .arg("sort the mail")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output)?, "Done.");
+        let requests = provider.requests()?;
+        let system = requests
+            .first()
+            .and_then(|request| request["messages"].as_array())
+            .and_then(|messages| messages.first())
+            .ok_or("no first message")?;
+        assert_eq!(system["role"], "system");
+        assert!(
+            system["content"].to_string().contains("triage-inbox"),
+            "the first request lists no skill"
+        );
+        assert_eq!(std::fs::read_to_string(&config)?, before);
+        let mut beside: Vec<String> = std::fs::read_dir(place.dir.path())?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        beside.sort();
+        assert_eq!(
+            beside,
+            ["config", "data", "home", "lg.toml", "skills", "tmp", "work"]
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_model_call_that_fails_once_is_retried_and_the_op_finishes() -> TestResult {
         let place = Place::new()?;

@@ -1216,37 +1216,39 @@ struct HookTokens {
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the skills and scripts folders beside the file, unless
-/// `[skills]` or `[scripts]` names one.
+/// reads, and the folders beside the file (see [`with_config_folder`]).
 fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
     let folder = file.parent().map(Path::to_path_buf);
-    #[cfg(feature = "skills")]
-    let skills = folder.as_ref().map(|folder| folder.join("skills"));
-    #[cfg(feature = "scripts")]
-    let scripts = folder.as_ref().map(|folder| folder.join("scripts"));
+    let daemon = daemon.with_config_file(file);
+    match folder {
+        Some(folder) => with_config_folder(daemon, &folder),
+        None => daemon,
+    }
+}
+
+/// The daemon with the folders beside a config file in `folder`: the
+/// skills and scripts folders, unless `[skills]` or `[scripts]` names one,
+/// and the base of a relative `[projects] dir`. It arms no watcher, so
+/// `lg run` uses it too.
+#[cfg_attr(
+    not(any(feature = "skills", feature = "scripts", feature = "projects")),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "a build with the skills, the scripts or the projects sets a folder, which is not const"
+    )
+)]
+fn with_config_folder(daemon: daemon::Daemon, folder: &Path) -> daemon::Daemon {
     #[cfg(feature = "projects")]
-    let projects = folder;
+    let daemon = daemon.with_projects_base(folder.to_path_buf());
+    #[cfg(feature = "skills")]
+    let daemon = daemon.with_skills_dir(folder.join("skills"));
+    #[cfg(feature = "scripts")]
+    let daemon = daemon.with_scripts_dir(folder.join("scripts"));
     #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
     let _ = folder;
-    let daemon = daemon.with_config_file(file);
-    #[cfg(feature = "projects")]
-    let daemon = match projects {
-        Some(dir) => daemon.with_projects_base(dir),
-        None => daemon,
-    };
-    #[cfg(feature = "skills")]
-    let daemon = match skills {
-        Some(dir) => daemon.with_skills_dir(dir),
-        None => daemon,
-    };
-    #[cfg(feature = "scripts")]
-    let daemon = match scripts {
-        Some(dir) => daemon.with_scripts_dir(dir),
-        None => daemon,
-    };
     daemon
 }
 

@@ -140,3 +140,71 @@ fn a_nap_never_passes_a_second() {
     assert_eq!(nap(now, Some(now - 5)), NAP_FLOOR);
     assert_eq!(nap(now, Some(now)), NAP_FLOOR);
 }
+
+/// `lg run` never ticks, and the skills reach the overlay only in a tick
+/// or after a skill request. So a one-shot daemon syncs them once before
+/// its op, and the op lists the skill.
+#[cfg(feature = "skills")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_daemon_lists_the_skills_of_its_folder_in_its_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = dir.path().join("skills");
+    crate::skills::write(
+        &shelf,
+        "triage-inbox",
+        "How the owner sorts mail.",
+        "1. Subjects first.",
+        "mark",
+    )
+    .unwrap();
+    let mut with_refine = config();
+    with_refine.refine = Some(littleguy_core::RefineConfig::default());
+    let model = Arc::new(MemoryModel::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &with_refine,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_skills_dir(shelf.clone())
+    .finishing_ops();
+    daemon.ready_one_shot().await.unwrap();
+    // The skill tools read the folder too.
+    assert_eq!(daemon.kit.skills_dir.get(), Some(shelf));
+    daemon.handle_request(UID, request("k-1", "hello")).await;
+    let seen = model.seen.lock().unwrap().clone();
+    assert!(
+        seen.contains("triage-inbox"),
+        "the system prompt lists no skill"
+    );
+}
+
+/// A restart builds the colleague mark clear. `lg serve` reads it from
+/// the transcript before each job, so a one-shot daemon reads it before
+/// its op too, and a drive before the op on a shared `--db` keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_daemon_reads_the_marks_before_its_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    {
+        let mut daemon =
+            Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+        let from = Request::ChatFrom {
+            message_id: String::from("k-2"),
+            from: String::from("guest:vesper"),
+            text: String::from("hello"),
+        };
+        daemon.handle_request(UID, from).await;
+    }
+    let mut daemon = Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false)
+        .unwrap()
+        .finishing_ops();
+    assert!(!daemon.kit.untrusted.colleague().known());
+    daemon.ready_one_shot().await.unwrap();
+    assert!(
+        daemon.kit.untrusted.colleague().seen(),
+        "the one-shot daemon read the mark"
+    );
+}

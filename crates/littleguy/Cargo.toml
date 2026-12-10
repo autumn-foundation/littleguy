@@ -65,7 +65,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "otel", "ahead", "lately"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "otel", "ahead", "lately", "diary"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -138,6 +138,12 @@ ahead = ["plans", "followups"]
 # with no model call, and the newest ticks with their outcomes (ADR
 # `the-owner-looks-back`). It reads the tick log of `self-debug`.
 lately = ["self-debug"]
+# `lg diary` and the Diary page: what each local day of the owner cost,
+# from the cost ledger, beside the ticks that ran on their own that day,
+# from the tick log, with a bar for the busiest day (ADR
+# `the-owner-reads-the-diary`). It reads the ledger and the tick log of
+# `self-debug`.
+diary = ["self-debug"]
 # The current time: a clock line at the head of each message and wake, in
 # the `[memory] timezone` of the owner, `clock = false` to turn it off, and
 # the `now` tool (ADR 0065).

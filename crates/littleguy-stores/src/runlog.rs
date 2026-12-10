@@ -83,6 +83,20 @@ pub struct Usage {
     pub max_latency_ms: i64,
 }
 
+/// The model calls of one slot of the ledger, of every model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slot {
+    /// The start of the slot, in epoch milliseconds.
+    pub start_ms: i64,
+    /// The calls.
+    pub calls: i64,
+    /// The cost in millionths of a US dollar. Calls with no price add
+    /// nothing.
+    pub cost_usd_micros: i64,
+    /// The calls that had no price.
+    pub unpriced: i64,
+}
+
 /// The run log of the runtime database at a path.
 #[derive(Debug, Clone)]
 pub struct RunLog {
@@ -239,6 +253,39 @@ impl RunLog {
             .map_err(|e| read_error(&e))?;
         rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
     }
+
+    /// The model calls since `since_ms` in slots of `slot_ms`, the oldest
+    /// first, one row for each slot with a call. The diary sums them into
+    /// the days of the owner (ADR `the-owner-reads-the-diary`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read.
+    pub fn slots(&self, since_ms: i64, slot_ms: i64) -> Result<Vec<Slot>, AgentError> {
+        let conn = self.open()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT recorded_at / ?2 * ?2, count(*), \
+                        coalesce(sum(cost_usd_micros), 0), \
+                        sum(cost_usd_micros IS NULL) \
+                 FROM harvest_llm_ledger \
+                 WHERE recorded_at >= ?1 \
+                 GROUP BY 1 \
+                 ORDER BY 1",
+            )
+            .map_err(|e| read_error(&e))?;
+        let rows = statement
+            .query_map(params![since_ms, slot_ms.max(1)], |row| {
+                Ok(Slot {
+                    start_ms: row.get(0)?,
+                    calls: row.get(1)?,
+                    cost_usd_micros: row.get(2)?,
+                    unpriced: row.get(3)?,
+                })
+            })
+            .map_err(|e| read_error(&e))?;
+        rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +405,44 @@ mod tests {
                     unpriced: 1,
                     mean_latency_ms: 1,
                     max_latency_ms: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn slots_sum_every_model_in_each_quarter_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let call = |seq: i64, model: &str, cost: Option<i64>, at: i64| {
+            conn.execute(
+                "INSERT INTO harvest_llm_ledger (exec_id, event_seq, call_index, activity_name, \
+                 model, input_tokens, output_tokens, cost_usd_micros, latency_ms, recorded_at) \
+                 VALUES ('r1', ?1, 0, 'model_turn', ?2, 1, 1, ?3, 1, ?4)",
+                params![seq, model, cost, at],
+            )
+            .unwrap();
+        };
+        let slot = 900_000;
+        call(1, "a", Some(300), slot + 5);
+        call(2, "b", None, slot + 899_999);
+        call(3, "a", Some(200), 3 * slot);
+        call(4, "a", Some(9_999), slot - 1);
+        let slots = RunLog::new(&db).slots(slot, slot).unwrap();
+        assert_eq!(
+            slots,
+            [
+                Slot {
+                    start_ms: slot,
+                    calls: 2,
+                    cost_usd_micros: 300,
+                    unpriced: 1,
+                },
+                Slot {
+                    start_ms: 3 * slot,
+                    calls: 1,
+                    cost_usd_micros: 200,
+                    unpriced: 0,
                 },
             ]
         );

@@ -1313,6 +1313,7 @@ impl Daemon {
             | Request::SqlProfile
             | Request::Ahead { .. }
             | Request::Lately { .. }
+            | Request::Diary { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -3813,6 +3814,8 @@ mod namespace_tests {
 mod ahead;
 #[cfg(feature = "council")]
 mod council;
+#[cfg(feature = "diary")]
+mod diary;
 #[cfg(feature = "discord")]
 mod discord;
 mod gate;
@@ -7747,6 +7750,30 @@ mod tests {
         );
         assert!(matches!(
             daemon.handle_request(UID + 1, spend(0)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "diary")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_what_today_cost_in_the_diary_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = Daemon::open(&db, &config(), Arc::new(PricedModel), UID, false).unwrap();
+        let diary = Request::Diary { days: Some(3) };
+        daemon.handle_request(UID, request("d-1", "hello")).await;
+        daemon.handle_request(UID, request("d-2", "again")).await;
+        let Response::Diary { days, .. } = daemon.handle_request(UID, diary.clone()).await else {
+            panic!("no diary");
+        };
+        assert_eq!(days.len(), 3);
+        // Both calls land today, and today fills the bar.
+        assert_eq!(days[0].calls, 2);
+        assert_eq!(days[0].cost_usd_micros, 2 * (100 * 3 + 20 * 15));
+        assert_eq!(days[0].bar, 100);
+        assert!(days[1..].iter().all(|day| day.calls == 0 && day.bar == 0));
+        assert!(matches!(
+            daemon.handle_request(UID + 1, diary).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

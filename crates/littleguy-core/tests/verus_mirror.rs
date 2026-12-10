@@ -247,3 +247,11 @@ fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/lately.rs",
     )
 }
+
+#[test]
+fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/diary.rs",
+        "formal/verus/src/diary.rs",
+    )
+}

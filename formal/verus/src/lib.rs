@@ -14,6 +14,7 @@ pub mod batch_wait;
 pub mod code_text;
 pub mod colleague;
 pub mod compaction;
+pub mod diary;
 pub mod house_keys;
 pub mod lately;
 pub mod latency;

@@ -181,6 +181,13 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::lately::DEFAULT_HOURS)]
         hours: u32,
     },
+    /// Show the diary: what each local day cost, beside the ticks that ran
+    /// on their own that day (ADR `the-owner-reads-the-diary`).
+    Diary {
+        /// The days, today first, up to 30.
+        #[arg(long, default_value_t = littleguy_core::diary::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -1980,6 +1987,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Approvals => ask(&socket, &Request::Approvals).await,
         Command::Ahead { hours } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
+        Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2114,6 +2122,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diary_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "diary", "--days", "14"])
+            .unwrap()
+            .command
+        {
+            Command::Diary { days } => assert_eq!(days, 14),
+            _ => panic!("not the diary"),
+        }
+        match Cli::try_parse_from(["lg", "diary"]).unwrap().command {
+            Command::Diary { days } => assert_eq!(days, 7),
+            _ => panic!("not the diary"),
+        }
+    }
+
     #[test]
     fn lately_takes_a_window_in_hours() {
         match Cli::try_parse_from(["lg", "lately", "--hours", "6"])

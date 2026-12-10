@@ -13,6 +13,7 @@ pub mod code_text;
 pub mod colleague;
 pub mod compaction;
 pub mod config;
+pub mod diary;
 pub mod embed;
 pub mod house_keys;
 pub mod ids;

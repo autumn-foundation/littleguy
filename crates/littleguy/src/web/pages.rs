@@ -26,6 +26,8 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "diary")]
+mod diary;
 #[cfg(feature = "lately")]
 mod lately;
 mod scripts;
@@ -119,6 +121,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .into_iter()
     .chain(ahead_routes())
     .chain(lately_routes())
+    .chain(diary_routes())
     .collect()
 }
 
@@ -143,6 +146,18 @@ fn lately_routes() -> Vec<autumn_web::Route> {
 /// No Lately page in a build without the look-back list.
 #[cfg(not(feature = "lately"))]
 const fn lately_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Diary page (ADR `the-owner-reads-the-diary`).
+#[cfg(feature = "diary")]
+fn diary_routes() -> Vec<autumn_web::Route> {
+    routes![diary::diary_page]
+}
+
+/// No Diary page in a build without the diary.
+#[cfg(not(feature = "diary"))]
+const fn diary_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -473,6 +488,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/lately" { "What littleguy did on its own" }
                         ": each tick of the heartbeat, the brief and the booked wakes, and \
                          which ones spent a model call."
+                    }
+                }
+            }
+            @if cfg!(feature = "diary") {
+                section {
+                    h2 { "Diary" }
+                    p {
+                        a href="/diary" { "What each day cost" }
+                        ": the model calls and their cost for each day, beside the ticks \
+                         that ran on their own."
                     }
                 }
             }

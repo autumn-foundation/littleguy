@@ -73,6 +73,20 @@ fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
     model
 }
 
+/// `model` with the head of the window moving in halves, when the build
+/// has the `steady-window` feature and the config does not turn it off
+/// (ADR `the-window-moves-in-halves`).
+#[cfg(feature = "steady-window")]
+fn steady(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    crate::steady_window::wrap(model, config.steady_window_on().then_some(config.window))
+}
+
+/// A build without the `steady-window` feature sends the whole window.
+#[cfg(not(feature = "steady-window"))]
+fn steady(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// `model` with the recap of a context reset, when the build has the
 /// `compaction` feature and the config has a `[compaction]` section. The
 /// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
@@ -267,10 +281,14 @@ pub fn harness(
         profile = tick_base(profile, keep_notes || tidy, writes);
     }
     // The profile stays out of the system prompt, so a refine overlay
-    // cannot drop it (ADR 0066).
+    // cannot drop it (ADR 0066). The steady head sits inside the mask, so
+    // the mask reads the whole window (ADR `the-window-moves-in-halves`).
     let model = recapped(
         masked(
-            crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+            steady(
+                crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+                config,
+            ),
             config,
         ),
         config,
@@ -286,7 +304,10 @@ pub fn harness(
             crate::batch::BATCH_MODEL,
             recapped(
                 masked(
-                    crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                    steady(
+                        crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                        config,
+                    ),
                     config,
                 ),
                 config,

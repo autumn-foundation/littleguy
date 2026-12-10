@@ -46,7 +46,7 @@ How you work:
 
 ## How many messages of the conversation each model call sees. Fewer is
 ## faster and cheaper.
-window = 40
+window = 80
 
 ## The most tool rounds of one message before the assistant stops. With
 ## no bound, a message runs until the model answers.
@@ -63,6 +63,12 @@ window = 40
 ## called it. The assistant calls the tool again when it needs the result.
 ## 0 sends each result in full.
 # mask_tool_results_over = 1000
+
+## The oldest messages leave the window in jumps of about half the window,
+## not one message at a time, so the provider cache of the conversation
+## holds across messages. Each model call then sees between half the
+## window and the whole window. false sends the whole window each time.
+# steady_window = false
 
 ## ------------------------------------------------------------------ user
 

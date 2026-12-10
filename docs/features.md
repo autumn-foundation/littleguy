@@ -88,6 +88,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
+| `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
 
 ### `littleguy-channels`

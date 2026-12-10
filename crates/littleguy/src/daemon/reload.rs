@@ -748,7 +748,8 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "research",
         feature = "scripts",
         feature = "clock",
-        feature = "masking"
+        feature = "masking",
+        feature = "steady-window"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -778,6 +779,13 @@ fn refuse_left_out(config: &Config) -> Result<()> {
         anyhow::bail!(crate::features::missing(
             "mask_tool_results_over",
             "masking"
+        ));
+    }
+    #[cfg(not(feature = "steady-window"))]
+    if config.steady_window == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "steady_window = true",
+            "steady-window"
         ));
     }
     let _ = config;

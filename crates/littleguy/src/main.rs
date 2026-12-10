@@ -91,6 +91,8 @@ mod scripts;
 mod skills;
 mod sprite_task;
 mod stamp;
+#[cfg(feature = "steady-window")]
+mod steady_window;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction"))]

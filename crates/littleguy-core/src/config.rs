@@ -3,10 +3,11 @@
 //! ```toml
 //! owner = "mark"
 //! system = "You are littleguy, a helpful assistant."
-//! window = 40
+//! window = 80
 //! max_request_bytes = 600000
 //! clock = true
 //! mask_tool_results_over = 1000
+//! steady_window = true
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
@@ -191,6 +192,14 @@
 //! answered the message that called it. The default is 1000. Set it to 0 to
 //! send each result in full.
 //!
+//! `steady_window` keeps the head of the window still for several messages
+//! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
+//! at the end of each message once the window is full, so the provider
+//! cache of the conversation misses each time. With the switch on, the
+//! model sees the window from an older user message on, and that head
+//! jumps by about half the window at a time. It is on by default. Set
+//! `steady_window = false` to send the whole window each time.
+//!
 //! The `[compaction]` section turns on compaction (ADR 0043). When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
 //! notes of at most `notes_bytes` bytes. Then the engine resets the window
@@ -314,7 +323,7 @@ pub const DEFAULT_SYSTEM: &str = concat!(
 );
 
 /// The transcript bound when the config names none, in messages.
-pub const DEFAULT_WINDOW: u32 = 40;
+pub const DEFAULT_WINDOW: u32 = 80;
 
 /// The default size in characters over which an old tool result is masked.
 ///
@@ -3037,6 +3046,11 @@ struct Raw {
     /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
     /// result in full.
     mask_tool_results_over: Option<u32>,
+    /// Keep the head of the window still, and move it by about half the
+    /// window at a time, so the provider cache of the conversation holds
+    /// across messages (ADR `the-window-moves-in-halves`). When unset, it
+    /// is on. False sends the whole window each time.
+    steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3750,6 +3764,10 @@ pub struct Config {
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,
+    /// The switch of the steady window head (ADR
+    /// `the-window-moves-in-halves`). `None` is the default, which is on.
+    /// A build without the `steady-window` feature refuses `Some(true)`.
+    pub steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3848,6 +3866,13 @@ impl Config {
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
     }
 
+    /// Whether the head of the window moves in halves: on unless
+    /// `steady_window = false` (ADR `the-window-moves-in-halves`).
+    #[must_use]
+    pub fn steady_window_on(&self) -> bool {
+        self.steady_window != Some(false)
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -3860,6 +3885,7 @@ impl Config {
             max_request_bytes: None,
             clock: None,
             mask_tool_results_over: None,
+            steady_window: None,
             compaction: None,
             research: None,
             discord: DiscordConfig::default(),
@@ -3953,6 +3979,7 @@ impl Config {
             max_request_bytes,
             clock: raw.clock,
             mask_tool_results_over: raw.mask_tool_results_over,
+            steady_window: raw.steady_window,
             compaction: compaction_section,
             research: research_section,
             discord: DiscordConfig {
@@ -5307,6 +5334,20 @@ mod tests {
         let off = Config::parse("owner = \"mark\"\nmask_tool_results_over = 0").unwrap();
         assert_eq!(off.mask_over(), None);
         assert!(Config::parse("owner = \"mark\"\nmask_tool_results_over = -1").is_err());
+    }
+
+    #[test]
+    fn the_window_holds_80_messages_and_moves_in_halves_by_default() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.window, 80);
+        assert_eq!(bare.steady_window, None);
+        assert!(bare.steady_window_on());
+        let on = Config::parse("owner = \"mark\"\nsteady_window = true").unwrap();
+        assert_eq!(on.steady_window, Some(true));
+        assert!(on.steady_window_on());
+        let off = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
+        assert!(!off.steady_window_on());
+        assert!(Config::parse("owner = \"mark\"\nsteady_window = 1").is_err());
     }
 
     #[test]

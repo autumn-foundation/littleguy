@@ -144,6 +144,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "clock": config.clock_on(),
             // null is off.
             "mask_tool_results_over": masks_over(config),
+            // false when the build or the config sends the whole window.
+            "steady_window": cfg!(feature = "steady-window") && config.steady_window_on(),
         },
         "tools": {
             "web_fetch": config.tools.web_fetch,
@@ -407,6 +409,13 @@ mod tests {
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
         assert_eq!(summary(&off, &boot())["tools"]["files"], false);
         assert!(value["build"]["features"].as_array().is_some());
+        assert_eq!(value["agent"]["window"], 80);
+        assert_eq!(
+            value["agent"]["steady_window"],
+            cfg!(feature = "steady-window")
+        );
+        let still = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
+        assert_eq!(summary(&still, &boot())["agent"]["steady_window"], false);
     }
 
     #[test]

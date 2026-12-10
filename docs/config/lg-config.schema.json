@@ -1564,6 +1564,14 @@
             "array",
             "null"
           ]
+        },
+        "toolchains": {
+          "default": [],
+          "description": "Toolchains of the host that `lg serve` finds at start, such as\n`[\"rust\"]`. Each call gets their folders and variables, and their\nfiles read-only with `files = \"private\"`.",
+          "items": {
+            "$ref": "#/$defs/Toolchain"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1930,6 +1938,16 @@
         {
           "const": "workspace",
           "description": "A tick also changes the files of its own workspace. Each other tool\nthat writes or acts outside stays refused.",
+          "type": "string"
+        }
+      ]
+    },
+    "Toolchain": {
+      "description": "A toolchain of the host that `lg serve` finds at start, and gives to\neach call of the process backend (ADR `sandbox-toolchains`).",
+      "oneOf": [
+        {
+          "const": "rust",
+          "description": "The default Rust toolchain of the host: the `bin` folder of its\nsysroot, and the crates of its cargo home for offline builds.",
           "type": "string"
         }
       ]

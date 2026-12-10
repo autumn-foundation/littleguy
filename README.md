@@ -921,11 +921,30 @@ Jobs come with the `jobs` feature, which is on by default and needs
 
 ## Toolchains from the host
 
-With `files = "private"`, `read_only` mounts host folders in the new root
-of each call. `path` puts folders before the `PATH` of each call, and
-`[sandbox.env]` gives each call variables. A variable that the call sets
-wins. So the Rust toolchain of a Sprite builds a project with no setup in
-the script:
+The short form names the toolchain, and `lg serve` finds it at start:
+
+```toml
+[sandbox]
+backend = "process"
+files = "private"
+approve = "local"
+toolchains = ["rust"]
+read_only = ["/home/sprite/src/myproject"]
+```
+
+`lg serve` asks the `rustc` of its own `PATH` (or of its cargo home) for
+the sysroot of the default toolchain. Each call then gets the `bin`
+folder of the sysroot, the variables below, and the sysroot and the
+`registry` and `git` folders of the cargo home read-only. A folder of
+`path` comes first, and a variable of `[sandbox.env]` wins. A host with
+no Rust logs a warning, and the rest of the sandbox still runs.
+[ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
+
+The long form names each path itself. With `files = "private"`,
+`read_only` mounts host folders in the new root of each call. `path` puts
+folders before the `PATH` of each call, and `[sandbox.env]` gives each
+call variables. A variable that the call sets wins. So the Rust toolchain
+of a Sprite builds a project with no setup in the script:
 
 ```toml
 [sandbox]

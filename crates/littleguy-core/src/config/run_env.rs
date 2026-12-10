@@ -1,13 +1,18 @@
-//! The `path` and `[sandbox.env]` keys of `[sandbox]` (ADR
-//! `sandbox-path-and-env`).
+//! The `path`, `[sandbox.env]` and `toolchains` keys of `[sandbox]` (ADR
+//! `sandbox-path-and-env`, ADR `sandbox-toolchains`).
 //!
 //! `path` puts folders before the engine `PATH` of each call. `env` gives
 //! each call variables of the owner. The check refuses each name that the
 //! engine refuses in the plan of a run, so a config that `lg serve` takes
-//! never fails each run later.
+//! never fails each run later. `toolchains` names the toolchains of the
+//! host that `lg serve` finds at start, and adds their folders and
+//! variables to these.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::ConfigError;
 
@@ -43,13 +48,38 @@ pub struct RunEnv {
     pub path: Vec<PathBuf>,
     /// The variables of each call. A variable of the call wins.
     pub vars: BTreeMap<String, String>,
+    /// The toolchains of the host that `lg serve` finds at start. Their
+    /// folders come after `path`, and a variable in `vars` wins over theirs.
+    pub toolchains: Vec<Toolchain>,
+}
+
+/// A toolchain of the host that `lg serve` finds at start, and gives to
+/// each call of the process backend (ADR `sandbox-toolchains`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Toolchain {
+    /// The default Rust toolchain of the host: the `bin` folder of its
+    /// sysroot, and the crates of its cargo home for offline builds.
+    Rust,
+}
+
+impl Toolchain {
+    /// The name of the toolchain in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+        }
+    }
 }
 
 impl RunEnv {
     /// Whether the owner set nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.path.is_empty() && self.vars.is_empty()
+        self.path.is_empty() && self.vars.is_empty() && self.toolchains.is_empty()
     }
 
     /// `base` with the `path` folders before it.
@@ -143,7 +173,35 @@ pub(super) fn run_env(
             "[sandbox.env] is longer than {MAX_ENV_BYTES} bytes"
         ));
     }
-    Ok(RunEnv { path, vars: env })
+    Ok(RunEnv {
+        path,
+        vars: env,
+        toolchains: Vec::new(),
+    })
+}
+
+/// Checks `toolchains` of `[sandbox]`. A toolchain of the host needs the
+/// process backend, and a name comes once.
+pub(super) fn toolchains(
+    toolchains: Vec<Toolchain>,
+    process: bool,
+) -> Result<Vec<Toolchain>, ConfigError> {
+    if !toolchains.is_empty() && !process {
+        return Err(ConfigError::Sandbox(String::from(
+            "toolchains are the toolchains of the host, so they need the process backend",
+        )));
+    }
+    let mut seen = Vec::with_capacity(toolchains.len());
+    for toolchain in toolchains {
+        if seen.contains(&toolchain) {
+            return Err(ConfigError::Sandbox(format!(
+                "toolchains names `{}` twice",
+                toolchain.name()
+            )));
+        }
+        seen.push(toolchain);
+    }
+    Ok(seen)
 }
 
 #[cfg(test)]
@@ -162,6 +220,25 @@ mod tests {
             Err(ConfigError::Sandbox(text)) => text,
             other => panic!("not refused: {other:?}"),
         }
+    }
+
+    #[test]
+    fn toolchains_need_the_process_backend_and_come_once() {
+        assert_eq!(
+            toolchains(vec![Toolchain::Rust], true).unwrap(),
+            vec![Toolchain::Rust]
+        );
+        assert_eq!(toolchains(Vec::new(), false).unwrap(), []);
+        let Err(ConfigError::Sandbox(text)) = toolchains(vec![Toolchain::Rust], false) else {
+            panic!("not refused");
+        };
+        assert!(text.contains("process backend"), "{text}");
+        let Err(ConfigError::Sandbox(text)) =
+            toolchains(vec![Toolchain::Rust, Toolchain::Rust], true)
+        else {
+            panic!("not refused");
+        };
+        assert!(text.contains("`rust` twice"), "{text}");
     }
 
     #[test]

@@ -47,8 +47,8 @@ pub use config::{
     QuietHours, RefineConfig, RefineDimension, RemoteSanMateo, Replica, ResearchConfig, RunEnv,
     RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
-    SlackConfig, TelemetryConfig, TickWrites, ToolsConfig, UiConfig, UserConfig, chat_user,
-    discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
+    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
+    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

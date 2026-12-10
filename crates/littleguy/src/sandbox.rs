@@ -37,6 +37,8 @@ use littleguy_core::{SandboxApprove, SandboxConfig};
 
 #[cfg(feature = "sandbox")]
 mod owner_env;
+#[cfg(feature = "sandbox")]
+mod toolchain;
 
 /// The name of the tool. The engine names it the same way, and a test
 /// checks that.
@@ -127,13 +129,15 @@ pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
 }
 
 #[cfg(feature = "sandbox")]
-/// Builds the runtime of `config`.
+/// Builds the runtime of `config`, with each toolchain of the host that it
+/// names (ADR `sandbox-toolchains`).
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start, for example a missing
 /// Firecracker binary or image, or when the backend cannot meet the policy.
 pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
@@ -203,6 +207,8 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// The runtime of the jobs: the backend and the network of `config`, and
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
+/// It gets each toolchain of the host that `config` names, as `run_code`
+/// does.
 ///
 /// # Errors
 ///
@@ -213,6 +219,7 @@ pub fn job_runtime(
     limits: &littleguy_core::RunLimits,
     running: u32,
 ) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
@@ -804,6 +811,7 @@ mod tests {
                 env: littleguy_core::RunEnv {
                     path: vec![bin.clone()],
                     vars: [(String::from("GREETING"), String::from("hello"))].into(),
+                    toolchains: Vec::new(),
                 },
             };
             let runtime = super::super::runtime(&settings).unwrap();
@@ -825,6 +833,60 @@ mod tests {
             assert_eq!(lines.first(), Some(&"hello from greet"), "{out:?}");
             let first = lines.get(1).and_then(|path| path.split(':').next());
             assert_eq!(first, bin.to_str(), "{out:?}");
+        }
+
+        /// A crate with no dependencies, written by the code itself.
+        const HELLO_CRATE: &str = r#"mkdir -p hi/src && cd hi
+printf '[package]\nname = "hi"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+printf 'fn main() { println!("built in the sandbox"); }\n' > src/main.rs
+cargo build --offline -q 2>&1 && ./target/debug/hi"#;
+
+        #[tokio::test]
+        async fn the_rust_toolchain_of_the_host_builds_a_crate_in_a_private_root() {
+            if super::super::toolchain::rust(&super::super::toolchain::Host::of_daemon()).is_err() {
+                eprintln!("skipped: no Rust toolchain on this host");
+                return;
+            }
+            let settings = SandboxConfig {
+                backend: SandboxBackend::Process,
+                network: false,
+                approve: SandboxApprove::Local,
+                files: SandboxFiles::Private {
+                    read_only: Vec::new(),
+                },
+                limits: littleguy_core::SandboxLimits {
+                    default: littleguy_core::RunLimits {
+                        timeout_secs: Some(120),
+                        cpu_secs: Some(120),
+                        memory_mib: Some(2048),
+                        file_mib: Some(1024),
+                        processes: Some(256),
+                        ..littleguy_core::RunLimits::default()
+                    },
+                    ..littleguy_core::SandboxLimits::default()
+                },
+                env: littleguy_core::RunEnv {
+                    toolchains: vec![littleguy_core::Toolchain::Rust],
+                    ..littleguy_core::RunEnv::default()
+                },
+            };
+            let runtime = super::super::runtime(&settings).unwrap();
+            let out = runtime
+                .run(
+                    &SandboxRequest::new("sh", HELLO_CRATE),
+                    &CancellationToken::new(),
+                )
+                .await;
+            let out = match out {
+                Ok(out) => out,
+                Err(SandboxError::Unavailable(reason)) if !must_isolate() => {
+                    eprintln!("skipped: {reason}");
+                    return;
+                }
+                Err(error) => panic!("{error:?}"),
+            };
+            assert_eq!(out.stdout.trim(), "built in the sandbox", "{out:?}");
+            assert_eq!(out.status, RunStatus::Exited { code: 0 }, "{out:?}");
         }
 
         #[tokio::test]

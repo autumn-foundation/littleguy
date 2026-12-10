@@ -1,0 +1,517 @@
+//! The toolchains of `[sandbox] toolchains` (ADR `sandbox-toolchains`).
+//!
+//! `lg serve` finds each toolchain on its host when it builds a sandbox
+//! runtime. It adds the folders and the variables of the toolchain to
+//! the owner env, and its files to `read_only` with `files = "private"`.
+//! The owner keeps the last word: a folder of `path` comes first, and a
+//! variable of `[sandbox.env]` wins.
+//!
+//! A private root has no `/proc` in engine 0.11 (autumn-harvest #3082).
+//! So the rustup proxies and the `$ORIGIN` lookup of `rustc` fail there.
+//! The Rust toolchain goes round both: it names the `rustc` of the
+//! sysroot, and runs it through the ELF loader, which takes `$ORIGIN` from
+//! the path that it gets. It also turns off the `lld` wrapper, which needs
+//! `/proc`, so the system `cc` links.
+//!
+//! Only the parts of the cargo home that a build reads enter the root, so
+//! the registry tokens of the owner stay out.
+//!
+//! A toolchain that is not on the host is a warning, not a failed start.
+//! The other code of the sandbox still runs.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use littleguy_core::{SandboxConfig, SandboxFiles, Toolchain};
+
+/// How long a probe of a toolchain may run. A rustup proxy that wants to
+/// fetch a toolchain must not hold the start of the daemon.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The flag that turns off the `lld` wrapper of a new Rust toolchain.
+const NO_LLD: &str = "-Clinker-features=-lld";
+
+/// The parts of the cargo home that an offline build reads. The rest stays
+/// out of the root: `credentials.toml` holds the registry tokens of the
+/// owner, and `bin` holds rustup proxies. Cargo looks for a subcommand,
+/// such as `cargo clippy`, in `bin` before the `PATH`, and a proxy fails
+/// without `/proc`.
+const CARGO_HOME_PARTS: [&str; 4] = ["registry", "git", "config.toml", "config"];
+
+/// The bytes of an ELF file that hold its program headers, in practice.
+const ELF_HEAD_BYTES: u64 = 64 * 1024;
+
+/// What a toolchain adds to a sandbox.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Found {
+    /// Folders that the code reads with `files = "private"`.
+    pub read_only: Vec<PathBuf>,
+    /// Folders after the `path` of the owner.
+    pub path: Vec<PathBuf>,
+    /// Variables. A variable of the owner wins.
+    pub vars: BTreeMap<String, String>,
+}
+
+/// Where the daemon looks for a toolchain: its own `PATH`, `CARGO_HOME`
+/// and `HOME`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Host {
+    /// The `PATH` of the daemon.
+    pub path: Option<OsString>,
+    /// The `CARGO_HOME` of the daemon.
+    pub cargo_home: Option<PathBuf>,
+    /// The `HOME` of the daemon.
+    pub home: Option<PathBuf>,
+}
+
+impl Host {
+    /// The host of this daemon.
+    pub fn of_daemon() -> Self {
+        Self {
+            path: std::env::var_os("PATH"),
+            cargo_home: std::env::var_os("CARGO_HOME").map(PathBuf::from),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+        }
+    }
+
+    /// The cargo home: `CARGO_HOME`, or `.cargo` in `HOME`.
+    fn cargo_home(&self) -> Option<PathBuf> {
+        self.cargo_home
+            .clone()
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| self.home.as_ref().map(|home| home.join(".cargo")))
+    }
+}
+
+/// `config` with each toolchain of `config.env.toolchains` that `host`
+/// holds. A missing toolchain logs a warning.
+pub(super) fn resolve(config: &SandboxConfig, host: &Host) -> SandboxConfig {
+    let mut config = config.clone();
+    for toolchain in config.env.toolchains.clone() {
+        let found = match toolchain {
+            Toolchain::Rust => rust(host),
+        };
+        match found {
+            Ok(found) => {
+                tracing::info!(
+                    toolchain = toolchain.name(),
+                    path = ?found.path,
+                    "the sandbox gets a toolchain of the host"
+                );
+                merge(&mut config, found);
+            }
+            Err(reason) => tracing::warn!(
+                toolchain = toolchain.name(),
+                %reason,
+                "the sandbox gets no toolchain: it is not on the host"
+            ),
+        }
+    }
+    config
+}
+
+/// Adds `found` to `config`. The owner keeps the last word.
+pub(super) fn merge(config: &mut SandboxConfig, found: Found) {
+    if let SandboxFiles::Private { read_only } = &mut config.files {
+        for dir in found.read_only {
+            if !read_only.contains(&dir) {
+                read_only.push(dir);
+            }
+        }
+    }
+    for dir in found.path {
+        if !config.env.path.contains(&dir) {
+            config.env.path.push(dir);
+        }
+    }
+    for (name, value) in found.vars {
+        config.env.vars.entry(name).or_insert(value);
+    }
+}
+
+/// The default Rust toolchain of `host`.
+pub(super) fn rust(host: &Host) -> Result<Found, String> {
+    let rustc = rustc_of(host).ok_or("no `rustc` on the PATH or in the cargo home")?;
+    let (sysroot, no_lld) = sysroot(&rustc)?;
+    let bin = sysroot.join("bin");
+    let real_rustc = bin.join("rustc");
+    if !real_rustc.is_file() {
+        return Err(format!(
+            "the sysroot `{}` has no bin/rustc",
+            sysroot.display()
+        ));
+    }
+    let mut found = Found {
+        read_only: vec![sysroot],
+        path: vec![bin],
+        vars: BTreeMap::new(),
+    };
+    found
+        .vars
+        .insert(String::from("RUSTC"), text(&real_rustc)?.to_owned());
+    if let Some(loader) = interpreter_of(&real_rustc) {
+        found
+            .vars
+            .insert(String::from("RUSTC_WRAPPER"), text(&loader)?.to_owned());
+    } else {
+        tracing::warn!(
+            rustc = %real_rustc.display(),
+            "rustc names no ELF loader, so it may not find its libraries in a private root"
+        );
+    }
+    if no_lld {
+        found
+            .vars
+            .insert(String::from("RUSTFLAGS"), String::from(NO_LLD));
+    }
+    if let Some(cargo_home) = host.cargo_home().and_then(|dir| dir.canonicalize().ok())
+        && cargo_home.is_dir()
+    {
+        found
+            .vars
+            .insert(String::from("CARGO_HOME"), text(&cargo_home)?.to_owned());
+        found.read_only.extend(
+            CARGO_HOME_PARTS
+                .iter()
+                .map(|part| cargo_home.join(part))
+                .filter(|path| path.exists()),
+        );
+    }
+    Ok(found)
+}
+
+/// The path as UTF-8 text, for a variable.
+fn text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("`{}` is not UTF-8", path.display()))
+}
+
+/// The first `rustc` of `host`: on its `PATH`, then in its cargo home.
+fn rustc_of(host: &Host) -> Option<PathBuf> {
+    let on_path = host
+        .path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("rustc"));
+    let in_home = host
+        .cargo_home()
+        .into_iter()
+        .map(|home| home.join("bin").join("rustc"));
+    on_path.chain(in_home).find(|path| path.is_file())
+}
+
+/// The sysroot of `rustc`, and whether it takes [`NO_LLD`]. An older
+/// `rustc` refuses the flag, and links with `cc` already.
+fn sysroot(rustc: &Path) -> Result<(PathBuf, bool), String> {
+    if let Ok(out) = probe(rustc, &[NO_LLD, "--print", "sysroot"]) {
+        return Ok((sysroot_of(&out)?, true));
+    }
+    let out = probe(rustc, &["--print", "sysroot"])?;
+    Ok((sysroot_of(&out)?, false))
+}
+
+/// The sysroot in the output of `rustc --print sysroot`.
+fn sysroot_of(out: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(out.trim());
+    if !path.is_absolute() {
+        return Err(format!("`{}` is not an absolute sysroot", out.trim()));
+    }
+    path.canonicalize()
+        .map_err(|error| format!("the sysroot `{}`: {error}", path.display()))
+}
+
+/// The stdout of `program args` when it exits with 0 in [`PROBE_TIMEOUT`].
+fn probe(program: &Path, args: &[&str]) -> Result<String, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir("/")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("`{}` does not start: {error}", program.display()))?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                // The kill can fail only when the child exits first.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{}` runs for more than {} s",
+                    program.display(),
+                    PROBE_TIMEOUT.as_secs()
+                ));
+            }
+            Err(error) => return Err(format!("`{}`: {error}", program.display())),
+        }
+    };
+    if !status.success() {
+        return Err(format!("`{}` exits with {status}", program.display()));
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout
+            .read_to_string(&mut out)
+            .map_err(|error| format!("`{}`: {error}", program.display()))?;
+    }
+    Ok(out)
+}
+
+/// The ELF loader that `binary` names, if it names one that exists.
+fn interpreter_of(binary: &Path) -> Option<PathBuf> {
+    let mut head = Vec::new();
+    std::fs::File::open(binary)
+        .ok()?
+        .take(ELF_HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    interpreter(&head).filter(|loader| loader.is_absolute() && loader.exists())
+}
+
+/// The `PT_INTERP` path of a 64-bit little-endian ELF file that starts
+/// with `head`.
+pub(super) fn interpreter(head: &[u8]) -> Option<PathBuf> {
+    const PT_INTERP: u32 = 3;
+    let u16_at = |at: usize| -> Option<usize> {
+        Some(usize::from(u16::from_le_bytes(
+            head.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?))
+    };
+    let u64_at = |at: usize| -> Option<usize> {
+        usize::try_from(u64::from_le_bytes(head.get(at..at + 8)?.try_into().ok()?)).ok()
+    };
+    // The magic, then class 2 (64-bit) and data 1 (little-endian).
+    if head.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let table = u64_at(0x20)?;
+    let size = u16_at(0x36)?;
+    let count = u16_at(0x38)?;
+    (0..count).find_map(|index| {
+        let header = table.checked_add(index.checked_mul(size)?)?;
+        if u32_at(header)? != PT_INTERP {
+            return None;
+        }
+        let start = u64_at(header + 8)?;
+        let len = u64_at(header + 32)?;
+        let bytes = head.get(start..start.checked_add(len)?)?;
+        let path = bytes.split(|byte| *byte == 0).next()?;
+        Some(PathBuf::from(std::str::from_utf8(path).ok()?))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use littleguy_core::{RunEnv, SandboxApprove, SandboxBackend, SandboxLimits};
+
+    fn config(files: SandboxFiles, env: RunEnv) -> SandboxConfig {
+        SandboxConfig {
+            backend: SandboxBackend::Process,
+            network: false,
+            approve: SandboxApprove::Local,
+            files,
+            limits: SandboxLimits::default(),
+            env,
+        }
+    }
+
+    /// The host of the test, when it has a Rust toolchain.
+    fn rust_here() -> Option<Found> {
+        match rust(&Host::of_daemon()) {
+            Ok(found) => Some(found),
+            Err(reason) => {
+                eprintln!("skipped: {reason}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn the_owner_keeps_the_last_word() {
+        let mut config = config(
+            SandboxFiles::Private {
+                read_only: vec![PathBuf::from("/opt/a")],
+            },
+            RunEnv {
+                path: vec![PathBuf::from("/opt/a/bin")],
+                vars: [(String::from("RUSTFLAGS"), String::from("-Copt-level=1"))].into(),
+                toolchains: vec![Toolchain::Rust],
+            },
+        );
+        merge(
+            &mut config,
+            Found {
+                read_only: vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/rust")],
+                path: vec![PathBuf::from("/opt/rust/bin"), PathBuf::from("/opt/a/bin")],
+                vars: [
+                    (String::from("RUSTFLAGS"), String::from(NO_LLD)),
+                    (String::from("RUSTC"), String::from("/opt/rust/bin/rustc")),
+                ]
+                .into(),
+            },
+        );
+        assert_eq!(
+            config.files,
+            SandboxFiles::Private {
+                read_only: vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/rust")],
+            }
+        );
+        assert_eq!(
+            config.env.path,
+            [PathBuf::from("/opt/a/bin"), PathBuf::from("/opt/rust/bin")]
+        );
+        assert_eq!(config.env.vars["RUSTFLAGS"], "-Copt-level=1");
+        assert_eq!(config.env.vars["RUSTC"], "/opt/rust/bin/rustc");
+    }
+
+    #[test]
+    fn shared_files_get_no_read_only_folders() {
+        let mut config = config(SandboxFiles::Shared, RunEnv::default());
+        merge(
+            &mut config,
+            Found {
+                read_only: vec![PathBuf::from("/opt/rust")],
+                path: vec![PathBuf::from("/opt/rust/bin")],
+                vars: BTreeMap::new(),
+            },
+        );
+        assert_eq!(config.files, SandboxFiles::Shared);
+        assert_eq!(config.env.path, [PathBuf::from("/opt/rust/bin")]);
+    }
+
+    #[test]
+    fn a_host_without_rust_finds_nothing_and_keeps_the_config() {
+        let empty = tempfile::tempdir().unwrap();
+        let host = Host {
+            path: Some(empty.path().as_os_str().to_owned()),
+            cargo_home: None,
+            home: Some(empty.path().to_owned()),
+        };
+        assert!(rust(&host).unwrap_err().contains("no `rustc`"));
+        let config = config(
+            SandboxFiles::Private {
+                read_only: Vec::new(),
+            },
+            RunEnv {
+                toolchains: vec![Toolchain::Rust],
+                ..RunEnv::default()
+            },
+        );
+        assert_eq!(resolve(&config, &host), config);
+    }
+
+    #[test]
+    fn a_rustc_that_fails_is_no_toolchain() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let rustc = bin.join("rustc");
+        std::fs::write(&rustc, "#!/bin/sh\nexit 3\n").unwrap();
+        std::fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let host = Host {
+            path: None,
+            cargo_home: Some(dir.path().to_owned()),
+            home: None,
+        };
+        assert!(rust(&host).unwrap_err().contains("exits with"));
+    }
+
+    #[test]
+    fn only_the_build_parts_of_the_cargo_home_enter_the_root() {
+        let Some(sysroot) = rust_here().map(|found| found.read_only[0].clone()) else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        for part in ["registry", "git", "bin"] {
+            std::fs::create_dir(home.path().join(part)).unwrap();
+        }
+        std::fs::write(home.path().join("credentials.toml"), "token = \"x\"").unwrap();
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let host = Host {
+            path: Some(sysroot.join("bin").into_os_string()),
+            cargo_home: Some(home.path().to_owned()),
+            home: None,
+        };
+        let found = rust(&host).unwrap();
+        let home = home.path().canonicalize().unwrap();
+        assert_eq!(
+            found.read_only,
+            [
+                sysroot,
+                home.join("registry"),
+                home.join("git"),
+                home.join("config.toml")
+            ]
+        );
+        assert_eq!(found.vars["CARGO_HOME"], home.to_str().unwrap());
+    }
+
+    #[test]
+    fn a_relative_sysroot_is_refused() {
+        assert!(sysroot_of("toolchains/stable\n").is_err());
+        assert!(sysroot_of("/no/such/sysroot\n").is_err());
+    }
+
+    #[test]
+    fn the_rust_toolchain_of_the_host_is_found() {
+        let Some(found) = rust_here() else { return };
+        let sysroot = &found.read_only[0];
+        assert_eq!(found.path, [sysroot.join("bin")]);
+        assert_eq!(
+            found.vars["RUSTC"],
+            sysroot.join("bin/rustc").to_str().unwrap()
+        );
+        let loader = Path::new(&found.vars["RUSTC_WRAPPER"]);
+        assert!(loader.is_absolute() && loader.exists(), "{loader:?}");
+        for name in found.vars.keys() {
+            assert_eq!(littleguy_core::env_name_refusal(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_loader_of_an_elf_file_is_read() {
+        let Some(loader) = interpreter_of(Path::new("/bin/sh")) else {
+            eprintln!("skipped: /bin/sh is no 64-bit ELF file with a loader");
+            return;
+        };
+        assert!(loader.is_absolute(), "{loader:?}");
+        assert_eq!(interpreter(b"#!/bin/sh\n"), None);
+        assert_eq!(interpreter(b"\x7fELF\x01\x01"), None, "32-bit");
+        assert_eq!(interpreter(&[0x7f, b'E', b'L', b'F', 2, 1, 0]), None);
+    }
+
+    #[test]
+    fn a_made_elf_head_gives_its_loader() {
+        // One program header at 0x40, PT_INTERP, with the path at 0x78.
+        let path = b"/lib/ld-test.so.1\0";
+        let mut head = vec![0_u8; 0x78];
+        head[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        head[0x20..0x28].copy_from_slice(&0x40_u64.to_le_bytes());
+        head[0x36..0x38].copy_from_slice(&0x38_u16.to_le_bytes());
+        head[0x38..0x3a].copy_from_slice(&1_u16.to_le_bytes());
+        head[0x40..0x44].copy_from_slice(&3_u32.to_le_bytes());
+        head[0x48..0x50].copy_from_slice(&0x78_u64.to_le_bytes());
+        let len = u64::try_from(path.len()).unwrap();
+        head[0x60..0x68].copy_from_slice(&len.to_le_bytes());
+        head.extend_from_slice(path);
+        assert_eq!(interpreter(&head), Some(PathBuf::from("/lib/ld-test.so.1")));
+        head[0x40] = 1;
+        assert_eq!(interpreter(&head), None, "no PT_INTERP");
+    }
+}

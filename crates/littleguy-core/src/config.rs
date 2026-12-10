@@ -314,10 +314,10 @@ pub const DEFAULT_SYSTEM: &str = concat!(
 /// The transcript bound when the config names none, in messages.
 pub const DEFAULT_WINDOW: u32 = 40;
 
-/// The size in characters over which a tool result of an earlier message
-/// is masked, when the config names none (ADR
-/// `old-tool-results-are-masked`). A placeholder is about 150 characters,
-/// so a smaller result costs little to keep.
+/// The default size in characters over which an old tool result is masked.
+///
+/// ADR `old-tool-results-are-masked`. A placeholder is about 150
+/// characters, so a smaller result costs little to keep.
 pub const DEFAULT_MASK_OVER: u32 = 1000;
 
 /// Why a config did not load.

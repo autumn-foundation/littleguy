@@ -187,7 +187,7 @@ mod tests {
     fn the_mask_size_applies_from_the_next_message() {
         let merge = merge(&parse(""), parse("mask_tool_results_over = 0"));
         assert_eq!(merge.profile, ["mask_tool_results_over"]);
-        assert!(merge.restart.is_empty());
+        assert_eq!(merge.restart, [] as [&str; 0]);
     }
 
     #[test]

@@ -250,7 +250,7 @@ mod tests {
             "the current message keeps it"
         );
         assert_eq!(out.len(), 8);
-        let mut kept = out.clone();
+        let mut kept = out;
         kept[3] = two_messages(&page)[3].clone();
         assert_eq!(kept, two_messages(&page), "only that result changes");
     }

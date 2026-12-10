@@ -722,7 +722,7 @@ start and at a reload.
 ## Running code
 
 `[sandbox]` gives the assistant a `run_code` tool for python3, node, bash
-and sh. No call runs until a person approves it:
+and sh. By default, no call runs until a person approves it:
 
 ```toml
 [sandbox]
@@ -831,6 +831,50 @@ network as well, the code can change nothing outside its own run. So with
 still cannot call `run_code`.
 [ADR 0064](docs/adr/0064-code-with-no-network-runs-unasked.md) explains the
 design.
+
+### Code on a throwaway box
+
+In a task container that is thrown away after one task, such as a Harbor
+task, the container is the boundary. There, `lg` can run code as itself,
+in the project folder, and never ask:
+
+```toml
+[sandbox]
+backend = "host"
+work_dir = "/app"       # the default is the folder that lg starts in
+network = true          # the host backend cannot take the network away
+approve = "dangerous"   # each call runs at once, even after outside text
+
+[sandbox.limits]
+default = { timeout_secs = 540 }
+```
+
+**This is dangerous. Use it only where the machine or the container is
+disposable.** With these two settings:
+
+- The code runs as the user of `lg`, with the network and no namespace.
+  It can read and change each file that `lg` can, `/app` included.
+- No call waits for a person and no reviewer looks at it, even after the
+  assistant read a web page. A page can steer the assistant into code
+  that runs as you, with the network.
+- The code can read the environment of `lg` through `/proc`, with the
+  model keys in it, and reach the socket of `lg`. The backend leaves out
+  each `LG_*` variable and each variable that can hold a key or a token,
+  but that only keeps them out of the code's own environment.
+
+`backend = "host"` runs each call in `work_dir`, and the files there stay
+between calls. The code file and the `files` of a call go to a scratch
+folder, which the call removes. `outputs` are paths in `work_dir`. The
+only limit is the wall clock: a call ends when its main process exits or
+its time runs out, and each process that it left behind dies with it. The
+other `[sandbox.limits]` keys are not enforced. The host backend refuses
+`network = false`, `approve = "local"`, `files`, `read_only`, `toolchains`,
+`[scripts]` and `[jobs]`. It needs the `host-code` feature, which is on
+by default. `approve = "dangerous"` works with each backend. With another
+backend, the backend still bounds the code, but nothing asks you first.
+`lg serve` logs a warning at start for each.
+[ADR: Code runs unasked on a throwaway box](docs/adr/code-runs-unasked-on-a-throwaway-box.md)
+explains the design.
 
 ## Saved scripts
 

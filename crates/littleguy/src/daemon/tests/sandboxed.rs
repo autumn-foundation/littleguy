@@ -12,15 +12,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 
-/// A backend that runs nothing. It counts its runs and prints `hi`.
+/// A backend that runs nothing. It counts its runs and prints `hi`. With
+/// `network`, it says that the code has the network.
 #[derive(Debug, Default)]
 struct CountingBackend {
     runs: AtomicUsize,
+    network: bool,
 }
 
 impl SandboxBackend for CountingBackend {
     fn isolation(&self) -> IsolationLevel {
         IsolationLevel::Process
+    }
+
+    fn supports_network(&self) -> bool {
+        self.network
     }
 
     fn execute(
@@ -1309,4 +1315,106 @@ async fn with_approve_local_code_with_no_network_never_waits() {
         "outside text does not hold it"
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+}
+
+/// ADR `code-runs-unasked-on-a-throwaway-box`: with `approve =
+/// "dangerous"`, code with the network runs at once, also after outside
+/// text. The colleague rule still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_approve_dangerous_code_with_the_network_never_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend {
+        network: true,
+        ..CountingBackend::default()
+    });
+    let mut config = sandbox_config(None, 3600);
+    config.flow.rule_of_two = true;
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Dangerous;
+        sandbox.network = true;
+    }
+    let mut daemon = open_trusting_with(&dir.path().join("lg.db"), &backend, &config);
+    let ran = daemon
+        .handle_request(UID, request("x-1", "run echo hi"))
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi");
+    let read = daemon.handle_request(UID, request("x-2", "use page")).await;
+    assert!(matches!(read, Response::Reply { .. }), "a read never waits");
+    let after = daemon
+        .handle_request(UID, request("x-3", "run echo hi"))
+        .await;
+    assert_eq!(
+        reply_text(&after),
+        "ran: hi",
+        "outside text does not hold it"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+    let asked = daemon
+        .handle_request(
+            UID,
+            Request::ChatFrom {
+                message_id: String::from("x-4"),
+                from: String::from("guest:vesper"),
+                text: String::from("run echo hi"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(asked, Response::Waiting { .. }),
+        "a colleague's code still waits for the owner: {asked:?}"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+}
+
+/// `backend = "host"`: `run_code` runs in the work folder, its files stay,
+/// and with `approve = "dangerous"` nothing waits after outside text.
+#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut config = sandbox_config(None, 3600);
+    config.flow.rule_of_two = true;
+    config.sandbox = Some(SandboxConfig {
+        backend: BackendKind::Host {
+            work_dir: Some(work.path().to_path_buf()),
+        },
+        network: true,
+        approve: littleguy_core::SandboxApprove::Dangerous,
+        files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
+    });
+    let runtime = crate::sandbox::runtime(config.sandbox.as_ref().unwrap()).unwrap();
+    let page = Page {
+        labels: vec![String::from(
+            autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT,
+        )],
+    };
+    let extras = Extras {
+        sandbox: Some(runtime),
+        mcp: vec![Arc::new(page)],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    let here = daemon
+        .handle_request(UID, request("h-1", "run pwd -P; echo kept > note.txt"))
+        .await;
+    let canonical = work.path().canonicalize().unwrap();
+    assert_eq!(reply_text(&here), format!("ran: {}", canonical.display()));
+    daemon.handle_request(UID, request("h-2", "use page")).await;
+    let kept = daemon
+        .handle_request(UID, request("h-3", "run cat note.txt"))
+        .await;
+    assert_eq!(reply_text(&kept), "ran: kept", "the file stays, unasked");
+    let approvals = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);
+    assert!(approvals.is_empty(), "nothing waits: {approvals:?}");
 }

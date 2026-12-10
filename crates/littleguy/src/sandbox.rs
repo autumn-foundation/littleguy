@@ -1,22 +1,34 @@
 //! The `run_code` tool, and the gate that holds each call for a person.
 //!
 //! `[sandbox]` turns the tool on. The engine runs the code on a
-//! `SandboxRuntime`: a new Firecracker microVM for each call, or a host
-//! process for development. The engine records the outcome, so a replay
-//! never runs the code again.
+//! `SandboxRuntime`: a new Firecracker microVM for each call, a host
+//! process for development, or a plain process of `lg` on a throwaway box
+//! (`backend = "host"`, [`host`]). The engine records the outcome, so a
+//! replay never runs the code again.
 //!
-//! Each `run_code` call waits for a person, unless `approve = "untrusted"`.
-//! Then a call waits only once the conversation holds untrusted input
-//! (ADR 0033). The approval gate of [`crate::guard`] asks the engine for
-//! each wait.
+//! When a call waits for a person is `approve`:
+//!
+//! - `always`, the default: each call waits.
+//! - `untrusted`: a call waits once the conversation holds untrusted input
+//!   (ADR 0033).
+//! - `auto`: as `untrusted`, and a reviewer model decides first (ADR 0037).
+//! - `local`: with no network and a backend that hides the daemon, no call
+//!   waits (ADR 0064).
+//! - `dangerous`: no call waits and no reviewer looks, even after outside
+//!   text. Only for a throwaway box (ADR
+//!   `code-runs-unasked-on-a-throwaway-box`).
+//!
+//! The approval gate of [`crate::guard`] asks the engine for each wait.
 //!
 //! Feature `sandbox` builds the tool. Without it, [`Runtime`] has no value,
 //! so the compiler drops each path that runs code, and a `[sandbox]`
 //! section fails at start.
 //!
-//! The engine builds both backends only on Linux. On another system, a
+//! The engine builds the process and Firecracker backends only on Linux,
+//! and the host backend runs only there too. On another system, a
 //! `[sandbox]` section fails at start and names the backend.
 
+use std::path::{Path, PathBuf};
 #[cfg(feature = "sandbox")]
 use std::sync::Arc;
 
@@ -32,9 +44,13 @@ use autumn_harvest_agent::AgentHarness;
 #[cfg(feature = "sandbox")]
 use autumn_harvest_agent::sandbox::SandboxTool;
 #[cfg(feature = "sandbox")]
-use littleguy_core::{FirecrackerConfig, SandboxBackend, SandboxFiles};
-use littleguy_core::{SandboxApprove, SandboxConfig};
+use littleguy_core::{FirecrackerConfig, SandboxFiles};
+use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig};
 
+#[cfg(all(feature = "host-code", target_os = "linux"))]
+pub mod host;
+#[cfg(all(feature = "host-code", target_os = "linux"))]
+pub mod host_code;
 #[cfg(feature = "sandbox")]
 mod owner_env;
 #[cfg(feature = "sandbox")]
@@ -91,27 +107,52 @@ pub fn always_asks(config: Option<&SandboxConfig>) -> bool {
 }
 
 /// Whether each `run_code` call of `config` runs with no wait: `approve =
-/// "local"` with no network (ADR 0064).
+/// "dangerous"`, or `"local"` with no network (ADR 0064).
 #[must_use]
 pub fn never_asks(config: Option<&SandboxConfig>) -> bool {
     config.is_some_and(SandboxConfig::runs_unasked)
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`, if any.
+/// The work folder of `config` on the `host` backend: its `work_dir`, or
+/// the current folder of `lg`. `None` for another backend, or when the
+/// current folder cannot be read.
+#[must_use]
+pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
+    match &config?.backend {
+        SandboxBackend::Host { work_dir } => {
+            work_dir.clone().or_else(|| std::env::current_dir().ok())
+        }
+        SandboxBackend::Process | SandboxBackend::Firecracker(_) => None,
+    }
+}
+
+/// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
+/// the work folder of the `host` backend, the tool says what the host does
+/// and returns each stream whole ([`host_code::HostCode`]).
 #[cfg(feature = "sandbox")]
 #[must_use]
-pub fn give(harness: AgentHarness, runtime: Option<Runtime>) -> AgentHarness {
-    match runtime {
-        Some(runtime) => harness.tool(SandboxTool::new(runtime).shared()),
-        None => harness,
+pub fn give(harness: AgentHarness, runtime: Option<Runtime>, host: Option<&Path>) -> AgentHarness {
+    let Some(runtime) = runtime else {
+        return harness;
+    };
+    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    if let Some(dir) = host {
+        return harness.tool(host_code::HostCode::new(runtime, dir).shared());
     }
+    #[cfg(not(all(feature = "host-code", target_os = "linux")))]
+    let _ = host;
+    harness.tool(SandboxTool::new(runtime).shared())
 }
 
 /// Gives `harness` the `run_code` tool on `runtime`. This build has no
 /// runtime, so `harness` stays as it is.
 #[cfg(not(feature = "sandbox"))]
 #[must_use]
-pub const fn give(harness: AgentHarness, runtime: Option<Runtime>) -> AgentHarness {
+pub const fn give(
+    harness: AgentHarness,
+    runtime: Option<Runtime>,
+    _host: Option<&Path>,
+) -> AgentHarness {
     match runtime {
         Some(runtime) => match runtime {},
         None => harness,
@@ -138,11 +179,47 @@ pub fn runtime(_config: &SandboxConfig) -> Result<Runtime> {
 /// Firecracker binary or image, or when the backend cannot meet the policy.
 pub fn runtime(config: &SandboxConfig) -> Result<Arc<SandboxRuntime>> {
     let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+    if config.approve == SandboxApprove::Dangerous {
+        tracing::warn!(
+            "approve = \"dangerous\": each run_code call runs at once, with no wait and no review, even after outside text such as a web page; use it only on a machine or container that is thrown away after the task"
+        );
+    }
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)))?,
     };
     runtime_on(backend, config)
+}
+
+#[cfg(all(feature = "host-code", target_os = "linux"))]
+/// The `host` backend in `dir`, the work folder.
+fn host_backend(dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+    let dir =
+        dir.context("the host backend needs a work_dir, and lg cannot read its current folder")?;
+    if !dir.is_dir() {
+        anyhow::bail!(
+            "the work_dir {} of the host backend is not a folder",
+            dir.display()
+        );
+    }
+    tracing::warn!(
+        work_dir = %dir.display(),
+        "the host backend runs code as lg itself, with the network and no isolation; the code can read the environment of lg and reach its socket"
+    );
+    Ok(Arc::new(host::HostBackend::new(dir)))
+}
+
+#[cfg(all(feature = "sandbox", not(feature = "host-code")))]
+/// Refuses the `host` backend, because this build has no `host-code`.
+fn host_backend(_dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!(crate::features::missing("backend = \"host\"", "host-code"))
+}
+
+#[cfg(all(feature = "host-code", not(target_os = "linux")))]
+/// Refuses the `host` backend: it runs only on Linux.
+fn host_backend(_dir: Option<PathBuf>) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!(only_on_linux("host"))
 }
 
 #[cfg(feature = "sandbox")]
@@ -172,7 +249,7 @@ pub fn runtime_on(
 /// the network of `config`.
 fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     let policy = match config.backend {
-        SandboxBackend::Process => SandboxPolicy::for_development(),
+        SandboxBackend::Process | SandboxBackend::Host { .. } => SandboxPolicy::for_development(),
         SandboxBackend::Firecracker(_) => SandboxPolicy::default(),
     };
     let network = if config.network {
@@ -180,9 +257,22 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     } else {
         NetworkPolicy::Deny
     };
+    // The code of the host backend runs as `lg`, so it gets the `PATH` of
+    // `lg`. A `PATH` too long for exec falls back to the engine one.
+    let base = match config.backend {
+        SandboxBackend::Host { .. } => std::env::var("PATH")
+            .ok()
+            .filter(|path| {
+                !path.is_empty()
+                    && "PATH=".len() + path.len()
+                        < autumn_harvest::sandbox::request::MAX_EXEC_STRING_BYTES / 2
+            })
+            .unwrap_or_else(|| policy.path_env.clone()),
+        SandboxBackend::Process | SandboxBackend::Firecracker(_) => policy.path_env.clone(),
+    };
     // The `path` folders of the owner come first (ADR
     // `sandbox-path-and-env`).
-    let path_env = config.env.path_env(&policy.path_env);
+    let path_env = config.env.path_env(&base);
     SandboxPolicy {
         network,
         path_env,
@@ -223,6 +313,9 @@ pub fn job_runtime(
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
+        // The config check refuses `[jobs]` with the host backend: a job
+        // would outlive its turn as the owner.
+        SandboxBackend::Host { .. } => anyhow::bail!("the host backend runs no jobs"),
     };
     job_runtime_on(backend, config, limits, running)
 }

@@ -1,0 +1,492 @@
+//! The `host` backend on this machine. These tests never skip: the backend
+//! needs no namespace.
+
+use std::sync::Arc;
+
+use autumn_harvest::sandbox::{SandboxPolicy, SandboxRequest, SandboxRuntime};
+use littleguy_core::{
+    RunEnv, RunLimits, SandboxApprove, SandboxBackend as Kind, SandboxConfig, SandboxFiles,
+    SandboxLimits,
+};
+
+use super::*;
+
+/// The `[sandbox]` of the host backend in `dir`, with `limits` as the
+/// default limits of a call.
+fn config(dir: &Path, limits: RunLimits) -> SandboxConfig {
+    SandboxConfig {
+        backend: Kind::Host {
+            work_dir: Some(dir.to_path_buf()),
+        },
+        network: true,
+        approve: SandboxApprove::Dangerous,
+        files: SandboxFiles::Shared,
+        limits: SandboxLimits {
+            default: limits,
+            max: RunLimits::default(),
+        },
+        env: RunEnv::default(),
+    }
+}
+
+/// A work folder, a scratch root, and a runtime of the host backend on
+/// them with `parent` as the environment of `lg`.
+struct Host {
+    work: tempfile::TempDir,
+    scratch: tempfile::TempDir,
+    runtime: Arc<SandboxRuntime>,
+}
+
+impl Host {
+    fn new(parent: Vec<(OsString, OsString)>, limits: RunLimits) -> Self {
+        let work = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let backend = HostBackend::with_env(
+            work.path().to_path_buf(),
+            scratch.path().to_path_buf(),
+            parent,
+        );
+        let runtime =
+            crate::sandbox::runtime_on(Arc::new(backend), &config(work.path(), limits)).unwrap();
+        Self {
+            work,
+            scratch,
+            runtime,
+        }
+    }
+
+    fn plain() -> Self {
+        Self::new(std::env::vars_os().collect(), RunLimits::default())
+    }
+
+    async fn sh(&self, code: &str) -> SandboxOutcome {
+        self.run(&SandboxRequest::new("sh", code)).await
+    }
+
+    async fn run(&self, request: &SandboxRequest) -> SandboxOutcome {
+        self.runtime
+            .run(request, &CancellationToken::new())
+            .await
+            .unwrap()
+    }
+
+    /// The canonical work folder, as `pwd -P` prints it.
+    fn work_dir(&self) -> PathBuf {
+        self.work.path().canonicalize().unwrap()
+    }
+}
+
+/// Whether the process `pid` is gone, or a zombie that no longer runs.
+fn is_dead(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
+        stat.rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+            == Some("Z")
+    })
+}
+
+#[tokio::test]
+async fn the_code_runs_in_the_work_dir() {
+    let host = Host::plain();
+    let out = host.sh("pwd -P; echo \"$PWD\"").await;
+    assert_eq!(out.status, RunStatus::Exited { code: 0 }, "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    let dir = host.work_dir();
+    assert_eq!(lines.first().copied(), dir.to_str(), "{out:?}");
+    assert_eq!(
+        lines.get(1).copied(),
+        host.work.path().to_str(),
+        "PWD names the work folder"
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_one_call_writes_reaches_the_next_call() {
+    let host = Host::plain();
+    let first = host.sh("echo kept > note.txt").await;
+    assert!(first.success(), "{first:?}");
+    assert_eq!(
+        std::fs::read_to_string(host.work.path().join("note.txt")).unwrap(),
+        "kept\n",
+        "the file is on the disk of the work folder"
+    );
+    let second = host.sh("cat note.txt").await;
+    assert_eq!(second.stdout, "kept\n", "{second:?}");
+}
+
+#[tokio::test]
+async fn the_code_runs_as_the_user_of_lg() {
+    let host = Host::plain();
+    let out = host.sh("id -u; id -g").await;
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            rustix::process::getuid().as_raw().to_string(),
+            rustix::process::getgid().as_raw().to_string()
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn each_secret_of_lg_is_withheld() {
+    for name in [
+        "LG_HOOK_TOKEN",
+        "LG_ANYTHING",
+        "lg_lower",
+        "HARVEST_IDEMPOTENCY_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LG_BRAVE_API_KEY",
+        "LG_SAN_MATEO_KEY",
+        "DISCORD_BOT_TOKEN",
+        "SLACK_BOT_TOKEN",
+        "SLACK_APP_TOKEN",
+        "SLACK_SIGNING_SECRET",
+        "ZERG_MCP_TOKEN",
+        "GITHUB_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "DB_PASSWORD",
+        "PWD",
+    ] {
+        assert!(is_withheld(OsStr::new(name)), "{name}");
+    }
+    for name in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "TERM",
+        "CARGO_HOME",
+        "MONKEY",
+    ] {
+        assert!(!is_withheld(OsStr::new(name)), "{name}");
+    }
+}
+
+#[cfg(feature = "sealed-keys")]
+#[test]
+fn each_known_house_key_is_withheld() {
+    for name in crate::house_keys::KNOWN {
+        assert!(is_withheld(OsStr::new(name)), "{name}");
+    }
+    assert!(is_withheld(OsStr::new(crate::house_keys::KEY_VAR)));
+    assert!(is_withheld(OsStr::new(crate::house_keys::KEY_ID_VAR)));
+    assert!(is_withheld(OsStr::new(crate::house_keys::RETIRED_VAR)));
+}
+
+#[tokio::test]
+async fn the_code_gets_the_environment_of_lg_without_its_secrets() {
+    let pair = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+    let parent = vec![
+        pair("PATH", "/usr/bin:/bin"),
+        pair("HOME", "/home/owner"),
+        pair("KEEP_ME", "yes"),
+        pair("LG_SECRET_THING", "lg-secret"),
+        pair("OPENAI_API_KEY", "sk-openai"),
+        pair("ANTHROPIC_API_KEY", "sk-ant"),
+        pair("MCP_GITHUB_TOKEN", "ghp-secret"),
+        pair("PWD", "/somewhere/else"),
+    ];
+    let host = Host::new(parent, RunLimits::default());
+    let mut request = SandboxRequest::new("sh", "env");
+    request
+        .env
+        .insert(String::from("FROM_CALL"), String::from("1"));
+    let out = host.run(&request).await;
+    assert!(out.success(), "{out:?}");
+    for secret in ["lg-secret", "sk-openai", "sk-ant", "ghp-secret", "LG_"] {
+        assert!(!out.stdout.contains(secret), "{secret}: {}", out.stdout);
+    }
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    for kept in ["KEEP_ME=yes", "HOME=/home/owner", "FROM_CALL=1"] {
+        assert!(lines.contains(&kept), "{kept}: {}", out.stdout);
+    }
+    let pwd = format!("PWD={}", host.work.path().display());
+    assert!(lines.contains(&pwd.as_str()), "{}", out.stdout);
+}
+
+#[tokio::test]
+async fn the_code_gets_the_path_of_lg_after_the_owner_path() {
+    let work = tempfile::tempdir().unwrap();
+    let mut settings = config(work.path(), RunLimits::default());
+    settings.env.path = vec![PathBuf::from("/opt/owner/bin")];
+    let backend = HostBackend::with_env(
+        work.path().to_path_buf(),
+        std::env::temp_dir(),
+        std::env::vars_os(),
+    );
+    let runtime = crate::sandbox::runtime_on(Arc::new(backend), &settings).unwrap();
+    let host_path = std::env::var("PATH").unwrap();
+    assert_eq!(
+        runtime.policy().path_env,
+        format!("/opt/owner/bin:{host_path}")
+    );
+    let out = runtime
+        .run(
+            &SandboxRequest::new("sh", "echo \"$PATH\""),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout.trim(), format!("/opt/owner/bin:{host_path}"));
+}
+
+#[tokio::test]
+async fn a_timeout_kills_the_whole_process_group() {
+    let host = Host::new(
+        std::env::vars_os().collect(),
+        RunLimits {
+            timeout_secs: Some(1),
+            ..RunLimits::default()
+        },
+    );
+    let started = std::time::Instant::now();
+    let out = host
+        .sh("(sleep 2; echo late > late.txt) & echo $! > child.pid; sleep 30")
+        .await;
+    assert_eq!(out.status, RunStatus::TimedOut, "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "it did not wait"
+    );
+    let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
+    assert!(is_dead(&pid), "the background child {pid} still runs");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !host.work.path().join("late.txt").exists(),
+        "the background child wrote after the call"
+    );
+}
+
+#[tokio::test]
+async fn a_background_child_dies_when_the_main_process_exits() {
+    let host = Host::plain();
+    let out = host
+        .sh("(sleep 1; echo late > late.txt) & echo $! > child.pid; echo done")
+        .await;
+    assert!(out.success(), "{out:?}");
+    assert_eq!(out.stdout, "done\n");
+    let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
+    assert!(is_dead(&pid), "the background child {pid} still runs");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!host.work.path().join("late.txt").exists());
+}
+
+#[tokio::test]
+async fn a_cancel_kills_the_run_and_is_an_error() {
+    let host = Host::plain();
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        later.cancel();
+    });
+    let out = host
+        .runtime
+        .run(
+            &SandboxRequest::new("sh", "echo $$ > main.pid; sleep 30"),
+            &cancel,
+        )
+        .await;
+    assert!(matches!(out, Err(SandboxError::Cancelled)), "{out:?}");
+    let pid = std::fs::read_to_string(host.work.path().join("main.pid")).unwrap();
+    assert!(is_dead(&pid), "the code {pid} still runs");
+}
+
+#[tokio::test]
+async fn a_long_or_odd_output_keeps_the_bounds_of_the_plan() {
+    let host = Host::new(
+        std::env::vars_os().collect(),
+        RunLimits {
+            output_kib: Some(1),
+            ..RunLimits::default()
+        },
+    );
+    let request = SandboxRequest::new(
+        "sh",
+        "head -c 5000 /dev/zero | tr '\\0' a; printf 'nul\\000byte\\377' >&2; exit 3",
+    );
+    let plan = host.runtime.policy().plan(&request).unwrap();
+    let out = host.run(&request).await;
+    assert_eq!(out.status, RunStatus::Exited { code: 3 }, "{out:?}");
+    assert!(out.stdout_truncated, "{out:?}");
+    assert_eq!(out.stdout_bytes, 5000);
+    assert!(!out.stderr.contains('\0'), "{out:?}");
+    out.check_bounds(&plan).unwrap();
+}
+
+#[tokio::test]
+async fn the_outputs_come_from_the_work_dir_once_each() {
+    let host = Host::plain();
+    std::fs::create_dir(host.work.path().join("sub")).unwrap();
+    let mut request = SandboxRequest::new("sh", "echo hi > out.txt; echo there > sub/two.txt");
+    request.outputs = vec![
+        String::from("out.txt"),
+        String::from("sub/two.txt"),
+        String::from("missing.txt"),
+        String::from("sub"),
+    ];
+    let out = host.run(&request).await;
+    assert!(out.success(), "{out:?}");
+    let got: Vec<(&str, &[u8])> = out
+        .outputs
+        .iter()
+        .map(|file| (file.path.as_str(), file.content.as_slice()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("out.txt", b"hi\n".as_slice()),
+            ("sub/two.txt", b"there\n".as_slice())
+        ]
+    );
+    let skipped: Vec<(&str, &str)> = out
+        .skipped_outputs
+        .iter()
+        .map(|skip| (skip.path.as_str(), skip.reason.as_str()))
+        .collect();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert_eq!(skipped[0], ("missing.txt", MISSING_OUTPUT_REASON));
+    assert!(out.skipped_outputs[0].is_absent());
+    assert_eq!(skipped[1].0, "sub");
+}
+
+#[tokio::test]
+async fn the_files_of_a_call_sit_beside_the_code_and_leave_with_it() {
+    let host = Host::plain();
+    let mut request = SandboxRequest::new("sh", "cat \"$(dirname \"$0\")/data.txt\"");
+    request.files = vec![autumn_harvest::sandbox::SandboxFile {
+        path: String::from("data.txt"),
+        text: Some(String::from("from the call")),
+        base64: None,
+        executable: false,
+    }];
+    request.stdin = Some(String::from("ignored"));
+    let out = host.run(&request).await;
+    assert_eq!(out.stdout, "from the call", "{out:?}");
+    assert!(
+        !host.work.path().join("data.txt").exists(),
+        "the files of the call stay out of the work folder"
+    );
+    assert_eq!(
+        std::fs::read_dir(host.scratch.path()).unwrap().count(),
+        0,
+        "the scratch folder is gone"
+    );
+}
+
+#[tokio::test]
+async fn stdin_reaches_the_code() {
+    let host = Host::plain();
+    let mut request = SandboxRequest::new("sh", "cat");
+    request.stdin = Some(String::from("piped"));
+    let out = host.run(&request).await;
+    assert_eq!(out.stdout, "piped", "{out:?}");
+}
+
+#[tokio::test]
+async fn a_missing_runtime_command_is_a_denial() {
+    let host = Host::plain();
+    let backend = HostBackend::with_env(
+        host.work.path().to_path_buf(),
+        host.scratch.path().to_path_buf(),
+        Vec::new(),
+    );
+    let mut plan = SandboxPolicy::for_development()
+        .with_network(NetworkPolicy::Allow)
+        .plan(&SandboxRequest::new("sh", "true"))
+        .unwrap();
+    plan.argv[0] = String::from("/no/such/command");
+    let job = SandboxJob {
+        run_id: String::from("r-1"),
+        entropy: [0; 32],
+        plan,
+    };
+    let out = backend.execute(job, CancellationToken::new()).await;
+    assert!(matches!(out, Err(SandboxError::Denied(_))), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_plan_with_no_network_is_refused() {
+    let host = Host::plain();
+    let backend = HostBackend::with_env(
+        host.work.path().to_path_buf(),
+        host.scratch.path().to_path_buf(),
+        Vec::new(),
+    );
+    let plan = SandboxPolicy::for_development()
+        .plan(&SandboxRequest::new("sh", "true"))
+        .unwrap();
+    assert_eq!(plan.network, NetworkPolicy::Deny);
+    let job = SandboxJob {
+        run_id: String::from("r-1"),
+        entropy: [0; 32],
+        plan,
+    };
+    let out = backend.execute(job, CancellationToken::new()).await;
+    assert!(matches!(out, Err(SandboxError::Config(_))), "{out:?}");
+}
+
+#[tokio::test]
+async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
+    let work = tempfile::tempdir().unwrap();
+    let settings = config(work.path(), RunLimits::default());
+    let runtime = crate::sandbox::runtime(&settings).unwrap();
+    assert_eq!(runtime.isolation(), IsolationLevel::Process);
+    assert_eq!(runtime.policy().network, NetworkPolicy::Allow);
+    let out = runtime
+        .run(
+            &SandboxRequest::new("sh", "pwd -P"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout.trim(),
+        work.path().canonicalize().unwrap().to_str().unwrap()
+    );
+    let missing = config(&work.path().join("nope"), RunLimits::default());
+    let error = crate::sandbox::runtime(&missing).unwrap_err().to_string();
+    assert!(error.contains("not a folder"), "{error}");
+}
+
+#[test]
+fn the_host_dir_is_the_work_dir_or_the_current_dir() {
+    let work = tempfile::tempdir().unwrap();
+    let set = config(work.path(), RunLimits::default());
+    assert_eq!(
+        crate::sandbox::host_dir(Some(&set)),
+        Some(work.path().to_path_buf())
+    );
+    let unset = SandboxConfig {
+        backend: Kind::Host { work_dir: None },
+        ..set.clone()
+    };
+    assert_eq!(
+        crate::sandbox::host_dir(Some(&unset)),
+        std::env::current_dir().ok()
+    );
+    let process = SandboxConfig {
+        backend: Kind::Process,
+        ..set
+    };
+    assert_eq!(crate::sandbox::host_dir(Some(&process)), None);
+    assert_eq!(crate::sandbox::host_dir(None), None);
+}
+
+#[cfg(feature = "jobs")]
+#[test]
+fn the_host_backend_runs_no_jobs() {
+    let work = tempfile::tempdir().unwrap();
+    let error = crate::sandbox::job_runtime(
+        &config(work.path(), RunLimits::default()),
+        &RunLimits::default(),
+        1,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("no jobs"), "{error}");
+}

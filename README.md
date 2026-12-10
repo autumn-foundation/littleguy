@@ -919,6 +919,53 @@ and it writes no workspace file back.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.
 
+## Toolchains from the host
+
+With `files = "private"`, `read_only` mounts host folders in the new root
+of each call. `path` puts folders before the `PATH` of each call, and
+`[sandbox.env]` gives each call variables. A variable that the call sets
+wins. So the Rust toolchain of a Sprite builds a project with no setup in
+the script:
+
+```toml
+[sandbox]
+backend = "process"
+files = "private"
+approve = "local"
+read_only = [
+  "/home/sprite/.rustup",          # the toolchain
+  "/home/sprite/.cargo",           # the crates that the Sprite holds
+  "/home/sprite/src/myproject",    # the project
+]
+path = ["/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]
+
+[sandbox.env]
+CARGO_HOME = "/home/sprite/.cargo"
+RUSTC = "/home/sprite/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc"
+RUSTC_WRAPPER = "/lib64/ld-linux-x86-64.so.2"
+RUSTFLAGS = "-Clinker-features=-lld"
+```
+
+The code then runs `cargo build --offline --locked --manifest-path
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+has no `/proc`, so three parts of the toolchain need help:
+
+- The rustup proxies in `~/.cargo/bin` do not start. `path` names the
+  `bin` folder of the toolchain instead.
+- `rustc` does not find its libraries. The loader runs it by path as
+  `RUSTC_WRAPPER`, and then finds them.
+- The `lld` of the toolchain does not start. `RUSTFLAGS` links with the
+  system `cc`.
+
+The build reads only crates that the Sprite has already, since the code
+has no network. `cargo fetch` on the Sprite gets a new one. `rustdoc` and
+`clippy-driver` still need `/proc`, so doc tests and `cargo clippy` fail
+until the engine mounts one (autumn-harvest #3082).
+The engine refuses `LD_*` names and the names that it sets itself (`HOME`,
+`PATH`, `PWD`, `TMPDIR`, `LANG`), so the config check refuses them too.
+[ADR: Sandbox path and env](docs/adr/sandbox-path-and-env.md) explains
+the design.
+
 ## Run it in a container
 
 The `process` sandbox backend runs only on Linux. On a Mac, the container

@@ -22,6 +22,7 @@ fn jobs_config() -> Config {
         approve: SandboxApprove::Local,
         files: littleguy_core::SandboxFiles::Shared,
         limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
     });
     config.jobs = Some(JobsConfig {
         running: 2,

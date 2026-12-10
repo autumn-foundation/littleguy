@@ -1507,6 +1507,14 @@
           ],
           "type": "string"
         },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Variables of each `run_code`, `run_script` and job call. A variable\nthat the call sets wins. The engine names and `LD_*` are refused.",
+          "type": "object"
+        },
         "files": {
           "description": "What files the code of the `process` backend sees: `shared` (the\ndefault) or `private`.",
           "type": [
@@ -1534,6 +1542,16 @@
           "description": "Whether the code may use the network of the backend.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Absolute folders before the `PATH` of each call, such as the `bin`\nfolder of a toolchain in `read_only`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },

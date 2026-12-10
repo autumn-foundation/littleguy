@@ -178,7 +178,8 @@ semantic-reasoning = ["aletheia", "littleguy-stores/semantic-reasoning"]
 council = ["plans", "skills", "littleguy-stores/council"]
 # `[compaction]`: near the request cap, the assistant saves progress notes,
 # and the engine resets the window to the task and the notes (ADR 0043).
-# It adds no crate.
+# The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no
+# crate.
 compaction = []
 # `[research]`: the `sweep` tool reads many sources in read-only `research`
 # runs and returns one short row per source (ADR 0044). It adds no crate.

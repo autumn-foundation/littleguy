@@ -32,6 +32,9 @@ struct Worker {
     /// Whether each request offered `save_progress`, and whether it showed
     /// the restored notes.
     seen: Mutex<Vec<(bool, bool)>>,
+    /// The text of the last save turn, and the `save_progress` description
+    /// that it offered.
+    save_turn: Mutex<Option<(String, String)>>,
 }
 
 fn text_of(message: &ChatMessage) -> String {
@@ -66,7 +69,16 @@ impl Worker {
         let notes = restored(&request.messages);
         self.seen.lock().unwrap().push((offered, notes.is_some()));
         let last = request.messages.last();
-        if last.is_some_and(|m| m.role == ChatRole::User && text_of(m) == RESET_NOTICE) {
+        if let Some(last) =
+            last.filter(|m| m.role == ChatRole::User && text_of(m).starts_with(RESET_NOTICE))
+        {
+            let described = request
+                .tools
+                .iter()
+                .find(|tool| tool.name == SAVE_PROGRESS_TOOL)
+                .map(|tool| tool.description.clone())
+                .unwrap_or_default();
+            *self.save_turn.lock().unwrap() = Some((text_of(last), described));
             self.notices.fetch_add(1, Ordering::SeqCst);
             self.saves.fetch_add(1, Ordering::SeqCst);
             return vec![ContentPart::ToolCall {
@@ -155,6 +167,15 @@ async fn a_long_op_saves_its_notes_resets_and_answers_from_them() {
             "the last request holds the notes"
         );
     }
+    // The save turn counts the failed reads of the op, and `save_progress`
+    // asks for what failed (ADR `a-recap-keeps-what-failed`).
+    let (save_turn, described) = worker.save_turn.lock().unwrap().clone().unwrap();
+    assert!(save_turn.starts_with(RESET_NOTICE));
+    assert!(
+        save_turn.contains("failed in this message: `read_file` "),
+        "the digest names the failed tool: {save_turn}"
+    );
+    assert!(described.ends_with(crate::recap::SAVE_HINT));
     // The agent keeps the notes past the op.
     let state = daemon.state().await.unwrap().unwrap();
     assert_eq!(

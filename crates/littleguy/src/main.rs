@@ -74,6 +74,8 @@ mod projects;
 mod protocol;
 #[cfg(feature = "aletheia")]
 mod recall;
+#[cfg(feature = "compaction")]
+mod recap;
 #[cfg(feature = "refine")]
 mod refine;
 #[cfg(feature = "reflection")]
@@ -91,6 +93,8 @@ mod sprite_task;
 mod stamp;
 mod telemetry;
 mod ticks;
+#[cfg(any(feature = "masking", feature = "compaction"))]
+mod tool_name;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;

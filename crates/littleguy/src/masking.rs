@@ -37,21 +37,12 @@ const KEPT_TOOLS: [&str; 2] = [
     autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
 ];
 
-/// The longest tool name that a placeholder repeats.
-const MAX_NAME_CHARS: usize = 64;
-
 /// The placeholder of a result of `chars` characters from the tool `name`.
 fn placeholder(name: Option<&str>, chars: usize) -> String {
     // A tool name comes from the model. Only a plain name goes into the
     // text, so the placeholder cannot carry other words.
     let tool = name
-        .filter(|name| {
-            !name.is_empty()
-                && name.chars().count() <= MAX_NAME_CHARS
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        })
+        .filter(|name| crate::tool_name::is_plain(name))
         .map_or_else(|| String::from("a tool"), |name| format!("`{name}`"));
     format!(
         "[littleguy hid this result of {tool} from an earlier message to save room: \

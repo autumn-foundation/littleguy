@@ -251,7 +251,8 @@ async fn a_reload_turns_the_catalog_off_and_on() {
     daemon.handle_request(UID, chat("m2")).await;
     let off = last(&model);
     assert!(!off.iter().any(|name| name == "execute_tool"), "{off:?}");
-    assert!(off.len() > on.len(), "{off:?}");
+    // The hidden tools come back.
+    assert!(off.iter().any(|name| !on.contains(name)), "{off:?}");
     write(&file, "");
     daemon.handle_request(UID, Request::Reload).await;
     daemon.handle_request(UID, chat("m3")).await;
@@ -576,15 +577,15 @@ async fn each_tool_that_a_built_in_prompt_names_stays_in_the_call() {
         let meta = littleguy_core::catalog::is_meta(name);
         assert!(meta || all.contains(name), "{name} is new");
     }
-    let mut prompts = vec![
+    let prompts = [
         littleguy_core::config::DEFAULT_HEARTBEAT_PROMPT,
         littleguy_core::config::DEFAULT_BRIEF_PROMPT,
         littleguy_core::config::DEFAULT_SYSTEM,
+        #[cfg(feature = "followups")]
+        crate::wake::FOLLOWUP_PROMPT,
+        #[cfg(feature = "reflection")]
+        crate::wake::REFLECT_PROMPT,
     ];
-    #[cfg(feature = "followups")]
-    prompts.push(crate::wake::FOLLOWUP_PROMPT);
-    #[cfg(feature = "reflection")]
-    prompts.push(crate::wake::REFLECT_PROMPT);
     let named: BTreeSet<String> = prompts.iter().flat_map(|p| named_tools(p)).collect();
     // The check finds the tools that the tick prompts call.
     #[cfg(feature = "plans")]

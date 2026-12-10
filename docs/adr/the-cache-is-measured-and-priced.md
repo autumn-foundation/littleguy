@@ -57,9 +57,13 @@ measured yet. This ADR measures it, and it prices each Claude call.
   proxy may refuse a field it does not know, so another endpoint gets
   none. `ClaudeModel::diagnostics` turns it on or off by hand. The id is
   the response id of the newest assistant turn of the request. The model
-  keeps the id of each response, by the same turn key as the replay of
-  thinking blocks, in a bounded map. The first turn, a turn from before a
-  restart and a trimmed transcript send `null`.
+  keeps the id of each response in a bounded map. The key is the model,
+  Tier 0 and the text and tool-call blocks of the answer. It is looser
+  than the turn key of the thinking replay on purpose: the next op masks
+  old tool results and moves the memory snapshot, and the answer must
+  still find its id there. Two equal answers in one Tier 0 share a key,
+  and the later id wins. The first turn and a turn from before a restart
+  send `null`.
 - **The reason goes to the log and the span.** `claude::cache_miss_reason`
   reads `diagnostics.cache_miss_reason.type` from a plain body or from
   `message_start` of a stream. The adapter logs it under the target

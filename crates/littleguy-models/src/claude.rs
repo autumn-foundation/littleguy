@@ -263,7 +263,8 @@ impl ClaudeModel {
             self.turns.get(before, visible)
         });
         if self.diagnostics.unwrap_or(self.endpoint == ENDPOINT) {
-            let previous = newest_turn_key(request, &self.model).and_then(|key| self.ids.get(&key));
+            let previous =
+                newest_answer_key(request, &self.model).and_then(|key| self.ids.get(&key));
             body["diagnostics"] = json!({"previous_message_id": previous});
         }
         body
@@ -284,7 +285,7 @@ impl ClaudeModel {
         let response = parse_response(body)?;
         let context = turn_context(request, &self.model);
         if let Some(id) = body["id"].as_str() {
-            let key = turn_key(&context, &visible(&turn_blocks(body)));
+            let key = answer_key(request, &self.model, &visible(&turn_blocks(body)));
             self.ids.put(key, id.to_owned());
         }
         let messages = sent["messages"].as_array().map_or(&[][..], Vec::as_slice);
@@ -371,6 +372,29 @@ pub fn cache_writes(body: &Value) -> CacheWrites {
 /// A token count of a usage, or 0. A count past `u32::MAX` saturates.
 fn count(value: &Value) -> u32 {
     u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
+}
+
+/// The key of the response id of an answer: `model`, the Tier 0 of
+/// `request`, and the text and tool-call blocks of the answer.
+///
+/// It is looser than the [`turn_key`] on purpose. The next op masks old
+/// tool results and moves the memory snapshot, so the context before an
+/// answer changes, but the answer stays the same answer. Two answers with
+/// the same blocks in one Tier 0 share a key. The later id then wins, and
+/// a diagnostic compares against that response. No request fails for it.
+fn answer_key(request: &ChatRequest, model: &str, shown: &[Value]) -> String {
+    let text = system_text(request).join("\n\n");
+    let (tier_0, _) = split_snapshot(&text);
+    crate::turn_store::hashed(&json!([model, tier_0, shown]).to_string())
+}
+
+/// The [`answer_key`] of the newest assistant message of `request` to
+/// `model`. `None` when the request holds no assistant message.
+fn newest_answer_key(request: &ChatRequest, model: &str) -> Option<String> {
+    let messages = wire_messages(request);
+    let newest = messages.iter().rev().find(|m| m["role"] == "assistant")?;
+    let shown = newest["content"].as_array().cloned().unwrap_or_default();
+    Some(answer_key(request, model, &shown))
 }
 
 /// The turn key of the newest assistant turn of `request` to `model`, as
@@ -1939,9 +1963,9 @@ mod tests {
             .push(ChatMessage::text(ChatRole::User, "And now?"));
         let body = model.body(&next);
         assert_eq!(body["diagnostics"]["previous_message_id"], "msg_1");
-        // Another conversation with the same answer text finds no id.
+        // Another system prompt with the same answer text finds no id.
         let mut other = next.clone();
-        other.messages[1] = ChatMessage::text(ChatRole::User, "Run experiment 2.");
+        other.messages[0] = ChatMessage::text(ChatRole::System, "You are a critic.");
         assert_eq!(
             model.body(&other)["diagnostics"]["previous_message_id"],
             Value::Null
@@ -2543,6 +2567,34 @@ mod tests {
         assert_eq!(replayed(&next), [false, false, false]);
         assert_eq!(snapshot_at(&next), Some(sent(&next).len() - 1));
         assert_placed(&next);
+    }
+
+    #[test]
+    fn a_new_op_names_the_previous_answer_after_the_snapshot_moves() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let before = memory(SnapshotAccess::Edit, "before");
+        let after = memory(SnapshotAccess::Edit, "after");
+        let model = ClaudeModel::new("sk-test");
+        let mut history = vec![user("one")];
+        history.extend(round("toolu_1", "read_file"));
+        let mut done = thought("sig", "done one", DEFAULT_MODEL);
+        done["id"] = json!("msg_1");
+        finish(&model, &remembering(&before, history.clone()), &done);
+        // The next op masks the old result, edits the memory and moves the
+        // snapshot past its own opening. The answer is the same answer.
+        if let ContentPart::ToolResult { content, .. } = &mut history[2].content[0] {
+            *content = "[masked]".into();
+        }
+        history.extend([answer("done one"), user("two")]);
+        let body = model.body(&remembering(&after, history.clone()));
+        assert_eq!(body["diagnostics"]["previous_message_id"], "msg_1");
+        // Another Tier 0 is another conversation, so it finds no id.
+        let mut other = remembering(&after, history);
+        other.messages[0] = ChatMessage::text(ChatRole::System, "You are someone else.");
+        assert_eq!(
+            model.body(&other)["diagnostics"]["previous_message_id"],
+            Value::Null
+        );
     }
 
     #[test]

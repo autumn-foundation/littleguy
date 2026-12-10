@@ -56,11 +56,16 @@ config file and no `USER`, the owner is `lg`. With no `HOME`, there is no
 default file, so the task runs on the defaults. The text of
 `LG_CONFIG_TOML` is parsed in memory: `lg serve` writes it to its data
 folder, where a running daemon reloads it, and a task must not change it.
-So that text names no folder. A config file does: the folders beside it
-work as in `lg serve`. The skills folder defaults to `skills/` beside the
-file and the scripts folder to `scripts/`, unless `[skills]` or
-`[scripts]` names one, and a relative `[projects] dir` starts there.
-`lg run` arms no config watcher, so it never reloads or writes the file.
+The folder of the config is the one that `lg serve` uses: the folder of
+the config file, of the default file even before it exists, or the data
+folder for the text of `LG_CONFIG_TOML`, where `lg serve` writes it. So a
+deployment that moves from `lg serve` to `lg run` keeps its skills. The
+skills folder defaults to `skills/` in that folder and the scripts folder
+to `scripts/`, unless `[skills]` or `[scripts]` names one, and a relative
+`[projects] dir` starts there. With no `HOME`, the defaults and the text
+have no folder: no skills or scripts folder by default, and a relative
+`[projects] dir` starts at the working folder. `lg run` arms no config
+watcher, so it never reloads or writes the file.
 
 **The daemon readies itself once before the op**, as the first tick and
 each job of `lg serve` do. It reads the marks of outside text and of a

@@ -83,7 +83,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         MessageId::new(id.clone()).context("--message-id")?;
     }
     let user = std::env::var("USER").ok();
-    let RunConfig { mut config, file } = run_config(args.serve.config.as_deref(), env, user)?;
+    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
     crate::features::check(&config)?;
     refuse_unstarted(&config)?;
     if let Some(steps) = args.max_steps {
@@ -99,7 +99,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, file.as_deref(), &serve, &place.db, uid) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -178,8 +178,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
 }
 
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
-/// finished before its answer. The folders beside the config `file` work
-/// as under `lg serve`, but nothing watches or reloads the file. Then the
+/// finished before its answer. The folders in the config `folder` work as
+/// under `lg serve`, but nothing watches or reloads a config file. Then the
 /// daemon readies itself for the op, as the first tick of `lg serve` does.
 ///
 /// # Errors
@@ -188,7 +188,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
 /// part of the daemon does not open.
 async fn open(
     config: &Config,
-    file: Option<&Path>,
+    folder: Option<&Path>,
     serve: &ServeArgs,
     db: &Path,
     uid: u32,
@@ -198,7 +198,7 @@ async fn open(
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
     let extras = crate::shared_extras(config, serve, db, &keys, None).await?;
     let daemon = daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops();
-    let mut daemon = match file.and_then(Path::parent) {
+    let mut daemon = match folder {
         Some(folder) => crate::with_config_folder(daemon, folder),
         None => daemon,
     };
@@ -358,6 +358,11 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 /// running daemon reloads it, and a task must not change that file. With no
 /// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
 /// takes its default. With no `HOME`, there is no default file to read.
+///
+/// The folder of the config is the one that `lg serve` uses: the folder of
+/// the file, of the default file even before it exists, or the data folder
+/// for the text of `LG_CONFIG_TOML`. With no `HOME`, the defaults and the
+/// text have no folder.
 fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
     if let Some(text) = &env.config_text {
         if explicit.is_some() {
@@ -365,20 +370,28 @@ fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Resul
         }
         let config =
             Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
-        return Ok(RunConfig { config, file: None });
+        return Ok(RunConfig {
+            config,
+            folder: env.data().ok(),
+        });
     }
     if let Some(path) = explicit {
         return Ok(RunConfig {
             config: Config::load(path)?,
-            file: Some(path.to_path_buf()),
+            folder: path.parent().map(Path::to_path_buf),
         });
     }
-    if let Ok(path) = env.config()
+    let default = env.config().ok();
+    let folder = default
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    if let Some(path) = default
         && path.exists()
     {
         return Ok(RunConfig {
             config: Config::load(&path)?,
-            file: Some(path),
+            folder,
         });
     }
     let owner = user
@@ -386,18 +399,21 @@ fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Resul
         .unwrap_or_else(|| String::from(DEFAULT_OWNER));
     Ok(RunConfig {
         config: Config::for_owner(OwnerName::new(owner)?),
-        file: None,
+        folder,
     })
 }
 
-/// The config of a task, and the file that it came from.
+/// The config of a task, and the folder of its skills, its scripts and
+/// its projects.
 #[derive(Debug)]
 struct RunConfig {
     /// The config.
     config: Config,
-    /// The file, or `None` for the text of `LG_CONFIG_TOML` and for the
-    /// built-in defaults.
-    file: Option<PathBuf>,
+    /// The folder of the config file, or the data folder for the text of
+    /// `LG_CONFIG_TOML`. `None` with no `HOME`: then the skills and the
+    /// scripts take no default folder, and a relative `[projects] dir`
+    /// starts at the working folder.
+    folder: Option<PathBuf>,
 }
 
 /// The sections of `config` whose service `lg run` never starts. Each one

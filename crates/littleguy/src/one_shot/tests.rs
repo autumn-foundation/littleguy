@@ -29,8 +29,8 @@ fn with_no_config_the_owner_is_the_user_else_lg() {
     let homeless = Env::default();
     let loaded = run_config(None, &homeless, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
-    // The built-in defaults come from no file, so no folder is beside it.
-    assert_eq!(loaded.file, None);
+    // With no home, there is no folder of a default file.
+    assert_eq!(loaded.folder, None);
     let loaded = run_config(None, &homeless, Some(String::from(" "))).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
     let loaded = run_config(None, &homeless, Some(String::from("ana"))).unwrap();
@@ -42,10 +42,12 @@ fn with_no_config_the_owner_is_the_user_else_lg() {
     };
     let loaded = run_config(None, &home, Some(String::from("ana"))).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "ana");
-    assert_eq!(loaded.file, None);
+    // `lg serve` uses the folder of the default file before the file
+    // exists, so a task does too.
+    assert_eq!(loaded.folder, Some(dir.path().join(".config/littleguy")));
 }
 
-/// The file that a task read names the folder of its skills, its scripts
+/// The folder of the file that a task read holds its skills, its scripts
 /// and its projects, as for `lg serve`.
 #[test]
 fn the_default_file_and_an_explicit_file_are_read_and_reported() {
@@ -59,13 +61,13 @@ fn the_default_file_and_an_explicit_file_are_read_and_reported() {
     std::fs::write(&default, "owner = \"dora\"\n").unwrap();
     let loaded = run_config(None, &env, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "dora");
-    assert_eq!(loaded.file, Some(default));
+    assert_eq!(loaded.folder, default.parent().map(Path::to_path_buf));
     let explicit = dir.path().join("other.toml");
     std::fs::write(&explicit, "owner = \"eve\"\nmax_steps = 9\n").unwrap();
     let loaded = run_config(Some(&explicit), &env, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "eve");
     assert_eq!(loaded.config.max_steps, Some(9));
-    assert_eq!(loaded.file, Some(explicit));
+    assert_eq!(loaded.folder, Some(dir.path().to_path_buf()));
 }
 
 #[test]
@@ -78,10 +80,16 @@ fn the_config_text_of_the_environment_is_read_in_memory() {
     };
     let loaded = run_config(None, &env, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "fay");
-    // The text comes from no file, so no folder is beside it.
-    assert_eq!(loaded.file, None);
-    // `lg serve` writes the text to its data folder. A task writes nothing.
+    // `lg serve` writes the text to its data folder and uses that folder.
+    // A task uses the folder too, but writes nothing.
+    assert_eq!(loaded.folder, Some(dir.path().join("littleguy")));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // With no home, the text has no folder.
+    let homeless = Env {
+        config_text: env.config_text.clone(),
+        ..Env::default()
+    };
+    assert_eq!(run_config(None, &homeless, None).unwrap().folder, None);
     let error = run_config(Some(Path::new("/c.toml")), &env, None).unwrap_err();
     assert!(error.to_string().contains("not both"), "{error}");
     let bad = Env {

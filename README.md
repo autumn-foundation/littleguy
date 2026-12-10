@@ -1159,11 +1159,16 @@ the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. With no config
 file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
 defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
-The folders beside a config file work as in `lg serve`: `skills/` and
-`scripts/` unless `[skills]` or `[scripts]` names one, and a relative
-`[projects] dir` starts there. Nothing watches or reloads the file. With
-`[refine]`, the skills of the folder reach the overlay once, before the
-op, as the first tick of `lg serve` puts them there.
+The folder of the config works as in `lg serve`: `skills/` and
+`scripts/` in it unless `[skills]` or `[scripts]` names one, and a
+relative `[projects] dir` starts there. It is the folder of the config
+file, of the default file even before it exists, or the data folder
+(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, where `lg serve` writes
+the text. With no `HOME`, there is no such folder: no skills or scripts
+folder by default, and a relative `[projects] dir` starts at the working
+folder. Nothing watches or reloads the file. With `[refine]`, the skills
+of the folder reach the overlay once, before the op, as the first tick of
+`lg serve` puts them there.
 
 - **The database.** Without `--db`, each task runs on a fresh database
   in a private folder (`0700`) under the temp folder, so it starts a new

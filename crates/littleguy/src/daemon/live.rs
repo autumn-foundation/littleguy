@@ -30,12 +30,14 @@ pub enum Piece {
     Text(String),
     /// A tool call starts or ends. Only a reader that asks for tool pieces
     /// gets one (ADR `the-assistant-in-an-editor`).
+    #[cfg(feature = "acp")]
     Tool(ToolPiece),
     /// The answer of the daemon. It is the last piece.
     Answer(Response),
 }
 
 /// A tool call of the watched run, as an editor shows it.
+#[cfg(feature = "acp")]
 pub type ToolPiece = crate::protocol::ToolPiece;
 
 /// One reader of live pieces.
@@ -89,6 +91,7 @@ impl Live {
     }
 
     /// Sends the live text and the tool calls of `message_id` to `reader`.
+    #[cfg(feature = "acp")]
     pub fn watch_tools(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
         self.watch_as(message_id, reader, true);
     }
@@ -120,6 +123,7 @@ impl Live {
 
     /// A tool call of `run_id` starts or ends. Only the reader of the op of
     /// the current message gets it, and only when it asked for tool pieces.
+    #[cfg(feature = "acp")]
     pub fn tool(&self, run_id: &str, piece: ToolPiece) {
         if let Some(reader) = self.reader_of(run_id, true) {
             // A sink must not block. A full or closed reader loses the piece.

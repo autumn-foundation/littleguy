@@ -1026,6 +1026,7 @@ pub struct ToolPiece {
 }
 
 /// The most characters of the input or the output of a [`ToolPiece`].
+#[cfg(feature = "acp")]
 pub const MAX_TOOL_PIECE_CHARS: usize = 2_000;
 
 /// What one op spent: the model calls that its drive recorded in the cost

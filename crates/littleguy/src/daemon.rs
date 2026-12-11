@@ -4022,6 +4022,7 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
     match piece {
         live::Piece::Restart => Some(crate::protocol::Piece::Restart),
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
+        #[cfg(feature = "acp")]
         live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
         live::Piece::Answer(_) => None,
     }

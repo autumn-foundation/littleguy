@@ -8,7 +8,8 @@
 //! comes from another source, as a chat service message does, so it is an
 //! op and no turn. Then it reads the listing of the past conversations and
 //! opens four of them: the oldest, the middle one, the newest past one and
-//! the live one. Last it opens the conversation of the most turns alone.
+//! the live one. Then it opens the conversation of the most turns alone,
+//! and finds a phrase of every turn, of one turn and of none.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -427,6 +428,34 @@ fn pages(socket: &Path, report: &mut String) -> Result<()> {
     )
 }
 
+/// The finds of the harness: a phrase in every turn, a phrase in one
+/// turn, and a phrase in none.
+const FINDS: [&str; 3] = ["Lisbon trip", "Turn 7:", "dentist"];
+
+/// Asks each of [`FINDS`] once, and reports them as one phase. A find
+/// that fails stops the run.
+fn finds(socket: &Path, report: &mut String) -> Result<()> {
+    let before = snapshot(socket)?;
+    let mut hits = Vec::with_capacity(FINDS.len());
+    for words in FINDS {
+        let answer = ask(
+            socket,
+            &serde_json::json!({"kind": "find_past", "words": words}),
+        )?;
+        let Some(found) = answer["hits"].as_array() else {
+            bail!("the find of {words:?} failed: {answer}");
+        };
+        hits.push(found.len());
+    }
+    let after = snapshot(socket)?;
+    phase(
+        report,
+        &format!("Find in the past conversations ({FINDS:?}, {hits:?} hits)"),
+        &before,
+        &after,
+    )
+}
+
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let lg_bin = build_lg(root)?;
@@ -458,6 +487,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         args.turns
     )?;
     let ids = reads(&socket, &mut report)?;
+    finds(&socket, &mut report)?;
     pages(&socket, &mut report)?;
     phase(
         &mut report,

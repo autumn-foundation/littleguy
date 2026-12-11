@@ -86,5 +86,9 @@ required-features = ["history"]
 name = "conversation_open_statements"
 required-features = ["history"]
 
+[[test]]
+name = "find_stops_at_the_cap"
+required-features = ["history-find"]
+
 [lints]
 workspace = true

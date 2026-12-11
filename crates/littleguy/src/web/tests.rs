@@ -2414,6 +2414,59 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
     missing.assert_body_contains("no past conversation has the id 99999");
 }
 
+#[cfg(feature = "history-find")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_finds_the_turns_that_hold_some_words() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong <b>tea</b>")] {
+        rig.handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: String::from(text),
+            })
+            .await
+            .unwrap();
+    }
+    rig.handle.ask(Request::NewConversation).await.unwrap();
+    rig.handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-3-1"),
+            text: String::from("coffee"),
+        })
+        .await
+        .unwrap();
+
+    let listing = rig.client.get("/history").send().await;
+    assert_eq!(listing.selector_count("form.find input[name=find]"), 1);
+    let found = rig.client.get("/history?find=TEA").send().await;
+    found.assert_status(200);
+    assert_eq!(found.selector_count("ul.found li"), 2);
+    assert_eq!(found.selector_count("ul.found mark"), 2);
+    // The text of the owner shows as text, never as markup.
+    found.assert_body_contains("oolong &lt;b&gt;");
+    let links: Vec<String> = found
+        .selector_attr("ul.found a", "href")
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        links.iter().all(|link| link.starts_with("/history/")),
+        "{links:?}"
+    );
+    assert_eq!(
+        found.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box keeps the words"
+    );
+
+    let none = rig.client.get("/history?find=matcha").send().await;
+    none.assert_body_contains("No turn that you wrote holds");
+    // Blank words list the conversations.
+    let blank = rig.client.get("/history?find=+").send().await;
+    assert_eq!(blank.selector_count("ul.conversations li"), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tick_hook_ticks_the_owner_and_says_when_it_stopped() {
     let rig = rig(&hooked("127.0.0.1:0")).await;

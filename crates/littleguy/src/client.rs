@@ -303,6 +303,7 @@ pub fn render(response: &Response) -> (String, bool) {
             partial,
         } => (render_conversations(entries, *keep_days, *partial), true),
         Response::Conversation { turns, .. } => (render_past(turns), true),
+        Response::FoundPast { phrase, hits, more } => (render_found(phrase, hits, *more), true),
         Response::Workspace { files } => (render_workspace(files), true),
         Response::Plans {
             goals,
@@ -784,6 +785,39 @@ fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: 
     lines.join("\n")
 }
 
+/// The turns that hold a phrase, one line each, the newest first (ADR
+/// `the-owner-finds-a-past-conversation`). Each line names its
+/// conversation, so `lg history <id>` opens it, and marks the hit.
+fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) -> String {
+    if hits.is_empty() {
+        return format!("no turn of a past conversation holds \"{phrase}\"");
+    }
+    let mut lines: Vec<String> = hits
+        .iter()
+        .map(|hit| {
+            let snippet = &hit.snippet;
+            format!(
+                "{}  #{}{}  {}{}[{}]{}{}",
+                ahead_time(hit.at_ms),
+                hit.conversation,
+                if hit.live { " (now)" } else { "" },
+                if snippet.cut_before { "…" } else { "" },
+                snippet.before,
+                snippet.hit,
+                snippet.after,
+                if snippet.cut_after { "…" } else { "" },
+            )
+        })
+        .collect();
+    if more {
+        lines.push(format!(
+            "older turns hold it too; the newest {} show",
+            hits.len()
+        ));
+    }
+    lines.join("\n")
+}
+
 /// The sentence that says how long a past conversation stays.
 #[must_use]
 pub fn keep_line(keep_days: u32) -> String {
@@ -939,6 +973,50 @@ mod tests {
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
+
+    #[test]
+    fn a_find_marks_each_hit_and_names_its_conversation() {
+        use littleguy_core::find::{Hit, Snippet};
+        assert_eq!(
+            render_found("tea", &[], false),
+            "no turn of a past conversation holds \"tea\""
+        );
+        let hits = [
+            Hit {
+                conversation: 9,
+                seq: 12,
+                // 2026-11-09T06:00:00Z.
+                at_ms: 1_794_204_000_000,
+                live: true,
+                snippet: Snippet {
+                    before: String::from("green "),
+                    hit: String::from("Tea"),
+                    after: String::from(" please"),
+                    cut_before: true,
+                    cut_after: false,
+                },
+            },
+            Hit {
+                conversation: 3,
+                seq: 3,
+                at_ms: 1_794_204_000_000 - 3_600_000,
+                live: false,
+                snippet: Snippet {
+                    before: String::new(),
+                    hit: String::from("tea"),
+                    after: String::from(" time"),
+                    cut_before: false,
+                    cut_after: true,
+                },
+            },
+        ];
+        assert_eq!(
+            render_found("tea", &hits, true),
+            "2026-11-09 06:00 UTC  #9 (now)  …green [Tea] please\n\
+             2026-11-09 05:00 UTC  #3  [tea] time…\n\
+             older turns hold it too; the newest 2 show"
         );
     }
 

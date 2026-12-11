@@ -26,6 +26,8 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "history-find")]
+mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod scripts;
@@ -741,20 +743,42 @@ async fn files_view(web: &Owner, path: Option<&str>) -> Markup {
     }
 }
 
+/// The query of the History page.
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    /// The words to find (ADR `the-owner-finds-a-past-conversation`).
+    find: Option<String>,
+}
+
 /// The past conversations of the web and the CLI, newest first (ADR
 /// 0039). The page says how long they stay, so a short list never looks
-/// like lost history.
+/// like lost history. With `find`, it lists the turns that hold the words
+/// instead.
 #[get("/history")]
-async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
+async fn history(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
     let web = match signed(&state, &session, false).await {
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let listing = ask(&web, Request::Conversations).await;
+    let words = query.find.filter(|words| !words.trim().is_empty());
     let count = unread::count(&web).await;
+    if let Some(found) = found_past(&web, words.as_deref()).await {
+        let body = html! {
+            (bar(csrf.token(), "/history", count))
+            main.history { (found) }
+        };
+        return page(&unread::titled("History", count), Some(csrf.token()), &body).into_response();
+    }
+    let listing = ask(&web, Request::Conversations).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
         main.history {
+            (find_box(None))
             @match &listing {
                 Answer::Conversations { entries, keep_days, partial } => {
                     p.note.keep { (crate::client::keep_line(*keep_days)) }
@@ -787,6 +811,37 @@ async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToke
         }
     };
     page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
+}
+
+/// The find box with the turns that hold `words`. `None` with no words,
+/// so the page lists the conversations.
+#[cfg(feature = "history-find")]
+async fn found_past(web: &Owner, words: Option<&str>) -> Option<Markup> {
+    let words = words?;
+    let found = find::found(web, words).await;
+    Some(html! { (find::find_box(Some(words))) (found) })
+}
+
+/// A build without the find lists the conversations for any query.
+#[cfg(not(feature = "history-find"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the build with the find asks the daemon, which waits"
+)]
+async fn found_past(_web: &Owner, _words: Option<&str>) -> Option<Markup> {
+    None
+}
+
+/// The find box of the History page, in a build with the find.
+#[cfg(feature = "history-find")]
+fn find_box(words: Option<&str>) -> Markup {
+    find::find_box(words)
+}
+
+/// No find box in a build without the find.
+#[cfg(not(feature = "history-find"))]
+fn find_box(_words: Option<&str>) -> Markup {
+    html! {}
 }
 
 /// The first text of a conversation as its title: one line, cut for the

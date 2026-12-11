@@ -72,12 +72,10 @@ pub struct Settings {
 }
 
 /// The copy of the running config that the trials read. A reload writes
-/// it again: the reloaded file, with each section that waits for a
-/// restart taken from the file that the daemon started with.
+/// it again: the text that the reload accepted, with each section that
+/// waits for a restart taken from the file that the daemon started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigCopy {
-    /// The config file of the daemon.
-    pub from: PathBuf,
     /// The copy that the trials read.
     pub to: PathBuf,
     /// The text of the config file when the daemon started.
@@ -85,18 +83,16 @@ pub struct ConfigCopy {
 }
 
 impl ConfigCopy {
-    /// Writes the copy from the file as it is now, and returns the digest
-    /// of what it wrote. A file that does not read keeps the copy as it
-    /// was, and the digest of that copy.
-    fn refresh(&self) -> String {
-        let running = std::fs::read_to_string(&self.from)
-            .map_err(anyhow::Error::from)
-            .and_then(|reloaded| {
-                littleguy_core::reload::running_text(&self.started, &reloaded)
-                    .map_err(anyhow::Error::from)
-            });
+    /// Writes the copy from `accepted`, the text of the last reload, and
+    /// returns the digest of the copy. With no reload yet, or a text that
+    /// does not parse, the copy keeps its text. It never reads the config
+    /// file again, which may have changed since the reload.
+    fn refresh(&self, accepted: Option<&str>) -> String {
+        let running =
+            accepted.map(|reloaded| littleguy_core::reload::running_text(&self.started, reloaded));
         match running {
-            Ok(text) => {
+            None => {}
+            Some(Ok(text)) => {
                 // A trial may read the copy now, so the new text moves in
                 // whole.
                 let next = self.to.with_extension("toml.next");
@@ -106,8 +102,8 @@ impl ConfigCopy {
                     tracing::warn!(%error, "the config copy of the skill evals did not update");
                 }
             }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "the config copy of the skill evals keeps its text");
+            Some(Err(error)) => {
+                tracing::warn!(%error, "the config copy of the skill evals keeps its text");
             }
         }
         std::fs::read(&self.to).map_or_else(|_| String::new(), |bytes| digest([bytes.as_slice()]))
@@ -260,24 +256,30 @@ impl Link {
         self
     }
 
-    /// Writes the config copy again, and returns its digest, or an empty
-    /// one with no copy.
+    /// Writes the config copy from `accepted`, the text of the last
+    /// reload, and returns its digest, or an empty one with no copy.
     #[must_use]
-    pub fn config_digest(&self) -> String {
+    pub fn config_digest(&self, accepted: Option<&str>) -> String {
         self.copy
             .as_ref()
-            .map(ConfigCopy::refresh)
+            .map(|copy| copy.refresh(accepted))
             .unwrap_or_default()
     }
 
-    /// Writes the config copy again, and sends the settings of `config`
-    /// and the skills folder `dir`, when they changed.
-    pub fn update(&self, config: &littleguy_core::Config, dir: Option<PathBuf>) {
+    /// Writes the config copy from `accepted`, the text that the last
+    /// reload accepted, and sends the settings of `config` and the skills
+    /// folder `dir`, when they changed.
+    pub fn update(
+        &self,
+        config: &littleguy_core::Config,
+        accepted: Option<&str>,
+        dir: Option<PathBuf>,
+    ) {
         let settings = Settings {
             evals: config.skills.evals,
             skills_dir: dir,
             model: (self.label)(&config.model),
-            config: self.config_digest(),
+            config: self.config_digest(accepted),
         };
         self.tx.send_if_modified(|current| {
             let changed = *current != settings;

@@ -1698,8 +1698,6 @@ fn run_flags(args: &ServeArgs) -> Vec<std::ffi::OsString> {
 struct Snapshot {
     /// The copy, beside the database.
     file: PathBuf,
-    /// The config file, as an absolute path.
-    original: PathBuf,
     /// The text of the config file at start.
     started: String,
     /// The folder of the original config. Relative paths of the config,
@@ -1728,7 +1726,6 @@ fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
     Ok(Some(Snapshot {
         file: copy,
-        original,
         started: text,
         folder,
     }))
@@ -1953,7 +1950,6 @@ async fn start_owner(
                 model_label(args.clone()),
             )
             .with_config_copy(snapshot.map(|snapshot| skill_evals::ConfigCopy {
-                from: snapshot.original,
                 to: snapshot.file,
                 started: snapshot.started,
             })),
@@ -2392,11 +2388,20 @@ mod tests {
             std::sync::Arc::new(|_: &littleguy_core::ModelConfig| String::from("m")),
         )
         .with_config_copy(Some(crate::skill_evals::ConfigCopy {
-            from: snapshot.original,
             to: copy.clone(),
             started: snapshot.started,
         }));
-        let digest = link.config_digest();
+        assert_eq!(
+            link.config_digest(None),
+            link.config_digest(None),
+            "no reload keeps the copy"
+        );
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("\"a\""));
+        // The copy takes the text that the reload accepted, never the file
+        // as it is later.
+        let accepted = "system = \"new\"\n[model]\nname = \"b\"\n";
+        std::fs::write(&file, "system = \"later\"\n").unwrap();
+        let digest = link.config_digest(Some(accepted));
         let running = std::fs::read_to_string(&copy).unwrap();
         assert!(
             running.contains("\"new\"") && running.contains("\"a\""),
@@ -2404,7 +2409,7 @@ mod tests {
         );
         assert_eq!(digest.len(), 64);
         assert_eq!(
-            link.config_digest(),
+            link.config_digest(Some(accepted)),
             digest,
             "the same config, the same digest"
         );

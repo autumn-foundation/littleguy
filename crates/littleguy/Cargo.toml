@@ -65,7 +65,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "otel", "ahead", "lately"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "otel", "ahead", "lately", "trajectory"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -109,6 +109,11 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]
+# `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`,
+# as its user, in a work folder that keeps its files, with the network and
+# no namespace. For a throwaway task container only (ADR
+# `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`.
+host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.
 plans = ["littleguy-stores/plans"]
@@ -146,6 +151,22 @@ clock = []
 # `mask_tool_results_over` characters becomes a placeholder once the model
 # answered its message (ADR `old-tool-results-are-masked`).
 masking = []
+# The head of the window moves in jumps of about half the window, not one
+# message at a time, so the provider cache of the conversation holds across
+# messages; `steady_window = false` turns it off (ADR
+# `the-window-moves-in-halves`).
+steady-window = ["dep:sha2"]
+# Each model call sends the core tools and three meta tools:
+# `discover_tools`, `describe_tool` and `execute_tool`. A model lens hides
+# the other tools and unwraps each `execute_tool` call before the engine
+# (ADR `tools-behind-a-catalog`).
+catalog = []
+# One op as an ATIF trajectory, the `trajectory.json` of Harbor: the
+# system prompt, the message, each model reply with its tool calls and
+# their results, and the tokens and the cost of each call. It reads the
+# engine history of the op from the runtime database (ADR
+# `a-trajectory-for-each-op`). It adds no crate.
+trajectory = []
 # `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or
 # any collector. Each hook, chat and wake is one trace, through the engine
 # and each model and tool call (ADR `opentelemetry`).
@@ -186,8 +207,10 @@ fact-overwrite = []
 # crate.
 compaction = []
 # `[research]`: the `sweep` tool reads many sources in read-only `research`
-# runs and returns one short row per source (ADR 0044). It adds no crate.
-research = []
+# runs and returns one short row per source (ADR 0044). The first call of a
+# wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It
+# adds `sha2` for the key of the prefix.
+research = ["dep:sha2"]
 # `[refine]` and `lg refine`: profile overlays that the model proposes and
 # the owner activates. It adds no crate.
 refine = []
@@ -252,6 +275,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 

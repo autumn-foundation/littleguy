@@ -99,6 +99,12 @@ fn masks_over(config: &Config) -> Option<usize> {
     }
 }
 
+/// Whether the tools that are not core wait behind the meta tools (ADR
+/// `tools-behind-a-catalog`). A build without the feature has no catalog.
+fn catalog_on(config: &Config) -> bool {
+    cfg!(feature = "catalog") && config.tools.catalog_on()
+}
+
 /// Whether the environment variable `name` holds a value. Only that.
 fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
@@ -144,6 +150,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "clock": config.clock_on(),
             // null is off.
             "mask_tool_results_over": masks_over(config),
+            // false when the build or the config sends the whole window.
+            "steady_window": cfg!(feature = "steady-window") && config.steady_window_on(),
         },
         "tools": {
             "web_fetch": config.tools.web_fetch,
@@ -153,6 +161,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "runs": config.tools.runs,
             "plans": config.tools.plans,
             "fetch_max_chars": config.tools.fetch_max_chars,
+            "catalog": catalog_on(config),
+            "catalog_keep": config.tools.catalog_keep,
         },
         "memory": {
             "enabled": config.memory.enabled,
@@ -190,6 +200,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_steps_per_item": section.max_steps_per_item.map(std::num::NonZeroU32::get),
             "concurrency": section.concurrency.get(),
             "max_items": section.max_items.map(std::num::NonZeroU32::get),
+            "warm_first": section.warm_first,
+            "warm_wait_secs": section.warm_wait.as_secs(),
         })),
         "refine": config.refine.as_ref().map(|refine| json!({"messages": refine.messages})),
         "skills": {
@@ -230,8 +242,10 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "backend": match sandbox.backend {
                 SandboxBackend::Process => "process",
                 SandboxBackend::Firecracker(_) => "firecracker",
+                SandboxBackend::Host { .. } => "host",
             },
             "network": sandbox.network,
+            "approve": sandbox.approve,
         })),
         "mcp_servers": config.mcp.iter().map(|server| json!({
             "id": server.id,
@@ -384,6 +398,36 @@ mod tests {
         assert_eq!(value["research"]["max_tokens_per_call"], 640_000);
         assert_eq!(value["research"]["concurrency"], 8);
         assert_eq!(value["research"]["max_tokens_per_item"], Value::Null);
+        assert_eq!(value["research"]["warm_first"], true);
+        assert_eq!(value["research"]["warm_wait_secs"], 120);
+    }
+
+    #[test]
+    fn the_summary_shows_the_catalog_and_the_kept_tools() {
+        let plain = Config::parse("owner = \"mark\"").unwrap();
+        let value = summary(&plain, &boot());
+        assert_eq!(value["tools"]["catalog"], cfg!(feature = "catalog"));
+        assert_eq!(value["tools"]["catalog_keep"], serde_json::json!([]));
+        let mut off = plain;
+        off.tools.catalog = Some(false);
+        off.tools.catalog_keep = vec![String::from("run_log")];
+        let value = summary(&off, &boot());
+        assert_eq!(value["tools"]["catalog"], false);
+        assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
+    }
+
+    #[test]
+    fn the_summary_names_the_sandbox_backend_and_its_approve() {
+        let host = Config::parse(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+             work_dir = \"/private/app\"\napprove = \"dangerous\"",
+        )
+        .unwrap();
+        let value = summary(&host, &boot());
+        assert_eq!(value["sandbox"]["backend"], "host");
+        assert_eq!(value["sandbox"]["network"], true);
+        assert_eq!(value["sandbox"]["approve"], "dangerous");
+        assert!(!value.to_string().contains("/private/app"), "no path");
     }
 
     #[test]
@@ -407,6 +451,13 @@ mod tests {
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
         assert_eq!(summary(&off, &boot())["tools"]["files"], false);
         assert!(value["build"]["features"].as_array().is_some());
+        assert_eq!(value["agent"]["window"], 80);
+        assert_eq!(
+            value["agent"]["steady_window"],
+            cfg!(feature = "steady-window")
+        );
+        let still = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
+        assert_eq!(summary(&still, &boot())["agent"]["steady_window"], false);
     }
 
     #[test]

@@ -148,7 +148,7 @@ fn the_schema_describes_the_sections_and_their_keys() {
     );
     assert_eq!(
         schema["$defs"]["RawSandbox"]["properties"]["backend"]["enum"],
-        json!(["process", "firecracker"])
+        json!(["process", "firecracker", "host"])
     );
     let effect = &schema["$defs"]["RawMcpServer"]["properties"]["effect"];
     assert_eq!(effect["default"], json!("external"));

@@ -46,7 +46,7 @@ How you work:
 
 ## How many messages of the conversation each model call sees. Fewer is
 ## faster and cheaper.
-window = 40
+window = 80
 
 ## The most tool rounds of one message before the assistant stops. With
 ## no bound, a message runs until the model answers.
@@ -63,6 +63,12 @@ window = 40
 ## called it. The assistant calls the tool again when it needs the result.
 ## 0 sends each result in full.
 # mask_tool_results_over = 1000
+
+## The oldest messages leave the window in jumps of about half the window,
+## not one message at a time, so the provider cache of the conversation
+## holds across messages. Each model call then sees between half the
+## window and the whole window. false sends the whole window each time.
+# steady_window = false
 
 ## ------------------------------------------------------------------ user
 
@@ -143,6 +149,15 @@ fetch_max_chars = 20000
 ## change: "none", or "workspace" for the files of its own workspace. A
 ## tick never sends, drafts or acts outside.
 tick_writes = "none"
+## Each model call sends the core tools and three meta tools:
+## discover_tools, describe_tool and execute_tool. The other tools wait in a
+## catalog, so a long list of MCP tools uses no space in the model call
+## (ADR tools-behind-a-catalog). It is on by default. Set it to false to send
+## each tool.
+# catalog = true
+## More tools that stay in each call, in addition to the core tools. The
+## start warns of a name that matches no tool.
+# catalog_keep = ["run_log"]
 
 ## ------------------------------------------------------------ flow rules
 
@@ -215,11 +230,16 @@ bind = "127.0.0.1:3004"
 ## default: with none, a call runs each source until it answers. The
 ## values below are one choice: a ceiling that fits 40 sources of up to
 ## 32k tokens each, 8 at a time.
+## With a concurrency over 1, the first call of each wave goes alone, and
+## the others read its tools and system prompt from the cache (ADR
+## `a-leader-warms-the-cache`). A follower waits warm_wait_secs at most.
 # [research]
 # max_tokens_per_call = 1280000
 # max_tokens_per_item = 32000
 # max_steps_per_item = 4
 # concurrency = 8
+# warm_first = true                 ## the default
+# warm_wait_secs = 120              ## the default
 
 ## Where SKILL.md files live. The default is a skills folder next to this
 ## file.
@@ -244,11 +264,17 @@ bind = "127.0.0.1:3004"
 ## The run_code tool: python3, node, bash and sh. "process" runs code in a
 ## namespace on this machine, for the container or development. The
 ## firecracker backend needs a [sandbox.firecracker] section, see the README.
+## "host" runs code as lg itself in work_dir, with the network and no
+## isolation, for a throwaway task container only (ADR
+## code-runs-unasked-on-a-throwaway-box).
 # [sandbox]
 # backend = "process"
 # network = false                   ## the code gets no network
 # approve = "always"                ## or "untrusted": ask only after outside text (ADR 0033),
-                                    ## or "auto": a reviewer model decides first (ADR 0037)
+                                    ## or "auto": a reviewer model decides first (ADR 0037),
+                                    ## or "local": never ask with no network and private files (ADR 0064),
+                                    ## or "dangerous": never ask and never review, even after
+                                    ## outside text, only on a throwaway box
 # path = ["/home/mark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]  ## before PATH
 # toolchains = ["rust"]             ## lg finds the Rust toolchain of this host at start
                                     ## (ADR sandbox-toolchains)

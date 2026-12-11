@@ -361,6 +361,7 @@ fn blocking_client() -> Result<reqwest_otlp::blocking::Client> {
 struct Meters {
     model_duration: Histogram<f64>,
     model_tokens: Histogram<u64>,
+    cache_tokens: Histogram<u64>,
     tool_duration: Histogram<f64>,
     tool_errors: Counter<u64>,
     job_duration: Histogram<f64>,
@@ -378,6 +379,16 @@ impl Meters {
                 .u64_histogram("gen_ai.client.token.usage")
                 .with_unit("{token}")
                 .with_description("The tokens of one model call")
+                .build(),
+            // The input count of `gen_ai.client.token.usage` holds the
+            // cached tokens already. So the cache reads and writes go to an
+            // instrument of their own, and no token counts twice.
+            cache_tokens: meter
+                .u64_histogram("lg.model.cache.tokens")
+                .with_unit("{token}")
+                .with_description(
+                    "The prompt tokens of one model call read from or written to the cache",
+                )
                 .build(),
             tool_duration: meter
                 .f64_histogram("lg.tool.duration")
@@ -409,28 +420,50 @@ pub fn model_call(
     usage: Option<&autumn_harvest_agent::TokenUsage>,
     error: Option<&str>,
 ) {
-    let Some(meters) = METERS.get() else {
-        return;
-    };
-    let mut attributes = vec![
-        KeyValue::new("gen_ai.operation.name", "chat"),
-        KeyValue::new("gen_ai.provider.name", provider),
-        KeyValue::new("gen_ai.request.model", model.to_owned()),
-    ];
-    if let Some(error) = error {
-        attributes.push(KeyValue::new("error.type", error.to_owned()));
+    if let Some(meters) = METERS.get() {
+        meters.model_call(provider, model, started, usage, error);
     }
-    meters
-        .model_duration
-        .record(started.elapsed().as_secs_f64(), &attributes);
-    if let Some(usage) = usage {
-        for (kind, tokens) in [
-            ("input", usage.input_tokens),
-            ("output", usage.output_tokens),
-        ] {
-            let mut attributes = attributes.clone();
-            attributes.push(KeyValue::new("gen_ai.token.type", kind));
-            meters.model_tokens.record(u64::from(tokens), &attributes);
+}
+
+impl Meters {
+    /// Records one model call on these instruments. See [`model_call`].
+    fn model_call(
+        &self,
+        provider: &'static str,
+        model: &str,
+        started: Instant,
+        usage: Option<&autumn_harvest_agent::TokenUsage>,
+        error: Option<&str>,
+    ) {
+        let meters = self;
+        let mut attributes = vec![
+            KeyValue::new("gen_ai.operation.name", "chat"),
+            KeyValue::new("gen_ai.provider.name", provider),
+            KeyValue::new("gen_ai.request.model", model.to_owned()),
+        ];
+        if let Some(error) = error {
+            attributes.push(KeyValue::new("error.type", error.to_owned()));
+        }
+        meters
+            .model_duration
+            .record(started.elapsed().as_secs_f64(), &attributes);
+        if let Some(usage) = usage {
+            for (kind, tokens) in [
+                ("input", usage.input_tokens),
+                ("output", usage.output_tokens),
+            ] {
+                let mut attributes = attributes.clone();
+                attributes.push(KeyValue::new("gen_ai.token.type", kind));
+                meters.model_tokens.record(u64::from(tokens), &attributes);
+            }
+            for (kind, tokens) in [
+                ("read", usage.cache_read_tokens),
+                ("write", usage.cache_write_tokens),
+            ] {
+                let mut attributes = attributes.clone();
+                attributes.push(KeyValue::new("lg.cache.kind", kind));
+                meters.cache_tokens.record(u64::from(tokens), &attributes);
+            }
         }
     }
 }
@@ -486,5 +519,78 @@ pub(super) mod testing {
             f();
             exporter.get_finished_spans().unwrap_or_default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+
+    use super::*;
+
+    /// The sum and the count of `metric` at each value of `key`.
+    fn by_kind(metrics: &[ResourceMetrics], metric: &str, key: &str) -> Vec<(String, u64, u64)> {
+        let mut points = Vec::new();
+        for resource in metrics {
+            for scope in resource.scope_metrics() {
+                for found in scope.metrics().filter(|m| m.name() == metric) {
+                    let AggregatedMetrics::U64(MetricData::Histogram(histogram)) = found.data()
+                    else {
+                        panic!("{metric} is not a u64 histogram");
+                    };
+                    for point in histogram.data_points() {
+                        let kind = point
+                            .attributes()
+                            .find(|kv| kv.key.as_str() == key)
+                            .map(|kv| kv.value.to_string())
+                            .unwrap_or_default();
+                        points.push((kind, point.sum(), point.count()));
+                    }
+                }
+            }
+        }
+        points.sort();
+        points
+    }
+
+    #[test]
+    fn the_cache_tokens_go_to_an_instrument_of_their_own() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meters = Meters::new(&provider.meter(SCOPE));
+        let usage = autumn_harvest_agent::TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 20,
+            cache_read_tokens: 700,
+            cache_write_tokens: 200,
+        };
+        meters.model_call(
+            "anthropic",
+            "claude-opus-5-5",
+            Instant::now(),
+            Some(&usage),
+            None,
+        );
+        provider.force_flush().unwrap();
+        let metrics = exporter.get_finished_metrics().unwrap();
+        assert_eq!(
+            by_kind(&metrics, "lg.model.cache.tokens", "lg.cache.kind"),
+            [
+                (String::from("read"), 700, 1),
+                (String::from("write"), 200, 1)
+            ]
+        );
+        // The token usage keeps its input and output only: the input holds
+        // the cached tokens already.
+        assert_eq!(
+            by_kind(&metrics, "gen_ai.client.token.usage", "gen_ai.token.type"),
+            [
+                (String::from("input"), 1_000, 1),
+                (String::from("output"), 20, 1)
+            ]
+        );
     }
 }

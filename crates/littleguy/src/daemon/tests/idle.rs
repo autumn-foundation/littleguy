@@ -94,7 +94,7 @@ async fn an_idle_tick_still_answers_the_assistant() {
     daemon.tick().await.unwrap();
     // Only the assistant runs and nothing is due, and the next message
     // still gets its answer.
-    assert!(!daemon.poll_needed().unwrap());
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
     let Response::Reply { text, .. } = daemon
         .handle_request(UID, request("r-2", "and coffee"))
         .await
@@ -103,4 +103,34 @@ async fn an_idle_tick_still_answers_the_assistant() {
     };
     // The assertion prints no reply, so a failure logs no conversation.
     assert!(text.contains("and coffee"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_check_finds_the_run_that_a_drive_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    // Each op ends its run, so each message leaves a new run to find.
+    for (id, text) in [("r-2", "and coffee"), ("r-3", "and cocoa")] {
+        daemon.tick().await.unwrap();
+        let Poll::Idle(run) = daemon.poll_plan().unwrap() else {
+            panic!("an idle daemon polls");
+        };
+        let current = sqlite::current_run(&daemon.rt, daemon.routing.assistant()).unwrap();
+        assert!(run.is_some());
+        assert_eq!(run, current);
+        daemon.handle_request(UID, request(id, text)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_with_another_run_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon
+        .rt
+        .trigger_schedule(CONSOLIDATE_ALL_WORKFLOW_NAME, false, None)
+        .unwrap();
+    assert_eq!(daemon.poll_plan().unwrap(), Poll::Needed);
 }

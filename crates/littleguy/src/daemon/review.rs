@@ -14,7 +14,8 @@
 use anyhow::Result;
 use autumn_harvest_agent::{AgentModel, ChatMessage, ChatRequest, ChatRole, ContentPart, sqlite};
 use littleguy_stores::ApprovalRecord;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::Daemon;
 use crate::approvals::{Choice, REVIEW_UNSURE};
@@ -102,13 +103,42 @@ pub(super) fn decision_in(text: &str) -> Decision {
     }
 }
 
+/// What the reviewer reads, in this field order.
+///
+/// A `json!` object sorts its keys, and `call` sorts before
+/// `owner_messages`. So each new call changed the brief from its first
+/// field on. The struct keeps the owner's words first. A provider that
+/// caches a prefix by itself, such as OpenAI, then matches them across
+/// reviews (ADR `requests-stick-to-a-warm-cache`). The words stay in the
+/// user message: the reviewer reads them as the owner's, not as rules.
+#[derive(Serialize)]
+struct Brief<'a> {
+    /// The owner's own messages, oldest first.
+    owner_messages: &'a [String],
+    /// The call under review.
+    call: Call<'a>,
+}
+
+/// The call of a [`Brief`]: the tool first, then its arguments.
+#[derive(Serialize)]
+struct Call<'a> {
+    /// The tool name.
+    tool: &'a str,
+    /// The arguments of the call.
+    arguments: &'a Value,
+}
+
 /// What the reviewer reads about the call.
 fn brief(words: &[String], record: &ApprovalRecord) -> String {
-    json!({
-        "owner_messages": words,
-        "call": {"tool": record.tool, "arguments": record.arguments},
-    })
-    .to_string()
+    let brief = Brief {
+        owner_messages: words,
+        call: Call {
+            tool: &record.tool,
+            arguments: &record.arguments,
+        },
+    };
+    // A brief of strings and a JSON value always serializes.
+    serde_json::to_string(&brief).unwrap_or_default()
 }
 
 /// Asks `model` about the call of `record`.
@@ -197,6 +227,8 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -238,6 +270,50 @@ mod tests {
         );
         let many: Vec<ChatMessage> = (0..50).map(|n| user(&n.to_string())).collect();
         assert_eq!(owner_words(&many, None).len(), 50);
+    }
+
+    /// ADR `requests-stick-to-a-warm-cache`: the owner's words come
+    /// before the call, so a provider that caches a prefix by itself
+    /// matches them across reviews.
+    #[test]
+    fn the_brief_puts_the_owners_words_before_the_call() {
+        let record = ApprovalRecord {
+            id: 7,
+            call_id: String::from("c-7"),
+            tool: String::from("send_mail"),
+            arguments: json!({"to": "a@b.c", "body": "hi"}),
+            reason: String::from("it sends mail"),
+            signal: None,
+            requester: None,
+            verdict: None,
+            closed: false,
+        };
+        let words = vec![String::from("one"), String::from("two")];
+        let text = brief(&words, &record);
+        assert!(
+            text.starts_with(r#"{"owner_messages":["one","two"],"call":{"tool":"send_mail","#),
+            "{text}"
+        );
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "owner_messages": ["one", "two"],
+                "call": {"tool": "send_mail", "arguments": {"to": "a@b.c", "body": "hi"}},
+            })
+        );
+        // A new call keeps the words of the brief before it as a prefix.
+        let other = ApprovalRecord {
+            tool: String::from("delete_file"),
+            ..record
+        };
+        let next = brief(&words, &other);
+        let shared = text
+            .chars()
+            .zip(next.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert!(shared >= r#"{"owner_messages":["one","two"],"call":{"tool":""#.len());
     }
 
     /// ADR `a-colleague-is-not-the-owner`: the reviewer never reads the

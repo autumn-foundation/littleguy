@@ -593,6 +593,7 @@ impl Kit {
             untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
+            host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
         }
@@ -689,6 +690,10 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
@@ -748,7 +753,8 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "research",
         feature = "scripts",
         feature = "clock",
-        feature = "masking"
+        feature = "masking",
+        feature = "steady-window"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -779,6 +785,24 @@ fn refuse_left_out(config: &Config) -> Result<()> {
             "mask_tool_results_over",
             "masking"
         ));
+    }
+    #[cfg(not(feature = "steady-window"))]
+    if config.steady_window == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "steady_window = true",
+            "steady-window"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
     }
     let _ = config;
     Ok(())

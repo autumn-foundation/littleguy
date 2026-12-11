@@ -79,6 +79,53 @@ pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Re
     Ok(Response::Conversation { id, turns })
 }
 
+/// The turns of the owner that hold `words`, newest first, each with a
+/// snippet around the first hit (ADR `the-owner-finds-a-past-conversation`).
+///
+/// The phrase looks only at what the person wrote, never at the clock
+/// line before it (ADR 0065). So `monday` finds no turn by its clock line.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+#[cfg(feature = "history-find")]
+pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Response> {
+    use littleguy_core::find::{self, Hit, MAX_HITS, MAX_PHRASE_CHARS};
+    let Some(phrase) = find::phrase(words) else {
+        return Ok(Response::Error {
+            message: String::from("say what to find: the words are empty"),
+        });
+    };
+    if phrase.chars().count() > MAX_PHRASE_CHARS {
+        return Ok(Response::Error {
+            message: format!("a phrase to find holds at most {MAX_PHRASE_CHARS} characters"),
+        });
+    }
+    let found = conversations::find::find(
+        db,
+        agent(assistant),
+        find::probe(&phrase),
+        MAX_HITS,
+        |text| find::snippet(crate::clock::unstamped(text), &phrase),
+    )?;
+    let hits = found
+        .hits
+        .into_iter()
+        .map(|(place, snippet)| Hit {
+            conversation: place.conversation,
+            seq: place.seq,
+            at_ms: place.at_ms,
+            live: place.live,
+            snippet,
+        })
+        .collect();
+    Ok(Response::FoundPast {
+        phrase,
+        hits,
+        more: found.more,
+    })
+}
+
 /// The turns of one op. `failures` is the failure count of the state
 /// before it, when known.
 fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {

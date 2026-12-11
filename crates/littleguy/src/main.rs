@@ -232,6 +232,12 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
+        /// Find the turns that you wrote that hold these words, newest
+        /// first, each with the id of its conversation (ADR
+        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
+        /// either case.
+        #[arg(long, conflicts_with = "id", value_name = "WORDS")]
+        find: Option<String>,
     },
     /// Run the call that waits as request `id`.
     Approve {
@@ -2073,10 +2079,7 @@ async fn run(cli: Cli) -> Result<bool> {
             };
             ask(&socket, &request).await
         }
-        Command::History { id } => {
-            let request = id.map_or(Request::Conversations, |id| Request::Conversation { id });
-            ask(&socket, &request).await
-        }
+        Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
         Command::Refine(command) => ask(&socket, &command.request()?).await,
@@ -2194,6 +2197,15 @@ async fn main() -> ExitCode {
     }
 }
 
+/// The request of `lg history`: a find, one conversation, or the list.
+fn history_request(id: Option<i64>, find: Option<String>) -> Request {
+    match (id, find) {
+        (_, Some(words)) => Request::FindPast { words },
+        (Some(id), None) => Request::Conversation { id },
+        (None, None) => Request::Conversations,
+    }
+}
+
 /// The start of a window of `days` that ends at `now_ms`.
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
@@ -2214,6 +2226,29 @@ mod tests {
             Command::Diary { days } => assert_eq!(days, 7),
             _ => panic!("not the diary"),
         }
+    }
+
+    #[test]
+    fn history_finds_lists_or_shows_one() {
+        let request = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::History { id, find } => history_request(id, find),
+            _ => panic!("not history"),
+        };
+        assert_eq!(request(&["lg", "history"]), Request::Conversations);
+        assert_eq!(
+            request(&["lg", "history", "7"]),
+            Request::Conversation { id: 7 }
+        );
+        assert_eq!(
+            request(&["lg", "history", "--find", "the dentist"]),
+            Request::FindPast {
+                words: String::from("the dentist")
+            }
+        );
+        assert!(
+            Cli::try_parse_from(["lg", "history", "7", "--find", "x"]).is_err(),
+            "a find reads every conversation, not one"
+        );
     }
 
     #[test]

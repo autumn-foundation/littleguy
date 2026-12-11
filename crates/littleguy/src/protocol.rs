@@ -206,6 +206,15 @@ pub enum Request {
         /// The id from the listing.
         id: i64,
     },
+    /// The turns of the owner in the past conversations that hold
+    /// `words`, newest first, each with a snippet (ADR
+    /// `the-owner-finds-a-past-conversation`). It changes nothing. Only the
+    /// owner may.
+    FindPast {
+        /// The phrase to find. Each run of white space counts as one
+        /// space, and ASCII letters match in either case.
+        words: String,
+    },
     /// Start a new conversation: the assistant forgets the transcript.
     /// Memory, notes and the workspace stay. Only the owner may.
     NewConversation,
@@ -1073,6 +1082,16 @@ pub enum Response {
         /// Its turns.
         turns: Vec<PastTurn>,
     },
+    /// The turns that hold a phrase, newest first.
+    FoundPast {
+        /// The phrase, as the find read it.
+        phrase: String,
+        /// Each turn that holds it, at most `littleguy_core::find::MAX_HITS`.
+        hits: Vec<littleguy_core::find::Hit>,
+        /// Whether older turns hold it too.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
     /// The text turns of the conversation, oldest first.
     History {
         /// The turns.
@@ -1774,6 +1793,37 @@ mod tests {
             !line.contains("partial"),
             "a whole diary leaves the flag out"
         );
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_find_request_and_answer_round_trip() {
+        let request = Request::FindPast {
+            words: String::from("the dentist"),
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"find_past","words":"the dentist"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::FoundPast {
+            phrase: String::from("the dentist"),
+            hits: vec![littleguy_core::find::Hit {
+                conversation: 3,
+                seq: 7,
+                at_ms: 1_000,
+                live: false,
+                snippet: littleguy_core::find::Snippet {
+                    before: String::from("book "),
+                    hit: String::from("the dentist"),
+                    after: String::new(),
+                    cut_before: false,
+                    cut_after: true,
+                },
+            }],
+            more: false,
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("more"), "a whole list leaves the flag out");
+        assert!(!line.contains("live"), "a past conversation leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

@@ -943,6 +943,110 @@ proptest! {
     }
 }
 
+/// The log that the store keeps from its last write, checked against a
+/// fresh read of the store. `None` when it keeps none.
+async fn written_matches_the_store(store: &AletheiaStores) -> Option<String> {
+    let writer = store.writer.lock().await;
+    let written = writer.as_ref()?;
+    let scope = written.scope.clone();
+    let read = store.read_log(&scope).await.unwrap();
+    assert_eq!(
+        written.stored, read,
+        "the kept log of {scope} is the stored log"
+    );
+    assert_eq!(
+        Parts::of(&written.log).unwrap(),
+        read.parts,
+        "the kept episode log of {scope} makes the stored parts"
+    );
+    drop(writer);
+    Some(scope)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The log that a change keeps for the next change is always the log
+    /// that a read of the store gives, across two scopes, evictions, marks,
+    /// clears and episodes that come back.
+    #[test]
+    fn the_kept_log_is_the_stored_log(
+        steps in prop::collection::vec((log_step(), any::<bool>()), 1..30),
+    ) {
+        runtime().block_on(async {
+            let ours = store().await;
+            let engine = InMemoryEpisodeStore::default();
+            for (step, other) in steps {
+                let here = if other { MemoryScope::new("other") } else { scope() };
+                match step {
+                    LogStep::Append { key, id, max } => {
+                        let key = EditKey::new(format!("a{key}"));
+                        let item = episode(&format!("e{id}"), &format!("answer {id}"));
+                        let a = ours.append(&here, &key, item.clone(), max).await.unwrap();
+                        let b = engine.append(&here, &key, item, max).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Mark { key, generation, ids, dropped, fact } => {
+                        let mark = PassMark {
+                            key: EditKey::new(format!("p{key}")),
+                            generation,
+                            episodes: ids.iter().map(|id| format!("e{id}")).collect(),
+                            dropped,
+                            facts: vec![format!("fact {fact}")],
+                        };
+                        let a = ours.mark(&here, mark.clone()).await.unwrap();
+                        let b = engine.mark(&here, mark).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Clear { key } => {
+                        let key = EditKey::new(format!("c{key}"));
+                        let a = EpisodeStore::clear(&ours, &here, &key).await.unwrap();
+                        let b = EpisodeStore::clear(&engine, &here, &key).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                }
+                written_matches_the_store(&ours).await;
+                for each in [scope(), MemoryScope::new("other")] {
+                    prop_assert_eq!(
+                        EpisodeStore::load(&ours, &each).await.unwrap(),
+                        EpisodeStore::load(&engine, &each).await.unwrap()
+                    );
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn an_append_keeps_the_log_for_the_next_append() {
+    let store = store().await;
+    for n in 0..3 {
+        store
+            .append(
+                &scope(),
+                &EditKey::new(format!("a{n}")),
+                episode(&format!("e{n}"), "op"),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            written_matches_the_store(&store).await.as_deref(),
+            Some(scope().as_str()),
+            "append {n} keeps its log"
+        );
+    }
+    EpisodeStore::clear(&store, &scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        written_matches_the_store(&store).await,
+        None,
+        "a clear forgets the kept log"
+    );
+}
+
 #[tokio::test]
 async fn a_long_log_never_fills_the_versions_of_a_node() {
     // AletheiaDB keeps at most 1 000 versions of one node, so the log node

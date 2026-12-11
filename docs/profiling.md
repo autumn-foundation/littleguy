@@ -51,7 +51,9 @@ tool with the offline model and no web tools, sends the messages through
 `target/profile/`: with `--idle SECS` the daemon runs its one-second
 tick for that long before the stop, and the callgrind summary prints the
 cost of one tick. The tick count follows the wall clock, so compare the
-cost of one tick, not the total. `daemon.callgrind.txt` lists the functions by
+cost of one tick, not the total. The summary also prints the cost of one
+op (one message) and of the memory work of one op: the episode append
+and the read of the stored episode log. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 
@@ -135,3 +137,21 @@ find the same run. One list costs about 360,000 instructions.
 |---|---|---|---|
 | `Daemon::tick`, after 5 messages | 2,303,978 | 1,917,814 (-17%) | An idle tick drives the run that its poll check found. It lists the runs once, not twice. |
 | `Daemon::tick`, after 45 messages | 3,692,814 | 3,340,539 (-10%) | The same. The saving is one list of the runs, so it stays flat as the conversation grows. |
+
+### One message: the episode log
+
+The fifth pass, 2026-12-11, ran 25, 65 and 200 messages. The idle tick
+spends 90% of its cost in the engine's replay of the blocked assistant,
+so this pass read the message. Each message appends one episode to the
+memory log. The append read every entry of the stored log, decoded the
+body of each episode, and decoded the parts into the engine's log again.
+So the memory work of one message grew with the log, up to its cap of
+200 episodes. The read runs on a blocking thread, so a message costs its
+op plus that read.
+
+| Path | Before | After | Fix |
+|---|---|---|---|
+| One message (op and log read), 25 messages | 38,225,362 | 37,412,073 (-2.1%) | The store keeps the log that it wrote last. It is the only writer of its directory, so the next change of that scope starts from it. A failed write, a clear and an import forget it. |
+| One message, 65 messages | 65,347,029 | 63,251,761 (-3.2%) | The same. |
+| One message, 200 messages | 88,647,329 | 82,088,181 (-7.4%) | The same. The saving grows with the log. |
+| Memory work of one message, 200 messages | 7,654,306 | 1,111,656 (-85%) | The same. What is left encodes the parts to find what changed. |

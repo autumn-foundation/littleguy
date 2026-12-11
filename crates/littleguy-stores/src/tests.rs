@@ -562,6 +562,29 @@ mod shared {
         drop(keeper);
     }
 
+    /// Regression: the shared connections synced the WAL at each commit
+    /// (`synchronous = FULL`). On a Sprite each COMMIT of the fetch log,
+    /// the memory samples and the council then took 50 ms to 1.5 s, and
+    /// every call behind it waited.
+    #[test]
+    fn a_shared_call_commits_without_a_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        let (mode, sync): (String, i64) = stores
+            .connected(|conn| {
+                let mode = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                let sync = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+                Ok::<_, rusqlite::Error>((mode, sync))
+            })
+            .unwrap();
+        assert_eq!(mode, "wal");
+        // 1 is NORMAL: a sync at each checkpoint, none at a commit.
+        assert_eq!(sync, 1);
+        drop(keeper);
+    }
+
     #[test]
     fn create_shared_makes_a_wal_file_with_the_tables() {
         let dir = tempfile::tempdir().unwrap();

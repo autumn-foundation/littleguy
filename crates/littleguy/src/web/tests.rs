@@ -1593,6 +1593,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
     skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
     skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
+    skills.assert_selector_count("#file button[hx-post='/skills/rerun-draft/1']", 0);
     skills.assert_selector_count("#file b", 0);
     // The log of the gate opens from the list.
     let log = rig.client.get("/workspace?tab=skills&id=0").send().await;
@@ -2690,4 +2691,33 @@ async fn a_hook_after_a_failed_start_says_why() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("lg did not start: memory.embeddings.key_env names KEY");
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn an_unmeasured_draft_offers_its_evals_again() {
+    let draft = |state: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "weekly-digest",
+            "description": "Write the Friday digest.",
+            "body": "1. Read the week.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "weekly-digest",
+                "reason": "drafted", "state": state, "trials": 5, "margin": 200,
+                "note": "no trial answered", "created_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let rerun = "hx-post=\"/skills/rerun-draft/7\"";
+    let unmeasured = super::pages::draft_doc(&draft("unmeasured")).into_string();
+    assert!(unmeasured.contains(rerun), "{unmeasured}");
+    assert!(unmeasured.contains("/skills/accept-anyway/7"));
+    let measuring = super::pages::draft_doc(&draft("running")).into_string();
+    assert!(!measuring.contains(rerun));
+    let gained = super::pages::draft_doc(&draft("gain")).into_string();
+    assert!(!gained.contains(rerun));
 }

@@ -1414,7 +1414,7 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
 }
 
 /// The document of the skill draft `draft`, with its evals.
-fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
     let state = draft
         .evals
         .as_ref()
@@ -1429,6 +1429,9 @@ fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
                         "gain" | "off" => (skill_button("accept", &id, "Accept")),
                         "queued" | "running" => {}
                         _ => (skill_button("accept-anyway", &id, "Accept anyway")),
+                    }
+                    @if state == "unmeasured" && draft.evals.is_some() {
+                        (skill_button("rerun-draft", &id, "Run evals again"))
                     }
                     (skill_button("decline", &id, "Decline"))
                 }
@@ -1765,6 +1768,10 @@ async fn decide_skill(
             anyway: true,
         },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
+        ("rerun-draft", Ok(draft)) => Request::RerunDraftEvals {
+            draft,
+            reason: String::from("owner"),
+        },
         ("rerun", _) => Request::RerunSkillEvals {
             skill: (target != "all").then(|| target.clone()),
             reason: String::from("owner"),

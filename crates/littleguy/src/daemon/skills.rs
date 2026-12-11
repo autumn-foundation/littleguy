@@ -263,6 +263,14 @@ impl Daemon {
                     return refused(reason);
                 }
             }
+            Request::RerunDraftEvals { draft, reason } => {
+                let Some(stores) = self.kit.stores.as_ref() else {
+                    return refused(String::from("the evals need the memory store"));
+                };
+                if let Some(reason) = rerun_draft(stores, draft, &reason)? {
+                    return refused(reason);
+                }
+            }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
                     Some(stores) => stores.close_skill_draft(draft, false)?,
@@ -299,6 +307,10 @@ impl Daemon {
                 if !skills::retire(&dir, &name)? {
                     return refused(format!("no skill is named {name}"));
                 }
+                // A retired skill is never measured again.
+                if let Some(stores) = self.kit.stores.as_ref() {
+                    stores.forget_skill_evals(&name, jiff::Timestamp::now().as_millisecond())?;
+                }
                 tracing::info!(skill = %name, "the owner retired a skill");
             }
             _ => {}
@@ -315,8 +327,7 @@ fn rerun_evals(
     skill: Option<&str>,
     reason: &str,
 ) -> Result<Option<String>> {
-    let reason = reason.trim();
-    let reason = if reason.is_empty() { "owner" } else { reason };
+    let reason = owner_reason(reason);
     let queued =
         stores.queue_skill_reruns(skill, reason, jiff::Timestamp::now().as_millisecond())?;
     if let Some(name) = skill
@@ -330,6 +341,30 @@ fn rerun_evals(
     }
     tracing::info!(skill = ?skill, reason, queued, "the owner ran the skill evals again");
     Ok(None)
+}
+
+/// Queues the evals of the waiting draft `draft` to run again. The answer
+/// is why it refuses, or `None`.
+fn rerun_draft(
+    stores: &littleguy_stores::SqliteStores,
+    draft: i64,
+    reason: &str,
+) -> Result<Option<String>> {
+    let reason = owner_reason(reason);
+    let now = jiff::Timestamp::now().as_millisecond();
+    if !stores.rerun_draft_evals(draft, reason, now)? {
+        return Ok(Some(format!(
+            "{draft} is not a waiting draft with evals that are done"
+        )));
+    }
+    tracing::info!(draft, reason, "the owner ran the evals of a draft again");
+    Ok(None)
+}
+
+/// The reason of an owner rerun, or "owner" when it is blank.
+fn owner_reason(reason: &str) -> &str {
+    let reason = reason.trim();
+    if reason.is_empty() { "owner" } else { reason }
 }
 
 /// The names of `keep` that name no skill of `skills`.

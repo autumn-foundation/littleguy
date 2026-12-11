@@ -272,7 +272,8 @@ pub async fn pass(
     };
     let arms = match Arms::of(stores, &run, dir) {
         Ok(Some(arms)) => arms,
-        Ok(None) => return unmeasured("the draft is gone"),
+        Ok(None) if run.draft.is_some() => return unmeasured("the draft is gone"),
+        Ok(None) => return unmeasured("the skill is gone"),
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of an eval run do not build");
             return unmeasured("its skills folders could not be made");
@@ -433,7 +434,7 @@ struct Arms {
 
 impl Arms {
     /// The arms of `run` from the skills folder `dir`, or `None` when the
-    /// draft of the run is gone.
+    /// draft or the skill of the run is gone.
     fn of(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Option<Self>> {
         let root = fresh_dir("lg-evals")?;
         let arms = Self {
@@ -457,7 +458,10 @@ impl Arms {
                 )?;
             }
             None => {
-                crate::skills::retire(&arms.without, &run.name)?;
+                // A skill that the owner retired has nothing to measure.
+                if !crate::skills::retire(&arms.without, &run.name)? {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(arms))

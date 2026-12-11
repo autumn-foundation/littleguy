@@ -326,6 +326,16 @@ pub enum Request {
         /// Why, for the log.
         reason: String,
     },
+    /// Run the evals of the waiting draft `draft` again, for `reason`,
+    /// such as after a run that ended unmeasured (ADR
+    /// `a-skill-proves-its-gain`). It answers with the skills listing. Only
+    /// the owner may.
+    RerunDraftEvals {
+        /// The draft.
+        draft: i64,
+        /// Why, for the log.
+        reason: String,
+    },
     /// Decline the draft `draft`. Only the owner may.
     DeclineSkill {
         /// The draft.
@@ -1746,6 +1756,13 @@ mod tests {
                     reason: String::from("owner"),
                 },
                 serde_json::json!({"kind": "rerun_skill_evals", "skill": "deploy", "reason": "owner"}),
+            ),
+            (
+                Request::RerunDraftEvals {
+                    draft: 4,
+                    reason: String::from("owner"),
+                },
+                serde_json::json!({"kind": "rerun_draft_evals", "draft": 4, "reason": "owner"}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&request).unwrap(), shape);

@@ -382,6 +382,37 @@ async fn a_kept_skill_runs_against_the_folder_without_it() {
 }
 
 #[tokio::test]
+async fn a_kept_skill_that_is_gone_is_unmeasured() {
+    let (dir, stores, draft) = setup();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap();
+    // The owner accepts, but the skill is not in the folder: a run of it
+    // would measure the folder against itself.
+    assert!(stores.accept_skill_draft(draft, 2).unwrap());
+    assert_eq!(
+        stores
+            .queue_skill_reruns(Some("deploy"), "owner", 3)
+            .unwrap(),
+        1
+    );
+    assert_eq!(pass_again(&stores, dir.path()).await, Pass::Ended);
+    let run = &stores.eval_runs(1).unwrap()[0];
+    assert_eq!(run.subject, "skill");
+    assert_eq!(
+        (run.state.as_str(), run.note.as_deref()),
+        ("unmeasured", Some("the skill is gone"))
+    );
+    assert_eq!(stores.eval_run_trials(run.id).unwrap(), []);
+}
+
+#[tokio::test]
 async fn a_new_model_runs_every_kept_skill_again() {
     let (dir, stores, draft) = setup();
     pass(

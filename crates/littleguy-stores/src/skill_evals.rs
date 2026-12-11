@@ -214,11 +214,24 @@ pub(crate) fn queue_draft_run(
     evals: &str,
     now_ms: i64,
 ) -> Result<(), Failure> {
+    queue_draft_run_for(tx, draft, name, evals, DRAFTED, now_ms)
+}
+
+/// Queues a run of the draft `draft` for `reason`, and supersedes its open
+/// runs.
+fn queue_draft_run_for(
+    tx: &Transaction<'_>,
+    draft: i64,
+    name: &str,
+    evals: &str,
+    reason: &str,
+    now_ms: i64,
+) -> Result<(), Failure> {
     supersede_draft_runs(tx, draft)?;
     tx.execute(
         "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![DRAFT, draft, name, DRAFTED, evals, now_ms],
+        params![DRAFT, draft, name, reason, evals, now_ms],
     )?;
     Ok(())
 }
@@ -251,6 +264,57 @@ impl SqliteStores {
                 params![SKILL, reason, now_ms, name],
             )?;
             Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// Queues a run of the evals of the waiting draft `draft` again for
+    /// `reason`, such as after a run that ended unmeasured. A draft with no
+    /// eval cases, or with a run that is open, gets none. Returns whether
+    /// a run waits now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn rerun_draft_evals(
+        &self,
+        draft: i64,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let found: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT name, evals FROM skill_drafts d WHERE id = ?1 AND status = 'draft' \
+                     AND evals <> '[]' AND NOT EXISTS (SELECT 1 FROM skill_eval_runs r \
+                         WHERE r.draft = d.id AND r.state IN ('queued', 'running'))",
+                    params![draft],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((name, evals)) = found else {
+                return Ok(false);
+            };
+            queue_draft_run_for(tx, draft, &name, &evals, reason, now_ms)?;
+            Ok(true)
+        })
+    }
+
+    /// Forgets the kept evals of the skill `name`, and ends its open runs as
+    /// superseded, so a retired skill is never measured again. Returns
+    /// whether it kept evals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn forget_skill_evals(&self, name: &str, now_ms: i64) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE skill_eval_runs SET state = 'superseded', finished_ms = ?3 \
+                 WHERE subject = ?1 AND name = ?2 AND state IN ('queued', 'running')",
+                params![SKILL, name, now_ms],
+            )?;
+            let forgotten = tx.execute("DELETE FROM skill_evals WHERE name = ?1", params![name])?;
+            Ok(forgotten > 0)
         })
     }
 
@@ -1002,5 +1066,67 @@ mod tests {
             stores.skill_evals_meta("model").unwrap().as_deref(),
             Some("b")
         );
+    }
+
+    #[test]
+    fn an_unmeasured_draft_runs_its_evals_again() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        // The first run is open, so no second one queues.
+        assert!(!stores.rerun_draft_evals(draft, "owner", 11).unwrap());
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = Ending {
+            state: "unmeasured",
+            with_mean: None,
+            without_mean: None,
+            note: Some("no trial answered"),
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 12).unwrap());
+        assert!(stores.rerun_draft_evals(draft, "owner", 13).unwrap());
+        let again = stores.draft_eval_run(draft).unwrap().unwrap();
+        assert_ne!(again.id, run.id);
+        assert_eq!(
+            (again.state.as_str(), again.reason.as_str()),
+            ("queued", "owner")
+        );
+        assert_eq!(again.evals, CASES);
+        // A draft with no cases, or no draft, gets none.
+        let bare = stores
+            .add_skill_draft(
+                "j",
+                "digest",
+                "Sum up.",
+                "1. Read.",
+                DraftEvals {
+                    null_hypothesis: "",
+                    evals: "[]",
+                },
+                14,
+            )
+            .unwrap();
+        assert!(!stores.rerun_draft_evals(bare, "owner", 15).unwrap());
+        assert!(!stores.rerun_draft_evals(999, "owner", 15).unwrap());
+    }
+
+    #[test]
+    fn a_retired_skill_forgets_its_evals_and_its_open_runs() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(stores.finish_eval_run(run.id, gain(), 11).unwrap());
+        assert!(stores.accept_skill_draft(draft, 12).unwrap());
+        assert_eq!(stores.queue_skill_reruns(None, "owner", 13).unwrap(), 1);
+
+        assert!(stores.forget_skill_evals("deploy", 14).unwrap());
+        assert_eq!(stores.kept_skill_evals().unwrap(), []);
+        assert_eq!(stores.next_eval_run().unwrap(), None);
+        assert_eq!(stores.queue_skill_reruns(None, "owner", 15).unwrap(), 0);
+        assert!(!stores.forget_skill_evals("deploy", 16).unwrap());
     }
 }

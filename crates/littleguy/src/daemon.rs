@@ -1510,6 +1510,7 @@ impl Daemon {
             request @ (Request::Skills
             | Request::AcceptSkill { .. }
             | Request::RerunSkillEvals { .. }
+            | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
@@ -9106,6 +9107,32 @@ mod tests {
             panic!("the accept failed");
         };
         assert_eq!(kept_evals, ["weekly-digest"]);
+        // A draft that is gone runs no evals again.
+        assert!(matches!(
+            daemon
+                .handle_request(
+                    UID,
+                    Request::RerunDraftEvals {
+                        draft: drafts[0].id,
+                        reason: String::from("owner"),
+                    },
+                )
+                .await,
+            Response::Error { message } if message.contains("not a waiting draft")
+        ));
+        // A retired skill forgets its evals, so it is never measured again.
+        let Response::Skills { kept_evals, .. } = daemon
+            .handle_request(
+                UID,
+                Request::RetireSkill {
+                    name: String::from("weekly-digest"),
+                },
+            )
+            .await
+        else {
+            panic!("the retire failed");
+        };
+        assert_eq!(kept_evals, Vec::<String>::new());
         // A re-run of a skill that keeps no evals is refused by name.
         assert!(matches!(
             daemon

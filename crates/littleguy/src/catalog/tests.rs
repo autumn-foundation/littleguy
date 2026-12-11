@@ -485,6 +485,19 @@ fn a_guided_catalog_tool_stays_in_the_tool_list() {
     assert_eq!(unwrapped(vec![part.clone()], &engine, &catalog()), [part]);
 }
 
+/// The meta tools join an empty catalog too (ADR `skills-behind-a-catalog`).
+/// Then `discover_tools` says that the catalog is empty, and does not send
+/// the model back to itself.
+#[tokio::test]
+async fn discover_tools_on_an_empty_catalog_says_so() {
+    let empty = Arc::new(Catalog::new(&sample()[..1], &[]));
+    let discover = meta(&empty, DISCOVER_TOOLS);
+    let out = discover.execute(json!({}), &ctx()).await.unwrap();
+    assert_eq!(out["tools"], json!([]));
+    assert_eq!(out["catalog"], 0);
+    assert!(out["next"].as_str().unwrap().contains("no tool yet"));
+}
+
 #[test]
 fn with_nothing_to_change_the_request_stays() {
     let catalog = Arc::new(Catalog::new(&sample()[..1], &[]));

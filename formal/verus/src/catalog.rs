@@ -1,5 +1,6 @@
 //! The catalog kernel (ADR `tools-behind-a-catalog`): which tools the lens
-//! hides, and which calls it unwraps.
+//! hides, and which calls it unwraps. The skill lens keeps only core skills
+//! in the skill listing (ADR `skills-behind-a-catalog`).
 //!
 //! Each function mirrors `littleguy-core/src/catalog.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
@@ -43,6 +44,23 @@ pub fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) -> (r: b
     // mirror-begin unwraps
     lens_on && offered && hidden && exact
     // mirror-end unwraps
+}
+
+// mirror: crates/littleguy-core/src/catalog.rs lists_skill
+pub fn lists_skill(lens_on: bool, kept: bool) -> (r: bool)
+    ensures
+        // With the lens on, only a core skill stays in the listing. So a
+        // new skill that is not core leaves the system prompt as it was,
+        // and the prompt cache holds (ADR `skills-behind-a-catalog`).
+        lens_on ==> (r <==> kept),
+        // With the lens off, the listing shows each skill.
+        !lens_on ==> r,
+        // A core skill always stays in the listing.
+        kept ==> r,
+{
+    // mirror-begin lists_skill
+    !lens_on || kept
+    // mirror-end lists_skill
 }
 
 // An unwrap that uses the verdict of `hides` never reaches a core tool or

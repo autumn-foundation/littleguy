@@ -230,6 +230,13 @@
 //! config file. The skills reach the assistant through the refine overlay,
 //! so they need a `[refine]` section.
 //!
+//! `[skills] catalog` keeps only the core skills in the skill listing of
+//! the system prompt. The model finds each other skill with
+//! `discover_skills` and reads it with `load_skill` (ADR
+//! `skills-behind-a-catalog`). It is on by default. `catalog_keep` names
+//! the core skills. A new skill that is not core then leaves the system
+//! prompt as it was, and the prompt cache holds.
+//!
 //! The `[tools]` section is optional. By default the assistant can read a
 //! public web page, search the web when `LG_BRAVE_API_KEY` is set, and keep
 //! files in its own workspace. Set a key to `false` to take a tool away.
@@ -492,6 +499,9 @@ pub enum ConfigError {
         "tools.catalog_keep: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`"
     )]
     CatalogKeepName(String),
+    /// A name in `[skills] catalog_keep` cannot be a skill name.
+    #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
+    SkillKeepName(String),
     /// A cap in `[tools.tick_calls]` is out of range.
     #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
@@ -2181,6 +2191,20 @@ pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
     /// the config file.
     pub dir: Option<std::path::PathBuf>,
+    /// Whether the skills that are not core wait behind `discover_skills`
+    /// (ADR `skills-behind-a-catalog`). `None` means on.
+    pub catalog: Option<bool>,
+    /// The core skills: each stays in the skill listing of the system
+    /// prompt.
+    pub catalog_keep: Vec<String>,
+}
+
+impl SkillsConfig {
+    /// Whether the skill catalog is on. It is on by default.
+    #[must_use]
+    pub fn catalog_on(&self) -> bool {
+        self.catalog.unwrap_or(true)
+    }
 }
 
 /// Where the skills of the assistant live (ADR 0024).
@@ -2190,6 +2214,26 @@ struct RawSkills {
     /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
     /// the config file.
     dir: Option<String>,
+    /// Whether the skills that are not core wait behind `discover_skills`,
+    /// so a new skill leaves the system prompt as it was. It is on by
+    /// default.
+    catalog: Option<bool>,
+    /// The core skills, such as `triage-inbox`. Each stays in the skill
+    /// listing of the system prompt.
+    catalog_keep: Option<Vec<String>>,
+}
+
+/// Checks `[skills] catalog_keep`: each entry is a name that a skill can
+/// have.
+fn skill_keep(raw: Option<&Vec<String>>) -> Result<Vec<String>, ConfigError> {
+    let keep = raw.cloned().unwrap_or_default();
+    if let Some(bad) = keep
+        .iter()
+        .find(|name| !crate::catalog::is_skill_name(name))
+    {
+        return Err(ConfigError::SkillKeepName(bad.clone()));
+    }
+    Ok(keep)
 }
 
 /// The San Mateo provider that the Google tools need.
@@ -4164,6 +4208,8 @@ impl Config {
             brief,
             heartbeat,
             skills: SkillsConfig {
+                catalog_keep: skill_keep(raw.skills.catalog_keep.as_ref())?,
+                catalog: raw.skills.catalog,
                 dir: raw.skills.dir.map(std::path::PathBuf::from),
             },
             tools: tools_section,
@@ -4309,6 +4355,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.tools.catalog_keep, ["run_log", "fleet__fleet_chat"]);
+    }
+
+    #[test]
+    fn the_skill_catalog_is_on_by_default_and_keeps_the_named_skills() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.catalog, None);
+        assert!(none.skills.catalog_on());
+        assert_eq!(none.skills.catalog_keep, Vec::<String>::new());
+        let off = Config::parse("owner = \"mark\"\n[skills]\ncatalog = false").unwrap();
+        assert!(!off.skills.catalog_on());
+        let kept = Config::parse(
+            "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\", \"refund\"]",
+        )
+        .unwrap();
+        assert_eq!(kept.skills.catalog_keep, ["triage-inbox", "refund"]);
+        assert!(kept.skills.dir.is_none());
+    }
+
+    #[test]
+    fn a_core_skill_needs_a_skill_name() {
+        for bad in ["\"Triage\"", "\"\"", "\"a.b\""] {
+            let parsed = Config::parse(&format!(
+                "owner = \"mark\"\n[skills]\ncatalog_keep = [{bad}]"
+            ));
+            assert!(
+                matches!(parsed, Err(ConfigError::SkillKeepName(_))),
+                "{bad}: {parsed:?}"
+            );
+        }
     }
 
     #[test]

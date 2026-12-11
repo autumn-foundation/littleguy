@@ -10,6 +10,11 @@
 //! - [`unwraps`]: the lens turns an `execute_tool` call into a call of the
 //!   inner tool, before the engine reads it.
 //!
+//! Skills wait in a catalog too (ADR `skills-behind-a-catalog`). The skill
+//! lens keeps a core skill in the skill listing of the system prompt, as
+//! [`lists_skill`] decides. The model finds each other skill with
+//! `discover_skills` and reads it with `load_skill`.
+//!
 //! `formal/verus/src/catalog.rs` proves that a hidden tool is always a
 //! catalog tool, and never a core or meta tool. It also proves that an
 //! unwrap reaches only an offered tool that the lens hides, in the exact
@@ -29,10 +34,17 @@ pub const EXECUTE_TOOL: &str = "execute_tool";
 /// The three meta tools.
 pub const META_TOOLS: [&str; 3] = [DISCOVER_TOOLS, DESCRIBE_TOOL, EXECUTE_TOOL];
 
-/// The tools that stay in each call. Built-in prompts name `plan` and
-/// `list_plans`. Most messages use the files and the web. `now` gives the
-/// current time during a long run (ADR 0065).
-pub const CORE_TOOLS: [&str; 9] = [
+/// The tool that finds skills of the skill catalog. The engine tool
+/// `load_skill` reads one, so the skill catalog needs no other tool.
+pub const DISCOVER_SKILLS: &str = "discover_skills";
+
+/// The tools that stay in each call.
+///
+/// Built-in prompts name `plan` and `list_plans`. Most messages use the
+/// files and the web. `now` gives the current time during a long run (ADR
+/// 0065). The skill listing names `discover_skills` (ADR
+/// `skills-behind-a-catalog`).
+pub const CORE_TOOLS: [&str; 10] = [
     "read_file",
     "write_file",
     "web_search",
@@ -42,6 +54,7 @@ pub const CORE_TOOLS: [&str; 9] = [
     "wake",
     "propose_skill",
     "now",
+    DISCOVER_SKILLS,
 ];
 
 /// Whether `name` is one of [`META_TOOLS`].
@@ -94,6 +107,76 @@ pub const fn unwraps(lens_on: bool, offered: bool, hidden: bool, exact: bool) ->
     // mirror-begin unwraps
     lens_on && offered && hidden && exact
     // mirror-end unwraps
+}
+
+/// Whether `name` can be a skill name: 1 to 64 of `a-z`, `0-9`, `_` and
+/// `-`, as the engine checks it.
+#[must_use]
+pub fn is_skill_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Whether the skill lens keeps a skill in the skill listing of the
+/// system prompt.
+///
+/// - `lens_on`: the skill catalog is on, and the request offers
+///   `discover_skills`.
+/// - `kept`: the owner names the skill as a core skill.
+#[must_use]
+pub const fn lists_skill(lens_on: bool, kept: bool) -> bool {
+    // mirror-begin lists_skill
+    !lens_on || kept
+    // mirror-end lists_skill
+}
+
+/// The fewest characters of a query word that matches a description.
+pub const MIN_TEXT_WORD: usize = 3;
+
+/// The words of `query`, in lower case. A word holds letters, digits, `_`
+/// and `-`.
+fn words(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The positions of `items` that match `query`, best first.
+///
+/// Each item is a name and a description. A word in the name counts two, and a word in
+/// the description counts one. A word of one or two letters matches only
+/// a name, because most descriptions hold it. A query with no word matches
+/// each item, in order. Items with equal scores keep their order.
+/// `discover_tools` and `discover_skills` both rank here.
+#[must_use]
+pub fn rank<'a>(query: &str, items: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<usize> {
+    let words = words(query);
+    let mut scored: Vec<(usize, usize)> = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, text))| {
+            let name = name.to_lowercase();
+            let text = text.to_lowercase();
+            let score = words
+                .iter()
+                .map(|word| {
+                    2 * usize::from(name.contains(word.as_str()))
+                        + usize::from(
+                            word.chars().count() >= MIN_TEXT_WORD && text.contains(word.as_str()),
+                        )
+                })
+                .sum();
+            (if words.is_empty() { 1 } else { score }, index)
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    // A stable sort keeps the order between equal scores.
+    scored.sort_by_key(|scored| std::cmp::Reverse(scored.0));
+    scored.into_iter().map(|(_, index)| index).collect()
 }
 
 /// The mark at the end of the id of an unwrapped call. The lens adds it
@@ -151,6 +234,42 @@ mod tests {
     fn the_lens_never_unwraps_to_a_shown_tool_or_an_inexact_call() {
         assert!(!unwraps(true, true, false, true));
         assert!(!unwraps(true, true, true, false));
+    }
+
+    #[test]
+    fn the_skill_lens_lists_a_core_skill_and_hides_the_others() {
+        assert!(lists_skill(true, true));
+        assert!(!lists_skill(true, false));
+        assert!(lists_skill(false, false));
+        assert!(lists_skill(false, true));
+    }
+
+    #[test]
+    fn a_skill_name_is_lower_case() {
+        assert!(is_skill_name("triage-inbox"));
+        assert!(is_skill_name("a_1"));
+        assert!(!is_skill_name("Triage"));
+        assert!(!is_skill_name(""));
+        assert!(!is_skill_name(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn discover_skills_is_a_core_tool() {
+        assert!(CORE_TOOLS.contains(&DISCOVER_SKILLS));
+        assert!(!is_meta(DISCOVER_SKILLS));
+    }
+
+    #[test]
+    fn a_name_word_counts_more_than_a_description_word() {
+        let items = [
+            ("mail_send", "Send a letter."),
+            ("notes", "Keep a note of mail."),
+            ("clock", "The time."),
+        ];
+        assert_eq!(rank("mail", items), vec![0, 1]);
+        assert_eq!(rank("", items), vec![0, 1, 2]);
+        assert_eq!(rank("ma", items), vec![0]);
+        assert_eq!(rank("zebra", items), Vec::<usize>::new());
     }
 
     #[test]

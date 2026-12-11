@@ -98,6 +98,8 @@ mod same_tools;
 mod sandbox;
 #[cfg(feature = "scripts")]
 mod scripts;
+#[cfg(feature = "skill-catalog")]
+mod skill_catalog;
 #[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;

@@ -1654,6 +1654,23 @@
       "additionalProperties": false,
       "description": "Where the skills of the assistant live (ADR 0024).",
       "properties": {
+        "catalog": {
+          "description": "Whether the skills that are not core wait behind `discover_skills`,\nso a new skill leaves the system prompt as it was. It is on by\ndefault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "catalog_keep": {
+          "description": "The core skills, such as `triage-inbox`. Each stays in the skill\nlisting of the system prompt.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "dir": {
           "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file.",
           "type": [

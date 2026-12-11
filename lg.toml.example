@@ -245,6 +245,13 @@ bind = "127.0.0.1:3004"
 ## file.
 # [skills]
 # dir = "/home/mark/.config/littleguy/skills"
+## The system prompt lists only the core skills, and discover_skills finds
+## the others. A new skill then keeps the prompt cache (ADR
+## skills-behind-a-catalog). It is on by default. Set it to false to list
+## each skill.
+# catalog = true
+## The core skills: each stays in the listing of the system prompt.
+# catalog_keep = ["triage-inbox"]
 
 ## Profile overlays that the model proposes and you activate with
 ## `lg refine`.

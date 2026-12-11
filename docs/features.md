@@ -90,6 +90,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
 | `self-debug` | yes | `run_log` and `model_usage`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `skill-catalog` | yes | `[skills] catalog`: only the core skills (`catalog_keep`) stay in the skill listing of the system prompt, and `discover_skills` finds the others. A new skill then leaves the system prompt as it was, and the prompt cache holds (ADR `skills-behind-a-catalog`). | none |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |

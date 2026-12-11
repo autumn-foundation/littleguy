@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 48] = [
+pub const ALL: [Feature; 49] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -151,6 +151,10 @@ pub const ALL: [Feature; 48] = [
     Feature {
         name: "catalog",
         on: cfg!(feature = "catalog"),
+    },
+    Feature {
+        name: "skill-catalog",
+        on: cfg!(feature = "skill-catalog"),
     },
     Feature {
         name: "trajectory",
@@ -318,6 +322,16 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[tools] catalog_keep",
             "catalog",
         ),
+        (
+            config.skills.catalog == Some(true),
+            "[skills] catalog = true",
+            "skill-catalog",
+        ),
+        (
+            !config.skills.catalog_keep.is_empty(),
+            "[skills] catalog_keep",
+            "skill-catalog",
+        ),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -477,6 +491,16 @@ mod tests {
                 "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
                 "catalog_keep",
                 "catalog",
+            ),
+            (
+                "owner = \"mark\"\n[skills]\ncatalog = true",
+                "[skills] catalog = true",
+                "skill-catalog",
+            ),
+            (
+                "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
+                "[skills] catalog_keep",
+                "skill-catalog",
             ),
         ];
         for (text, section, feature) in cases {

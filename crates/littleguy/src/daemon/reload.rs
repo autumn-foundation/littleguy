@@ -229,9 +229,24 @@ impl Kit {
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
         let tools = self.own_tools(config, tools)?;
+        #[cfg(feature = "skill-catalog")]
+        let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
+    }
+
+    /// The `discover_skills` tool, when `config` turns the skill catalog on.
+    /// Skills reach the assistant only through the refine overlay, so it
+    /// needs a `[refine]` section. It finds the skills that the listing
+    /// leaves out (ADR `skills-behind-a-catalog`). The engine offers
+    /// `load_skill` only with a skill, and the skill lens shows
+    /// `discover_skills` only beside it. So the first skill adds both tools
+    /// once, and each later skill that is not core changes no tool.
+    #[cfg(feature = "skill-catalog")]
+    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        (config.skills.catalog_on() && config.refine.is_some())
+            .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
@@ -754,7 +769,9 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "scripts",
         feature = "clock",
         feature = "masking",
-        feature = "steady-window"
+        feature = "steady-window",
+        feature = "catalog",
+        feature = "skill-catalog"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -803,6 +820,20 @@ fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "catalog"))]
     if !config.tools.catalog_keep.is_empty() {
         anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if config.skills.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog = true",
+            "skill-catalog"
+        ));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if !config.skills.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog_keep",
+            "skill-catalog"
+        ));
     }
     let _ = config;
     Ok(())

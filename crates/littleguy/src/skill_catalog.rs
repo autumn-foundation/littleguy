@@ -12,7 +12,8 @@
 //! that is not core then leaves the system prompt byte for byte as it was.
 //!
 //! The lens acts only when the request offers `discover_skills`. A run
-//! without that tool sees the whole listing. The kernel
+//! without that tool sees the whole listing. A run without `load_skill`
+//! has no skill, so the lens removes `discover_skills` from it. The kernel
 //! `littleguy_core::catalog::lists_skill` decides each line, and Verus
 //! proves it.
 
@@ -50,12 +51,17 @@ fn lens_sentence() -> String {
     )
 }
 
-/// The lines of the engine listing in `text`, from the heading to the end.
+/// The head of the engine listing: the heading, a blank line and the
+/// sentence.
+fn engine_head() -> String {
+    format!("{SKILLS_HEADING}\n\n{}\n", engine_sentence())
+}
+
+/// The lines of the engine listing in `text`, from the head to the end.
 /// `None` when `text` is not such a listing. Each line is `- `name`: summary`,
 /// with a name that a skill can have.
 fn listing_lines(text: &str) -> Option<Vec<(&str, &str)>> {
-    let head = format!("{SKILLS_HEADING}\n\n{}\n", engine_sentence());
-    let rest = text.strip_prefix(head.as_str())?;
+    let rest = text.strip_prefix(engine_head().as_str())?;
     let mut lines = Vec::new();
     // The engine writes each skill as "\n- `name`: summary". A summary
     // holds no line break.
@@ -80,10 +86,14 @@ fn listing_lines(text: &str) -> Option<Vec<(&str, &str)>> {
 #[must_use]
 pub fn shown_text(text: &str, keep: &BTreeSet<String>) -> Option<String> {
     let (before_snapshot, _) = split_snapshot(text);
-    let start = if before_snapshot.starts_with(SKILLS_HEADING) {
-        0
-    } else {
-        before_snapshot.rfind(&format!("\n\n{SKILLS_HEADING}\n\n"))? + "\n\n".len()
+    let head = engine_head();
+    // The last head after a blank line is the listing. A text that starts
+    // with the head is all listing. A system text that only starts with
+    // the heading, such as "## Skills I have", is neither.
+    let start = match before_snapshot.rfind(&format!("\n\n{head}")) {
+        Some(index) => index + "\n\n".len(),
+        None if before_snapshot.starts_with(&head) => 0,
+        None => return None,
     };
     let lines = listing_lines(&before_snapshot[start..])?;
     let mut listing = format!("{SKILLS_HEADING}\n\n{}", lens_sentence());
@@ -108,6 +118,10 @@ pub fn shown_text(text: &str, keep: &BTreeSet<String>) -> Option<String> {
 /// `request` as the provider sees it, or `None` when nothing changes. The
 /// rewrite is a pure function of `request` and `keep`, so the provider
 /// cache stays valid.
+///
+/// A run with no `load_skill` has no skill, such as a research source run.
+/// The lens then removes `discover_skills`, because the run cannot read
+/// what it finds. The engine adds `load_skill` with the first skill.
 #[must_use]
 pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatRequest> {
     if !request
@@ -116,6 +130,21 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
         .any(|tool| tool.name == DISCOVER_SKILLS)
     {
         return None;
+    }
+    if !request
+        .tools
+        .iter()
+        .any(|tool| tool.name == LOAD_SKILL_TOOL)
+    {
+        return Some(ChatRequest {
+            tools: request
+                .tools
+                .iter()
+                .filter(|tool| tool.name != DISCOVER_SKILLS)
+                .cloned()
+                .collect(),
+            ..request.clone()
+        });
     }
     let mut changed = false;
     let messages: Vec<ChatMessage> = request
@@ -265,7 +294,9 @@ impl Discover {
             .filter_map(|index| known.get(*index))
             .map(|(name, about)| json!({"name": name, "description": about}))
             .collect();
-        let next = if found.is_empty() {
+        let next = if known.is_empty() {
+            String::from("There is no skill yet.")
+        } else if found.is_empty() {
             format!("No skill matches. Call {DISCOVER_SKILLS} with no query to list all.")
         } else {
             format!("Call {LOAD_SKILL_TOOL} with a name to read the skill.")

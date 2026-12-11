@@ -37,13 +37,22 @@ fn discover_definition() -> ToolDefinition {
     tool(&SkillsDir::default()).definition()
 }
 
+/// The engine tool `load_skill`, as a run with skills offers it.
+fn load_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: LOAD_SKILL_TOOL.to_owned(),
+        description: String::from("Load the text of one skill."),
+        input_schema: json!({"type": "object"}),
+    }
+}
+
 fn request(system_text: &str) -> ChatRequest {
     ChatRequest {
         messages: vec![
             ChatMessage::text(ChatRole::System, system_text),
             ChatMessage::text(ChatRole::User, "hello"),
         ],
-        tools: vec![discover_definition()],
+        tools: vec![load_definition(), discover_definition()],
         max_tokens: None,
         temperature: None,
         draw: None,
@@ -153,6 +162,29 @@ fn a_heading_quoted_in_the_system_text_stays_as_it_is() {
     let seen = shown_text(&text, &BTreeSet::new()).unwrap();
     assert!(seen.contains("- `old`: Quoted."), "{seen}");
     assert!(!seen.contains("- `real`: One."), "{seen}");
+}
+
+#[test]
+fn a_system_text_that_starts_with_the_heading_still_gets_the_lens() {
+    for own in [
+        "## Skills I have\nI write well.",
+        "## Skillset",
+        SKILLS_HEADING,
+    ] {
+        let text = format!(
+            "{own}\n\n{}\n\n{MEMORY_HEAD}\nn",
+            engine_listing(&[("a", "One."), ("b", "Two.")])
+        );
+        let seen = shown_text(&text, &keep(&["a"])).unwrap();
+        assert!(
+            seen.starts_with(&format!(
+                "{own}\n\n{SKILLS_HEADING}\n\nCall `discover_skills`"
+            )),
+            "{seen}"
+        );
+        assert!(seen.contains("- `a`: One."), "{seen}");
+        assert!(!seen.contains("- `b`: Two."), "{seen}");
+    }
 }
 
 #[test]
@@ -306,6 +338,16 @@ async fn the_wrapper_sends_the_lens_and_keeps_the_model() {
     assert_eq!(seen[2], plain, "a request with no listing goes as it is");
 }
 
+#[test]
+fn a_run_with_no_load_skill_does_not_see_discover_skills() {
+    // A research source run has no skill, so it cannot read what it finds.
+    let mut research = request("Read the source.");
+    research.tools = vec![discover_definition()];
+    let seen = shown(&research, &BTreeSet::new()).unwrap();
+    assert!(seen.tools.is_empty(), "{:?}", seen.tools);
+    assert_eq!(seen.messages, research.messages);
+}
+
 // The tool.
 
 fn ctx() -> ToolContext {
@@ -388,6 +430,7 @@ async fn discover_skills_with_no_folder_finds_nothing() {
     let out = found.execute(json!({}), &ctx()).await.unwrap();
     assert_eq!(out["skills"], json!([]));
     assert_eq!(out["catalog"], 0);
+    assert_eq!(out["next"], "There is no skill yet.");
 }
 
 #[tokio::test]

@@ -243,7 +243,9 @@ impl Discover {
                 })
             })
             .collect();
-        let next = if found.is_empty() {
+        let next = if self.catalog.is_empty() {
+            String::from("The catalog has no tool yet. Use the tools in your tool list.")
+        } else if found.is_empty() {
             format!("No tool matches. Call {DISCOVER_TOOLS} with no query to list all.")
         } else {
             format!(

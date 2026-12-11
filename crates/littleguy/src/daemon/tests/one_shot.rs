@@ -159,6 +159,8 @@ async fn a_one_shot_daemon_lists_the_skills_of_its_folder_in_its_op() {
     .unwrap();
     let mut with_refine = config();
     with_refine.refine = Some(littleguy_core::RefineConfig::default());
+    // A core skill stays in the listing (ADR `skills-behind-a-catalog`).
+    with_refine.skills.catalog_keep = vec![String::from("triage-inbox")];
     let model = Arc::new(MemoryModel::default());
     let mut daemon = Daemon::open(
         &dir.path().join("lg.db"),

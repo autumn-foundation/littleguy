@@ -54,12 +54,20 @@ that costs more than it saves.
 - **The lens acts only when the request offers `discover_skills`.** A run
   without that tool sees the whole listing, so it can still find each
   skill.
+- **A run with no skill does not see `discover_skills`.** The engine
+  offers `load_skill` only when the run has a skill. A research source
+  run has none. The lens removes `discover_skills` from a request with no
+  `load_skill`, because the run cannot read what it finds. The removal
+  is a pure function of the request, so the cache of such a run holds.
 - **The lens finds only the real listing.** The engine puts the listing
   last before the snapshot. The lens splits off the snapshot first
-  (`prefix::split_snapshot`). It then takes the last heading after a
-  blank line. Each line after it must be `` - `name`: summary `` with a
-  skill name, up to the end. Else the lens changes nothing. A heading
-  that the system text or a note quotes stays as it is.
+  (`prefix::split_snapshot`). It then takes the last engine head (the
+  heading, a blank line and the `load_skill` sentence) after a blank
+  line, or the head at the start of a text that is all listing. Each line
+  after it must be `` - `name`: summary `` with a skill name, up to the
+  end. Else the lens changes nothing. A heading that the system text or a
+  note quotes stays as it is. A system text that starts with its own
+  "## Skills" heading still gets the lens.
 - **The lens sits outside every other wrapper.** `daemon::stacked` puts
   it around the recap, the mask, the steady window and the tools lens. So
   each wrapper, the turn key of the Claude adapter, the sticky cache key
@@ -101,5 +109,9 @@ that costs more than it saves.
   The daemon syncs the overlay from the folder at each tick and at each
   skill request. A skill that is new in the folder can show in
   `discover_skills` before `load_skill` loads it.
-- With no skill at all, the engine writes no listing. So the first skill
-  still changes Tier 0 once. Each later skill that is not core does not.
+- With no skill at all, the engine writes no listing and offers no
+  `load_skill`. So the first skill changes the tools block and Tier 0
+  once, and so does the removal of the last skill. Each other skill that
+  is not core changes nothing.
+- With an empty catalog, `discover_tools` says that the catalog has no
+  tool yet, and `discover_skills` says that there is no skill yet.

@@ -205,6 +205,22 @@ fn a_reload_refuses_a_switch_that_this_build_leaves_out() {
     assert!(refuse_left_out(&config).is_ok(), "the catalog may be off");
     config.tools.catalog_keep = vec![String::from("run_log")];
     assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
+    config.tools.catalog_keep = Vec::new();
+    config.skills.catalog = Some(true);
+    assert_eq!(
+        refuse_left_out(&config).is_ok(),
+        cfg!(feature = "skill-catalog")
+    );
+    config.skills.catalog = Some(false);
+    assert!(
+        refuse_left_out(&config).is_ok(),
+        "the skill catalog may be off"
+    );
+    config.skills.catalog_keep = vec![String::from("triage-inbox")];
+    assert_eq!(
+        refuse_left_out(&config).is_ok(),
+        cfg!(feature = "skill-catalog")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

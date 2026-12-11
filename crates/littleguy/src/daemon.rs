@@ -8776,6 +8776,9 @@ mod tests {
         let shelf = dir.path().join("skills");
         let mut with_refine = config();
         with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        // The test reads each skill in the listing, so the skill catalog
+        // is off (ADR `skills-behind-a-catalog`).
+        with_refine.skills.catalog = Some(false);
         let mut daemon = Daemon::open(
             &dir.path().join("lg.db"),
             &with_refine,
@@ -8868,6 +8871,9 @@ mod tests {
         let shelf = dir.path().join("skills");
         let mut with_refine = config();
         with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        // The test reads each skill in the listing, so the skill catalog
+        // is off (ADR `skills-behind-a-catalog`).
+        with_refine.skills.catalog = Some(false);
         let mut daemon = Daemon::open(
             &dir.path().join("lg.db"),
             &with_refine,

@@ -249,6 +249,14 @@ fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/find.rs",
+        "formal/verus/src/find.rs",
+    )
+}
+
+#[test]
 fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/lately.rs",

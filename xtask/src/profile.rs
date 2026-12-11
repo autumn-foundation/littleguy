@@ -355,6 +355,24 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
 /// The function of the daemon tick in a callgrind summary.
 const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
 
+/// The function of one op, which is one message, in a callgrind summary.
+const OP_FN: &str = "<lg::daemon::Daemon>::handle::{closure#0} ";
+
+/// The memory work of one op, each with its label. The read of the stored
+/// log runs on a blocking thread, so it is not inside the append. The
+/// append is async, and callgrind counts each poll as a call, so the
+/// summary divides its cost by the ops.
+const PER_OP: [(&str, &str); 2] = [
+    (
+        "episode append",
+        "<littleguy_stores::aletheia::AletheiaStores as autumn_harvest_agent::episode::EpisodeStore>::append::{closure#0} ",
+    ),
+    (
+        "episode log read",
+        "littleguy_stores::aletheia::read_log::<autumn_plugin_aletheiadb::tx::ReadTx> ",
+    ),
+];
+
 /// The inclusive cost and the call count of the function `name` in a
 /// `callgrind_annotate --inclusive=yes --tree=caller` summary.
 ///
@@ -418,7 +436,7 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
             // tick is the number to compare across runs. Only the caller
             // tree counts the calls.
             let tree = sh::cmd("callgrind_annotate")
-                .args(["--inclusive=yes", "--tree=caller", "--threshold=99"])
+                .args(["--inclusive=yes", "--tree=caller", "--threshold=100"])
                 .arg(&profile)
                 .output()?;
             if let Some((cost, calls)) = per_call(&tree, TICK_FN) {
@@ -427,6 +445,14 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                     "tick: {calls} calls, {} instructions each",
                     cost / calls
                 );
+            }
+            if let Some((cost, ops)) = per_call(&tree, OP_FN) {
+                let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);
+                for (label, name) in PER_OP {
+                    if let Some((cost, _)) = per_call(&tree, name) {
+                        let _ = writeln!(head, "{label}: {} instructions per op", cost / ops);
+                    }
+                }
             }
             println!(
                 "{head}\nprofile: {}\nsummary: {}",

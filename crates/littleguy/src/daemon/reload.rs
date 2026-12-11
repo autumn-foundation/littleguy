@@ -655,6 +655,29 @@ impl Kit {
         Ok(())
     }
 
+    /// The tools of the assistant as the harness gets them: `tools` with
+    /// the summary and the catalog of `config`, learned by the mark, and
+    /// traced.
+    fn final_tools(&self, tools: crate::tools::Tools, config: &Config) -> crate::tools::Tools {
+        #[cfg(not(any(feature = "self-debug", feature = "catalog")))]
+        let _ = config;
+        // The assistant can read what this load of the config turned on.
+        #[cfg(feature = "self-debug")]
+        let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
+        // The mark counts a call of a tool that it does not know, so it
+        // learns the final list, with the summary and the meta tools.
+        self.untrusted.learn(tools.all());
+        // Each tool call goes in the traces, so the tick log can say what a
+        // tick did (ADR 0028).
+        #[cfg(feature = "self-debug")]
+        let tools = tools.traced(self.live.traces());
+        tools
+    }
+
     /// Builds the assistant and the parts around it from `config`.
     #[expect(
         clippy::too_many_lines,
@@ -727,21 +750,11 @@ impl Kit {
                 )
             });
         let model = Arc::clone(&self.model);
-        // The assistant can read what this load of the config turned on.
-        #[cfg(feature = "self-debug")]
-        let tools = crate::config_view::with_summary(tools, config, &self.boot);
-        // Each tool that is not core waits behind the meta tools (ADR
-        // `tools-behind-a-catalog`). The summary joins the catalog too.
-        #[cfg(feature = "catalog")]
-        let tools = tools.catalogued(&config.tools);
+        let tools = self.final_tools(tools, config);
         // The context gate asks about each catalog tool (ADR
         // `a-gate-picks-the-context`).
         #[cfg(feature = "gate")]
         let armed = arm_gate(config, &tools, &self.keys);
-        // Each tool call goes in the traces, so the tick log can say what a
-        // tick did (ADR 0028).
-        #[cfg(feature = "self-debug")]
-        let tools = tools.traced(self.live.traces());
         let assistant = harness(
             config,
             &models,

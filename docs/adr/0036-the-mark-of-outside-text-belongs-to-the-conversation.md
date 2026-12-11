@@ -33,6 +33,13 @@ call after it waited, in every later conversation.
 - **The gate learns the tools.** Each build of the tools adds the names of
   the tools with `untrusted_input` to a set. A reload never removes a name,
   so a call of a tool that a reload turned off still counts.
+- **A tool that the daemon does not know counts.** A restart builds the
+  sets again, and it can lose a tool: an MCP server that does not answer
+  at start brings none, and a config, a build or a rename can drop one.
+  The transcript still holds its call and its result. So a call of a tool
+  that no build named, and that the engine does not add itself, marks the
+  conversation. Added 2026-12-10, after a Warden test showed code that a
+  page of a down MCP server steered run unasked after a restart.
 - **Flow rules are not needed.** The mark no longer reads the labels of
   the engine, so `rule_of_two = false` no longer makes each call wait.
 - **A new conversation clears the transcript.** `lg new`, the

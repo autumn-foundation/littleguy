@@ -48,7 +48,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Allow user namespaces, for the private files of the sandbox (ADR 0064)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: cargo xtask runner allow-userns
       - name: Run every test
         run: cargo xtask test
 
@@ -66,7 +66,7 @@ jobs:
       - name: The feature table matches the manifests
         run: cargo xtask feature-docs
       - name: Allow user namespaces, for the private files of the sandbox (ADR 0064)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: cargo xtask runner allow-userns
       - name: Clippy and tests on each feature set
         run: cargo xtask features
 
@@ -87,7 +87,7 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
       - name: Allow user namespaces, for the private files of the sandbox (ADR 0064)
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: cargo xtask runner allow-userns
       - name: Measure line coverage
         run: cargo xtask coverage --fail-under 85
 

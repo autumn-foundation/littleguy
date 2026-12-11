@@ -1,3 +1,5 @@
+#[cfg(feature = "catalog")]
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use autumn_harvest_agent::{
@@ -197,6 +199,12 @@ fn a_reload_refuses_a_switch_that_this_build_leaves_out() {
         refuse_left_out(&config).is_ok(),
         "the head may move each time"
     );
+    config.tools.catalog = Some(true);
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
+    config.tools.catalog = Some(false);
+    assert!(refuse_left_out(&config).is_ok(), "the catalog may be off");
+    config.tools.catalog_keep = vec![String::from("run_log")];
+    assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -222,6 +230,43 @@ async fn a_new_chat_sender_is_allowed_after_a_reload() {
     assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     assert!(daemon.routing.allowed(&channel).any(|s| s == &sender));
     assert!(daemon.config_allowed.contains(&sender));
+}
+
+/// A reload turns the catalog off and on again. The next model call sends
+/// each tool, then the core and the meta tools again.
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_turns_the_catalog_off_and_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone());
+    let last = |model: &Recorder| model.tools.lock().unwrap().last().cloned().unwrap();
+    daemon.handle_request(UID, chat("m1")).await;
+    let on = last(&model);
+    assert!(on.iter().any(|name| name == "execute_tool"), "{on:?}");
+    write(&file, "[tools]\ncatalog = false");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.handle_request(UID, chat("m2")).await;
+    let off = last(&model);
+    assert!(!off.iter().any(|name| name == "execute_tool"), "{off:?}");
+    // The hidden tools come back.
+    assert!(off.iter().any(|name| !on.contains(name)), "{off:?}");
+    write(&file, "");
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.handle_request(UID, chat("m3")).await;
+    assert_eq!(last(&model), on);
 }
 
 #[test]
@@ -452,6 +497,128 @@ async fn the_example_config_sends_a_short_tool_list_with_no_retired_tool() {
     }
     #[cfg(feature = "plans")]
     assert!(names.iter().any(|name| name == "plan"), "{names:?}");
-    #[cfg(feature = "self-debug")]
+    // The run log waits behind the catalog (ADR `tools-behind-a-catalog`).
+    #[cfg(all(feature = "self-debug", not(feature = "catalog")))]
     assert!(names.iter().any(|name| name == "run_log"), "{names:?}");
+    #[cfg(feature = "catalog")]
+    {
+        assert!(!names.iter().any(|name| name == "run_log"), "{names:?}");
+        for meta in littleguy_core::catalog::META_TOOLS {
+            assert!(names.iter().any(|name| name == meta), "{meta}: {names:?}");
+        }
+        assert!(names.len() <= CORE_BUDGET, "{names:?}");
+    }
+}
+
+/// The most tools that the example config sends with the catalog on: the
+/// core, the engine tools and the meta tools (ADR `tools-behind-a-catalog`).
+#[cfg(feature = "catalog")]
+const CORE_BUDGET: usize = 16;
+
+/// The tool names of the first model call of a daemon on `config`, with
+/// `extra` tools of a server.
+#[cfg(feature = "catalog")]
+async fn sent_names(
+    config: &Config,
+    extra: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Recorder::default());
+    let extras = crate::daemon::Extras {
+        mcp: extra,
+        ..crate::daemon::Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    daemon.handle_request(UID, chat("m1")).await;
+    model.tools.lock().unwrap().last().cloned().unwrap()
+}
+
+#[cfg(feature = "catalog")]
+fn example() -> Config {
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lg.toml.example");
+    Config::load(&example).unwrap()
+}
+
+/// The tool names that `text` names: a word after "call" or "with", a
+/// word in backticks, or a word with `_`. A plain English word, such as
+/// "note" in "note what you found", is not a tool name.
+#[cfg(feature = "catalog")]
+fn named_tools(text: &str) -> BTreeSet<String> {
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '`'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut named = BTreeSet::new();
+    for (index, word) in words.iter().enumerate() {
+        let bare = word.trim_matches('`');
+        let after = index
+            .checked_sub(1)
+            .and_then(|before| words.get(before))
+            .is_some_and(|before| {
+                ["call", "with", "use"]
+                    .iter()
+                    .any(|verb| before.eq_ignore_ascii_case(verb))
+            });
+        if after || word.starts_with('`') || bare.contains('_') {
+            named.insert(bare.to_owned());
+        }
+    }
+    named
+}
+
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn each_tool_that_a_built_in_prompt_names_stays_in_the_call() {
+    let on = sent_names(&example(), Vec::new()).await;
+    let mut off_config = example();
+    off_config.tools.catalog = Some(false);
+    let all = sent_names(&off_config, Vec::new()).await;
+    let hidden: Vec<&String> = all.iter().filter(|name| !on.contains(name)).collect();
+    assert!(!hidden.is_empty(), "the catalog hides nothing: {all:?}");
+    for name in &on {
+        let meta = littleguy_core::catalog::is_meta(name);
+        assert!(meta || all.contains(name), "{name} is new");
+    }
+    let prompts = [
+        littleguy_core::config::DEFAULT_HEARTBEAT_PROMPT,
+        littleguy_core::config::DEFAULT_BRIEF_PROMPT,
+        littleguy_core::config::DEFAULT_SYSTEM,
+        #[cfg(feature = "followups")]
+        crate::wake::FOLLOWUP_PROMPT,
+        #[cfg(feature = "reflection")]
+        crate::wake::REFLECT_PROMPT,
+    ];
+    let named: BTreeSet<String> = prompts.iter().flat_map(|p| named_tools(p)).collect();
+    // The check finds the tools that the tick prompts call.
+    #[cfg(feature = "plans")]
+    for core in ["list_plans", "plan"] {
+        assert!(named.contains(core), "{core}: {named:?}");
+    }
+    for name in &hidden {
+        assert!(!named.contains(*name), "a prompt names hidden `{name}`");
+    }
+    // A hidden tool that a prompt or a result names still runs by its own
+    // name. `a_catalog_tool_still_answers_by_its_own_name` shows it.
+    assert!(named_tools("Use recall first.").contains("recall"));
+}
+
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_tool_leaves_the_tool_list_as_it_is() {
+    use autumn_harvest_agent::{FnTool, ToolEffect};
+    let tool = FnTool::new("send", "Sends.", serde_json::json!({}), |_| async {
+        Ok(serde_json::json!("done"))
+    })
+    .effect(ToolEffect::External);
+    let before = sent_names(&example(), Vec::new()).await;
+    let after = sent_names(&example(), vec![Arc::new(tool)]).await;
+    assert_eq!(before, after);
 }

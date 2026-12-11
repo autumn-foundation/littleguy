@@ -690,6 +690,10 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
@@ -788,6 +792,17 @@ fn refuse_left_out(config: &Config) -> Result<()> {
             "steady_window = true",
             "steady-window"
         ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
     }
     let _ = config;
     Ok(())

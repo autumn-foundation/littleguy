@@ -38,6 +38,8 @@ mod camel;
 #[cfg(not(feature = "camel"))]
 #[path = "camel_off.rs"]
 mod camel;
+#[cfg(feature = "catalog")]
+mod catalog;
 mod chats;
 #[cfg(feature = "memory-cleanup")]
 mod cleanup;
@@ -102,7 +104,7 @@ mod stamp;
 mod steady_window;
 mod telemetry;
 mod ticks;
-#[cfg(any(feature = "masking", feature = "compaction"))]
+#[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
 mod tools;
 #[cfg(feature = "self-debug")]

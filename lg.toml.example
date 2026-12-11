@@ -149,6 +149,15 @@ fetch_max_chars = 20000
 ## change: "none", or "workspace" for the files of its own workspace. A
 ## tick never sends, drafts or acts outside.
 tick_writes = "none"
+## Each model call sends the core tools and three meta tools:
+## discover_tools, describe_tool and execute_tool. The other tools wait in a
+## catalog, so a long list of MCP tools uses no space in the model call
+## (ADR tools-behind-a-catalog). It is on by default. Set it to false to send
+## each tool.
+# catalog = true
+## More tools that stay in each call, in addition to the core tools. The
+## start warns of a name that matches no tool.
+# catalog_keep = ["run_log"]
 
 ## ------------------------------------------------------------ flow rules
 

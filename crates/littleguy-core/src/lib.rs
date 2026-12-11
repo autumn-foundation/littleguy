@@ -8,6 +8,7 @@ pub mod ahead;
 pub mod argv;
 pub mod as_of;
 pub mod batch_wait;
+pub mod catalog;
 pub mod clock;
 pub mod code_text;
 pub mod colleague;

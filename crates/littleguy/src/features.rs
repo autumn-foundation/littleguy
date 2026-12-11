@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 46] = [
+pub const ALL: [Feature; 47] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -145,6 +145,10 @@ pub const ALL: [Feature; 46] = [
         on: cfg!(feature = "steady-window"),
     },
     Feature {
+        name: "catalog",
+        on: cfg!(feature = "catalog"),
+    },
+    Feature {
         name: "trajectory",
         on: cfg!(feature = "trajectory"),
     },
@@ -228,7 +232,25 @@ pub fn missing(what: &str, feature: &str) -> String {
 ///
 /// Returns an error that names each section and its missing feature.
 pub fn check(config: &Config) -> Result<()> {
-    let needs = [
+    let problems: Vec<String> = needs(config)
+        .into_iter()
+        .filter(|(used, _, feature)| *used && !has(feature))
+        .map(|(_, section, feature)| missing(section, feature))
+        .collect();
+    if !problems.is_empty() {
+        bail!(
+            "{}. Build lg with those features, or remove the sections",
+            problems.join("; ")
+        );
+    }
+    log_switched_off(config);
+    Ok(())
+}
+
+/// Each part of `config` that needs a feature: whether `config` uses it,
+/// its name in the config, and the feature.
+fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
             config
@@ -282,6 +304,16 @@ pub fn check(config: &Config) -> Result<()> {
             "steady_window = true",
             "steady-window",
         ),
+        (
+            config.tools.catalog == Some(true),
+            "[tools] catalog = true",
+            "catalog",
+        ),
+        (
+            !config.tools.catalog_keep.is_empty(),
+            "[tools] catalog_keep",
+            "catalog",
+        ),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -299,25 +331,11 @@ pub fn check(config: &Config) -> Result<()> {
             "[memory.embeddings]",
             "openai",
         ),
-    ];
-    let problems: Vec<String> = needs
-        .into_iter()
-        .filter(|(used, _, feature)| *used && !has(feature))
-        .map(|(_, section, feature)| missing(section, feature))
-        .collect();
-    if !problems.is_empty() {
-        bail!(
-            "{}. Build lg with those features, or remove the sections",
-            problems.join("; ")
-        );
-    }
-    note_quiet_offs(config);
-    Ok(())
+    ]
 }
 
-/// Logs each part that `config` turns on and this build leaves out, where
-/// the part only adds to the agent and its absence breaks nothing.
-fn note_quiet_offs(config: &Config) {
+/// Logs each switch that this build turns off.
+fn log_switched_off(config: &Config) {
     if !has("reflection") && config.memory.enabled && config.memory.reflect {
         tracing::info!(
             "the reflection after consolidation is off: this lg is built without the `reflection` feature"
@@ -445,6 +463,16 @@ mod tests {
                 "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",
                 "memory.backend",
                 "aletheia",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog = true",
+                "catalog = true",
+                "catalog",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
+                "catalog_keep",
+                "catalog",
             ),
         ];
         for (text, section, feature) in cases {

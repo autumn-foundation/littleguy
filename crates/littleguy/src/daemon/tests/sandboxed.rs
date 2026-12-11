@@ -892,6 +892,30 @@ async fn the_mark_holds_after_a_restart_when_the_server_of_the_page_is_down() {
     );
 }
 
+/// The mark counts a tool that the daemon does not know. Each tool of the
+/// assistant is known, also `config_summary`, which the daemon adds after
+/// the others. A look at the setup leaves no mark.
+#[cfg(feature = "self-debug")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_setup_leaves_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.tools.runs = true;
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Untrusted;
+    }
+    let mut daemon = open_trusting_with(&dir.path().join("lg.db"), &backend, &config);
+    let looked = daemon
+        .handle_request(UID, request("s-1", "use config_summary"))
+        .await;
+    assert!(matches!(looked, Response::Reply { .. }), "a read never waits");
+    let ran = daemon
+        .handle_request(UID, request("s-2", "run echo hi"))
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi", "the code runs unasked");
+}
+
 /// A model that a page steers. It reads the page when the owner says
 /// `use page`, and runs code when the owner says `run <code>`. After the
 /// first `run_code` result of an op, it calls `run_code` once more, as a

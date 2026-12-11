@@ -74,6 +74,12 @@ impl Daemon {
         self
     }
 
+    /// Holds every run of this daemon read-only: the daemon of an eval
+    /// trial of a skill (ADR `a-skill-proves-its-gain`).
+    pub fn hold_every_run(&self) {
+        self.kit.presence.held.hold_all();
+    }
+
     /// Readies a one-shot daemon for its op, as the first tick and each
     /// job of `lg serve` do. `lg run` calls it once, after the open and
     /// before the op. It reads the marks from the transcript, so a drive

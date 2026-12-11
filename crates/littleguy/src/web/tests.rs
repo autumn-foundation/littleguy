@@ -1575,30 +1575,45 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week."}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
         .unwrap();
     assert_eq!(reply_text(&drafted), "saved");
 
-    // Every tab counts the draft. The skills tab opens it as a document.
+    // The draft measures, so no tab counts it yet (ADR
+    // `a-skill-proves-its-gain`). The skills tab opens it as a document
+    // with its null hypothesis and its eval case, and no Accept.
     let files = rig.client.get("/workspace").send().await;
-    files.assert_text_contains("#tabs a[href='/workspace?tab=skills'] .count", "1 waiting");
+    files.assert_selector_count("#tabs a[href='/workspace?tab=skills'] .count", 0);
     let skills = rig.client.get("/workspace?tab=skills").send().await;
-    skills.assert_text_contains("#file .doc .tag", "waiting for you");
-    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 1);
+    skills.assert_text_contains("#file .doc .tag", "measuring");
+    skills.assert_text_contains("#file .doc", "I wrote it by hand.");
+    skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
     skills.assert_selector_count("#file b", 0);
+    // The log of the gate opens from the list.
+    let log = rig.client.get("/workspace?tab=skills&id=0").send().await;
+    log.assert_text_contains("#file .doc h2", "Evals");
+    log.assert_text_contains("#file .doc table.eval-log", "weekly-digest");
 
     rig.client
         .post("/skills/accept/1")
         .send()
         .await
         .assert_status(403);
-    let accepted = rig
+    let waits = rig
         .client
         .post("/skills/accept/1")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    waits.assert_text_contains("#plan-view .error", "its evals still run");
+    let accepted = rig
+        .client
+        .post("/skills/accept-anyway/1")
         .header("X-CSRF-Token", &token)
         .send()
         .await;
@@ -1610,6 +1625,19 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         "#plan-view button[hx-post='/skills/retire/weekly-digest']",
         1,
     );
+    // The accepted skill keeps its evals, so it can run them again.
+    accepted.assert_selector_count(
+        "#plan-view button[hx-post='/skills/rerun/weekly-digest']",
+        1,
+    );
+    let rerun = rig
+        .client
+        .post("/skills/rerun/weekly-digest")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    rerun.assert_status(200);
+    rerun.assert_text_contains("#plan-view #file .doc .evals", "owner");
     accepted.assert_selector_count("#tabs[hx-swap-oob='true']", 1);
     accepted.assert_selector_count("#tabs .count", 0);
 

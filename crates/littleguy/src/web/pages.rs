@@ -607,8 +607,17 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
         Answer::Plans { goals, .. } => goals.iter().filter(|g| g.status == "proposed").count(),
         _ => 0,
     };
+    // A draft whose evals still run does not wait for the owner yet.
     let drafts = match skills {
-        Answer::Skills { drafts, .. } => drafts.len(),
+        Answer::Skills { drafts, .. } => drafts
+            .iter()
+            .filter(|draft| {
+                !draft
+                    .evals
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.state.as_str(), "queued" | "running"))
+            })
+            .count(),
         _ => 0,
     };
     let patches = match &counts.patches {
@@ -1184,8 +1193,114 @@ async fn decide_plan(
 /// One skill, a draft or a file that does not load, as a document.
 enum SkillItem<'a> {
     Draft(&'a crate::protocol::SkillDraftEntry),
-    Skill(&'a crate::protocol::SkillEntry),
+    Skill(&'a crate::protocol::SkillEntry, SkillEvals<'a>),
     Invalid(&'a crate::protocol::InvalidSkill),
+    /// The log of the gate (ADR `a-skill-proves-its-gain`).
+    Log(
+        &'a crate::protocol::EvalGate,
+        &'a [crate::protocol::EvalRunEntry],
+    ),
+}
+
+/// What the evals say of an accepted skill: whether it keeps evals, and
+/// its newest re-run.
+#[derive(Clone, Copy)]
+struct SkillEvals<'a> {
+    kept: bool,
+    last: Option<&'a crate::protocol::EvalRunEntry>,
+}
+
+/// The id that opens the log of the gate. No draft has id 0.
+const GATE_LOG_ID: i64 = 0;
+
+/// The state of an eval run, in words.
+fn eval_state_words(state: &str) -> &'static str {
+    match state {
+        "queued" => "waits to measure",
+        "running" => "measuring",
+        "gain" => "gain",
+        "no_gain" => "no gain",
+        "off" => "not measured: the evals are off",
+        "superseded" => "superseded",
+        _ => "unmeasured",
+    }
+}
+
+/// A score from 0 to 1000 as a share, such as `0.83`.
+fn share(score: Option<u32>) -> String {
+    score.map_or_else(
+        || String::from("–"),
+        |score| format!("{:.2}", f64::from(score) / 1000.0),
+    )
+}
+
+/// One row of trials as dots, with the mean, the lowest and the highest.
+fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
+    let scores: Vec<u32> = trials.iter().map(|trial| trial.score).collect();
+    let n = u64::try_from(scores.len()).unwrap_or(u64::MAX);
+    let mean = (n > 0).then(|| littleguy_core::skill_gate::sum_from(&scores, 0) / n);
+    let mean = mean.map(|mean| u32::try_from(mean).unwrap_or(u32::MAX));
+    html! {
+        div.trial-row {
+            span.arm { (label) }
+            span.trials {
+                @for trial in trials {
+                    @let kind = match trial.score { 1000 => "full", 0 => "zero", _ => "part" };
+                    span class={"trial " (kind)}
+                        title={ "score " (share(Some(trial.score))) ", exit " (trial.status)
+                            @if let Some(rounds) = trial.rounds { ", " (rounds) " rounds" }
+                            ", " (trial.ms / 1000) " s" } {}
+                }
+            }
+            span.spread {
+                "mean " (share(mean))
+                " · low " (share(scores.iter().min().copied()))
+                " · high " (share(scores.iter().max().copied()))
+            }
+        }
+    }
+}
+
+/// The evals of one run: the verdict, then each case with its trials.
+fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
+    let done: usize = run
+        .cases
+        .iter()
+        .map(|case| case.with.len() + case.without.len())
+        .sum();
+    let asked = usize::try_from(run.trials).unwrap_or(0) * 2 * run.evals.len();
+    html! {
+        section.evals {
+            p.meta {
+                span class={"tag verdict-" (run.state)} { (eval_state_words(&run.state)) }
+                @if run.state == "running" || run.state == "queued" { " · " (done) " of " (asked) " trials" }
+                @if run.with_mean.is_some() {
+                    " · with " (share(run.with_mean)) " · without " (share(run.without_mean))
+                }
+                " · margin " (share(Some(run.margin)))
+                " · " (run.reason)
+                @if let Some(note) = &run.note { " · " (note) }
+            }
+            @for (index, case) in run.evals.iter().enumerate() {
+                div.eval-case {
+                    p { strong { "Case " (index + 1) ": " } (case.task) }
+                    p.meta {
+                        @for check in &case.checks {
+                            @match check {
+                                littleguy_core::skill_gate::Check::Contains(text) => span.check { "contains “" (text) "”" },
+                                littleguy_core::skill_gate::Check::Absent(text) => span.check { "absent “" (text) "”" },
+                            }
+                            " "
+                        }
+                    }
+                    @if let Some(trials) = run.cases.get(index) {
+                        (trial_row("with", &trials.with))
+                        (trial_row("without", &trials.without))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A button that sends the owner's skill `action` on `target`, and swaps
@@ -1201,27 +1316,8 @@ fn skill_button(action: &str, target: &str, label: &str) -> Markup {
 /// The document of one skill item.
 fn skill_doc(item: &SkillItem<'_>) -> Markup {
     match item {
-        SkillItem::Draft(draft) => html! {
-            article.doc {
-                header {
-                    h2 { (draft.name) }
-                    div.actions {
-                        (skill_button("accept", &draft.id.to_string(), "Accept"))
-                        (skill_button("decline", &draft.id.to_string(), "Decline"))
-                    }
-                }
-                p.meta {
-                    span.tag { "waiting for you" }
-                    " · drafted by littleguy " (when(draft.created_ms))
-                    @if draft.revises { " · " strong { "replaces the active skill" } }
-                }
-                h3 { "Description" }
-                p { (draft.description) }
-                h3 { "SKILL.md" }
-                (markdown(&draft.body))
-            }
-        },
-        SkillItem::Skill(skill) => html! {
+        SkillItem::Draft(draft) => draft_doc(draft),
+        SkillItem::Skill(skill, evals) => html! {
             article.doc {
                 header {
                     h2 { (skill.name) }
@@ -1229,8 +1325,16 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                         @let edit = format!("{}&new=1", skill_url(&skill.name));
                         a.button href=(edit) hx-get=(edit) hx-select="#plan-view"
                             hx-target="#plan-view" hx-swap="outerHTML" hx-push-url="true" { "Edit" }
+                        @if evals.kept { (skill_button("rerun", &skill.name, "Run evals again")) }
                         (skill_button("retire", &skill.name, "Retire"))
                     }
+                }
+                @if let Some(run) = evals.last {
+                    @if run.state == "no_gain" {
+                        p.error { "No longer gains (" (run.reason) "). The skill stays: retire it if you agree." }
+                    }
+                    h3 { "Evals" }
+                    (eval_panel(run))
                 }
                 p.meta {
                     span.tag.active { "active" }
@@ -1250,6 +1354,127 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                 p.error { (file.reason) }
             }
         },
+        SkillItem::Log(gate, runs) => eval_log_doc(gate, runs),
+    }
+}
+
+/// The document of the skill draft `draft`, with its evals.
+fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    let state = draft
+        .evals
+        .as_ref()
+        .map_or("unmeasured", |run| run.state.as_str());
+    let id = draft.id.to_string();
+    html! {
+        article.doc {
+            header {
+                h2 { (draft.name) }
+                div.actions {
+                    @match state {
+                        "gain" | "off" => (skill_button("accept", &id, "Accept")),
+                        "queued" | "running" => {}
+                        _ => (skill_button("accept-anyway", &id, "Accept anyway")),
+                    }
+                    (skill_button("decline", &id, "Decline"))
+                }
+            }
+            p.meta {
+                @match state {
+                    "queued" | "running" => span.tag { "measuring" },
+                    _ => span.tag { "waiting for you" },
+                }
+                " · drafted by littleguy " (when(draft.created_ms))
+                @if draft.revises { " · " strong { "replaces the active skill" } }
+            }
+            h3 { "Description" }
+            p { (draft.description) }
+            h3 { "Before this skill" }
+            @if draft.null_hypothesis.is_empty() { p.note { "No null hypothesis." } }
+            @else { p { (draft.null_hypothesis) } }
+            h3 { "Evals" }
+            @match &draft.evals {
+                Some(run) => (eval_panel(run)),
+                None => p.note { "No evals ran." },
+            }
+            h3 { "SKILL.md" }
+            (markdown(&draft.body))
+        }
+    }
+}
+
+/// The log of the eval gate: how it stands and its newest runs.
+fn eval_log_doc(
+    gate: &crate::protocol::EvalGate,
+    runs: &[crate::protocol::EvalRunEntry],
+) -> Markup {
+    html! {
+        article.doc {
+            header {
+                h2 { "Evals" }
+                div.actions { (skill_button("rerun", "all", "Run every skill's evals again")) }
+            }
+            p.meta {
+                @if gate.on { span.tag.active { "on" } } @else { span.tag { "off" } }
+                " · " (gate.trials) " trials per arm · margin " (share(Some(gate.margin)))
+                " · " (gate.trials_today) " of " (gate.daily_trials) " trials today"
+            }
+            p {
+                "The gate found no gain in " strong { (gate.fired) } " of " (gate.finished)
+                " measured drafts. A draft must do at least as well with its skill as without it, "
+                "with no trial past the margin."
+            }
+            @if runs.is_empty() { p.note { "No evals ran yet." } }
+            @else {
+                table.eval-log {
+                    thead { tr { th { "Skill" } th { "Why" } th { "Verdict" } th { "With" } th { "Without" } th {} } }
+                    tbody {
+                        @for run in runs {
+                            tr {
+                                td { (run.name) @if run.subject == "skill" { " (skill)" } }
+                                td { (run.reason) }
+                                td { span class={"tag verdict-" (run.state)} { (eval_state_words(&run.state)) } }
+                                td { (share(run.with_mean)) }
+                                td { (share(run.without_mean)) }
+                                td {
+                                    @if let (Some(draft), "no_gain") = (run.draft, run.state.as_str()) {
+                                        (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The label of `item` in the list of the skills tab.
+fn skill_label(item: &SkillItem<'_>) -> Markup {
+    html! {
+            @match item {
+                SkillItem::Draft(draft) => {
+                    span.path { (draft.name) }
+                    @match draft.evals.as_ref().map(|run| run.state.as_str()) {
+                        Some("queued" | "running") => span.size { "measuring" },
+                        _ => span.dot title="waiting for you" {},
+                    }
+                }
+                SkillItem::Skill(skill, evals) => {
+                    span.path { (skill.name) }
+                    @if evals.last.is_some_and(|run| run.state == "no_gain") {
+                        span.size { "no longer gains" }
+                    }
+                }
+                SkillItem::Log(gate, _) => {
+                    span.path { "Evals" }
+                    span.size { (gate.fired) " no gain" }
+                }
+                SkillItem::Invalid(file) => {
+                    span.path { (file.path) }
+                    span.size { "does not load" }
+                }
+            }
     }
 }
 
@@ -1267,6 +1492,9 @@ fn skills_view(
         skills,
         invalid,
         drafts,
+        gate,
+        eval_runs,
+        kept_evals,
     } = skills
     else {
         return html! {
@@ -1283,20 +1511,31 @@ fn skills_view(
                 SkillItem::Draft(draft),
             )
         })
-        .chain(
-            skills
-                .iter()
-                .map(|skill| (skill_url(&skill.name), SkillItem::Skill(skill))),
-        )
+        .chain(skills.iter().map(|skill| {
+            let evals = SkillEvals {
+                kept: kept_evals.contains(&skill.name),
+                last: eval_runs
+                    .iter()
+                    .find(|run| run.subject == "skill" && run.name == skill.name),
+            };
+            (skill_url(&skill.name), SkillItem::Skill(skill, evals))
+        }))
         .chain(
             invalid
                 .iter()
                 .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
         )
+        .chain(gate.iter().map(|gate| {
+            (
+                format!("{}&id={GATE_LOG_ID}", Tab::Skills.url(None)),
+                SkillItem::Log(gate, eval_runs.as_slice()),
+            )
+        }))
         .collect();
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
-        SkillItem::Skill(skill) => name == Some(skill.name.as_str()),
+        SkillItem::Log(..) => id == Some(GATE_LOG_ID),
+        SkillItem::Skill(skill, _) => name == Some(skill.name.as_str()),
         // A file that does not load opens by its path. A skill name holds
         // no `/`, so a path never opens a skill.
         SkillItem::Invalid(file) => name == Some(file.path.as_str()),
@@ -1310,7 +1549,7 @@ fn skills_view(
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
-                @if items.is_empty() {
+                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..))) {
                     p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {
@@ -1327,17 +1566,7 @@ fn skills_view(
                             a href=(url) aria-current=[current]
                                 hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                 hx-swap="outerHTML" hx-push-url="true" {
-                                @match item {
-                                    SkillItem::Draft(draft) => {
-                                        span.path { (draft.name) }
-                                        span.dot title="waiting for you" {}
-                                    }
-                                    SkillItem::Skill(skill) => span.path { (skill.name) },
-                                    SkillItem::Invalid(file) => {
-                                        span.path { (file.path) }
-                                        span.size { "does not load" }
-                                    }
-                                }
+                                (skill_label(item))
                             }
                         }
                     }
@@ -1472,8 +1701,19 @@ async fn decide_skill(
     };
     let draft = target.parse::<i64>();
     let request = match (action.as_str(), draft) {
-        ("accept", Ok(draft)) => Request::AcceptSkill { draft },
+        ("accept", Ok(draft)) => Request::AcceptSkill {
+            draft,
+            anyway: false,
+        },
+        ("accept-anyway", Ok(draft)) => Request::AcceptSkill {
+            draft,
+            anyway: true,
+        },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
+        ("rerun", _) => Request::RerunSkillEvals {
+            skill: (target != "all").then(|| target.clone()),
+            reason: String::from("owner"),
+        },
         ("retire", _) => Request::RetireSkill {
             name: target.clone(),
         },
@@ -1481,10 +1721,27 @@ async fn decide_skill(
     };
     // An accepted draft opens as the skill it became.
     let accepted = match (&request, ask(&web, Request::Skills).await) {
-        (Request::AcceptSkill { draft }, Answer::Skills { drafts, .. }) => drafts
+        (
+            Request::AcceptSkill { draft, .. },
+            Answer::Skills {
+                drafts, eval_runs, ..
+            },
+        ) => drafts
             .into_iter()
             .find(|entry| entry.id == *draft)
-            .map(|entry| entry.name),
+            .map(|entry| entry.name)
+            .or_else(|| {
+                eval_runs
+                    .into_iter()
+                    .find(|run| run.draft == Some(*draft))
+                    .map(|run| run.name)
+            }),
+        (
+            Request::RerunSkillEvals {
+                skill: Some(name), ..
+            },
+            _,
+        ) => Some(name.clone()),
         _ => None,
     };
     let answer = ask(&web, request).await;

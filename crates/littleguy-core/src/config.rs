@@ -502,6 +502,16 @@ pub enum ConfigError {
     /// A name in `[skills] catalog_keep` cannot be a skill name.
     #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
     SkillKeepName(String),
+    /// A key of `[skills.evals]` is out of its bounds.
+    #[error("skills.evals.{key} must be from {low} to {high}")]
+    SkillEvalsBound {
+        /// The key.
+        key: &'static str,
+        /// The lowest value.
+        low: u64,
+        /// The highest value.
+        high: u64,
+    },
     /// A cap in `[tools.tick_calls]` is out of range.
     #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
@@ -2197,6 +2207,48 @@ pub struct SkillsConfig {
     /// The core skills: each stays in the skill listing of the system
     /// prompt.
     pub catalog_keep: Vec<String>,
+    /// The evals that a draft must pass (ADR `a-skill-proves-its-gain`).
+    pub evals: SkillEvalsConfig,
+}
+
+/// The evals of a skill draft (ADR `a-skill-proves-its-gain`): each case
+/// runs in fresh trials with the skill and without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillEvalsConfig {
+    /// Whether the daemon runs the evals. Off, a draft waits unmeasured.
+    pub on: bool,
+    /// Trials per arm per case, from 5 to 20.
+    pub trials: u32,
+    /// How far one `with` trial may fall below the `without` mean of its
+    /// case, in percent of a full score.
+    pub margin_percent: u32,
+    /// The cap of one trial, in seconds.
+    pub timeout_secs: u64,
+    /// The tool rounds of one trial.
+    pub max_steps: u32,
+    /// The trials that may start in one day.
+    pub daily_trials: u32,
+}
+
+impl Default for SkillEvalsConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            trials: crate::skill_gate::MIN_TRIALS,
+            margin_percent: 20,
+            timeout_secs: 300,
+            max_steps: 20,
+            daily_trials: 100,
+        }
+    }
+}
+
+impl SkillEvalsConfig {
+    /// The margin in the units of a score, where a full score is 1000.
+    #[must_use]
+    pub const fn margin(&self) -> u32 {
+        self.margin_percent * 10
+    }
 }
 
 impl SkillsConfig {
@@ -2221,6 +2273,84 @@ struct RawSkills {
     /// The core skills, such as `triage-inbox`. Each stays in the skill
     /// listing of the system prompt.
     catalog_keep: Option<Vec<String>>,
+    /// The evals that a skill draft must pass before the owner sees it as
+    /// a gain: each case runs in fresh trials with the skill and without it.
+    #[serde(default)]
+    evals: RawSkillEvals,
+}
+
+/// The evals of a skill draft (ADR `a-skill-proves-its-gain`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillEvals {
+    /// Whether the daemon runs the evals of each draft. Off, a draft waits
+    /// unmeasured, as before. It is on by default.
+    on: Option<bool>,
+    /// Trials per arm per case, from 5 to 20. It is 5 by default.
+    trials: Option<u32>,
+    /// How far one trial with the skill may fall below the mean without it,
+    /// in percent of a full score, from 0 to 100. It is 20 by default.
+    margin_percent: Option<u32>,
+    /// The cap of one trial in seconds, from 10 to 3600. It is 300 by
+    /// default.
+    timeout_secs: Option<u64>,
+    /// The tool rounds of one trial, from 1 to 200. It is 20 by default.
+    max_steps: Option<u32>,
+    /// The trials that may start in one day, from 10 to 2000. The trials
+    /// cost the model calls of this agent. It is 100 by default.
+    daily_trials: Option<u32>,
+}
+
+/// Checks `[skills.evals]`: each key in its bounds.
+fn skill_evals(raw: &RawSkillEvals) -> Result<SkillEvalsConfig, ConfigError> {
+    let base = SkillEvalsConfig::default();
+    let bounded = |key: &'static str, value: Option<u64>, low: u64, high: u64, default: u64| {
+        let value = value.unwrap_or(default);
+        if (low..=high).contains(&value) {
+            Ok(value)
+        } else {
+            Err(ConfigError::SkillEvalsBound { key, low, high })
+        }
+    };
+    let small = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+    Ok(SkillEvalsConfig {
+        on: raw.on.unwrap_or(base.on),
+        trials: small(bounded(
+            "trials",
+            raw.trials.map(u64::from),
+            u64::from(crate::skill_gate::MIN_TRIALS),
+            u64::from(crate::skill_gate::MAX_TRIALS),
+            u64::from(base.trials),
+        )?),
+        margin_percent: small(bounded(
+            "margin_percent",
+            raw.margin_percent.map(u64::from),
+            0,
+            100,
+            u64::from(base.margin_percent),
+        )?),
+        timeout_secs: bounded(
+            "timeout_secs",
+            raw.timeout_secs,
+            10,
+            3_600,
+            base.timeout_secs,
+        )?,
+        max_steps: small(bounded(
+            "max_steps",
+            raw.max_steps.map(u64::from),
+            1,
+            200,
+            u64::from(base.max_steps),
+        )?),
+        daily_trials: small(bounded(
+            "daily_trials",
+            raw.daily_trials.map(u64::from),
+            10,
+            2_000,
+            u64::from(base.daily_trials),
+        )?),
+    })
 }
 
 /// Checks `[skills] catalog_keep`: each entry is a name that a skill can
@@ -4210,6 +4340,7 @@ impl Config {
             skills: SkillsConfig {
                 catalog_keep: skill_keep(raw.skills.catalog_keep.as_ref())?,
                 catalog: raw.skills.catalog,
+                evals: skill_evals(&raw.skills.evals)?,
                 dir: raw.skills.dir.map(std::path::PathBuf::from),
             },
             tools: tools_section,
@@ -4371,6 +4502,50 @@ mod tests {
         .unwrap();
         assert_eq!(kept.skills.catalog_keep, ["triage-inbox", "refund"]);
         assert!(kept.skills.dir.is_none());
+    }
+
+    #[test]
+    fn skill_evals_are_on_by_default_with_five_trials() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.evals, SkillEvalsConfig::default());
+        assert!(none.skills.evals.on);
+        assert_eq!(none.skills.evals.trials, 5);
+        assert_eq!(none.skills.evals.margin(), 200);
+        let set = Config::parse(
+            "owner = \"mark\"\n[skills.evals]\non = false\ntrials = 8\nmargin_percent = 0\n\
+             timeout_secs = 60\nmax_steps = 5\ndaily_trials = 40",
+        )
+        .unwrap();
+        assert_eq!(
+            set.skills.evals,
+            SkillEvalsConfig {
+                on: false,
+                trials: 8,
+                margin_percent: 0,
+                timeout_secs: 60,
+                max_steps: 5,
+                daily_trials: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn skill_evals_keep_their_bounds() {
+        for (key, bad) in [
+            ("trials", "4"),
+            ("trials", "21"),
+            ("margin_percent", "101"),
+            ("timeout_secs", "9"),
+            ("max_steps", "0"),
+            ("daily_trials", "2001"),
+        ] {
+            let parsed = Config::parse(&format!("owner = \"mark\"\n[skills.evals]\n{key} = {bad}"));
+            assert!(
+                matches!(parsed, Err(ConfigError::SkillEvalsBound { key: k, .. }) if k == key),
+                "{key} = {bad}: {parsed:?}"
+            );
+        }
+        assert!(Config::parse("owner = \"mark\"\n[skills.evals]\nrounds = 3").is_err());
     }
 
     #[test]

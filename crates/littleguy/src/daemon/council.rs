@@ -380,7 +380,9 @@ impl Daemon {
                         &draft.body,
                         COUNCIL_AUTHOR,
                     )?;
-                    stores.close_skill_draft(proposal.id, true)?;
+                    // The skill keeps its evals for a later re-run (ADR
+                    // `a-skill-proves-its-gain`).
+                    stores.accept_skill_draft(proposal.id, (self.clock)().as_millisecond())?;
                     self.sync_skills().await;
                 }
             }

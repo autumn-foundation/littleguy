@@ -1650,6 +1650,65 @@
       },
       "type": "object"
     },
+    "RawSkillEvals": {
+      "additionalProperties": false,
+      "description": "The evals of a skill draft (ADR `a-skill-proves-its-gain`).",
+      "properties": {
+        "daily_trials": {
+          "description": "The trials that may start in one day, from 10 to 2000. The trials\ncost the model calls of this agent. It is 100 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "margin_percent": {
+          "description": "How far one trial with the skill may fall below the mean without it,\nin percent of a full score, from 0 to 100. It is 20 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_steps": {
+          "description": "The tool rounds of one trial, from 1 to 200. It is 20 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether the daemon runs the evals of each draft. Off, a draft waits\nunmeasured, as before. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The cap of one trial in seconds, from 10 to 3600. It is 300 by\ndefault.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trials": {
+          "description": "Trials per arm per case, from 5 to 20. It is 5 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkills": {
       "additionalProperties": false,
       "description": "Where the skills of the assistant live (ADR 0024).",
@@ -1677,6 +1736,10 @@
             "string",
             "null"
           ]
+        },
+        "evals": {
+          "$ref": "#/$defs/RawSkillEvals",
+          "description": "The evals that a skill draft must pass before the owner sees it as\na gain: each case runs in fresh trials with the skill and without it."
         }
       },
       "type": "object"

@@ -1,0 +1,327 @@
+use std::sync::Mutex;
+
+use littleguy_stores::skill_drafts::DraftEvals;
+
+use super::*;
+
+const CASES: &str = r#"[{"task":"Ship the site.","checks":[{"contains":"done"}]},{"task":"Tag it.","checks":[{"contains":"done"},{"absent":"error"}]}]"#;
+
+fn evals() -> DraftEvals<'static> {
+    DraftEvals {
+        null_hypothesis: "I shipped by hand.",
+        evals: CASES,
+    }
+}
+
+/// A runner that answers "done" when the skills folder of the arm holds
+/// `deploy`, and "nope" when it does not. `flip` turns it round.
+#[derive(Default)]
+struct Fake {
+    flip: bool,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Trials for Fake {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            let has = spec.skills.join("deploy").join("SKILL.md").exists();
+            self.seen.lock().unwrap().push(spec.message_id.clone());
+            TrialResult {
+                answer: String::from(if has == self.flip { "nope" } else { "done" }),
+                status: 0,
+                rounds: Some(1),
+                tokens: Some(10),
+                usage: vec![TrialUsage {
+                    model: String::from("m"),
+                    calls: 1,
+                    input_tokens: 5,
+                    output_tokens: 5,
+                    cost_usd_micros: 100,
+                    unpriced: 0,
+                }],
+            }
+        })
+    }
+}
+
+fn settings(dir: &Path) -> Settings {
+    Settings {
+        evals: SkillEvalsConfig::default(),
+        skills_dir: Some(dir.to_path_buf()),
+        model: String::from("offline:littleguy-offline-1"),
+    }
+}
+
+const fn clock() -> i64 {
+    1_000_000
+}
+
+fn setup() -> (tempfile::TempDir, SqliteStores, i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let draft = stores
+        .add_skill_draft("k", "deploy", "Ship the site.", "1. Build.", evals(), 1)
+        .unwrap();
+    (dir, stores, draft)
+}
+
+#[tokio::test]
+async fn a_skill_that_helps_gains_and_waits_for_the_owner() {
+    let (dir, stores, draft) = setup();
+    let fake = Fake::default();
+    let pass = pass(&stores, &settings(dir.path()), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(pass, Pass::Ended);
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "gain");
+    assert_eq!(run.with_mean, Some(1000));
+    assert_eq!(
+        run.without_mean,
+        Some(250),
+        "case 2 passes `absent` without it"
+    );
+    // Five trials per arm per case, two cases.
+    assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 20);
+    assert_eq!(fake.seen.lock().unwrap().len(), 20);
+    assert_eq!(
+        stores.skill_drafts().unwrap().len(),
+        1,
+        "it waits for the owner"
+    );
+    assert!(
+        dir.path().read_dir().unwrap().next().is_none(),
+        "the agent's folder is untouched"
+    );
+    assert_eq!(pass_again(&stores, dir.path()).await, Pass::Idle);
+}
+
+async fn pass_again(stores: &SqliteStores, dir: &Path) -> Pass {
+    pass(stores, &settings(dir), &Fake::default(), clock)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_skill_that_hurts_closes_into_the_log() {
+    let (dir, stores, draft) = setup();
+    let fake = Fake {
+        flip: true,
+        ..Fake::default()
+    };
+    pass(&stores, &settings(dir.path()), &fake, clock)
+        .await
+        .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "no_gain");
+    assert_eq!(stores.skill_drafts().unwrap(), []);
+    assert_eq!(stores.eval_gate_counts().unwrap(), (1, 1));
+    // The spend of the trials lands on the agent.
+    assert_eq!(stores.skill_trial_spend(0).unwrap()[0].calls, 20);
+}
+
+#[tokio::test]
+async fn the_daily_cap_pauses_a_run_that_goes_on_later() {
+    let (dir, stores, draft) = setup();
+    let mut capped = settings(dir.path());
+    capped.evals.daily_trials = 3;
+    let fake = Fake::default();
+    assert_eq!(
+        pass(&stores, &capped, &fake, clock).await.unwrap(),
+        Pass::AtCap
+    );
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "queued");
+    assert_eq!(run.note.as_deref(), Some(AT_THE_CAP));
+    assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 3);
+    // The next day, it runs only what it lacks.
+    let later = || clock() + littleguy_core::tick_calls::DAY_MS + 1;
+    assert_eq!(
+        pass(&stores, &settings(dir.path()), &fake, later)
+            .await
+            .unwrap(),
+        Pass::Ended
+    );
+    assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 20);
+    assert_eq!(fake.seen.lock().unwrap().len(), 20);
+    assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().state, "gain");
+}
+
+#[tokio::test]
+async fn the_arms_alternate_and_name_each_trial() {
+    let (dir, stores, _) = setup();
+    let fake = Fake::default();
+    pass(&stores, &settings(dir.path()), &fake, clock)
+        .await
+        .unwrap();
+    let seen = fake.seen.lock().unwrap().clone();
+    assert!(seen[0].ends_with("-0-with-0"), "{seen:?}");
+    assert!(seen[1].ends_with("-0-without-0"), "{seen:?}");
+    assert!(
+        seen[4].ends_with("-0-without-1"),
+        "the second round starts without: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn evals_off_end_the_run_off() {
+    let (dir, stores, draft) = setup();
+    let mut off = settings(dir.path());
+    off.evals.on = false;
+    let fake = Fake::default();
+    assert_eq!(
+        pass(&stores, &off, &fake, clock).await.unwrap(),
+        Pass::Ended
+    );
+    assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().state, "off");
+    assert!(fake.seen.lock().unwrap().is_empty(), "no trial ran");
+}
+
+#[tokio::test]
+async fn a_draft_with_no_cases_or_no_folder_is_unmeasured() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let draft = stores
+        .add_skill_draft("k", "deploy", "Ship.", "1. Build.", DraftEvals::NONE, 1)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
+        .await
+        .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    assert_eq!(run.note.as_deref(), Some("it has no eval cases"));
+
+    let (_, stores, draft) = setup();
+    let mut no_dir = settings(dir.path());
+    no_dir.skills_dir = None;
+    pass(&stores, &no_dir, &Fake::default(), clock)
+        .await
+        .unwrap();
+    assert_eq!(
+        stores
+            .draft_eval_run(draft)
+            .unwrap()
+            .unwrap()
+            .note
+            .as_deref(),
+        Some("the agent has no skills folder")
+    );
+}
+
+#[tokio::test]
+async fn a_kept_skill_runs_against_the_folder_without_it() {
+    let (dir, stores, draft) = setup();
+    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
+        .await
+        .unwrap();
+    // The owner accepts: the skill is in the folder and keeps its evals.
+    crate::skills::write(
+        dir.path(),
+        "deploy",
+        "Ship the site.",
+        "1. Build.",
+        "littleguy",
+    )
+    .unwrap();
+    assert!(stores.accept_skill_draft(draft, 2).unwrap());
+    assert_eq!(
+        stores
+            .queue_skill_reruns(Some("deploy"), "owner", 3)
+            .unwrap(),
+        1
+    );
+    assert_eq!(pass_again(&stores, dir.path()).await, Pass::Ended);
+    let run = &stores.eval_runs(1).unwrap()[0];
+    assert_eq!(run.subject, "skill");
+    assert_eq!(run.state, "gain");
+    assert_eq!(run.with_mean, Some(1000));
+    assert!(
+        dir.path().join("deploy").join("SKILL.md").exists(),
+        "the skill stays"
+    );
+}
+
+#[tokio::test]
+async fn a_new_model_runs_every_kept_skill_again() {
+    let (dir, stores, draft) = setup();
+    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
+        .await
+        .unwrap();
+    assert!(stores.accept_skill_draft(draft, 2).unwrap());
+    let mut moved = settings(dir.path());
+    moved.model = String::from("anthropic:claude-opus-5-5");
+    pass(&stores, &moved, &Fake::default(), clock)
+        .await
+        .unwrap();
+    let run = &stores.eval_runs(1).unwrap()[0];
+    assert_eq!(run.reason, MODEL_CHANGED);
+    assert_eq!(run.subject, "skill");
+}
+
+#[test]
+fn the_last_line_of_lg_run_names_rounds_and_tokens() {
+    let stderr = "lg run: warn\nlg run: completed, 3 rounds, 1234 tokens, 2.0 s\n";
+    assert_eq!(spent(stderr), (Some(3), Some(1234)));
+    assert_eq!(spent("lg run: completed, 0.1 s\n"), (None, None));
+}
+
+#[test]
+fn a_folder_copies_whole_and_a_missing_one_is_empty() {
+    let from = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(from.path().join("a").join("b")).unwrap();
+    std::fs::write(from.path().join("a").join("b").join("f"), "x").unwrap();
+    let to = tempfile::tempdir().unwrap();
+    copy_dir(from.path(), &to.path().join("c")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(to.path().join("c/a/b/f")).unwrap(),
+        "x"
+    );
+    copy_dir(&from.path().join("missing"), &to.path().join("d")).unwrap();
+    assert!(to.path().join("d").is_dir());
+}
+
+/// The process runner sends the task on stdin with the flags of a trial,
+/// and reads the answer, the status and the last line of stderr.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_process_runner_starts_lg_run_as_a_trial() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("lg");
+    let args = dir.path().join("args");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$@\" > {}\nread task\necho \"done: $task\"\n\
+             echo 'lg run: completed, 2 rounds, 50 tokens, 0.1 s' >&2\nexit 0\n",
+            args.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runner = Process::new(Launch {
+        exe: script,
+        args: vec!["--model".into(), "offline".into()],
+        db: dir.path().join("lg.db"),
+    });
+    let skills = dir.path().join("skills");
+    let result = runner
+        .run(TrialSpec {
+            task: "ship it",
+            skills: &skills,
+            message_id: String::from("eval-1-0-with-0"),
+            timeout_secs: 30,
+            max_steps: 4,
+        })
+        .await;
+    assert_eq!(result.status, 0);
+    assert_eq!(result.answer.trim(), "done: ship it");
+    assert_eq!((result.rounds, result.tokens), (Some(2), Some(50)));
+    let sent = std::fs::read_to_string(&args).unwrap();
+    for flag in [
+        "run --model offline --trial --skills-dir",
+        "--timeout 30 --max-steps 4 --message-id eval-1-0-with-0 -",
+    ] {
+        assert!(sent.contains(flag), "{sent}");
+    }
+}

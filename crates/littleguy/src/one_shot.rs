@@ -58,6 +58,14 @@ pub struct RunArgs {
     /// config.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_steps: Option<u32>,
+    /// Run the task as an eval trial of a skill (ADR
+    /// `a-skill-proves-its-gain`): every run may only read, and a section
+    /// that `lg run` does not start is dropped rather than refused.
+    #[arg(long)]
+    pub trial: bool,
+    /// The skills folder of the task. It wins over `[skills] dir`.
+    #[arg(long)]
+    pub skills_dir: Option<PathBuf>,
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -85,7 +93,13 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let user = std::env::var("USER").ok();
     let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
     crate::features::check(&config)?;
+    if args.trial {
+        drop_unstarted(&mut config);
+    }
     refuse_unstarted(&config)?;
+    if let Some(dir) = args.skills_dir.clone() {
+        config.skills.dir = Some(dir);
+    }
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
@@ -99,7 +113,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -192,6 +206,7 @@ async fn open(
     serve: &ServeArgs,
     db: &Path,
     uid: u32,
+    trial: bool,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
     let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
@@ -202,6 +217,11 @@ async fn open(
         Some(folder) => crate::with_config_folder(daemon, folder),
         None => daemon,
     };
+    // A trial changes nothing outside its temp folder: each call that does
+    // more than read is denied, and the model reads the denial.
+    if trial {
+        daemon.hold_every_run();
+    }
     daemon.ready_one_shot().await?;
     Ok(daemon)
 }
@@ -431,6 +451,21 @@ fn unstarted(config: &Config) -> Vec<&'static str> {
     .into_iter()
     .filter_map(|(set, section)| set.then_some(section))
     .collect()
+}
+
+/// Drops each section of `config` that `lg run` does not start. An eval
+/// trial runs the config of an agent that serves, which may have them.
+fn drop_unstarted(config: &mut Config) {
+    config.durability = None;
+    config.hooks = None;
+    config.chat_relay = None;
+    config.camel.clear();
+    config.jobs = None;
+    // The Google and API tools need San Mateo.
+    config.san_mateo = None;
+    config.google = None;
+    config.api = None;
+    config.council = None;
 }
 
 /// Fails when `config` has a section that `lg run` does not start.

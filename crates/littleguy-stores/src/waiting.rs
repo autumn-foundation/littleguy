@@ -80,6 +80,27 @@ fn drafts(
     )
 }
 
+/// The skill drafts that wait for the owner (ADR `a-skill-proves-its-gain`).
+/// A draft whose evals still run waits for nobody yet. The council decides
+/// only a draft whose evals found a gain or are off, so it leaves the rest
+/// to the owner.
+fn skill_drafts(conn: &rusqlite::Connection, council: bool) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM ( \
+           SELECT d.id, m.item, m.tainted, m.decided, \
+             (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
+              AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) AS state \
+           FROM skill_drafts d \
+           LEFT JOIN council_marks m ON m.kind = 'skill' AND m.item = d.id \
+           WHERE d.status = 'draft') \
+         WHERE COALESCE(state, '') NOT IN ('queued', 'running') \
+         AND NOT (?1 AND COALESCE(state, '') IN ('gain', 'off') \
+                  AND (item IS NULL OR (tainted = 0 AND decided = 0)))",
+        params![council],
+        |row| row.get(0),
+    )
+}
+
 impl SqliteStores {
     /// What waits for the owner, when the council decides `council`.
     ///
@@ -111,7 +132,7 @@ impl SqliteStores {
             Ok(Waiting {
                 approvals,
                 goals,
-                skills: drafts(conn, "skill_drafts", "skill", council.skills)?,
+                skills: skill_drafts(conn, council.skills)?,
                 scripts: drafts(conn, "script_drafts", "script", council.scripts)?,
                 patches,
             })
@@ -139,6 +160,46 @@ mod tests {
         assert_eq!(waiting.total(), 6);
     }
 
+    /// Ends the open eval run of the only draft as `state`.
+    #[cfg(feature = "skills")]
+    fn end_run(stores: &SqliteStores, state: &str) {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = crate::skill_evals::Ending {
+            state,
+            with_mean: None,
+            without_mean: None,
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 1).unwrap());
+    }
+
+    /// The council never decides a draft that its evals could not
+    /// measure, so the draft waits for the owner (ADR
+    /// `a-skill-proves-its-gain`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn an_unmeasured_draft_waits_for_the_owner_also_with_a_council() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
+            .unwrap();
+        end_run(&stores, "unmeasured");
+        let council = CouncilKinds {
+            skills: true,
+            ..CouncilKinds::default()
+        };
+        assert_eq!(stores.waiting(council).unwrap().skills, 1);
+        assert_eq!(stores.waiting(CouncilKinds::default()).unwrap().skills, 1);
+    }
+
     #[cfg(feature = "council")]
     #[test]
     fn a_proposal_counts_only_once_the_council_leaves_it_to_the_owner() {
@@ -147,7 +208,14 @@ mod tests {
             .propose_goal("g1", "Clean", "From a talk.", None, None, 20)
             .unwrap();
         stores
-            .add_skill_draft("s1", "deploy", "Ship the site.", "1. Build.", 20)
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
             .unwrap();
         let none = CouncilKinds::default();
         let council = CouncilKinds {
@@ -156,6 +224,9 @@ mod tests {
             scripts: true,
             tainted_goals: false,
         };
+        // The draft measures, so it waits for nobody yet.
+        assert_eq!(stores.waiting(none).unwrap().skills, 0);
+        end_run(&stores, "gain");
         // A council: an unmarked proposal is still its own.
         assert_eq!(stores.waiting(council).unwrap().total(), 0);
         stores.mark_proposals(10, false).unwrap();

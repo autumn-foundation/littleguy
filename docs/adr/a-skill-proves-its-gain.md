@@ -1,0 +1,166 @@
+# ADR: A skill proves its gain
+
+## Status
+
+Accepted, 2026-12-11. Mark asked for it as idea #8, "propose_skill needs
+a null-hypothesis gate", and then asked: "What if on a skill proposal, we
+also ran evals on it?" It amends ADR 0024 (skills) and ADR 0057 (the
+council). zerg shows it on the Skills tab of an agent and on the Shared
+page (zerg ADR `skills-show-their-trials`).
+
+## Context
+
+littleguy bets that an agent drafts skills and so gets better. Three
+measurements say that the naive loop makes the agent worse:
+
+- SkillsBench (arXiv 2602.12670v4): self-written skills score 8 to 12
+  points below no skill at all. Curated skills score 18 to 25 points
+  above.
+- reSolve (arXiv 2608.28638): 23.5% of tasks change their reward across
+  trials of the same frozen package. pass@3 beats the mean of 3 by 5 to 15
+  points. One trial says little.
+- @factory Round 22 (arXiv 2610.11835): agent-written tests stay in the
+  tree, but they kill at most 0.4% of 60,780 mutants.
+
+The failure is not bad drafts. It is drafts that nobody replicated. Today
+`propose_skill` stores a draft, and the owner or the council accepts it.
+Nothing asks whether the agent does better with it than without it.
+
+## Decision
+
+**A draft brings its own evals.** `propose_skill` takes two new required
+fields:
+
+- `null_hypothesis`: what the agent did before this skill existed, and
+  what concretely changes with it. At most 2,000 characters.
+- `evals`: one to five cases. A case is a `task`, which is one message to
+  the agent, and one to five `checks` on the answer. A check is
+  `{"contains": "..."}` or `{"absent": "..."}`, matched without regard to
+  case. No model judges an answer.
+
+A draft without them is refused with the reason. A revision replaces
+them, as it replaces the text.
+
+**The harness runs the evals with and without the skill.** A task beside
+the daemon loop takes the oldest draft whose evals wait. For each case it
+runs `trials` fresh trials with the skill and `trials` without it,
+alternating the arms. A trial is a child process, `lg run --trial`:
+
+- It runs on a fresh database in its own temp folder, so it has no
+  conversation and no memory of the agent. The sealed house keys are
+  copied beside it, so it reaches the same model.
+- It reads the config file of the agent, with the same model flags.
+  `--trial` drops the sections that `lg run` does not start, rather than
+  refusing them.
+- `--skills-dir` names its skills folder: a copy of the folder of the
+  agent, with the draft for the `with` arm and without it for the
+  `without` arm. A draft that revises a skill replaces that skill in the
+  `with` arm and keeps the old one in the `without` arm. So the trial
+  asks the right question: is the new text better than what runs now?
+- **Every run of a trial is read-only.** A call that does more than read
+  is denied, and the model reads the denial. So a trial sends no mail,
+  writes no file outside its temp folder and opens no pull request.
+- `[skills.evals] timeout_secs` and `max_steps` bound each trial.
+
+A trial scores the share of its checks that pass, from 0 to 1000. A trial
+that fails, stops early or times out scores 0. Each trial keeps its
+score, its exit status, its tool rounds, its tokens, its cost and its
+time.
+
+**The verdict is a kernel with a proof.** `littleguy_core::skill_gate`
+decides from the scores alone, with no model:
+
+- `unmeasured` when a case has fewer than `trials` scores in an arm, or
+  `trials` is under 5. A crash of the harness never reads as a gain.
+- `gain` when the mean of every `with` trial is at least the mean of
+  every `without` trial, and in each case no `with` trial falls more than
+  `margin` below the mean of the `without` trials of that case. A tie
+  counts as a gain: the skill costs room but does no harm, and the owner
+  still decides.
+- `no_gain` otherwise.
+
+The comparison is exact integer arithmetic: `a/n >= b/m` is
+`a*m >= b*n`. `formal/verus/src/skill_gate.rs` proves that a `gain`
+always means both rules hold, that `unmeasured` comes first, and that the
+sums never overflow at the bounds of the config.
+
+**A draft is surfaced only with its verdict.** The Skills tab shows the
+null hypothesis, each case, each trial of each arm as a dot, the mean,
+the lowest and highest trial, and the verdict. The owner sees two modes
+before an accept.
+
+- While the evals wait or run, the draft shows "measuring", with no
+  Accept button.
+- `gain`: Accept and Decline, as before.
+- `unmeasured`: the owner may accept it anyway, or run the evals again.
+- `no_gain`: the draft closes as `no_gain`. It leaves the waiting list,
+  so it frees a slot of the 20, and it goes to the no-gain log.
+
+**The council waits for a gain.** It decides a skill draft only once its
+verdict is `gain`. The owner keeps the override; the council does not.
+
+**A rejected-no-gain log.** Each finished eval run stays in the store
+with its subject, its reason, its verdict and its means. The Skills tab
+lists the no-gain runs, newest first, with a count of how often the gate
+fired. The owner may accept a no-gain draft from there with "Accept
+anyway". So the log measures whether the fleet keeps anti-skills, and no
+decision of the gate is final.
+
+**An accepted skill keeps its evals.** An accept copies the cases to
+`skill_evals`, by skill name. A new owner request
+`rerun_skill_evals { skill, reason }` runs them again: one skill, or every
+skill that has evals when `skill` is empty. For an accepted skill the
+`with` arm is the folder as it is, and the `without` arm is the folder
+without that skill. A `no_gain` here never retires the skill: it is the
+owner's skill now. The tab marks it "no longer gains", with the reason,
+such as "model changed" or "routing changed". A change of the model in
+the config queues a re-run of every skill by itself. The context gate of
+littleguy (ADR `a-gate-picks-the-context`) queues one when its routing
+fingerprint changes.
+
+**The owner sets the gate in `[skills.evals]`:**
+
+| Key | Default | Bound | What |
+|---|---|---|---|
+| `on` | `true` | | Off: a draft waits as before, with no evals run, and shows "not measured" |
+| `trials` | `5` | 5 to 20 | Trials per arm per case |
+| `margin_percent` | `20` | 0 to 100 | How far one `with` trial may fall below the `without` mean of its case |
+| `timeout_secs` | `300` | 10 to 3,600 | The cap of one trial |
+| `max_steps` | `20` | 1 to 200 | The tool rounds of one trial |
+| `daily_trials` | `100` | 10 to 2,000 | The trials that may start in one day |
+
+## The open questions
+
+**Are the trials charged to the proposing agent?** Yes. A trial runs on
+the agent's own model and keys, and the cost lands on that agent: the
+`spend` answer adds the trials, one row per model with ` (skill evals)`
+after its name. So the Spend page of zerg shows what the gate costs, and
+an agent that drafts many skills pays for them. `daily_trials` caps it.
+At the cap the evals wait for the next day and the tab says so. The
+alternative, a fleet pool, hides the cost of a busy drafter, and a
+littleguy is one agent per owner.
+
+**Are no-gain skills rejected or surfaced?** Rejected, but never hidden.
+The evidence says a self-written skill is more likely to hurt than help,
+so a no-gain draft should not take the owner's attention or the
+council's vote. It closes on its own and stays in the log with its
+trials, where the owner may still accept it. An `unmeasured` draft is
+the other way round: the gate knows nothing, so the draft stays and asks.
+
+## Consequences
+
+- A draft costs `2 * trials * cases` trials: 10 to 50 at the defaults.
+  On a Claude model a trial of a short task costs a few cents.
+- The checks are text checks of the answer. A skill whose gain is in a
+  side effect, such as a file that it writes, cannot show it, because a
+  trial is read-only. The case must ask for an answer that shows it. This
+  is the honest limit of a first version.
+- The agent writes its own cases, so it can write easy ones. Both arms run
+  the same cases, so an easy case gives a tie, not a gain over the
+  `without` arm. The owner reads the cases on the tab. A held-out set of
+  owner cases is a later step.
+- A trial is a process with a fresh database, so it never meets the lock
+  of the daemon (`<db>.lock`) and never writes its conversation.
+- The gate for agent-written tests (a mutant-kill gate, as in @factory)
+  is the same idea on another artifact. It needs a mutation tool in the
+  sandbox, so it is its own issue.

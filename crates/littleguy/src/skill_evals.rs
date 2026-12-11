@@ -1,0 +1,612 @@
+//! The evals of skill drafts (ADR `a-skill-proves-its-gain`).
+//!
+//! A task beside the daemon loop takes the oldest eval run that waits. It
+//! runs each case of the run in fresh trials, with the skill and without
+//! it, and records each trial. Then `littleguy_core::skill_gate` decides
+//! the verdict from the scores alone.
+//!
+//! A trial is a child process, `lg run --trial`, on a fresh database in a
+//! temp folder of its own. It reads the config file of the agent with the
+//! same model flags, and a skills folder of its arm. Every run of a trial
+//! may only read, so a trial changes nothing outside its folder. The
+//! sealed house keys are copied beside its database, so it reaches the
+//! same model.
+//!
+//! The arms of a draft: `with` is the skills folder of the agent with the
+//! draft written in it, and `without` is the folder as it is. A draft that
+//! revises a skill so runs against the old text. The arms of an accepted
+//! skill: `with` is the folder as it is, and `without` is the folder with
+//! the skill retired.
+//!
+//! A run that stops, at the daily cap or with the daemon, keeps its trials.
+//! The next pass runs only the trials that it lacks.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use autumn_harvest_agent::BoxFuture;
+use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
+use littleguy_stores::SqliteStores;
+use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use tokio::sync::watch;
+
+/// How often the task looks for a run that waits.
+pub const POLL: Duration = Duration::from_secs(20);
+
+/// The meta key of the model that the last runs used.
+const MODEL_KEY: &str = "model";
+
+/// The reason of the re-runs that a change of the model queues.
+pub const MODEL_CHANGED: &str = "model changed";
+
+/// The note of a run that waits for the daily cap.
+pub const AT_THE_CAP: &str = "waits for the daily trial cap";
+
+/// What the task needs to run the evals. The daemon sends a new one at
+/// each reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// `[skills.evals]`.
+    pub evals: SkillEvalsConfig,
+    /// The skills folder of the agent.
+    pub skills_dir: Option<PathBuf>,
+    /// The model of the agent, as `<provider>:<name>`. A change queues a
+    /// re-run of each kept skill.
+    pub model: String,
+}
+
+/// How to start `lg run` as the agent: its program, the model flags and
+/// the config file of `lg serve`, and the database whose house keys a
+/// trial copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    /// The `lg` program.
+    pub exe: PathBuf,
+    /// The flags of `lg serve` that `lg run` takes too.
+    pub args: Vec<OsString>,
+    /// The database of the agent.
+    pub db: PathBuf,
+}
+
+/// One trial to run.
+#[derive(Debug, Clone)]
+pub struct TrialSpec<'a> {
+    /// The task, as one message.
+    pub task: &'a str,
+    /// The skills folder of the arm.
+    pub skills: &'a Path,
+    /// The message id of the task.
+    pub message_id: String,
+    /// The cap of the trial, in seconds.
+    pub timeout_secs: u64,
+    /// The tool rounds of the trial.
+    pub max_steps: u32,
+}
+
+/// What one trial left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrialResult {
+    /// The answer on stdout.
+    pub answer: String,
+    /// The exit status, or -1 when the process did not start or end.
+    pub status: i32,
+    /// The tool rounds, when the last line of stderr says.
+    pub rounds: Option<u64>,
+    /// The tokens, when it says.
+    pub tokens: Option<u64>,
+    /// The model calls, from the cost ledger of the trial.
+    pub usage: Vec<TrialUsage>,
+}
+
+/// Runs a trial. The process runner starts `lg run`. A test gives its own.
+pub trait Trials: Send + Sync {
+    /// Runs `spec` to its end.
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult>;
+}
+
+/// The model of a config, as a label, from the flags of `lg serve`.
+pub type ModelLabel = Arc<dyn Fn(&littleguy_core::ModelConfig) -> String + Send + Sync>;
+
+/// The link of the daemon to its eval task: how to start a trial, and the
+/// settings that the daemon sends at each reload.
+pub struct Link {
+    launch: Launch,
+    label: ModelLabel,
+    tx: watch::Sender<Settings>,
+    rx: Option<watch::Receiver<Settings>>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("launch", &self.launch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Link {
+    /// A link that starts trials with `launch` and names the model with
+    /// `label`.
+    #[must_use]
+    pub fn new(launch: Launch, label: ModelLabel) -> Self {
+        let (tx, rx) = watch::channel(Settings {
+            evals: SkillEvalsConfig::default(),
+            skills_dir: None,
+            model: String::new(),
+        });
+        Self {
+            launch,
+            label,
+            tx,
+            rx: Some(rx),
+        }
+    }
+
+    /// Sends the settings of `config` and the skills folder `dir`, when
+    /// they changed.
+    pub fn update(&self, config: &littleguy_core::Config, dir: Option<PathBuf>) {
+        let settings = Settings {
+            evals: config.skills.evals,
+            skills_dir: dir,
+            model: (self.label)(&config.model),
+        };
+        self.tx.send_if_modified(|current| {
+            let changed = *current != settings;
+            if changed {
+                *current = settings;
+            }
+            changed
+        });
+    }
+
+    /// Starts the eval task on `stores`, once.
+    pub fn start(&mut self, stores: Arc<SqliteStores>) -> Option<tokio::task::JoinHandle<()>> {
+        let rx = self.rx.take()?;
+        let trials: Arc<dyn Trials> = Arc::new(Process::new(self.launch.clone()));
+        Some(tokio::spawn(run_forever(stores, rx, trials)))
+    }
+}
+
+/// What a pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// No run waits.
+    Idle,
+    /// A run ended, or was skipped. Another may wait.
+    Ended,
+    /// A run waits for the daily cap.
+    AtCap,
+    /// A revision or a close superseded the run mid-way.
+    Superseded,
+}
+
+/// Runs the evals beside the loop, for as long as the daemon runs. A pass
+/// that fails only logs, and the next one tries again.
+pub async fn run_forever(
+    stores: Arc<SqliteStores>,
+    mut settings: watch::Receiver<Settings>,
+    trials: Arc<dyn Trials>,
+) {
+    // A run that the last daemon left mid-way goes on where it stopped.
+    if let Err(error) = stores.requeue_running_eval_runs() {
+        tracing::warn!(%error, "the eval runs that ran were not put back");
+    }
+    loop {
+        let current = settings.borrow_and_update().clone();
+        let pass = pass(&stores, &current, trials.as_ref(), now_ms).await;
+        let wait = match pass {
+            Ok(Pass::Ended | Pass::Superseded) => continue,
+            Ok(Pass::Idle | Pass::AtCap) => POLL,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "an eval pass failed");
+                POLL
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            changed = settings.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// One pass: a re-run of every kept skill when the model changed, then
+/// the oldest run that waits, to its end or to the daily cap.
+///
+/// # Errors
+///
+/// Returns an error when the store or a skills folder fails.
+pub async fn pass(
+    stores: &SqliteStores,
+    settings: &Settings,
+    trials: &dyn Trials,
+    now: fn() -> i64,
+) -> Result<Pass> {
+    note_model(stores, &settings.model, now())?;
+    let Some(run) = stores.next_eval_run()? else {
+        return Ok(Pass::Idle);
+    };
+    if !settings.evals.on {
+        stores.skip_eval_run(run.id, now())?;
+        return Ok(Pass::Ended);
+    }
+    let config = settings.evals;
+    if !stores.start_eval_run(run.id, config.trials, config.margin())? {
+        return Ok(Pass::Superseded);
+    }
+    let unmeasured = |note: &str| -> Result<Pass> {
+        let ending = Ending {
+            state: skill_gate::Verdict::Unmeasured.label(),
+            with_mean: None,
+            without_mean: None,
+            note: Some(note),
+        };
+        stores.finish_eval_run(run.id, ending, now())?;
+        Ok(Pass::Ended)
+    };
+    let cases: Vec<EvalCase> = serde_json::from_str(&run.evals).unwrap_or_default();
+    if cases.is_empty() {
+        return unmeasured("it has no eval cases");
+    }
+    let Some(dir) = settings.skills_dir.as_deref() else {
+        return unmeasured("the agent has no skills folder");
+    };
+    let arms = match Arms::of(stores, &run, dir) {
+        Ok(Some(arms)) => arms,
+        Ok(None) => return unmeasured("the draft is gone"),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of an eval run do not build");
+            return unmeasured("its skills folders could not be made");
+        }
+    };
+    let mut done = stores.eval_run_trials(run.id)?;
+    for round in 0..config.trials {
+        for (case_no, case) in (0_u32..).zip(&cases) {
+            // The arms alternate, so a drift of the model over the run
+            // weighs on both alike.
+            let order = if round % 2 == 0 {
+                [Arm::With, Arm::Without]
+            } else {
+                [Arm::Without, Arm::With]
+            };
+            for arm in order {
+                let have = done
+                    .iter()
+                    .filter(|trial| trial.case_no == case_no && trial.arm == arm)
+                    .count();
+                if have > usize::try_from(round).unwrap_or(usize::MAX) {
+                    continue;
+                }
+                let day_ago = now().saturating_sub(littleguy_core::tick_calls::DAY_MS);
+                if stores.skill_trials_since(day_ago)? >= config.daily_trials {
+                    stores.pause_eval_run(run.id, AT_THE_CAP)?;
+                    return Ok(Pass::AtCap);
+                }
+                let started_ms = now();
+                let clock = Instant::now();
+                let spec = TrialSpec {
+                    task: &case.task,
+                    skills: arms.dir(arm),
+                    message_id: format!("eval-{}-{case_no}-{}-{round}", run.id, arm.label()),
+                    timeout_secs: config.timeout_secs,
+                    max_steps: config.max_steps,
+                };
+                let result = trials.run(spec).await;
+                let trial = Trial {
+                    case_no,
+                    arm,
+                    score: case.score(&result.answer, result.status == 0),
+                    status: result.status,
+                    rounds: result.rounds,
+                    tokens: result.tokens,
+                    ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    started_ms,
+                };
+                if !stores.record_skill_trial(run.id, &trial, &result.usage)? {
+                    return Ok(Pass::Superseded);
+                }
+                done.push(trial);
+            }
+        }
+    }
+    let judged = skill_gate::judge(&scores(&done, cases.len()), config.trials, config.margin());
+    let ending = Ending {
+        state: judged.verdict.label(),
+        with_mean: judged.with_mean,
+        without_mean: judged.without_mean,
+        note: None,
+    };
+    if stores.finish_eval_run(run.id, ending, now())? {
+        tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
+    }
+    Ok(Pass::Ended)
+}
+
+/// Records the model `model` of the trials. When it changed since the last
+/// pass, the evals of every kept skill run again.
+fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
+    let known = stores.skill_evals_meta(MODEL_KEY)?;
+    if known.as_deref() == Some(model) {
+        return Ok(());
+    }
+    if known.is_some() {
+        let queued = stores.queue_skill_reruns(None, MODEL_CHANGED, now_ms)?;
+        tracing::info!(
+            queued,
+            model,
+            "the model changed: the kept skill evals run again"
+        );
+    }
+    stores.set_skill_evals_meta(MODEL_KEY, model)?;
+    Ok(())
+}
+
+/// The scores of `trials`, by case.
+fn scores(trials: &[Trial], cases: usize) -> Vec<CaseScores> {
+    let mut by_case = vec![CaseScores::default(); cases];
+    for trial in trials {
+        let Some(case) = usize::try_from(trial.case_no)
+            .ok()
+            .and_then(|n| by_case.get_mut(n))
+        else {
+            continue;
+        };
+        match trial.arm {
+            Arm::With => case.with.push(trial.score),
+            Arm::Without => case.without.push(trial.score),
+        }
+    }
+    by_case
+}
+
+/// The two skills folders of a run, in a temp folder that goes with it.
+struct Arms {
+    root: PathBuf,
+    with: PathBuf,
+    without: PathBuf,
+}
+
+impl Arms {
+    /// The arms of `run` from the skills folder `dir`, or `None` when the
+    /// draft of the run is gone.
+    fn of(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Option<Self>> {
+        let root = fresh_dir("lg-evals")?;
+        let arms = Self {
+            with: root.join("with"),
+            without: root.join("without"),
+            root,
+        };
+        copy_dir(dir, &arms.with)?;
+        copy_dir(dir, &arms.without)?;
+        match run.draft {
+            Some(draft) => {
+                let Some((found, _)) = stores.skill_draft_any(draft)? else {
+                    return Ok(None);
+                };
+                crate::skills::write(
+                    &arms.with,
+                    &found.name,
+                    &found.description,
+                    &found.body,
+                    "littleguy",
+                )?;
+            }
+            None => {
+                crate::skills::retire(&arms.without, &run.name)?;
+            }
+        }
+        Ok(Some(arms))
+    }
+
+    fn dir(&self, arm: Arm) -> &Path {
+        match arm {
+            Arm::With => &self.with,
+            Arm::Without => &self.without,
+        }
+    }
+}
+
+impl Drop for Arms {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A new private folder `<prefix>-<pid>-<nanos>` under the temp folder.
+fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Copies the folder `from` into the new folder `to`. A missing `from`
+/// makes an empty `to`. Links are not followed.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let Ok(entries) = std::fs::read_dir(from) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The process runner: each trial is `lg run --trial`.
+#[derive(Debug, Clone)]
+pub struct Process {
+    launch: Launch,
+}
+
+impl Process {
+    /// A runner that starts `launch`.
+    #[must_use]
+    pub const fn new(launch: Launch) -> Self {
+        Self { launch }
+    }
+
+    async fn trial(&self, spec: TrialSpec<'_>) -> Result<TrialResult> {
+        let place = Place(fresh_dir("lg-trial")?);
+        let db = place.0.join("lg.db");
+        let keys = crate::house_keys::path_for(&self.launch.db);
+        if keys.exists() {
+            std::fs::copy(&keys, crate::house_keys::path_for(&db))
+                .with_context(|| format!("copying {}", keys.display()))?;
+        }
+        let mut command = tokio::process::Command::new(&self.launch.exe);
+        command
+            .arg("run")
+            .args(&self.launch.args)
+            .arg("--trial")
+            .arg("--skills-dir")
+            .arg(spec.skills)
+            .arg("--db")
+            .arg(&db)
+            .arg("--timeout")
+            .arg(spec.timeout_secs.to_string())
+            .arg("--max-steps")
+            .arg(spec.max_steps.to_string())
+            .arg("--message-id")
+            .arg(&spec.message_id)
+            .arg("-")
+            // The config is the file of `--config`. A config text would
+            // win over it, and `LG_DB` is the database of the agent.
+            .env_remove(crate::paths::CONFIG_TEXT_VAR)
+            .env_remove("LG_DB")
+            .current_dir(&place.0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().context("starting lg run")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt as _;
+            stdin.write_all(spec.task.as_bytes()).await?;
+        }
+        // `lg run` keeps its own cap. This one only stops a process that
+        // hangs past it.
+        let cap = Duration::from_secs(spec.timeout_secs.saturating_add(60));
+        let output = match tokio::time::timeout(cap, child.wait_with_output()).await {
+            Ok(output) => output.context("waiting for lg run")?,
+            Err(_) => {
+                return Ok(TrialResult {
+                    status: -1,
+                    ..TrialResult::default()
+                });
+            }
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (rounds, tokens) = spent(&stderr);
+        Ok(TrialResult {
+            answer: String::from_utf8_lossy(&output.stdout).into_owned(),
+            status: output.status.code().unwrap_or(-1),
+            rounds,
+            tokens,
+            usage: usage(db).await,
+        })
+    }
+}
+
+impl Trials for Process {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            self.trial(spec).await.unwrap_or_else(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "an eval trial did not run");
+                TrialResult {
+                    status: -1,
+                    ..TrialResult::default()
+                }
+            })
+        })
+    }
+}
+
+/// The temp folder of one trial. It goes at the end.
+struct Place(PathBuf);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The tool rounds and the tokens on the last line of `lg run` that names
+/// them: `lg run: <stop>, <n> rounds, <n> tokens, <t> s`.
+fn spent(stderr: &str) -> (Option<u64>, Option<u64>) {
+    let Some(line) = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("lg run: ") && line.contains(" rounds, "))
+    else {
+        return (None, None);
+    };
+    let number_before = |unit: &str| {
+        line.split(", ")
+            .find_map(|part| part.strip_suffix(unit))
+            .and_then(|n| n.trim().parse().ok())
+    };
+    (number_before(" rounds"), number_before(" tokens"))
+}
+
+/// The model calls in the cost ledger of the trial database `db`.
+#[cfg(feature = "self-debug")]
+async fn usage(db: PathBuf) -> Vec<TrialUsage> {
+    let read =
+        tokio::task::spawn_blocking(move || littleguy_stores::runlog::RunLog::new(&db).usage(0))
+            .await;
+    let unsigned = |n: i64| u64::try_from(n).unwrap_or(0);
+    match read {
+        Ok(Ok(rows)) => rows
+            .into_iter()
+            .map(|row| TrialUsage {
+                model: row.model,
+                calls: unsigned(row.calls),
+                input_tokens: unsigned(row.input_tokens),
+                output_tokens: unsigned(row.output_tokens),
+                cost_usd_micros: unsigned(row.cost_usd_micros),
+                unpriced: unsigned(row.unpriced),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A build without the run log reads no ledger.
+#[cfg(not(feature = "self-debug"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the run log build awaits a blocking read, and the caller awaits both"
+)]
+async fn usage(_db: PathBuf) -> Vec<TrialUsage> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests;

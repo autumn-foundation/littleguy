@@ -1,0 +1,914 @@
+//! The eval runs of skills (ADR `a-skill-proves-its-gain`).
+//!
+//! A draft brings eval cases. Each new or revised draft queues an eval
+//! run. The daemon runs each case in fresh trials with the skill and
+//! without it, records each trial here, and ends the run with the verdict
+//! of `littleguy_core::skill_gate`. A run that ends `no_gain` closes its
+//! draft as `no_gain`, and stays as the log of the gate.
+//!
+//! An accepted skill keeps its cases in `skill_evals`. A re-run of a skill
+//! queues a run with the subject `skill`. Its verdict marks the skill and
+//! never retires it: an accepted skill is the owner's.
+//!
+//! The run states are `queued`, `running`, `gain`, `no_gain`,
+//! `unmeasured`, `off` and `superseded`. A run is `off` when the owner
+//! turned the evals off: its draft waits as before ADR
+//! `a-skill-proves-its-gain`, and the council may decide it. A revision or a close of a draft
+//! supersedes its open run, so a late trial of old text never counts.
+
+use autumn_harvest_agent::AgentError;
+use rusqlite::{OptionalExtension, Transaction, params};
+
+use super::{Failure, SqliteStores};
+
+/// The run of a draft.
+pub const DRAFT: &str = "draft";
+
+/// The run of an accepted skill.
+pub const SKILL: &str = "skill";
+
+/// The most finished runs that the log keeps. An older one goes, with its
+/// trials, when a run ends.
+pub const MAX_LOGGED_RUNS: i64 = 500;
+
+/// The reason of the run of a new or revised draft.
+pub const DRAFTED: &str = "drafted";
+
+/// One eval run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvalRun {
+    /// Its number.
+    pub id: i64,
+    /// [`DRAFT`] or [`SKILL`].
+    pub subject: String,
+    /// The draft, for a run of a draft.
+    pub draft: Option<i64>,
+    /// The name of the skill.
+    pub name: String,
+    /// Why it ran, such as `drafted` or `model changed`.
+    pub reason: String,
+    /// The eval cases, as JSON.
+    pub evals: String,
+    /// The state.
+    pub state: String,
+    /// The trials per arm per case that it asked.
+    pub trials: u32,
+    /// The margin, where a full score is 1000.
+    pub margin: u32,
+    /// The mean of the trials with the skill.
+    pub with_mean: Option<u32>,
+    /// The mean of the trials without it.
+    pub without_mean: Option<u32>,
+    /// Why it waits or did not measure, for the owner.
+    pub note: Option<String>,
+    /// When it was queued, in epoch milliseconds.
+    pub created_ms: i64,
+    /// When it ended.
+    pub finished_ms: Option<i64>,
+}
+
+impl EvalRun {
+    /// Whether the run has not ended.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.state == "queued" || self.state == "running"
+    }
+}
+
+/// One arm of a trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arm {
+    /// With the skill.
+    With,
+    /// Without it.
+    Without,
+}
+
+impl Arm {
+    /// The name that the store keeps.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::With => "with",
+            Self::Without => "without",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        if text == "with" {
+            Self::With
+        } else {
+            Self::Without
+        }
+    }
+}
+
+/// One trial of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trial {
+    /// The case, from 0.
+    pub case_no: u32,
+    /// The arm.
+    pub arm: Arm,
+    /// The score, from 0 to 1000.
+    pub score: u32,
+    /// The exit status of `lg run`, or -1 when it did not start or end.
+    pub status: i32,
+    /// The tool rounds, when the trial said.
+    pub rounds: Option<u64>,
+    /// The tokens, when the trial said.
+    pub tokens: Option<u64>,
+    /// How long it took, in milliseconds.
+    pub ms: u64,
+    /// When it started, in epoch milliseconds.
+    pub started_ms: i64,
+}
+
+/// The model calls of one trial, for one model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialUsage {
+    /// The model.
+    pub model: String,
+    /// The calls.
+    pub calls: u64,
+    /// The input tokens.
+    pub input_tokens: u64,
+    /// The output tokens.
+    pub output_tokens: u64,
+    /// The cost of the priced calls, in micro dollars.
+    pub cost_usd_micros: u64,
+    /// The calls with no price.
+    pub unpriced: u64,
+}
+
+/// The evals that an accepted skill keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptEvals {
+    /// The skill.
+    pub name: String,
+    /// What the assistant did before the skill.
+    pub null_hypothesis: String,
+    /// The eval cases, as JSON.
+    pub evals: String,
+    /// When the accept kept them.
+    pub kept_ms: i64,
+}
+
+/// The end of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ending<'a> {
+    /// `gain`, `no_gain` or `unmeasured`.
+    pub state: &'a str,
+    /// The mean of the trials with the skill.
+    pub with_mean: Option<u32>,
+    /// The mean of the trials without it.
+    pub without_mean: Option<u32>,
+    /// Why it did not measure, or `None`.
+    pub note: Option<&'a str>,
+}
+
+const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
+                           with_mean, without_mean, note, created_ms, finished_ms";
+
+fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
+    Ok(EvalRun {
+        id: row.get(0)?,
+        subject: row.get(1)?,
+        draft: row.get(2)?,
+        name: row.get(3)?,
+        reason: row.get(4)?,
+        evals: row.get(5)?,
+        state: row.get(6)?,
+        trials: row.get(7)?,
+        margin: row.get(8)?,
+        with_mean: row.get(9)?,
+        without_mean: row.get(10)?,
+        note: row.get(11)?,
+        created_ms: row.get(12)?,
+        finished_ms: row.get(13)?,
+    })
+}
+
+/// Supersedes the open runs of `draft`.
+pub(crate) fn supersede_draft_runs(tx: &Transaction<'_>, draft: i64) -> Result<(), Failure> {
+    tx.execute(
+        "UPDATE skill_eval_runs SET state = 'superseded' \
+         WHERE draft = ?1 AND state IN ('queued', 'running')",
+        params![draft],
+    )?;
+    Ok(())
+}
+
+/// Queues a run of the draft `draft`, and supersedes its open runs.
+pub(crate) fn queue_draft_run(
+    tx: &Transaction<'_>,
+    draft: i64,
+    name: &str,
+    evals: &str,
+    now_ms: i64,
+) -> Result<(), Failure> {
+    supersede_draft_runs(tx, draft)?;
+    tx.execute(
+        "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![DRAFT, draft, name, DRAFTED, evals, now_ms],
+    )?;
+    Ok(())
+}
+
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+impl SqliteStores {
+    /// Queues a run of the kept evals of the skill `name`, or of every
+    /// skill that keeps evals. A skill whose run is open already gets no
+    /// second one. Returns the runs queued.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn queue_skill_reruns(
+        &self,
+        name: Option<&str>,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<u32, AgentError> {
+        self.write(|tx| {
+            let queued = tx.execute(
+                "INSERT INTO skill_eval_runs (subject, name, reason, evals, created_ms) \
+                 SELECT ?1, k.name, ?2, k.evals, ?3 FROM skill_evals k \
+                 WHERE (?4 IS NULL OR k.name = ?4) \
+                 AND NOT EXISTS (SELECT 1 FROM skill_eval_runs r WHERE r.name = k.name \
+                     AND r.subject = ?1 AND r.state IN ('queued', 'running'))",
+                params![SKILL, reason, now_ms, name],
+            )?;
+            Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// The oldest run that waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn next_eval_run(&self) -> Result<Option<EvalRun>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE state = 'queued' \
+                         ORDER BY id LIMIT 1"
+                    ),
+                    [],
+                    run_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// The run `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn eval_run(&self, id: i64) -> Result<Option<EvalRun>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE id = ?1"),
+                    params![id],
+                    run_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Starts the queued run `id` with `trials` and `margin`. Returns
+    /// whether it waited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn start_eval_run(&self, id: i64, trials: u32, margin: u32) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE skill_eval_runs SET state = 'running', trials = ?2, margin = ?3, \
+                 note = NULL WHERE id = ?1 AND state = 'queued'",
+                params![id, trials, margin],
+            )? == 1)
+        })
+    }
+
+    /// Records a trial of the running run `run`, with its model calls.
+    /// Returns whether the run still runs. A superseded run takes no trial.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn record_skill_trial(
+        &self,
+        run: i64,
+        trial: &Trial,
+        usage: &[TrialUsage],
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let running: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM skill_eval_runs WHERE id = ?1 AND state = 'running')",
+                params![run],
+                |row| row.get(0),
+            )?;
+            if !running {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO skill_trials \
+                 (run, case_no, arm, score, status, rounds, tokens, ms, started_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    run,
+                    trial.case_no,
+                    trial.arm.label(),
+                    trial.score,
+                    trial.status,
+                    trial.rounds.map(count),
+                    trial.tokens.map(count),
+                    count(trial.ms),
+                    trial.started_ms,
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            for used in usage {
+                tx.execute(
+                    "INSERT INTO skill_trial_usage (trial, model, calls, input_tokens, \
+                     output_tokens, cost_usd_micros, unpriced, at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        used.model,
+                        count(used.calls),
+                        count(used.input_tokens),
+                        count(used.output_tokens),
+                        count(used.cost_usd_micros),
+                        count(used.unpriced),
+                        trial.started_ms,
+                    ],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Puts the running run `id` back in the queue with `note`, such as at
+    /// the daily cap. Its trials stay, so it goes on where it stopped.
+    /// Returns whether it ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn pause_eval_run(&self, id: i64, note: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE skill_eval_runs SET state = 'queued', note = ?2 \
+                 WHERE id = ?1 AND state = 'running'",
+                params![id, note],
+            )? == 1)
+        })
+    }
+
+    /// Ends the queued run `id` as `off`: the owner turned the evals off.
+    /// Returns whether it waited.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skip_eval_run(&self, id: i64, now_ms: i64) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE skill_eval_runs SET state = 'off', note = 'the evals are off', \
+                 finished_ms = ?2 WHERE id = ?1 AND state = 'queued'",
+                params![id, now_ms],
+            )? == 1)
+        })
+    }
+
+    /// Puts each running run back in the queue: a daemon that stopped
+    /// left them. Their trials stay. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn requeue_running_eval_runs(&self) -> Result<u32, AgentError> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE skill_eval_runs SET state = 'queued' WHERE state = 'running'",
+                [],
+            )?;
+            Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// Ends the running run `id`. A `no_gain` run of a draft closes the
+    /// draft as `no_gain`. The oldest finished runs past
+    /// [`MAX_LOGGED_RUNS`] go. Returns whether it ran.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn finish_eval_run(
+        &self,
+        id: i64,
+        ending: Ending<'_>,
+        now_ms: i64,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let ended = tx.execute(
+                "UPDATE skill_eval_runs SET state = ?2, with_mean = ?3, without_mean = ?4, \
+                 note = ?5, finished_ms = ?6 WHERE id = ?1 AND state = 'running'",
+                params![
+                    id,
+                    ending.state,
+                    ending.with_mean,
+                    ending.without_mean,
+                    ending.note,
+                    now_ms
+                ],
+            )? == 1;
+            if !ended {
+                return Ok(false);
+            }
+            if ending.state == "no_gain" {
+                tx.execute(
+                    "UPDATE skill_drafts SET status = 'no_gain' WHERE status = 'draft' \
+                     AND id = (SELECT draft FROM skill_eval_runs WHERE id = ?1 AND subject = ?2)",
+                    params![id, DRAFT],
+                )?;
+            }
+            let cutoff: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM skill_eval_runs WHERE finished_ms IS NOT NULL \
+                     ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                    params![MAX_LOGGED_RUNS],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(cutoff) = cutoff {
+                tx.execute(
+                    "DELETE FROM skill_trial_usage WHERE trial IN \
+                     (SELECT t.id FROM skill_trials t JOIN skill_eval_runs r ON r.id = t.run \
+                      WHERE r.id <= ?1 AND r.finished_ms IS NOT NULL)",
+                    params![cutoff],
+                )?;
+                tx.execute(
+                    "DELETE FROM skill_trials WHERE run IN \
+                     (SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL)",
+                    params![cutoff],
+                )?;
+                tx.execute(
+                    "DELETE FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL",
+                    params![cutoff],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// The trials of the run `run`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn eval_run_trials(&self, run: i64) -> Result<Vec<Trial>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT case_no, arm, score, status, rounds, tokens, ms, started_ms \
+                 FROM skill_trials WHERE run = ?1 ORDER BY case_no, arm, id",
+            )?;
+            let rows = statement.query_map(params![run], |row| {
+                let arm: String = row.get(1)?;
+                let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
+                Ok(Trial {
+                    case_no: row.get(0)?,
+                    arm: Arm::parse(&arm),
+                    score: row.get(2)?,
+                    status: row.get(3)?,
+                    rounds: unsigned(row.get(4)?),
+                    tokens: unsigned(row.get(5)?),
+                    ms: unsigned(row.get(6)?).unwrap_or(0),
+                    started_ms: row.get(7)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The trials that started at or after `since_ms`, for the daily cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_trials_since(&self, since_ms: i64) -> Result<u32, AgentError> {
+        self.read(|conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM skill_trials WHERE started_ms >= ?1",
+                params![since_ms],
+                |row| row.get(0),
+            )?;
+            Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// The newest `limit` runs that are not superseded, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn eval_runs(&self, limit: i64) -> Result<Vec<EvalRun>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE state <> 'superseded' \
+                 ORDER BY id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map(params![limit], run_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The newest run of the draft `draft` that is not superseded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn draft_eval_run(&self, draft: i64) -> Result<Option<EvalRun>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {RUN_COLUMNS} FROM skill_eval_runs \
+                         WHERE draft = ?1 AND state <> 'superseded' ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![draft],
+                    run_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// How often the gate fired: the finished runs of drafts that ended
+    /// `no_gain`, and the finished runs of drafts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn eval_gate_counts(&self) -> Result<(u32, u32), AgentError> {
+        self.read(|conn| {
+            let (fired, finished): (i64, i64) = conn.query_row(
+                "SELECT COALESCE(SUM(state = 'no_gain'), 0), COUNT(*) FROM skill_eval_runs \
+                 WHERE subject = ?1 AND state IN ('gain', 'no_gain', 'unmeasured')",
+                params![DRAFT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let small = |n: i64| u32::try_from(n).unwrap_or(u32::MAX);
+            Ok((small(fired), small(finished)))
+        })
+    }
+
+    /// The evals that the accepted skills keep, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_skill_evals(&self) -> Result<Vec<KeptEvals>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT name, null_hypothesis, evals, kept_ms FROM skill_evals ORDER BY name",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(KeptEvals {
+                    name: row.get(0)?,
+                    null_hypothesis: row.get(1)?,
+                    evals: row.get(2)?,
+                    kept_ms: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The value of `key` that the evals keep, such as the model that the
+    /// last runs used.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_evals_meta(&self, key: &str) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM skill_evals_meta WHERE key = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Sets the value of `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_skill_evals_meta(&self, key: &str, value: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO skill_evals_meta (key, value) VALUES (?1, ?2) \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The model calls of the trials since `since_ms`, one row per model,
+    /// the most expensive first. The `spend` answer adds them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_trial_spend(&self, since_ms: i64) -> Result<Vec<TrialUsage>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT model, SUM(calls), SUM(input_tokens), SUM(output_tokens), \
+                 SUM(cost_usd_micros), SUM(unpriced) FROM skill_trial_usage \
+                 WHERE at_ms >= ?1 GROUP BY model ORDER BY 5 DESC, model",
+            )?;
+            let rows = statement.query_map(params![since_ms], |row| {
+                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
+                Ok(TrialUsage {
+                    model: row.get(0)?,
+                    calls: n(1)?,
+                    input_tokens: n(2)?,
+                    output_tokens: n(3)?,
+                    cost_usd_micros: n(4)?,
+                    unpriced: n(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skill_drafts::DraftEvals;
+
+    const CASES: &str = r#"[{"task":"t","checks":[{"contains":"x"}]}]"#;
+
+    fn evals() -> DraftEvals<'static> {
+        DraftEvals {
+            null_hypothesis: "I searched by hand.",
+            evals: CASES,
+        }
+    }
+
+    fn trial(case_no: u32, arm: Arm, score: u32, started_ms: i64) -> Trial {
+        Trial {
+            case_no,
+            arm,
+            score,
+            status: 0,
+            rounds: Some(2),
+            tokens: Some(100),
+            ms: 50,
+            started_ms,
+        }
+    }
+
+    fn gain() -> Ending<'static> {
+        Ending {
+            state: "gain",
+            with_mean: Some(1000),
+            without_mean: Some(500),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn a_draft_queues_a_run_with_its_evals() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let found = stores.skill_draft(draft).unwrap().unwrap();
+        assert_eq!(found.null_hypothesis, "I searched by hand.");
+        assert_eq!(found.evals, CASES);
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!(run.draft, Some(draft));
+        assert_eq!(run.subject, DRAFT);
+        assert_eq!(run.reason, DRAFTED);
+        assert_eq!(run.evals, CASES);
+        assert!(run.is_open());
+    }
+
+    #[test]
+    fn a_revision_supersedes_the_open_run_and_its_late_trials() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k1", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let first = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(first.id, 5, 200).unwrap());
+        stores
+            .add_skill_draft("k2", "deploy", "Ship, then tag.", "1. Tag.", evals(), 20)
+            .unwrap();
+        assert!(
+            !stores
+                .record_skill_trial(first.id, &trial(0, Arm::With, 1000, 21), &[])
+                .unwrap(),
+            "a trial of old text never counts"
+        );
+        assert!(!stores.finish_eval_run(first.id, gain(), 22).unwrap());
+        let second = stores.next_eval_run().unwrap().unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().id, second.id);
+    }
+
+    #[test]
+    fn a_no_gain_closes_the_draft_into_the_log() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(
+            stores
+                .record_skill_trial(run.id, &trial(0, Arm::Without, 1000, 11), &[])
+                .unwrap()
+        );
+        let ending = Ending {
+            state: "no_gain",
+            with_mean: Some(0),
+            without_mean: Some(1000),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 12).unwrap());
+        assert_eq!(stores.skill_drafts().unwrap(), [], "the slot is free");
+        let (found, status) = stores.skill_draft_any(draft).unwrap().unwrap();
+        assert_eq!(status, "no_gain");
+        assert_eq!(found.name, "deploy");
+        assert_eq!(stores.eval_gate_counts().unwrap(), (1, 1));
+        assert_eq!(stores.eval_runs(10).unwrap()[0].state, "no_gain");
+        assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
+        // The owner may still accept it, and the skill keeps its evals.
+        assert!(stores.accept_skill_draft(draft, 13).unwrap());
+        let kept = stores.kept_skill_evals().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "deploy");
+        assert_eq!(kept[0].evals, CASES);
+    }
+
+    #[test]
+    fn a_gain_leaves_the_draft_for_the_owner() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(stores.finish_eval_run(run.id, gain(), 12).unwrap());
+        assert_eq!(stores.skill_drafts().unwrap().len(), 1);
+        let ended = stores.draft_eval_run(draft).unwrap().unwrap();
+        assert_eq!(ended.state, "gain");
+        assert_eq!(ended.with_mean, Some(1000));
+        assert_eq!(ended.finished_ms, Some(12));
+        assert_eq!(stores.next_eval_run().unwrap(), None);
+    }
+
+    #[test]
+    fn a_paused_run_keeps_its_trials_and_a_restart_requeues() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        stores
+            .record_skill_trial(run.id, &trial(0, Arm::With, 1000, 11), &[])
+            .unwrap();
+        assert!(stores.pause_eval_run(run.id, "the daily cap").unwrap());
+        let waiting = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!(waiting.note.as_deref(), Some("the daily cap"));
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert_eq!(stores.requeue_running_eval_runs().unwrap(), 1);
+        assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_run_with_the_evals_off_ends_off() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.skip_eval_run(run.id, 11).unwrap());
+        assert!(!stores.skip_eval_run(run.id, 12).unwrap());
+        assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().state, "off");
+        assert_eq!(stores.skill_drafts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_decline_supersedes_the_open_run() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        assert!(stores.close_skill_draft(draft, false).unwrap());
+        assert_eq!(stores.next_eval_run().unwrap(), None);
+    }
+
+    #[test]
+    fn a_rerun_queues_each_kept_skill_once() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for (key, name) in [("a", "deploy"), ("b", "triage")] {
+            let draft = stores
+                .add_skill_draft(key, name, "d.", "b.", evals(), 10)
+                .unwrap();
+            assert!(stores.accept_skill_draft(draft, 11).unwrap());
+        }
+        assert_eq!(stores.next_eval_run().unwrap(), None);
+        assert_eq!(
+            stores
+                .queue_skill_reruns(None, "model changed", 20)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            stores
+                .queue_skill_reruns(Some("deploy"), "owner", 21)
+                .unwrap(),
+            0,
+            "a skill whose run is open gets no second one"
+        );
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!(run.subject, SKILL);
+        assert_eq!(run.draft, None);
+        assert_eq!(run.reason, "model changed");
+        // A skill re-run that finds no gain marks the skill only.
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = Ending {
+            state: "no_gain",
+            with_mean: Some(0),
+            without_mean: Some(1000),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 22).unwrap());
+        assert_eq!(stores.eval_gate_counts().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn the_spend_of_the_trials_sums_by_model_and_the_cap_counts_trials() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let used = TrialUsage {
+            model: String::from("m"),
+            calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 300,
+            unpriced: 0,
+        };
+        for at in [100, 200] {
+            stores
+                .record_skill_trial(
+                    run.id,
+                    &trial(0, Arm::With, 1000, at),
+                    std::slice::from_ref(&used),
+                )
+                .unwrap();
+        }
+        assert_eq!(stores.skill_trials_since(150).unwrap(), 1);
+        let spend = stores.skill_trial_spend(0).unwrap();
+        assert_eq!(spend.len(), 1);
+        assert_eq!(spend[0].calls, 4);
+        assert_eq!(spend[0].cost_usd_micros, 600);
+        assert_eq!(stores.skill_trial_spend(150).unwrap()[0].calls, 2);
+    }
+
+    #[test]
+    fn the_meta_keeps_one_value_per_key() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        assert_eq!(stores.skill_evals_meta("model").unwrap(), None);
+        stores.set_skill_evals_meta("model", "a").unwrap();
+        stores.set_skill_evals_meta("model", "b").unwrap();
+        assert_eq!(
+            stores.skill_evals_meta("model").unwrap().as_deref(),
+            Some("b")
+        );
+    }
+}

@@ -58,6 +58,17 @@ impl Daemon {
                 "the routing changed, so the load rate starts a new measure"
             );
             self.kit.gate_print = Some(routed.fingerprint.clone());
+            // The store keeps the last fingerprint, so a restart queues no
+            // runs. "off" never gets here, so turning the gate on or off
+            // runs nothing again.
+            if let Some(stores) = self.kit.stores.as_ref() {
+                let now = (self.clock)().as_millisecond();
+                if let Err(error) =
+                    crate::skill_evals::note_routing(stores, &routed.fingerprint, now)
+                {
+                    tracing::warn!(error = %format!("{error:#}"), "the skill evals miss a routing change");
+                }
+            }
         }
         let (Some(stores), Some(state)) = (self.kit.stores.as_ref(), state) else {
             return;

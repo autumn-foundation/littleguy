@@ -121,7 +121,8 @@ owner's skill now. The tab marks it "no longer gains", with the reason,
 such as "model changed" or "routing changed". A change of the model in
 the config queues a re-run of every skill by itself. The context gate of
 littleguy (ADR `a-gate-picks-the-context`) queues one when its routing
-fingerprint changes. A retired skill forgets its evals and ends its open
+fingerprint changes. The store keeps the last fingerprint, so a restart
+queues nothing, and a gate turned on or off queues nothing. A retired skill forgets its evals and ends its open
 runs, so it is never measured again. A run of a skill that is gone ends
 `unmeasured`. A second request `rerun_draft_evals { draft, reason }` runs
 the evals of a waiting draft again, such as one that ended `unmeasured`.

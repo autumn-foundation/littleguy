@@ -43,6 +43,12 @@ const MODEL_KEY: &str = "model";
 /// The reason of the re-runs that a change of the model queues.
 pub const MODEL_CHANGED: &str = "model changed";
 
+/// The meta key of the routing fingerprint of the context gate.
+const ROUTING_KEY: &str = "routing";
+
+/// The reason of the re-runs that a change of the routing queues.
+pub const ROUTING_CHANGED: &str = "routing changed";
+
 /// The note of a run that waits for the daily cap.
 pub const AT_THE_CAP: &str = "waits for the daily trial cap";
 
@@ -387,6 +393,37 @@ fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
     }
     stores.set_skill_evals_meta(MODEL_KEY, model)?;
     Ok(())
+}
+
+/// Records the routing fingerprint `fingerprint` of the context gate
+/// (ADR `a-gate-picks-the-context`). When it changed since the last one
+/// that the store keeps, the evals of every kept skill run again, since
+/// the gate may now load another skill for the same task. The first
+/// fingerprint queues nothing. Returns how many runs it queued.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn note_routing(stores: &SqliteStores, fingerprint: &str, now_ms: i64) -> Result<u32> {
+    let known = stores.skill_evals_meta(ROUTING_KEY)?;
+    if known.as_deref() == Some(fingerprint) {
+        return Ok(0);
+    }
+    let mut queued = 0;
+    if known.is_some() {
+        // A run with trials under the old routing starts again, so no
+        // verdict mixes two routings.
+        let restarted = stores.restart_open_eval_runs(ROUTING_CHANGED, now_ms)?;
+        queued = stores.queue_skill_reruns(None, ROUTING_CHANGED, now_ms)?;
+        tracing::info!(
+            restarted,
+            queued,
+            fingerprint,
+            "the routing changed: the skill evals run again"
+        );
+    }
+    stores.set_skill_evals_meta(ROUTING_KEY, fingerprint)?;
+    Ok(queued)
 }
 
 /// Why `trials` measured nothing, if they did not: a side where no trial

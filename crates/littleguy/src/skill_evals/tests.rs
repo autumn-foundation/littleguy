@@ -435,6 +435,34 @@ async fn a_new_model_runs_every_kept_skill_again() {
     assert_eq!(run.subject, "skill");
 }
 
+#[tokio::test]
+async fn a_new_routing_runs_every_kept_skill_again_once() {
+    let (dir, stores, draft) = setup();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap();
+    assert!(stores.accept_skill_draft(draft, 2).unwrap());
+    // The first fingerprint, as after a restart with no record, queues
+    // nothing. The same one again queues nothing either.
+    assert_eq!(note_routing(&stores, "jev:a", 3).unwrap(), 0);
+    assert_eq!(note_routing(&stores, "jev:a", 4).unwrap(), 0);
+    assert_eq!(stores.next_eval_run().unwrap(), None);
+    // A new one runs the kept skill again, once.
+    assert_eq!(note_routing(&stores, "jev:b", 5).unwrap(), 1);
+    let run = stores.next_eval_run().unwrap().unwrap();
+    assert_eq!(
+        (run.subject.as_str(), run.reason.as_str()),
+        ("skill", ROUTING_CHANGED)
+    );
+    assert_eq!(note_routing(&stores, "jev:b", 6).unwrap(), 0);
+}
+
 #[test]
 fn the_last_line_of_lg_run_names_rounds_and_tokens() {
     let stderr = "lg run: warn\nlg run: completed, 3 rounds, 1234 tokens, 2.0 s\n";

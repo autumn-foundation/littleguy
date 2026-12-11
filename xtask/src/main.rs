@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod container;
 mod features;
+mod mirror;
 mod onramp;
 mod profile;
 mod roadmap;
@@ -39,6 +40,10 @@ enum Command {
     Coverage(CoverageArgs),
     /// Verify the Verus proofs in `formal/verus`.
     Verus,
+    /// Check that each Verus mirror body matches the Rust kernel that it
+    /// mirrors. `cargo xtask verus` proves the mirror; this checks that the
+    /// mirror is the kernel.
+    Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
     Features,
@@ -252,6 +257,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
+        Command::Mirror => mirror::check(&repo_root()),
         Command::Features => features::check(&repo_root()),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
@@ -318,6 +324,7 @@ mod tests {
             "clippy",
             "test",
             "verus",
+            "mirror",
             "ci",
             "coverage",
             "features",

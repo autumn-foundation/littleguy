@@ -1216,6 +1216,8 @@ impl Daemon {
             gate_print: None,
             #[cfg(feature = "gate")]
             gate_line: None,
+            #[cfg(feature = "gate")]
+            gate_waiting: None,
             untrusted: Arc::default(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
@@ -1792,6 +1794,11 @@ impl Daemon {
             .settle_op(&id, before.as_ref(), run, &requester)
             .await?
         {
+            // The op ends after the decision, so `resume` records its loads.
+            #[cfg(feature = "gate")]
+            {
+                self.kit.gate_waiting = Some((routed, inbound.text.clone()));
+            }
             return Ok(Response::Waiting { approval });
         }
         let state = sqlite::state(&self.rt, &id).await?;
@@ -9001,6 +9008,39 @@ mod tests {
             .load_stats(0, 10)
             .unwrap();
         assert_eq!(counts.len(), 1);
+    }
+
+    /// Without `[refine]`, the run has no `load_skill`, so the gate names
+    /// no skill.
+    #[cfg(feature = "gate")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_refine_the_gate_names_no_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut gated = config();
+        gated.refine = None;
+        gated.gate = littleguy_core::Config::parse("owner = \"mark\"\n[gate]\nbackend = \"words\"")
+            .unwrap()
+            .gate;
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &gated,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        crate::skills::write(&shelf, "triage-inbox", "Sort the inbox.", "\"x\"", "mark").unwrap();
+        let inbound = cli_inbound(UID, String::from("n-1"), String::from("triage inbox")).unwrap();
+        let routed = daemon.route_gate(&inbound).await;
+        assert_eq!(routed.line, None);
+        assert!(
+            routed
+                .scored
+                .iter()
+                .all(|(piece, _)| piece.kind != littleguy_core::gate::Kind::Skill)
+        );
     }
 
     #[cfg(feature = "skills")]

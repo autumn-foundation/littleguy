@@ -98,7 +98,12 @@ prefix at each op and cost more than it saves.
   name, or a call of a catalog tool. Each row says whether the gate named
   it and whether the run loaded it. The rows go into `gate_log` in
   `memory.db`, with or without `[gate]`. So the owner can see the load
-  rate of each skill. `run_log` shows it in the `loads` view.
+  rate of each skill. `run_log` shows it in the `loads` view. An op that
+  waits for a decision records its rows once the decision lets it end.
+  A restart while it waits loses that op's rows.
+- **Skills only with the refine overlay.** Skills reach a run only through
+  the refine overlay, so without `[refine]` the gate asks about no skill.
+  It still asks about the catalog tools.
 - **A change of routing starts a new measure.** Each row carries a
   fingerprint of the routing: the gate, the model that answered (Jev
   answers with its real version under `jev-latest`), the threshold, `max`,

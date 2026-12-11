@@ -15,8 +15,12 @@ impl Daemon {
         else {
             return Routed::none();
         };
+        // Skills reach the run only through the refine overlay. Without it
+        // the run has no `load_skill`, so the gate names no skill.
         let skills = self
-            .skills_dir()
+            .refine
+            .as_ref()
+            .and_then(|_| self.skills_dir())
             .and_then(|dir| {
                 crate::skills::load(&dir)
                     .inspect_err(|error| tracing::warn!(%error, "the gate cannot read the skills"))

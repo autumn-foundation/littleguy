@@ -151,6 +151,11 @@ pub(super) struct Kit {
     /// takes it.
     #[cfg(feature = "gate")]
     pub(super) gate_line: Option<String>,
+    /// The routing and the words of the message op that waits for a
+    /// decision. `resume` records its loads once the op ends. A restart
+    /// loses it, so such an op has no rows.
+    #[cfg(feature = "gate")]
+    pub(super) gate_waiting: Option<(crate::gate::Routed, String)>,
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,

@@ -8598,6 +8598,21 @@ mod tests {
         (daemon, model)
     }
 
+    /// Ends the next eval run of a skill draft with a gain, as the runner
+    /// does after its trials.
+    #[cfg(feature = "council")]
+    fn end_next_run_with_a_gain(stores: &SqliteStores) {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let gain = littleguy_stores::skill_evals::Ending {
+            state: "gain",
+            with_mean: Some(1000),
+            without_mean: Some(0),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, gain, 1).unwrap());
+    }
+
     #[cfg(feature = "council")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_council_decides_clean_proposals_and_leaves_tainted_ones() {
@@ -8651,15 +8666,7 @@ mod tests {
             .await;
         // The council decides a skill draft only once its evals show a
         // gain (ADR `a-skill-proves-its-gain`).
-        let run = stores.next_eval_run().unwrap().unwrap();
-        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
-        let gain = littleguy_stores::skill_evals::Ending {
-            state: "gain",
-            with_mean: Some(1000),
-            without_mean: Some(0),
-            note: None,
-        };
-        assert!(stores.finish_eval_run(run.id, gain, 1).unwrap());
+        end_next_run_with_a_gain(&stores);
         daemon.tick().await.unwrap();
         let written = std::fs::read_to_string(shelf.join("pick-a-lock/SKILL.md")).unwrap();
         assert!(written.contains("author: council"));

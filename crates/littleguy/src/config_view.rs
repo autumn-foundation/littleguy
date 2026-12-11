@@ -209,6 +209,10 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             // without [refine] none loads.
             "folder_set_in_config": config.skills.dir.is_some(),
             "off_without_refine": config.refine.is_none(),
+            // Only the core skills stay in the listing (ADR
+            // `skills-behind-a-catalog`).
+            "catalog": cfg!(feature = "skill-catalog") && config.skills.catalog_on(),
+            "catalog_keep": config.skills.catalog_keep,
         },
         "model": {
             "provider": config.model.provider.map(|provider| format!("{provider:?}").to_lowercase()),
@@ -448,6 +452,8 @@ mod tests {
         let five = Config::parse("owner = \"mark\"\n[model]\nprefix_cache_ttl = \"5m\"").unwrap();
         assert_eq!(summary(&five, &boot())["model"]["prefix_cache_ttl"], "5m");
         assert_eq!(value["skills"]["off_without_refine"], true);
+        assert_eq!(value["skills"]["catalog"], cfg!(feature = "skill-catalog"));
+        assert_eq!(value["skills"]["catalog_keep"], serde_json::json!([]));
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
         assert_eq!(summary(&off, &boot())["tools"]["files"], false);
         assert!(value["build"]["features"].as_array().is_some());

@@ -210,7 +210,9 @@ impl Tools {
 
     /// The tools, with each tool that is not core behind the meta tools,
     /// when `config` turns the catalog on (ADR `tools-behind-a-catalog`).
-    /// With no tool to hide, nothing changes.
+    /// The meta tools join even with no tool to hide. So the first tool of
+    /// a new MCP server joins the catalog, and the tools that the provider
+    /// sees stay the same.
     #[cfg(feature = "catalog")]
     #[must_use]
     pub fn catalogued(mut self, config: &ToolsConfig) -> Self {
@@ -223,9 +225,10 @@ impl Tools {
         }
         let catalog = crate::catalog::Catalog::new(&self.list, &config.catalog_keep);
         if catalog.is_empty() {
-            return self;
+            tracing::info!("the catalog has no tool yet: the meta tools wait for one");
+        } else {
+            tracing::info!(tools = ?catalog.names(), "the catalog tools");
         }
-        tracing::info!(tools = ?catalog.names(), "the catalog tools");
         let catalog = Arc::new(catalog);
         self.list.extend(crate::catalog::tools(&catalog));
         self.catalog = Some(catalog);
@@ -347,18 +350,67 @@ mod tests {
         assert_eq!(empty.workspace, None);
     }
 
-    /// When each tool is kept, the catalog is empty. So no meta tool joins
-    /// the list, and the lens has nothing to do.
+    /// When each tool is kept, the catalog is empty. The meta tools still
+    /// join the list, so a later tool changes no tool that the provider
+    /// sees.
     #[cfg(feature = "catalog")]
     #[test]
-    fn a_list_with_each_tool_kept_gets_no_catalog() {
+    fn a_list_with_each_tool_kept_still_gets_the_meta_tools() {
         let mut config = ToolsConfig::default();
         let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
         config.catalog_keep = tools.names().iter().map(ToString::to_string).collect();
         let before = tools.names().len();
         let tools = tools.catalogued(&config);
-        assert_eq!(tools.names().len(), before);
-        assert!(tools.catalog().is_none());
+        assert_eq!(tools.names().len(), before + 3);
+        assert!(tools.catalog().is_some_and(|catalog| catalog.is_empty()));
+        for meta in littleguy_core::catalog::META_TOOLS {
+            assert!(tools.names().contains(&meta), "{meta}");
+        }
+    }
+
+    /// A new tool, such as one of a new MCP server, joins the catalog. The
+    /// tools that the provider sees stay byte for byte the same, from the
+    /// first tool of the catalog on (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_new_tool_changes_no_tool_that_the_provider_sees() {
+        use autumn_harvest_agent::{ChatRequest, FnTool};
+        let mcp = |name: &str| -> Arc<dyn Tool> {
+            Arc::new(FnTool::new(
+                name,
+                "A tool of a new server.",
+                serde_json::json!({"type": "object"}),
+                |_| async { Ok(serde_json::json!("done")) },
+            ))
+        };
+        let mut config = ToolsConfig::default();
+        let base = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = base.names().iter().map(ToString::to_string).collect();
+        let sent = |extra: Vec<Arc<dyn Tool>>| {
+            let tools = Tools::new(
+                &ToolsConfig::default(),
+                Path::new("/var/lg/lg.db"),
+                None,
+                None,
+            )
+            .with(extra)
+            .catalogued(&config);
+            let request = ChatRequest {
+                messages: Vec::new(),
+                tools: tools.all().iter().map(|tool| tool.definition()).collect(),
+                max_tokens: None,
+                temperature: None,
+                draw: None,
+            };
+            let catalog = tools.catalog().unwrap_or_default();
+            crate::catalog::shown(&request, &catalog).map_or(request.tools, |seen| seen.tools)
+        };
+        let none = sent(Vec::new());
+        assert_eq!(sent(vec![mcp("fleet__fleet_chat")]), none);
+        assert_eq!(
+            sent(vec![mcp("fleet__fleet_chat"), mcp("mail__send")]),
+            none
+        );
     }
 
     #[cfg(not(feature = "mcp"))]

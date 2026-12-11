@@ -229,9 +229,22 @@ impl Kit {
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
         let tools = self.own_tools(config, tools)?;
+        #[cfg(feature = "skill-catalog")]
+        let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
+    }
+
+    /// The `discover_skills` tool, when `config` turns the skill catalog on.
+    /// Skills reach the assistant only through the refine overlay, so it
+    /// needs a `[refine]` section. It finds the skills that the listing
+    /// leaves out (ADR `skills-behind-a-catalog`). It stays with no skill
+    /// at all, so the first skill changes no tool.
+    #[cfg(feature = "skill-catalog")]
+    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        (config.skills.catalog_on() && config.refine.is_some())
+            .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,

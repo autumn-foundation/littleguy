@@ -39,9 +39,6 @@ pub const DEFAULT_LIMIT: usize = 20;
 /// The most matches of one `discover_tools` call.
 pub const MAX_LIMIT: usize = 100;
 
-/// The fewest characters of a query word that matches a description.
-pub const MIN_TEXT_WORD: usize = 3;
-
 /// The most characters of one summary.
 pub const MAX_SUMMARY_CHARS: usize = 160;
 
@@ -146,43 +143,19 @@ impl Catalog {
         }
     }
 
-    /// The entries that match `query`, best first. A word in the name
-    /// counts two, and a word in the description counts one. A word of one
-    /// or two letters matches only a name, because most descriptions hold
-    /// it. A query with no word matches each entry, in order.
+    /// The entries that match `query`, best first, as
+    /// [`kernel::rank`] ranks them.
     #[must_use]
     pub fn find(&self, query: &str) -> Vec<&Entry> {
-        let words: Vec<String> = query
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'))
-            .filter(|word| !word.is_empty())
-            .map(str::to_lowercase)
-            .collect();
-        if words.is_empty() {
-            return self.entries.iter().collect();
-        }
-        let mut scored: Vec<(usize, &Entry)> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                let name = entry.name().to_lowercase();
-                let text = entry.definition.description.to_lowercase();
-                let score = words
-                    .iter()
-                    .map(|word| {
-                        2 * usize::from(name.contains(word.as_str()))
-                            + usize::from(
-                                word.chars().count() >= MIN_TEXT_WORD
-                                    && text.contains(word.as_str()),
-                            )
-                    })
-                    .sum();
-                (score, entry)
-            })
-            .filter(|(score, _)| *score > 0)
-            .collect();
-        // A stable sort keeps the list order between equal scores.
-        scored.sort_by_key(|scored| std::cmp::Reverse(scored.0));
-        scored.into_iter().map(|(_, entry)| entry).collect()
+        kernel::rank(
+            query,
+            self.entries
+                .iter()
+                .map(|entry| (entry.name(), entry.definition.description.as_str())),
+        )
+        .into_iter()
+        .filter_map(|index| self.entries.get(index))
+        .collect()
     }
 
     /// Whether the catalog has no tool.

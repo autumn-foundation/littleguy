@@ -660,3 +660,58 @@ async fn an_embeddings_error_maps_to_its_kind() -> TestResult {
     assert_eq!(transport, Some(ErrorKind::Transport));
     Ok(())
 }
+
+#[tokio::test]
+async fn the_jev_gate_posts_nouls_with_the_key_and_reads_the_answers() -> TestResult {
+    use littleguy_core::gate::{Ask, Gate, Kind, Question};
+    use littleguy_models::JevGate;
+    let (endpoint, log) = serve(vec![Canned::json(
+        200,
+        &json!({
+            "model": "jev-1.14.0",
+            "answers": {"q0": {"type": "noul", "noul": 0.9}, "q1": {"type": "noul", "noul": 0.2}},
+        }),
+    )])
+    .await?;
+    let base = endpoint.trim_end_matches("/v1/messages");
+    let gate = JevGate::new(base, "jev-latest", "ts-key");
+    let questions = [Question {
+        kind: Kind::Skill,
+        name: String::from("triage-inbox"),
+        about: String::from("Sort the inbox."),
+        group: None,
+    }];
+    let asks = [Ask::Need(Kind::Skill), Ask::Piece(0)];
+    let answers = gate.ask("sort my mail", &asks, &questions).await?;
+    assert_eq!(answers.scores, [900, 200]);
+    assert_eq!(answers.model, "jev-1.14.0");
+    let seen = seen(&log)?;
+    assert!(seen[0].head.starts_with("POST /v1/systemone "));
+    assert_eq!(
+        seen[0].header("authorization").as_deref(),
+        Some("Bearer ts-key")
+    );
+    assert_eq!(seen[0].body["state"], "sort my mail");
+    assert_eq!(seen[0].body["questions"]["q1"]["type"], "noul");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_jev_error_maps_to_its_kind() -> TestResult {
+    use littleguy_core::gate::{Ask, Gate, Kind, Question};
+    let (endpoint, _log) = serve(vec![Canned::json(429, &json!({"error": "slow"}))]).await?;
+    let gate = littleguy_models::JevGate::new(endpoint.trim_end_matches("/v1/messages"), "m", "k");
+    let questions = [Question {
+        kind: Kind::Tool,
+        name: String::from("t"),
+        about: String::from("x"),
+        group: None,
+    }];
+    let error = gate
+        .ask("hi", &[Ask::Piece(0)], &questions)
+        .await
+        .err()
+        .ok_or("a 429 must fail")?;
+    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::RateLimited);
+    Ok(())
+}

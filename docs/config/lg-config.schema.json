@@ -282,6 +282,21 @@
       },
       "type": "object"
     },
+    "RawBackend": {
+      "description": "The name of a gate backend.",
+      "oneOf": [
+        {
+          "const": "jev",
+          "description": "The Jev decision model of `TypeSafe`.",
+          "type": "string"
+        },
+        {
+          "const": "words",
+          "description": "Shared words, with no network.",
+          "type": "string"
+        }
+      ]
+    },
     "RawBrief": {
       "additionalProperties": false,
       "description": "The settings of the morning brief.",
@@ -732,6 +747,102 @@
       },
       "type": "object"
     },
+    "RawGate": {
+      "additionalProperties": false,
+      "description": "The context gate: before each message op, a fast decision model picks\nthe skills and catalog tools that fit the message, and one line at the\nhead of the message names them.",
+      "properties": {
+        "at_least": {
+          "default": 0,
+          "description": "The pieces of each kind that the line names even when none passes.\nThe default is 0.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawBackend"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "jev",
+          "description": "Which gate answers: `jev` (the Jev model of `TypeSafe`) or `words`\n(shared words, with no network). The default is `jev`."
+        },
+        "key_env": {
+          "default": "TYPESAFE_API_KEY",
+          "description": "The house key that holds the `TypeSafe` API key. The default is\n`TYPESAFE_API_KEY`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kinds": {
+          "default": [
+            "skills",
+            "tools"
+          ],
+          "description": "The kinds that the gate picks from: `skills` and `tools`. The\ndefault is both.",
+          "items": {
+            "$ref": "#/$defs/RawKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "max": {
+          "default": 4,
+          "description": "The most pieces of each kind in the line, from 1 to 16. The default\nis 4.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "default": "jev-latest",
+          "description": "The Jev model. The default is `jev-latest`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threshold": {
+          "default": 0.5,
+          "description": "The probability that a piece needs, from 0 to 1. The default is 0.5.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "timeout_ms": {
+          "default": 2000,
+          "description": "How long the message waits for the gate, in milliseconds, up to\n30000. The default is 2000. A gate that does not answer in time\nnames nothing.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "default": "https://api.typesafe.ai",
+          "description": "The base URL of the Jev API. The default is `https://api.typesafe.ai`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawGoogle": {
       "additionalProperties": false,
       "description": "The Gmail and Google Calendar tools.",
@@ -918,6 +1029,21 @@
         }
       },
       "type": "object"
+    },
+    "RawKind": {
+      "description": "The name of a kind of piece.",
+      "oneOf": [
+        {
+          "const": "skills",
+          "description": "The skills of the skills folder.",
+          "type": "string"
+        },
+        {
+          "const": "tools",
+          "description": "The catalog tools, behind `execute_tool`.",
+          "type": "string"
+        }
+      ]
     },
     "RawMcp": {
       "additionalProperties": false,
@@ -2135,6 +2261,17 @@
     "flow": {
       "$ref": "#/$defs/RawFlow",
       "description": "The flow rules."
+    },
+    "gate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawGate"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The context gate, when the config has the section."
     },
     "google": {
       "anyOf": [

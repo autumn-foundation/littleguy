@@ -65,7 +65,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "otel", "ahead", "lately", "trajectory"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -166,6 +166,12 @@ catalog = []
 # new skill then leaves the system prompt as it was, and the prompt cache
 # holds (ADR `skills-behind-a-catalog`).
 skill-catalog = ["skills"]
+# `[gate]`: before each message op, a fast decision model (the Jev model of
+# TypeSafe, or a word gate with no network) picks the skills and catalog
+# tools that fit the message, and one line at its head names them.
+# `gate_log` records which pieces the line named and which ones the run
+# loaded (ADR `a-gate-picks-the-context`).
+gate = ["skills", "littleguy-models/jev"]
 # One op as an ATIF trajectory, the `trajectory.json` of Harbor: the
 # system prompt, the message, each model reply with its tool calls and
 # their results, and the tokens and the cost of each call. It reads the

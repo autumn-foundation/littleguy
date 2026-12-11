@@ -14,7 +14,9 @@ mod container;
 mod features;
 mod onramp;
 mod profile;
+mod release;
 mod roadmap;
+mod runner;
 mod sql;
 mod verus;
 
@@ -33,6 +35,9 @@ enum Command {
     Fmt,
     /// Run clippy on every target with warnings denied.
     Clippy,
+    /// Prepare a CI runner host. Each step uses sudo and runs only in CI.
+    #[command(subcommand)]
+    Runner(Runner),
     /// Run every test of the workspace.
     Test,
     /// Measure line coverage and fail under the bound.
@@ -59,6 +64,9 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Publish `dist/` as a GitHub release: a push to `main` replaces the
+    /// `edge` prerelease, and a `v*` tag makes its release. CI only.
+    Release,
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. CI does not run it.
     Onramp(onramp::OnrampArgs),
@@ -79,6 +87,14 @@ enum Profile {
     /// Run `lg serve` with no valgrind, fill a long history, and report
     /// the SQL counters of the owner reads of it.
     Sql(sql::SqlArgs),
+}
+
+/// The steps of `cargo xtask runner`.
+#[derive(Debug, Subcommand)]
+enum Runner {
+    /// Let an unprivileged process make a user namespace, for the private
+    /// files of the sandbox (ADR 0064).
+    AllowUserns,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -249,6 +265,7 @@ fn run(command: &Command) -> Result<()> {
     match command {
         Command::Fmt => fmt(),
         Command::Clippy => clippy(),
+        Command::Runner(Runner::AllowUserns) => runner::allow_userns(),
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
@@ -257,6 +274,7 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::Release => release::publish(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
@@ -352,6 +370,7 @@ mod tests {
                 "--messages",
                 "3",
             ],
+            &["xtask", "runner", "allow-userns"],
         ] {
             assert!(Cli::try_parse_from(words).is_ok(), "{words:?}");
         }

@@ -14,6 +14,7 @@ mod container;
 mod features;
 mod onramp;
 mod profile;
+mod release;
 mod roadmap;
 mod runner;
 mod sql;
@@ -63,6 +64,9 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Publish `dist/` as a GitHub release: a push to `main` replaces the
+    /// `edge` prerelease, and a `v*` tag makes its release. CI only.
+    Release,
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. CI does not run it.
     Onramp(onramp::OnrampArgs),
@@ -270,6 +274,7 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::Release => release::publish(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),

@@ -57,9 +57,13 @@ no store of its own. A find can read the same rows.
 
 - The owner finds an old conversation by a word in it, with no model
   call.
-- A find reads every turn of the history, as the listing does. The
-  listing already scans them, so the cost is of the same order. An index
-  is a later step, if a large history needs one.
+- A find walks the ops newest first and stops once it knows the
+  answer: at the clear before the hit after the cap. So a phrase of many
+  turns reads only the newest stretch of the history. A rare phrase still
+  reads each op, with no sort and no numbering of the ops. At 3,200 turns
+  a find of a phrase of every turn takes 4,686 VM steps, not 652,411, and
+  a phrase of no turn 176,230, not 457,792 (`docs/sql-profiles/history-find`).
+  An index is a later step, if a large history needs one.
 - A turn of Slack or Discord shares the transcript but is no turn of the
   history, so a find does not see it.
 - A later step can find in the answers of the assistant, and jump to the

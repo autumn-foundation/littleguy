@@ -1,0 +1,305 @@
+//! The `[gate]` section: the context gate (ADR `a-gate-picks-the-context`).
+//!
+//! With the section, the daemon asks a gate before each message op which
+//! skills and catalog tools fit the message. It names the ones that pass
+//! in one line at the head of the message. Without the section, no gate
+//! runs.
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+use super::ConfigError;
+use crate::gate::{Kind, SURE};
+
+/// The default endpoint of the `jev` gate. `OpenRouter` serves the same
+/// request at `https://openrouter.ai/api/alpha/decisions`.
+pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
+
+/// The default model of the `jev` gate.
+pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
+
+/// The default house key of the `jev` gate.
+pub const DEFAULT_JEV_KEY_ENV: &str = "TYPESAFE_API_KEY";
+
+/// The default threshold, in thousandths: one half, as in the paper.
+pub const DEFAULT_THRESHOLD: u16 = 500;
+
+/// The default count of pieces of each kind: four, as in the paper.
+pub const DEFAULT_MAX: usize = 4;
+
+/// The most pieces of each kind that a line may name.
+pub const MAX_MAX: usize = 16;
+
+/// The default time that the daemon waits for a gate, in milliseconds.
+/// Jev answers in 70 to 500 milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
+
+/// The longest time that the daemon waits for a gate, in milliseconds. The
+/// message waits while the gate runs.
+pub const MAX_TIMEOUT_MS: u64 = 30_000;
+
+/// Which gate answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateBackend {
+    /// The Jev decision model of `TypeSafe`: one Noul question for each
+    /// piece, in one request.
+    Jev {
+        /// The base URL of the API.
+        url: String,
+        /// The model name.
+        model: String,
+        /// The house key that holds the bearer token.
+        key_env: String,
+    },
+    /// The word gate: no network and no model
+    /// (`littleguy_core::gate::WordsGate`).
+    Words,
+}
+
+/// The context gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateConfig {
+    /// Which gate answers.
+    pub backend: GateBackend,
+    /// The kinds of pieces that the gate picks from.
+    pub kinds: Vec<Kind>,
+    /// The probability that a piece needs, in thousandths.
+    pub threshold: u16,
+    /// The most pieces of each kind in the line.
+    pub max: usize,
+    /// The pieces of each kind that the line names even when none passes.
+    /// The paper names the two best. The default names none, because a
+    /// message to an assistant often needs no skill.
+    pub at_least: usize,
+    /// How long the daemon waits for the gate.
+    pub timeout: std::time::Duration,
+}
+
+impl GateConfig {
+    /// Whether the gate picks pieces of `kind`.
+    #[must_use]
+    pub fn picks(&self, kind: Kind) -> bool {
+        self.kinds.contains(&kind)
+    }
+}
+
+/// The name of a gate backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RawBackend {
+    /// The Jev decision model of `TypeSafe`.
+    Jev,
+    /// Shared words, with no network.
+    Words,
+}
+
+/// The name of a kind of piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum RawKind {
+    /// The skills of the skills folder.
+    Skills,
+    /// The catalog tools, behind `execute_tool`.
+    Tools,
+}
+
+/// The context gate: before each message op, a fast decision model picks
+/// the skills and catalog tools that fit the message, and one line at the
+/// head of the message names them.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawGate {
+    /// Which gate answers: `jev` (the Jev model of `TypeSafe`) or `words`
+    /// (shared words, with no network). The default is `jev`.
+    backend: Option<RawBackend>,
+    /// The full URL of the Jev endpoint. The default is
+    /// `https://api.typesafe.ai/v1/systemone`. Through `OpenRouter`, it is
+    /// `https://openrouter.ai/api/alpha/decisions`, with the model
+    /// `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.
+    url: Option<String>,
+    /// The Jev model. The default is `jev-latest`.
+    model: Option<String>,
+    /// The house key that holds the `TypeSafe` API key. The default is
+    /// `TYPESAFE_API_KEY`.
+    key_env: Option<String>,
+    /// The kinds that the gate picks from: `skills` and `tools`. The
+    /// default is both.
+    kinds: Option<Vec<RawKind>>,
+    /// The probability that a piece needs, from 0 to 1. The default is 0.5.
+    threshold: Option<f64>,
+    /// The most pieces of each kind in the line, from 1 to 16. The default
+    /// is 4.
+    max: Option<usize>,
+    /// The pieces of each kind that the line names even when none passes.
+    /// The default is 0.
+    at_least: Option<usize>,
+    /// How long the message waits for the gate, in milliseconds, up to
+    /// 30000. The default is 2000. A gate that does not answer in time
+    /// names nothing.
+    timeout_ms: Option<u64>,
+}
+
+/// Checks the `[gate]` section.
+pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
+    let bad = |why: &str| ConfigError::Gate(why.to_owned());
+    let backend = match raw.backend.unwrap_or(RawBackend::Jev) {
+        RawBackend::Words => {
+            if raw.url.is_some() || raw.model.is_some() || raw.key_env.is_some() {
+                return Err(bad("url, model and key_env are for the jev backend only"));
+            }
+            GateBackend::Words
+        }
+        RawBackend::Jev => {
+            let url = raw
+                .url
+                .as_deref()
+                .unwrap_or(DEFAULT_JEV_URL)
+                .trim()
+                .trim_end_matches('/')
+                .to_owned();
+            if !super::safe_mcp_url(&url) {
+                return Err(bad("url must be https, or http to localhost"));
+            }
+            let model = raw
+                .model
+                .as_deref()
+                .unwrap_or(DEFAULT_JEV_MODEL)
+                .trim()
+                .to_owned();
+            if model.is_empty() {
+                return Err(bad("model must not be empty"));
+            }
+            let key_env = raw
+                .key_env
+                .unwrap_or_else(|| DEFAULT_JEV_KEY_ENV.to_owned());
+            if !crate::house_keys::is_sealable(&key_env) {
+                return Err(bad(
+                    "key_env must be a variable name such as TYPESAFE_API_KEY",
+                ));
+            }
+            GateBackend::Jev {
+                url,
+                model,
+                key_env,
+            }
+        }
+    };
+    let kinds = match raw.kinds {
+        None => vec![Kind::Skill, Kind::Tool],
+        Some(kinds) if kinds.is_empty() => {
+            return Err(bad("kinds must name skills, tools or both"));
+        }
+        Some(kinds) => {
+            let mut out: Vec<Kind> = kinds
+                .into_iter()
+                .map(|kind| match kind {
+                    RawKind::Skills => Kind::Skill,
+                    RawKind::Tools => Kind::Tool,
+                })
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        }
+    };
+    let threshold = match raw.threshold {
+        None => DEFAULT_THRESHOLD,
+        Some(p) if (0.0..=1.0).contains(&p) => crate::gate::thousandths(p),
+        Some(_) => return Err(bad("threshold must be from 0 to 1")),
+    };
+    let max = raw.max.unwrap_or(DEFAULT_MAX);
+    if !(1..=MAX_MAX).contains(&max) {
+        return Err(bad("max must be from 1 to 16"));
+    }
+    let at_least = raw.at_least.unwrap_or(0);
+    if at_least > max {
+        return Err(bad("at_least must not pass max"));
+    }
+    let timeout_ms = raw.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(bad("timeout_ms must be from 1 to 30000"));
+    }
+    debug_assert!(threshold <= SURE);
+    Ok(GateConfig {
+        backend,
+        kinds,
+        threshold,
+        max,
+        at_least,
+        timeout: std::time::Duration::from_millis(timeout_ms),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<GateConfig, ConfigError> {
+        gate(toml::from_str(text).map_err(|e| ConfigError::Gate(e.to_string()))?)
+    }
+
+    #[test]
+    fn an_empty_section_is_jev_with_the_paper_defaults() {
+        let config = parse("").unwrap();
+        assert_eq!(
+            config.backend,
+            GateBackend::Jev {
+                url: DEFAULT_JEV_URL.to_owned(),
+                model: DEFAULT_JEV_MODEL.to_owned(),
+                key_env: DEFAULT_JEV_KEY_ENV.to_owned(),
+            }
+        );
+        assert_eq!(config.kinds, [Kind::Skill, Kind::Tool]);
+        assert_eq!(config.threshold, 500);
+        assert_eq!(config.max, 4);
+        assert_eq!(config.at_least, 0);
+        assert_eq!(config.timeout.as_millis(), 2_000);
+        assert!(config.picks(Kind::Tool));
+    }
+
+    #[test]
+    fn each_key_takes_its_value() {
+        let config = parse(
+            "backend = \"jev\"\nurl = \"https://jev.example/\"\nmodel = \"jev-1\"\n\
+             key_env = \"JEV_KEY\"\nkinds = [\"skills\", \"skills\"]\nthreshold = 0.7\n\
+             max = 2\nat_least = 2\ntimeout_ms = 500",
+        )
+        .unwrap();
+        assert_eq!(
+            config.backend,
+            GateBackend::Jev {
+                url: "https://jev.example".to_owned(),
+                model: "jev-1".to_owned(),
+                key_env: "JEV_KEY".to_owned(),
+            }
+        );
+        assert_eq!(config.kinds, [Kind::Skill]);
+        assert!(!config.picks(Kind::Tool));
+        assert_eq!((config.threshold, config.max, config.at_least), (700, 2, 2));
+        assert_eq!(
+            parse("backend = \"words\"").unwrap().backend,
+            GateBackend::Words
+        );
+    }
+
+    #[test]
+    fn a_bad_value_names_its_key() {
+        for (text, key) in [
+            ("backend = \"words\"\nmodel = \"x\"", "jev backend only"),
+            ("url = \"http://example.com\"", "url"),
+            ("model = \" \"", "model"),
+            ("key_env = \"lower\"", "key_env"),
+            ("kinds = []", "kinds"),
+            ("threshold = 1.5", "threshold"),
+            ("max = 0", "max"),
+            ("max = 17", "max"),
+            ("max = 2\nat_least = 3", "at_least"),
+            ("timeout_ms = 0", "timeout_ms"),
+            ("timeout_ms = 30001", "timeout_ms"),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(key), "{text}: {error}");
+        }
+        assert!(parse("other = 1").is_err());
+    }
+}

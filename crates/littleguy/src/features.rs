@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 51] = [
+pub const ALL: [Feature; 52] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -163,6 +163,10 @@ pub const ALL: [Feature; 51] = [
     Feature {
         name: "skill-catalog",
         on: cfg!(feature = "skill-catalog"),
+    },
+    Feature {
+        name: "gate",
+        on: cfg!(feature = "gate"),
     },
     Feature {
         name: "trajectory",
@@ -340,6 +344,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[skills] catalog_keep",
             "skill-catalog",
         ),
+        (config.gate.is_some(), "[gate]", "gate"),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -509,6 +514,11 @@ mod tests {
                 "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
                 "[skills] catalog_keep",
                 "skill-catalog",
+            ),
+            (
+                "owner = \"mark\"\n[gate]\nbackend = \"words\"",
+                "[gate]",
+                "gate",
             ),
         ];
         for (text, section, feature) in cases {

@@ -1,0 +1,262 @@
+# ADR: The assistant in an editor
+
+## Status
+
+Proposed, 2026-12-11. Mark: "littleguy and zed interop". Nothing is built
+until Mark agrees to this design. zerg ADR `an-editor-reaches-an-agent` is
+the other half, for an agent on a Sprite. Mark chose "both, existing
+first" (2026-12-11): the bridge reaches the existing assistant first, and
+a fresh local agent (`lg acp --run`) comes after.
+
+## Context
+
+### The Agent Client Protocol
+
+Zed made the Agent Client Protocol (ACP) for agents that are not part of
+the editor. These facts were checked on 2026-12-11:
+
+- ACP is JSON-RPC 2.0. The editor is the client. It starts the agent as a
+  subprocess and talks to it over stdin and stdout, one message per line.
+  The agent may log to stderr. stdio is the only transport in the spec. A
+  Streamable HTTP transport is a draft RFD. Custom transports are allowed.
+  ([transports](https://agentclientprotocol.com/protocol/transports))
+- The baseline agent methods are `initialize`, `authenticate`,
+  `session/new` and `session/prompt`. `session/load`, `session/list`,
+  `session/resume`, `session/set_mode` and `session/set_config_option`
+  are optional, each behind a capability.
+  ([overview](https://agentclientprotocol.com/protocol/overview))
+- The agent streams `session/update` notifications: message chunks, tool
+  calls, plans, available commands, mode changes and usage.
+- A tool call has an id, a title, a `kind` (read, edit, delete, move,
+  search, execute, think, fetch, other), a status (pending, in_progress,
+  completed, failed), content and locations. Content may be a diff
+  (`path`, `oldText`, `newText`) or a terminal.
+  ([tool calls](https://agentclientprotocol.com/protocol/tool-calls))
+- The agent asks the editor for permission with
+  `session/request_permission`. The options are `allow_once`,
+  `allow_always`, `reject_once` and `reject_always`. The answer is an
+  option or `cancelled`.
+- The editor offers optional methods back to the agent:
+  `fs/read_text_file` (it sees unsaved buffers), `fs/write_text_file`,
+  and `terminal/create` with `output`, `wait_for_exit`, `kill` and
+  `release`.
+- `session/new` gives the agent a `cwd` and a list of MCP servers. A stdio
+  server is required of every agent. HTTP and SSE servers are behind
+  capabilities.
+  ([session setup](https://agentclientprotocol.com/protocol/session-setup))
+- The Rust crate is `agent-client-protocol` (5.9.0 today), with
+  `agent-client-protocol-rmcp` beside it.
+
+### Zed
+
+- Zed adds a custom agent under `agent_servers` in its settings: `"type":
+  "custom"`, a `command`, `args` and `env`. A custom agent is a command.
+  Zed has no setting for an agent at a URL.
+  ([external agents](https://zed.dev/docs/ai/external-agents))
+- The ACP registry lists agents for a one-click install. It takes only
+  agents with an `authMethods` sign-in.
+- Zed may forward its own MCP servers to an external agent.
+- JetBrains editors and others speak ACP too. A bridge for Zed works for
+  them.
+
+### littleguy
+
+- An assistant has one conversation. Every channel of the owner feeds it:
+  the web chat, `lg chat`, Discord, Slack and the zerg page.
+  `new_conversation` starts it over.
+- `lg chat` sends a `Request` over the socket of `lg serve`.
+  `chat_stream` answers with a `Piece` line for each piece of text, then
+  the `Response`. `POST /hooks/owner` takes the same requests, and zerg
+  calls it for its agent page (ADR 0051, ADR 0058).
+- The engine streams model text only (`LiveEvent::Start` and `Delta`).
+  It sends no tool event. `trace.rs` already wraps each tool to record its
+  calls.
+- A call that waits answers `waiting` with an approval number. `lg
+  approve` and `lg deny` decide it, and the answer of the run goes to the
+  requester.
+- The SQLite runtime takes `<db>.lock`. A second process on the database
+  of a running `lg serve` fails to open it. So `lg run`, which opens the
+  daemon in its own process, cannot share the database of the assistant.
+
+## Decision
+
+### One bridge: `lg acp`
+
+`lg acp` is an ACP agent on stdio. It holds no database and runs no
+model. It is a client of a running assistant, as `lg chat` is. Zed starts
+it:
+
+```json
+"agent_servers": {
+  "littleguy": { "type": "custom", "command": "lg", "args": ["acp"] }
+}
+```
+
+For an agent on zerg, the agent page gives the whole entry:
+
+```json
+"agent_servers": {
+  "scout": {
+    "type": "custom",
+    "command": "lg-acp",
+    "args": ["--zerg", "https://zerg.example", "--agent", "scout"],
+    "env": { "LG_ZERG_TOKEN": "zed.…" }
+  }
+}
+```
+
+It reaches the assistant over one of two transports:
+
+- **Local.** The socket of `lg serve`, as `lg chat` finds it.
+- **zerg.** `lg acp --zerg <url> --agent <name>`, with an editor token in
+  `LG_ZERG_TOKEN`. zerg relays each request to the owner hook of the
+  Sprite (zerg ADR `an-editor-reaches-an-agent`).
+
+The bridge is the same for both. Only the transport changes.
+
+The bridge runs where the editor runs, and that is often Windows or
+macOS. `lg` builds on Unix only: the daemon and `lg chat` use a Unix
+socket. So the bridge is its own small crate, `littleguy-acp`, with no
+engine, store or model in it. It builds on Linux, macOS and Windows. Its
+binary is `lg-acp`, and `lg acp` runs the same code on Unix. The release
+adds an `lg-acp` asset for each of the three systems. The local transport
+is Unix only. On Windows the bridge reaches a Sprite through zerg. The
+wire types that the bridge needs (`Request`, `Response` and `Piece`) move
+from `crates/littleguy/src/protocol.rs` to `littleguy-core`, with a
+`pub use` at the old path.
+
+```mermaid
+flowchart LR
+  Zed -- "ACP over stdio" --> Bridge["lg acp"]
+  Bridge -- "socket" --> Local["lg serve (this machine)"]
+  Bridge -- "HTTPS, editor token" --> Zerg["zerg /editor"]
+  Zerg -- "owner hook" --> Sprite["lg serve (Sprite)"]
+```
+
+Zed is one more channel of the owner. It talks to the same assistant,
+with its memory, notes, skills, clock and conversation. It does not make
+a new agent.
+
+### What maps to what
+
+| ACP | littleguy |
+|---|---|
+| `initialize` | The bridge checks that the assistant answers. It offers `embeddedContext`, no images, no `loadSession`, no MCP capability and no auth method. |
+| `session/new` | The session attaches to the one conversation. It does not start it over. The session id is random. `cwd` becomes the root of the editor tools. |
+| forwarded MCP servers | Ignored, with one line on stderr. Tools come from the config of the assistant and the zerg gateway (ADR 0012 of zerg). A server on this machine is out of reach of a Sprite. |
+| `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. |
+| text block | The text of the owner. |
+| resource link | The path, in the text. |
+| embedded resource | The file text, framed with its path and marked as outside text (`untrusted_input`), capped as a fetched page is. |
+| `agent_message_chunk` | Each `Piece::Delta`. |
+| `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call id, the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
+| `session/request_permission` | A `waiting` answer. The bridge reads the call from `approvals`, and offers `allow_once` and `reject_once`. A choice sends `approve` or `deny`. `cancelled` leaves the wait open for the other channels. |
+| `session/cancel` | The bridge ends the prompt with `cancelled` at once. The op runs on in the daemon, and its answer stays in the conversation. A `stop` request is a later step. |
+| `available_commands_update` | `/new` (`new_conversation`), `/approvals`, `/ahead`, `/lately`, `/spend` and `/recall`. The answer is a message. |
+| `session/set_mode` | Two modes: `ask` (each `editor_edit` waits for a permission) and `edit` (edits go without asking; Zed still shows each one for review). `ask` is the default. |
+| stop reasons | `end_turn` for a reply. `cancelled` for a cancel. `refusal` for `no_answer` and `dropped`. |
+
+### Editor tools
+
+An op that an editor message starts gets the files of the editor:
+
+- `editor_read` (`ReadOnly`): `path`, `line`, `limit`. The bridge calls
+  `fs/read_text_file`, so the assistant sees unsaved text.
+- `editor_edit` (`Write`): a list of `{path, old, new}` or `{path,
+  create}` edits, all or none, as `project_edit` takes them, and the same
+  `edit::apply` kernel. The bridge reads each file through the editor,
+  the daemon applies the edits, and the bridge calls `fs/write_text_file`.
+  The tool call carries each diff, so Zed shows it for review. It never
+  deletes a file.
+- `editor_run` (later step): a command in a terminal of the editor. It
+  runs on the machine of the owner, outside every sandbox of littleguy.
+  So it waits for a permission each time, it offers no `allow_always`,
+  and `[editor] run` is off by default.
+
+The daemon sends each editor call as a `Piece::EditorCall` line on the
+stream. The bridge does it and sends the result back with a new
+`editor_answer` request on a second connection. The tool waits up to 60
+seconds, then fails with "the editor did not answer". Each tool result is
+a durable step of the engine, so a replay never calls the editor again.
+
+The editor tools sit behind the tool catalog (ADR `tools-behind-a-
+catalog`), so the frozen prefix of the cache stays the same. Outside the
+op of an editor message, each one fails with "no editor is attached". So
+a tick, a reflection or a colleague message never reaches the files of
+the owner. Each path must lie under the `cwd` of the session, after `..`
+and symbolic links resolve. A kernel checks that. Verus proves it, with a
+`verus_mirror` block.
+
+The files on a Sprite (`[projects]`) and the files of the editor are not
+the same. In an editor op, the project tools still act on the clone on
+the Sprite. The prompt says which is which.
+
+### Features
+
+`acp` is a cargo feature, on by default (ADR 0026). It holds `lg acp`,
+the `editor_chat` and `editor_answer` requests, the editor tools and
+`[editor]`. A build without it refuses an `[editor]` section at start.
+
+### Not now
+
+- **Zed as an MCP client of littleguy.** littleguy has no MCP server. ACP
+  already gives Zed the whole assistant. A recall toolset for any MCP
+  client belongs to the zerg gateway, if it is ever wanted.
+- **littleguy as an ACP client.** It could drive Claude Code or Gemini CLI
+  as a tool. That is a different idea.
+- **The ACP registry.** It needs a sign-in flow. A custom agent in the
+  settings is enough for one owner.
+- **`session/load` and `session/list`.** A past conversation cannot go on
+  (`lg history` reads only). Zed would show a session that it cannot
+  continue.
+
+## Alternatives
+
+- **Only a fresh `lg` in each session, as `lg run`.** It works with no
+  daemon, but it starts with no memory and no conversation. It cannot open
+  the database of a running `lg serve`. It is a coding agent, not the
+  assistant. So it comes second, as `lg acp --run` (build step 6).
+- **Wait for the HTTP transport of ACP.** It is a draft, and Zed has no
+  setting for it. The bridge can take it later in place of the zerg
+  transport.
+- **A new ACP session for each `session/new`.** The assistant has one
+  conversation. Many would split the memory of a chat between channels.
+- **The forwarded MCP servers as tools.** They would skip the flow rules
+  and the gateway grants, and a Sprite cannot start a command on the
+  laptop.
+
+## Consequences
+
+- The owner talks to the same littleguy in Zed as on Discord or the web.
+  A message in Zed while another channel runs an op waits its turn, as
+  any message does.
+- The protocol gains two requests and two pieces. An old `lg serve`
+  answers "unknown request", and the bridge says that the assistant is too
+  old for an editor.
+- Zed keeps an editor token in its settings file. The token reaches one
+  agent, and the owner revokes it on the agent page of zerg.
+- Each editor call goes from the daemon to the bridge and back. Over zerg
+  that is two hops each way. A read of a file takes a fraction of a
+  second, not milliseconds.
+- A cancel in Zed does not stop the op. The text after a cancel lands in
+  the conversation only.
+
+## Build order
+
+One PR each. Each starts with its spec and a failing test.
+
+1. The `littleguy-acp` crate and `lg acp` over the local socket: the
+   wire types in `littleguy-core`, `editor_chat`, `Piece::Tool`, the
+   permission mapping, the commands and the modes. A test drives `lg acp`
+   with a scripted ACP client against a daemon with a scripted model.
+2. `editor_read` and `editor_edit`: `Piece::EditorCall`, `editor_answer`,
+   the path kernel and its proof.
+3. The zerg transport and the `lg-acp` release assets for Linux, macOS
+   and Windows, with zerg ADR `an-editor-reaches-an-agent`.
+4. `editor_run` behind `[editor] run`.
+5. A `stop` request, so a cancel stops the op.
+6. `lg acp --run`: a fresh agent in the bridge process, as `lg run` opens
+   one, on a temp database of its own for each ACP session. It needs no
+   `lg serve`, so it is Unix only, as `lg run` is. Its editor tools call
+   the editor directly, with no `editor_answer` hop. `session/new` makes a
+   new database, and the session ends with its process.

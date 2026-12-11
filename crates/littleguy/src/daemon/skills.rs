@@ -13,6 +13,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
+use littleguy_core::config::SkillEvalsConfig;
+
 use super::Daemon;
 use crate::protocol::{InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry};
 use crate::skills;
@@ -77,11 +79,34 @@ pub(super) fn listing_of(
     dir: Option<&std::path::Path>,
     has_refine: bool,
     stores: Option<&littleguy_stores::SqliteStores>,
+    evals: &SkillEvalsConfig,
 ) -> Result<Response> {
     if let Some(message) = off_for(dir.is_some(), has_refine) {
         return Ok(Response::Off { message });
     }
-    listing(dir, stores)
+    listing(dir, stores, evals)
+}
+
+/// Why the owner may not accept a draft whose newest eval run is `run`
+/// without `anyway`, or `None` (ADR `a-skill-proves-its-gain`). A draft
+/// with a gain, or with the evals off, needs nothing more.
+fn accept_refusal(
+    draft: i64,
+    status: &str,
+    run: Option<&littleguy_stores::skill_evals::EvalRun>,
+) -> Option<String> {
+    let state = run.map_or("unmeasured", |run| run.state.as_str());
+    if status == "draft" && matches!(state, "gain" | "off") {
+        return None;
+    }
+    let why = match state {
+        "queued" | "running" => "its evals still run",
+        "no_gain" => "its evals found no gain over the agent without it",
+        _ => "its evals could not measure it",
+    };
+    Some(format!(
+        "draft {draft} is not accepted: {why}. Send anyway to accept it all the same"
+    ))
 }
 
 impl Daemon {
@@ -92,6 +117,35 @@ impl Daemon {
         self.skills_default = Some(dir);
         self.skills_stamp = None;
         self
+    }
+
+    /// Gives the daemon its eval task of skill drafts (ADR
+    /// `a-skill-proves-its-gain`). The loop starts it.
+    #[must_use]
+    pub fn with_skill_evals(mut self, link: crate::skill_evals::Link) -> Self {
+        self.skill_evals = Some(link);
+        self
+    }
+
+    /// Starts the eval task beside the loop, with the settings of the
+    /// config. A daemon with no link or no store starts none.
+    pub(super) fn start_skill_evals(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.send_eval_settings();
+        let stores = match self.kit.stores() {
+            Ok(stores) => stores,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the skill evals do not run");
+                return None;
+            }
+        };
+        self.skill_evals.as_mut()?.start(stores)
+    }
+
+    /// Sends the eval task the settings of the config that runs now.
+    pub(super) fn send_eval_settings(&self) {
+        if let Some(link) = &self.skill_evals {
+            link.update(&self.kit.config, self.skills_dir());
+        }
     }
 
     /// The skills folder of this daemon.
@@ -156,7 +210,11 @@ impl Daemon {
 
     /// The listing of the skills and the drafts.
     fn skills_listing(&self) -> Result<Response> {
-        listing(self.skills_dir().as_deref(), self.kit.stores.as_deref())
+        listing(
+            self.skills_dir().as_deref(),
+            self.kit.stores.as_deref(),
+            &self.kit.config.skills.evals,
+        )
     }
 
     /// Handles one skills request of the owner. Each change answers with the
@@ -174,14 +232,19 @@ impl Daemon {
         };
         let refused = |message: String| Ok(Response::Error { message });
         match request {
-            Request::AcceptSkill { draft } => {
-                let found = match self.kit.stores.as_ref() {
-                    Some(stores) => stores.skill_draft(draft)?,
-                    None => None,
-                };
-                let Some(found) = found else {
+            Request::AcceptSkill { draft, anyway } => {
+                let Some(stores) = self.kit.stores.as_ref() else {
                     return refused(format!("{draft} is not a draft that waits"));
                 };
+                let Some((found, status)) = stores.skill_draft_any(draft)? else {
+                    return refused(format!("{draft} is not a draft that waits"));
+                };
+                if !anyway
+                    && let Some(reason) =
+                        accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
+                {
+                    return refused(reason);
+                }
                 skills::write(
                     &dir,
                     &found.name,
@@ -189,10 +252,24 @@ impl Daemon {
                     &found.body,
                     ASSISTANT_AUTHOR,
                 )?;
-                if let Some(stores) = self.kit.stores.as_ref() {
-                    stores.close_skill_draft(draft, true)?;
+                stores.accept_skill_draft(draft, jiff::Timestamp::now().as_millisecond())?;
+                tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
+            }
+            Request::RerunSkillEvals { skill, reason } => {
+                let Some(stores) = self.kit.stores.as_ref() else {
+                    return refused(String::from("the evals need the memory store"));
+                };
+                if let Some(reason) = rerun_evals(stores, skill.as_deref(), &reason)? {
+                    return refused(reason);
                 }
-                tracing::info!(skill = %found.name, "the owner accepted a skill");
+            }
+            Request::RerunDraftEvals { draft, reason } => {
+                let Some(stores) = self.kit.stores.as_ref() else {
+                    return refused(String::from("the evals need the memory store"));
+                };
+                if let Some(reason) = rerun_draft(stores, draft, &reason)? {
+                    return refused(reason);
+                }
             }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
@@ -214,6 +291,7 @@ impl Daemon {
                     description: description.clone(),
                     body: body.clone(),
                     author: Some(String::from(OWNER_AUTHOR)),
+                    category: None,
                     path: dir.join(&name).join(skills::SKILL_FILE),
                 };
                 if let Err(reason) = skills::check(&candidate) {
@@ -230,6 +308,10 @@ impl Daemon {
                 if !skills::retire(&dir, &name)? {
                     return refused(format!("no skill is named {name}"));
                 }
+                // A retired skill is never measured again.
+                if let Some(stores) = self.kit.stores.as_ref() {
+                    stores.forget_skill_evals(&name, jiff::Timestamp::now().as_millisecond())?;
+                }
                 tracing::info!(skill = %name, "the owner retired a skill");
             }
             _ => {}
@@ -237,6 +319,53 @@ impl Daemon {
         self.sync_skills().await;
         self.skills_listing()
     }
+}
+
+/// Queues the evals of the skill `skill`, or of every skill that keeps
+/// evals, to run again. The answer is why it refuses, or `None`.
+fn rerun_evals(
+    stores: &littleguy_stores::SqliteStores,
+    skill: Option<&str>,
+    reason: &str,
+) -> Result<Option<String>> {
+    let reason = owner_reason(reason);
+    let queued =
+        stores.queue_skill_reruns(skill, reason, jiff::Timestamp::now().as_millisecond())?;
+    if let Some(name) = skill
+        && queued == 0
+        && !stores
+            .kept_skill_evals()?
+            .iter()
+            .any(|kept| kept.name == name)
+    {
+        return Ok(Some(format!("the skill {name} keeps no evals")));
+    }
+    tracing::info!(skill = ?skill, reason, queued, "the owner ran the skill evals again");
+    Ok(None)
+}
+
+/// Queues the evals of the waiting draft `draft` to run again. The answer
+/// is why it refuses, or `None`.
+fn rerun_draft(
+    stores: &littleguy_stores::SqliteStores,
+    draft: i64,
+    reason: &str,
+) -> Result<Option<String>> {
+    let reason = owner_reason(reason);
+    let now = jiff::Timestamp::now().as_millisecond();
+    if !stores.rerun_draft_evals(draft, reason, now)? {
+        return Ok(Some(format!(
+            "{draft} is not a waiting draft with evals that are done"
+        )));
+    }
+    tracing::info!(draft, reason, "the owner ran the evals of a draft again");
+    Ok(None)
+}
+
+/// The reason of an owner rerun, or "owner" when it is blank.
+fn owner_reason(reason: &str) -> &str {
+    let reason = reason.trim();
+    if reason.is_empty() { "owner" } else { reason }
 }
 
 /// The names of `keep` that name no skill of `skills`.
@@ -248,10 +377,32 @@ fn unkept<'a>(skills: &[skills::Skill], keep: &'a [String]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The skills of `dir` and the drafts of `stores`.
+/// The most eval runs that a listing shows.
+const LISTED_RUNS: i64 = 30;
+
+/// The newest runs `log`, with the newest run of each kept skill in `kept`
+/// that the log left out, newest first. The log is bounded, and a page
+/// reads a kept skill's verdict from it, so newer runs of other skills
+/// must not hide that verdict.
+fn with_kept_runs(
+    mut log: Vec<littleguy_stores::skill_evals::EvalRun>,
+    kept: Vec<littleguy_stores::skill_evals::EvalRun>,
+) -> Vec<littleguy_stores::skill_evals::EvalRun> {
+    for run in kept {
+        if !log.iter().any(|listed| listed.id == run.id) {
+            log.push(run);
+        }
+    }
+    log.sort_by_key(|run| std::cmp::Reverse(run.id));
+    log
+}
+
+/// The skills of `dir`, the drafts of `stores` with their evals, and the
+/// log of the gate.
 fn listing(
     dir: Option<&std::path::Path>,
     stores: Option<&littleguy_stores::SqliteStores>,
+    evals: &SkillEvalsConfig,
 ) -> Result<Response> {
     let Some(dir) = dir else {
         return Ok(Response::Off {
@@ -264,18 +415,60 @@ fn listing(
         None => Vec::new(),
     };
     let path = |path: &std::path::Path| path.display().to_string();
+    let run_entry = |run: littleguy_stores::skill_evals::EvalRun| -> Result<_> {
+        let trials = match stores {
+            Some(stores) => stores.eval_run_trials(run.id)?,
+            None => Vec::new(),
+        };
+        Ok(eval_run_entry(run, &trials))
+    };
+    let mut entries = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let run = match stores {
+            Some(stores) => stores.draft_eval_run(draft.id)?,
+            None => None,
+        };
+        entries.push(SkillDraftEntry {
+            revises: found.skills.iter().any(|skill| skill.name == draft.name),
+            id: draft.id,
+            name: draft.name,
+            description: draft.description,
+            body: draft.body,
+            created_ms: draft.created_ms,
+            null_hypothesis: draft.null_hypothesis,
+            evals: run.map(run_entry).transpose()?,
+        });
+    }
+    let (gate, eval_runs, kept_evals) = match stores {
+        Some(stores) => {
+            let day_ago = jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(littleguy_core::tick_calls::DAY_MS);
+            let (fired, finished) = stores.eval_gate_counts()?;
+            let gate = crate::protocol::EvalGate {
+                on: evals.on,
+                trials: evals.trials,
+                margin: evals.margin(),
+                trials_today: stores.skill_trials_since(day_ago)?,
+                daily_trials: evals.daily_trials,
+                fired,
+                finished,
+            };
+            let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
+                .into_iter()
+                .map(run_entry)
+                .collect::<Result<Vec<_>>>()?;
+            let kept = stores
+                .kept_skill_evals()?
+                .into_iter()
+                .map(|kept| kept.name)
+                .collect();
+            (Some(gate), runs, kept)
+        }
+        None => (None, Vec::new(), Vec::new()),
+    };
     Ok(Response::Skills {
-        drafts: drafts
-            .into_iter()
-            .map(|draft| SkillDraftEntry {
-                revises: found.skills.iter().any(|skill| skill.name == draft.name),
-                id: draft.id,
-                name: draft.name,
-                description: draft.description,
-                body: draft.body,
-                created_ms: draft.created_ms,
-            })
-            .collect(),
+        drafts: entries,
         skills: found
             .skills
             .into_iter()
@@ -295,7 +488,58 @@ fn listing(
                 reason: file.reason,
             })
             .collect(),
+        gate,
+        eval_runs,
+        kept_evals,
     })
+}
+
+/// The entry of `run` and its `trials`, grouped by case.
+fn eval_run_entry(
+    run: littleguy_stores::skill_evals::EvalRun,
+    trials: &[littleguy_stores::skill_evals::Trial],
+) -> crate::protocol::EvalRunEntry {
+    use littleguy_stores::skill_evals::Arm;
+    let evals: Vec<littleguy_core::skill_gate::EvalCase> =
+        serde_json::from_str(&run.evals).unwrap_or_default();
+    let mut cases = vec![crate::protocol::CaseTrials::default(); evals.len()];
+    for trial in trials {
+        let Some(case) = usize::try_from(trial.case_no)
+            .ok()
+            .and_then(|n| cases.get_mut(n))
+        else {
+            continue;
+        };
+        let entry = crate::protocol::TrialEntry {
+            score: trial.score,
+            status: trial.status,
+            rounds: trial.rounds,
+            tokens: trial.tokens,
+            ms: trial.ms,
+        };
+        match trial.arm {
+            Arm::With => case.with.push(entry),
+            Arm::Without => case.without.push(entry),
+        }
+    }
+    crate::protocol::EvalRunEntry {
+        id: run.id,
+        subject: run.subject,
+        draft: run.draft,
+        name: run.name,
+        reason: run.reason,
+        state: run.state,
+        trials: run.trials,
+        margin: run.margin,
+        with_mean: run.with_mean,
+        without_mean: run.without_mean,
+        note: run.note,
+        created_ms: run.created_ms,
+        finished_ms: run.finished_ms,
+        draft_status: run.draft_status,
+        evals,
+        cases,
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +557,7 @@ mod tests {
                     description: String::from("d"),
                     body: String::new(),
                     author: None,
+                    category: None,
                     path: PathBuf::from(format!("s{index}/SKILL.md")),
                 })
                 .collect(),
@@ -327,6 +572,59 @@ mod tests {
         let keep = vec![shelf.skills[0].name.clone(), String::from("typo")];
         assert_eq!(unkept(&shelf.skills, &keep), ["typo"]);
         assert_eq!(unkept(&shelf.skills, &[]), Vec::<&str>::new());
+    }
+
+    fn run(state: &str) -> littleguy_stores::skill_evals::EvalRun {
+        littleguy_stores::skill_evals::EvalRun {
+            id: 1,
+            subject: String::from("draft"),
+            draft: Some(7),
+            name: String::from("deploy"),
+            reason: String::from("drafted"),
+            evals: String::from("[]"),
+            state: state.to_owned(),
+            trials: 5,
+            margin: 200,
+            with_mean: None,
+            without_mean: None,
+            note: None,
+            created_ms: 0,
+            finished_ms: None,
+            draft_status: Some(String::from("draft")),
+        }
+    }
+
+    #[test]
+    fn a_kept_skill_verdict_joins_the_log_once_and_in_order() {
+        let with_id = |id| littleguy_stores::skill_evals::EvalRun { id, ..run("gain") };
+        let log = vec![with_id(9), with_id(8)];
+        let ids = |runs: Vec<littleguy_stores::skill_evals::EvalRun>| {
+            runs.into_iter().map(|run| run.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(with_kept_runs(log.clone(), vec![with_id(8), with_id(2)])),
+            [9, 8, 2]
+        );
+        assert_eq!(ids(with_kept_runs(log, Vec::new())), [9, 8]);
+    }
+
+    #[test]
+    fn an_accept_needs_a_gain_or_anyway() {
+        assert_eq!(accept_refusal(7, "draft", Some(&run("gain"))), None);
+        assert_eq!(accept_refusal(7, "draft", Some(&run("off"))), None);
+        for (status, state, why) in [
+            ("draft", "running", "still run"),
+            ("draft", "queued", "still run"),
+            ("draft", "unmeasured", "could not measure"),
+            ("no_gain", "no_gain", "no gain"),
+        ] {
+            let refused = accept_refusal(7, status, Some(&run(state))).unwrap();
+            assert!(
+                refused.contains(why) && refused.contains("anyway"),
+                "{refused}"
+            );
+        }
+        assert!(accept_refusal(7, "draft", None).is_some());
     }
 
     #[test]

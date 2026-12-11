@@ -55,6 +55,7 @@ pub mod conversations;
 pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
+pub mod gate_log;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -74,6 +75,8 @@ pub mod scripts;
 pub mod seen;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
+#[cfg(feature = "skills")]
+pub mod skill_evals;
 pub mod sql_profile;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
@@ -87,7 +90,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -173,7 +176,57 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     body        TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'draft',
     created_ms  INTEGER NOT NULL,
-    key         TEXT UNIQUE
+    key         TEXT UNIQUE,
+    null_hypothesis TEXT NOT NULL DEFAULT '',
+    evals       TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS skill_eval_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject      TEXT NOT NULL,
+    draft        INTEGER,
+    name         TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    evals        TEXT NOT NULL,
+    state        TEXT NOT NULL DEFAULT 'queued',
+    trials       INTEGER NOT NULL DEFAULT 0,
+    margin       INTEGER NOT NULL DEFAULT 0,
+    with_mean    INTEGER,
+    without_mean INTEGER,
+    note         TEXT,
+    created_ms   INTEGER NOT NULL,
+    finished_ms  INTEGER
+);
+CREATE TABLE IF NOT EXISTS skill_trials (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run        INTEGER NOT NULL,
+    case_no    INTEGER NOT NULL,
+    arm        TEXT NOT NULL,
+    score      INTEGER NOT NULL,
+    status     INTEGER NOT NULL,
+    rounds     INTEGER,
+    tokens     INTEGER,
+    ms         INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_trial_usage (
+    trial           INTEGER NOT NULL,
+    model           TEXT NOT NULL,
+    calls           INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd_micros INTEGER NOT NULL,
+    unpriced        INTEGER NOT NULL,
+    at_ms           INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_evals (
+    name            TEXT PRIMARY KEY,
+    null_hypothesis TEXT NOT NULL,
+    evals           TEXT NOT NULL,
+    kept_ms         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_evals_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tick_log (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,6 +242,17 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     thin  TEXT
 );
 CREATE INDEX IF NOT EXISTS fetch_log_at ON fetch_log (at_ms);
+CREATE TABLE IF NOT EXISTS gate_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    p           INTEGER,
+    routed      INTEGER NOT NULL,
+    loaded      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gate_log_at ON gate_log (at_ms);
 CREATE TABLE IF NOT EXISTS tick_calls (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     tool  TEXT NOT NULL,
@@ -326,6 +390,12 @@ CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
 CREATE INDEX IF NOT EXISTS goal_notes_goal ON goal_notes (goal, id);
 CREATE INDEX IF NOT EXISTS skill_drafts_status ON skill_drafts (status, name);
+CREATE INDEX IF NOT EXISTS skill_eval_runs_state ON skill_eval_runs (state, id);
+CREATE INDEX IF NOT EXISTS skill_eval_runs_draft ON skill_eval_runs (draft, id);
+CREATE INDEX IF NOT EXISTS skill_eval_runs_name ON skill_eval_runs (name, id);
+CREATE INDEX IF NOT EXISTS skill_trials_run ON skill_trials (run, case_no, arm);
+CREATE INDEX IF NOT EXISTS skill_trials_started ON skill_trials (started_ms);
+CREATE INDEX IF NOT EXISTS skill_trial_usage_at ON skill_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
@@ -358,11 +428,13 @@ pub enum StoreError {
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
 /// copy adds a row, so the old file would never go (ADR 0063).
+/// `gate_log` is not copied for the same reason (ADR
+/// `a-gate-picks-the-context`).
 /// `model_batches` is not copied either. A row only matters for the 25
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 24] = [
+const TABLES: [&str; 27] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -375,6 +447,9 @@ const TABLES: [&str; 24] = [
     "goal_notes",
     "wakes",
     "skill_drafts",
+    "skill_eval_runs",
+    "skill_trials",
+    "skill_evals",
     "tick_log",
     "council_marks",
     "council_log",
@@ -985,6 +1060,13 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 14 (ADR 0057): what came of a council vote.
     ("council_log", "outcome", "TEXT"),
+    // Version 18 (ADR `a-skill-proves-its-gain`): the evals of a draft.
+    (
+        "skill_drafts",
+        "null_hypothesis",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    ("skill_drafts", "evals", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -233,7 +233,9 @@ impl View {
     async fn ledger(&self, request: &Request) -> Result<Response> {
         match request {
             Request::Diary { days } => self.diary(*days).await,
-            Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
+            Request::Spend { since_ms } => {
+                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+            }
             _ => Ok(Response::Error {
                 message: String::from("this read cannot be answered"),
             }),
@@ -347,12 +349,7 @@ impl View {
             }
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
-            #[cfg(feature = "skills")]
-            Request::Skills => super::skills::listing_of(
-                self.skills_dir.as_deref(),
-                self.refine.is_some(),
-                self.stores.as_deref(),
-            ),
+            Request::Skills => self.skills_listing(),
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -362,10 +359,6 @@ impl View {
             #[cfg(not(feature = "plans"))]
             Request::Plans => Ok(Response::Off {
                 message: crate::features::missing("goals and ideas", "plans"),
-            }),
-            #[cfg(not(feature = "skills"))]
-            Request::Skills => Ok(Response::Off {
-                message: crate::features::missing("skills", "skills"),
             }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
@@ -389,6 +382,30 @@ impl View {
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
             _ => return None,
+        })
+    }
+
+    /// The skills, the drafts and the evals of the skills.
+    #[cfg(feature = "skills")]
+    fn skills_listing(&self) -> Result<Response> {
+        super::skills::listing_of(
+            self.skills_dir.as_deref(),
+            self.refine.is_some(),
+            self.stores.as_deref(),
+            &self.config.skills.evals,
+        )
+    }
+
+    /// A build without skills has none to list.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "the build with skills reads the store, which can fail"
+    )]
+    fn skills_listing(&self) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("skills", "skills"),
         })
     }
 
@@ -531,7 +548,11 @@ pub(super) fn committed_state(
 /// What the assistant spent since `since_ms`. The ledger read blocks,
 /// so it runs on a blocking thread.
 #[cfg(feature = "self-debug")]
-async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
+async fn spend(
+    runtime: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    since_ms: i64,
+) -> Result<Response> {
     let log = littleguy_stores::runlog::RunLog::new(runtime);
     let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
         .await
@@ -548,8 +569,48 @@ async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
             unpriced_calls: count(row.unpriced),
             model: row.model,
         })
+        .chain(trial_spend(stores, since_ms)?)
         .collect();
     Ok(Response::Spend { since_ms, models })
+}
+
+/// The model calls of the eval trials of skills since `since_ms`, one row
+/// per model with ` (skill evals)` after its name. The trials run on the
+/// model of this agent, so their cost is its own (ADR
+/// `a-skill-proves-its-gain`).
+#[cfg(all(feature = "self-debug", feature = "skills"))]
+fn trial_spend(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    since_ms: i64,
+) -> Result<Vec<crate::protocol::ModelSpend>> {
+    let Some(stores) = stores else {
+        return Ok(Vec::new());
+    };
+    Ok(stores
+        .skill_trial_spend(since_ms)?
+        .into_iter()
+        .map(|row| crate::protocol::ModelSpend {
+            model: format!("{} (skill evals)", row.model),
+            calls: row.calls,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_usd_micros: row.cost_usd_micros,
+            unpriced_calls: row.unpriced,
+        })
+        .collect())
+}
+
+/// A build without skills runs no eval trials.
+#[cfg(all(feature = "self-debug", not(feature = "skills")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with skills reads the store, which can fail"
+)]
+const fn trial_spend(
+    _stores: Option<&littleguy_stores::SqliteStores>,
+    _since_ms: i64,
+) -> Result<Vec<crate::protocol::ModelSpend>> {
+    Ok(Vec::new())
 }
 
 /// The spend answer of a build without the run log, which reads no ledger.
@@ -558,7 +619,11 @@ async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
     clippy::unused_async,
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
-async fn spend(_runtime: &std::path::Path, _since_ms: i64) -> Result<Response> {
+async fn spend(
+    _runtime: &std::path::Path,
+    _stores: Option<&littleguy_stores::SqliteStores>,
+    _since_ms: i64,
+) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),
     })

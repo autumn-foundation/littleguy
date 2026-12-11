@@ -56,6 +56,8 @@ url = "https://docs.example.com/mcp"
 
 [council]
 
+[gate]
+
 [runs]
 
 [ui]

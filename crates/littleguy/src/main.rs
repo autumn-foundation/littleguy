@@ -56,6 +56,8 @@ mod durability;
 mod facts;
 mod features;
 mod fnv;
+#[cfg(feature = "gate")]
+mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
@@ -100,6 +102,8 @@ mod sandbox;
 mod scripts;
 #[cfg(feature = "skill-catalog")]
 mod skill_catalog;
+#[cfg(feature = "skills")]
+mod skill_evals;
 #[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
@@ -1659,6 +1663,105 @@ const fn tenant_files(_host: Option<&HostDurability>) -> (Option<PathBuf>, Optio
 
 /// `args` with each key of `[model]` that is set over its flag (ADR 0060).
 /// A control plane that writes the config so picks the model of each agent.
+/// The flags of `args` that `lg run` takes, as `lg serve` got them, and
+/// `--config` with `file` when it exists (ADR `a-skill-proves-its-gain`).
+#[cfg(feature = "skills")]
+fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
+    use clap::ValueEnum as _;
+    let mut flags: Vec<std::ffi::OsString> = Vec::new();
+    let mut flag = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            flags.push(name.into());
+            flags.push(value.into());
+        }
+    };
+    let named =
+        |value: Option<clap::builder::PossibleValue>| value.map(|v| v.get_name().to_owned());
+    flag("--model", named(args.model.to_possible_value()));
+    flag("--model-name", args.model_name.clone());
+    flag("--base-url", args.base_url.clone());
+    flag(
+        "--reasoning",
+        named(args.reasoning.and_then(|r| r.to_possible_value())),
+    );
+    flag(
+        "--prefix-cache-ttl",
+        named(args.prefix_cache_ttl.and_then(|t| t.to_possible_value())),
+    );
+    flag("--claude-endpoint", args.claude_endpoint.clone());
+    flag(
+        "--offline-call-log",
+        args.offline_call_log
+            .as_ref()
+            .map(|path| path.display().to_string()),
+    );
+    if let Some(file) = file.filter(|file| file.exists()) {
+        flags.push("--config".into());
+        flags.push(file.as_os_str().to_owned());
+    }
+    flags
+}
+
+/// A copy of the config for the eval trials, and the folder of the
+/// original, both absolute.
+#[cfg(feature = "skills")]
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    /// The copy, beside the database.
+    file: PathBuf,
+    /// The folder of the original config. Relative paths of the config,
+    /// such as the scripts and the projects, start here.
+    folder: PathBuf,
+}
+
+/// Copies the config file `file` beside the database `db`, for the eval
+/// trials. A trial runs in its own folder, so each path is absolute. The
+/// copy keeps the config as the daemon started, so a trial never runs on
+/// a `[model]` that waits for a restart.
+#[cfg(feature = "skills")]
+fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
+    let Some(file) = file.filter(|file| file.exists()) else {
+        return Ok(None);
+    };
+    let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let original = std::path::absolute(file).context("finding the config folder")?;
+    let folder = original
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let copy = std::path::absolute(db.with_extension("evals-config.toml"))
+        .context("finding the folder of the database")?;
+    std::fs::write(&copy, text).with_context(|| format!("writing {}", copy.display()))?;
+    Ok(Some(Snapshot { file: copy, folder }))
+}
+
+/// The flags of an eval trial: those of `lg serve`, the copy of the
+/// config, and the folder of the original config.
+#[cfg(feature = "skills")]
+fn trial_flags(args: &ServeArgs, snapshot: Option<&Snapshot>) -> Vec<std::ffi::OsString> {
+    let mut flags = run_flags(args, snapshot.map(|snapshot| snapshot.file.as_path()));
+    if let Some(snapshot) = snapshot {
+        flags.push("--config-folder".into());
+        flags.push(snapshot.folder.as_os_str().to_owned());
+    }
+    flags
+}
+
+/// The label of the model that `args` and a `[model]` section name, as
+/// `<provider>:<name>`. A change of it runs every kept skill eval again.
+#[cfg(feature = "skills")]
+fn model_label(args: ServeArgs) -> skill_evals::ModelLabel {
+    use clap::ValueEnum as _;
+    Arc::new(move |model| {
+        let merged = with_model(&args, model);
+        let provider = merged
+            .model
+            .to_possible_value()
+            .map(|value| value.get_name().to_owned())
+            .unwrap_or_default();
+        format!("{provider}:{}", merged.model_name.unwrap_or_default())
+    })
+}
+
 fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
     use littleguy_core::{ModelCacheTtl, ModelProvider, ModelReasoning};
     let mut args = args.clone();
@@ -1830,6 +1933,21 @@ async fn start_owner(
         if let Some(host) = durable {
             host.durability.ship_runtime()?;
         }
+        // The eval trials of skill drafts run as `lg run` with the flags
+        // and the config of this daemon (ADR `a-skill-proves-its-gain`).
+        // They read a copy of the config as it started, since an edit of
+        // `[model]` waits for a restart of the daemon.
+        #[cfg(feature = "skills")]
+        let snapshot = config_snapshot(&db, file.as_deref())?;
+        #[cfg(feature = "skills")]
+        let daemon = daemon.with_skill_evals(skill_evals::Link::new(
+            skill_evals::Launch {
+                exe: std::env::current_exe().context("finding the lg program")?,
+                args: trial_flags(args, snapshot.as_ref()),
+                db: db.clone(),
+            },
+            model_label(args.clone()),
+        ));
         // The daemon watches its config file, and `lg reload` reads it too.
         let daemon = with_config_file(daemon, file);
         let listener = daemon::bind(&socket).await?;
@@ -2249,6 +2367,28 @@ mod tests {
             Cli::try_parse_from(["lg", "history", "7", "--find", "x"]).is_err(),
             "a find reads every conversation, not one"
         );
+    }
+
+    /// The trials read a copy of the config at an absolute path, as the
+    /// daemon started (ADR `a-skill-proves-its-gain`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_trials_read_an_absolute_copy_of_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
+        let db = dir.path().join("lg.db");
+        let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        // Relative paths of the config keep the folder of the original.
+        assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
+        let copy = snapshot.file;
+        assert!(copy.is_absolute());
+        // An edit after the start does not reach the trials.
+        std::fs::write(&file, "[model]\nname = \"b\"\n").unwrap();
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("\"a\""));
+        assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
+        let missing = dir.path().join("none.toml");
+        assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);
     }
 
     #[test]

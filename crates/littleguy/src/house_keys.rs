@@ -264,6 +264,11 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
     {
         names.push(name);
     }
+    if let Some(littleguy_core::config::GateBackend::Jev { key_env, .. }) =
+        config.gate.as_ref().map(|gate| &gate.backend)
+    {
+        names.push(key_env.clone());
+    }
     for server in &config.mcp {
         match &server.transport {
             littleguy_core::McpTransport::Stdio { env, .. } => names.extend(env.iter().cloned()),

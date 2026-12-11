@@ -119,6 +119,24 @@ fn defaults() -> Vec<KeyValue> {
         (&["council", "members"], json!(DEFAULT_COUNCIL_MEMBERS)),
         (&["council", "tainted"], json!([])),
         (&["council", "split"], json!(CouncilSplit::default())),
+        (&["gate", "backend"], json!("jev")),
+        (&["gate", "url"], json!(super::gate::DEFAULT_JEV_URL)),
+        (&["gate", "model"], json!(super::gate::DEFAULT_JEV_MODEL)),
+        (
+            &["gate", "key_env"],
+            json!(super::gate::DEFAULT_JEV_KEY_ENV),
+        ),
+        (&["gate", "kinds"], json!(["skills", "tools"])),
+        (
+            &["gate", "threshold"],
+            json!(f64::from(super::gate::DEFAULT_THRESHOLD) / 1000.0),
+        ),
+        (&["gate", "max"], json!(super::gate::DEFAULT_MAX)),
+        (&["gate", "at_least"], json!(0)),
+        (
+            &["gate", "timeout_ms"],
+            json!(super::gate::DEFAULT_TIMEOUT_MS),
+        ),
     ];
     all.extend(host_defaults());
     all

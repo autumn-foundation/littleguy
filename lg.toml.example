@@ -253,6 +253,25 @@ bind = "127.0.0.1:3004"
 ## The core skills: each stays in the listing of the system prompt.
 # catalog_keep = ["triage-inbox"]
 
+## The context gate: before each message, a fast decision model answers one
+## yes or no question per skill and per catalog tool, and one line at the
+## head of the message names the ones that fit (ADR
+## a-gate-picks-the-context). The message and each description go to
+## TypeSafe. With no section, no gate runs. A skill may say
+## `category: mail` in its frontmatter, and the gate asks about the
+## category first.
+# [gate]
+# backend = "jev"                   ## "jev", or "words" (no network)
+# key_env = "TYPESAFE_API_KEY"      ## the default; set it with `lg keys`
+## Through OpenRouter instead, with the key you already have, set
+## url = "https://openrouter.ai/api/alpha/decisions",
+## model = "typesafe/jev-latest" and key_env = "OPENROUTER_API_KEY".
+# kinds = ["skills", "tools"]       ## the default
+# threshold = 0.5                   ## the default
+# max = 4                           ## the most of each kind, the default
+# at_least = 0                      ## name the best ones even when none fits
+# timeout_ms = 2000                 ## a late gate names nothing
+
 ## Profile overlays that the model proposes and you activate with
 ## `lg refine`.
 # [refine]

@@ -18,7 +18,7 @@ tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 [features]
-default = ["claude", "openai", "batch"]
+default = ["claude", "openai", "batch", "jev"]
 # Claude over the Messages API, with its turn store.
 claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2", "dep:tracing"]
 # OpenAI, OpenRouter and any Chat Completions server, and the embeddings
@@ -27,6 +27,9 @@ openai = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2", "dep:tracing"]
 # Unattended calls over the batch API of OpenRouter, at about half the
 # price (ADR `unhurried-turns-go-by-batch`).
 batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]
+# The context gate over the Jev decision model of TypeSafe (ADR
+# `a-gate-picks-the-context`).
+jev = ["littleguy-core/pq-tls", "dep:reqwest", "dep:tracing"]
 
 [dev-dependencies]
 proptest = { workspace = true }
@@ -36,7 +39,7 @@ tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "http_models"
-required-features = ["claude", "openai"]
+required-features = ["claude", "openai", "jev"]
 
 [[test]]
 name = "batch_model"

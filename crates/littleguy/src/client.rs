@@ -365,6 +365,7 @@ pub fn render(response: &Response) -> (String, bool) {
             skills,
             invalid,
             drafts,
+            ..
         } => (render_skills(skills, invalid, drafts), true),
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::PatchOpened { id, pr, url } => {
@@ -404,11 +405,15 @@ fn render_skills(
             .iter()
             .map(|file| format!("does not load: {} ({})", file.path, file.reason)),
     );
-    lines.extend(
-        drafts
-            .iter()
-            .map(|draft| format!("draft {}: {} waits for you", draft.id, draft.name)),
-    );
+    lines.extend(drafts.iter().map(
+        |draft| match draft.evals.as_ref().map(|run| run.state.as_str()) {
+            Some(state @ ("queued" | "running")) => {
+                format!("draft {}: {} is measured ({state})", draft.id, draft.name)
+            }
+            Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
+            None => format!("draft {}: {} waits for you", draft.id, draft.name),
+        },
+    ));
     if lines.is_empty() {
         return String::from("no skills yet");
     }

@@ -312,9 +312,37 @@ pub enum Request {
     /// Only the owner may.
     Skills,
     /// Write the draft `draft` as a `SKILL.md`. Only the owner may.
+    ///
+    /// A draft whose evals did not find a gain needs `anyway`: one that
+    /// still measures, one that the evals could not measure, and one that
+    /// the gate closed as `no_gain` (ADR `a-skill-proves-its-gain`).
     AcceptSkill {
         /// The draft.
         draft: i64,
+        /// Accept it without a gain.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anyway: bool,
+    },
+    /// Run the kept evals of the accepted skill `skill` again, or of every
+    /// skill that keeps evals when it is `None`, for `reason`, such as
+    /// "routing changed" (ADR `a-skill-proves-its-gain`). It answers with
+    /// the skills listing. Only the owner may.
+    RerunSkillEvals {
+        /// The skill, or every skill.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
+        /// Why, for the log.
+        reason: String,
+    },
+    /// Run the evals of the waiting draft `draft` again, for `reason`,
+    /// such as after a run that ended unmeasured (ADR
+    /// `a-skill-proves-its-gain`). It answers with the skills listing. Only
+    /// the owner may.
+    RerunDraftEvals {
+        /// The draft.
+        draft: i64,
+        /// Why, for the log.
+        reason: String,
     },
     /// Decline the draft `draft`. Only the owner may.
     DeclineSkill {
@@ -441,6 +469,98 @@ pub struct InvalidSkill {
     pub reason: String,
 }
 
+/// One trial of an eval run (ADR `a-skill-proves-its-gain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialEntry {
+    /// The score, from 0 to 1000.
+    pub score: u32,
+    /// The exit status of `lg run`, or -1 when it did not start or end.
+    pub status: i32,
+    /// The tool rounds, when the trial said.
+    #[serde(default)]
+    pub rounds: Option<u64>,
+    /// The tokens, when the trial said.
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    /// How long it took, in milliseconds.
+    pub ms: u64,
+}
+
+/// The trials of one eval case.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseTrials {
+    /// The trials with the skill.
+    pub with: Vec<TrialEntry>,
+    /// The trials without it.
+    pub without: Vec<TrialEntry>,
+}
+
+/// One eval run of a skill or a draft (ADR `a-skill-proves-its-gain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// `draft` or `skill`.
+    pub subject: String,
+    /// The draft, for a run of a draft.
+    #[serde(default)]
+    pub draft: Option<i64>,
+    /// The skill.
+    pub name: String,
+    /// Why it ran, such as `drafted` or `model changed`.
+    pub reason: String,
+    /// `queued`, `running`, `gain`, `no_gain`, `unmeasured` or `off`.
+    pub state: String,
+    /// The trials per arm per case that it asked.
+    pub trials: u32,
+    /// How far one trial with the skill may fall below the mean without
+    /// it, where a full score is 1000.
+    pub margin: u32,
+    /// The mean with the skill, from 0 to 1000.
+    #[serde(default)]
+    pub with_mean: Option<u32>,
+    /// The mean without it.
+    #[serde(default)]
+    pub without_mean: Option<u32>,
+    /// Why it waits or did not measure.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// When it was queued, in epoch milliseconds.
+    pub created_ms: i64,
+    /// When it ended.
+    #[serde(default)]
+    pub finished_ms: Option<i64>,
+    /// The cases that it ran, in order.
+    #[serde(default)]
+    pub evals: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// For a run of a draft, the status of the draft now: `draft`,
+    /// `accepted`, `declined` or `no_gain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_status: Option<String>,
+    /// The trials of each case, in the order of `evals`.
+    #[serde(default)]
+    pub cases: Vec<CaseTrials>,
+}
+
+/// How the gate stands (ADR `a-skill-proves-its-gain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalGate {
+    /// Whether the daemon runs the evals.
+    pub on: bool,
+    /// Trials per arm per case.
+    pub trials: u32,
+    /// The margin, where a full score is 1000.
+    pub margin: u32,
+    /// The trials that started in the last day.
+    pub trials_today: u32,
+    /// The trials that may start in one day.
+    pub daily_trials: u32,
+    /// The finished runs of drafts that ended `no_gain`.
+    pub fired: u32,
+    /// The finished runs of drafts.
+    pub finished: u32,
+}
+
 /// A skill that the assistant drafted, which waits for the owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillDraftEntry {
@@ -456,6 +576,12 @@ pub struct SkillDraftEntry {
     pub created_ms: i64,
     /// Whether a skill of that name exists, so that accepting replaces it.
     pub revises: bool,
+    /// What the assistant did before the skill, and what changes with it.
+    #[serde(default)]
+    pub null_hypothesis: String,
+    /// The newest eval run of the draft, with its trials.
+    #[serde(default)]
+    pub evals: Option<EvalRunEntry>,
 }
 
 /// One patch of the assistant (ADR 0042).
@@ -1230,6 +1356,15 @@ pub enum Response {
         invalid: Vec<InvalidSkill>,
         /// The drafts of the assistant, oldest first.
         drafts: Vec<SkillDraftEntry>,
+        /// How the gate stands, when this build has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<EvalGate>,
+        /// The newest eval runs, newest first: the log of the gate.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        eval_runs: Vec<EvalRunEntry>,
+        /// The skills that keep evals for a re-run.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept_evals: Vec<String>,
     },
     /// The patches of the assistant: the waiting ones and the open PRs
     /// first, then the newest that ended.
@@ -1614,6 +1749,50 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_eval_requests_have_their_shape() {
+        for (request, shape) in [
+            (
+                Request::AcceptSkill {
+                    draft: 2,
+                    anyway: false,
+                },
+                serde_json::json!({"kind": "accept_skill", "draft": 2}),
+            ),
+            (
+                Request::AcceptSkill {
+                    draft: 2,
+                    anyway: true,
+                },
+                serde_json::json!({"kind": "accept_skill", "draft": 2, "anyway": true}),
+            ),
+            (
+                Request::RerunSkillEvals {
+                    skill: None,
+                    reason: String::from("routing changed"),
+                },
+                serde_json::json!({"kind": "rerun_skill_evals", "reason": "routing changed"}),
+            ),
+            (
+                Request::RerunSkillEvals {
+                    skill: Some(String::from("deploy")),
+                    reason: String::from("owner"),
+                },
+                serde_json::json!({"kind": "rerun_skill_evals", "skill": "deploy", "reason": "owner"}),
+            ),
+            (
+                Request::RerunDraftEvals {
+                    draft: 4,
+                    reason: String::from("owner"),
+                },
+                serde_json::json!({"kind": "rerun_draft_evals", "draft": 4, "reason": "owner"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+    }
+
+    #[test]
     fn every_request_round_trips() {
         for request in [
             Request::Chat {
@@ -1661,7 +1840,6 @@ mod tests {
             },
             Request::NewConversation,
             Request::Skills,
-            Request::AcceptSkill { draft: 2 },
             Request::DeclineSkill { draft: 3 },
             Request::RetireSkill {
                 name: String::from("deploy"),

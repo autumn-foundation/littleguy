@@ -380,6 +380,23 @@ fn unkept<'a>(skills: &[skills::Skill], keep: &'a [String]) -> Vec<&'a str> {
 /// The most eval runs that a listing shows.
 const LISTED_RUNS: i64 = 30;
 
+/// The newest runs `log`, with the newest run of each kept skill in `kept`
+/// that the log left out, newest first. The log is bounded, and a page
+/// reads a kept skill's verdict from it, so newer runs of other skills
+/// must not hide that verdict.
+fn with_kept_runs(
+    mut log: Vec<littleguy_stores::skill_evals::EvalRun>,
+    kept: Vec<littleguy_stores::skill_evals::EvalRun>,
+) -> Vec<littleguy_stores::skill_evals::EvalRun> {
+    for run in kept {
+        if !log.iter().any(|listed| listed.id == run.id) {
+            log.push(run);
+        }
+    }
+    log.sort_by_key(|run| std::cmp::Reverse(run.id));
+    log
+}
+
 /// The skills of `dir`, the drafts of `stores` with their evals, and the
 /// log of the gate.
 fn listing(
@@ -437,8 +454,7 @@ fn listing(
                 fired,
                 finished,
             };
-            let runs = stores
-                .eval_runs(LISTED_RUNS)?
+            let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
                 .into_iter()
                 .map(run_entry)
                 .collect::<Result<Vec<_>>>()?;
@@ -576,6 +592,20 @@ mod tests {
             finished_ms: None,
             draft_status: Some(String::from("draft")),
         }
+    }
+
+    #[test]
+    fn a_kept_skill_verdict_joins_the_log_once_and_in_order() {
+        let with_id = |id| littleguy_stores::skill_evals::EvalRun { id, ..run("gain") };
+        let log = vec![with_id(9), with_id(8)];
+        let ids = |runs: Vec<littleguy_stores::skill_evals::EvalRun>| {
+            runs.into_iter().map(|run| run.id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(with_kept_runs(log.clone(), vec![with_id(8), with_id(2)])),
+            [9, 8, 2]
+        );
+        assert_eq!(ids(with_kept_runs(log, Vec::new())), [9, 8]);
     }
 
     #[test]

@@ -109,7 +109,11 @@ with its subject, its reason, its verdict and its means. The Skills tab
 lists the no-gain runs, newest first, with a count of how often the gate
 fired. The owner may accept a no-gain draft from there with "Accept
 anyway". So the log measures whether the fleet keeps anti-skills, and no
-decision of the gate is final.
+decision of the gate is final. The store keeps the newest 500 finished
+runs. It never drops a verdict that still stands: the newest run of a
+draft that waits, and the newest run of a kept skill. The listing adds
+each kept skill's newest run to the bounded log, so newer runs of other
+skills never hide a "no longer gains".
 
 **An accepted skill keeps its evals.** An accept copies the cases to
 `skill_evals`, by skill name. A new owner request
@@ -145,6 +149,9 @@ the agent's own model and keys, and the cost lands on that agent: the
 `spend` answer adds the trials, one row per model with ` (skill evals)`
 after its name. So the Spend page of zerg shows what the gate costs, and
 an agent that drafts many skills pays for them. `daily_trials` caps it.
+A trial that ends after a revision superseded its run still counts for
+the cap and the spend, since its calls were paid. It never counts for a
+verdict.
 At the cap the evals wait for the next day and the tab says so. The
 alternative, a fleet pool, hides the cost of a busy drafter, and a
 littleguy is one agent per owner.

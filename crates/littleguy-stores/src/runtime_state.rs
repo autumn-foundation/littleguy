@@ -6,13 +6,15 @@
 //! the newest one over a connection that cannot write, as the run log
 //! does. The file is in WAL mode, so the read never blocks the writer.
 
-use std::path::Path;
-use std::time::Duration;
+use std::panic::Location;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::sql_profile::{DbName, Profiled};
+use crate::sql_profile::{self, DbName};
 
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,17 +38,14 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
     )
 }
 
-/// A connection to `db` that cannot write. The SQL profile records it
-/// under the caller (ADR sql-profiling).
-#[track_caller]
-fn open(db: &Path) -> Result<Profiled, AgentError> {
+/// A connection to `db` that cannot write, which reports to the SQL
+/// profile (ADR sql-profiling).
+fn open(db: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db, flags).map_err(|e| read_error(&e))?;
-    let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
-    conn.busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| read_error(&e))?;
-    conn.pragma_update(None, "query_only", true)
-        .map_err(|e| read_error(&e))?;
+    let mut conn = Connection::open_with_flags(db, flags)?;
+    sql_profile::global().attach(&mut conn, DbName::Runtime)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "query_only", true)?;
     Ok(conn)
 }
 
@@ -54,58 +53,188 @@ fn open(db: &Path) -> Result<Profiled, AgentError> {
 /// `workflow_name`: the value of the newest side effect named
 /// `snapshot` in its running run.
 ///
-/// The engine records a state snapshot at the start of each run and
-/// after each op. While an op runs, the newest one is the state before
-/// it. The walk goes from the newest event of the run, so it stops at
-/// the first snapshot.
+/// It reads the whole run each time. The daemon keeps a [`StateReader`],
+/// which reads only the events after its last read.
 ///
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read or a snapshot is
 /// not JSON.
+#[track_caller]
 pub fn entity_state(
     db: &Path,
     workflow_name: &str,
     workflow_id: &str,
     snapshot: &str,
 ) -> Result<EntityState, AgentError> {
-    let conn = open(db)?;
-    let exec: Option<String> = conn
-        .query_row(
-            "SELECT exec_id FROM harvest_executions \
-             WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' \
-             ORDER BY rowid DESC LIMIT 1",
-            params![workflow_name, workflow_id],
+    StateReader::default().read(db, workflow_name, workflow_id, snapshot)
+}
+
+/// Reads the newest state of one entity, and keeps what it read.
+///
+/// The owner pages read the state of the assistant often. A long run has
+/// many events, and an event can hold a whole model answer. A walk from
+/// the newest event to the newest snapshot took 0.3 s to 1.5 s on a
+/// Sprite. The reader keeps its connection, the running run and the
+/// newest snapshot. The next read checks that the run still runs, by its
+/// key, and walks only the events after the last read.
+///
+/// The connection cannot write and holds no transaction between reads,
+/// so it never blocks the writer or a checkpoint.
+#[derive(Debug, Default)]
+pub struct StateReader {
+    held: Mutex<Option<Held>>,
+}
+
+/// The connection of a [`StateReader`] and what it read.
+#[derive(Debug)]
+struct Held {
+    db: PathBuf,
+    conn: Connection,
+    seen: Seen,
+}
+
+/// What a [`StateReader`] read last.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Seen {
+    /// The workflow name, the workflow id and the snapshot name.
+    key: (String, String, String),
+    /// The running run, when the last read found one.
+    exec: Option<String>,
+    /// The newest event of `exec` that a read walked past.
+    last_seq: i64,
+    /// The newest snapshot of `exec`, as JSON text.
+    value: Option<String>,
+}
+
+impl StateReader {
+    /// The newest committed state of the entity `workflow_id` of
+    /// `workflow_name` in the runtime database `db`: the value of the
+    /// newest side effect named `snapshot` in its running run.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read or a snapshot
+    /// is not JSON.
+    #[track_caller]
+    pub fn read(
+        &self,
+        db: &Path,
+        workflow_name: &str,
+        workflow_id: &str,
+        snapshot: &str,
+    ) -> Result<EntityState, AgentError> {
+        let site = Location::caller();
+        let asked = Instant::now();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = asked.elapsed();
+        if held.as_ref().is_none_or(|held| held.db != db) {
+            *held = Some(Held {
+                db: db.to_path_buf(),
+                conn: open(db).map_err(|e| read_error(&e))?,
+                seen: Seen::default(),
+            });
+        }
+        let Some(Held { conn, seen, .. }) = held.as_mut() else {
+            return Err(read_error(&rusqlite::Error::InvalidQuery));
+        };
+        let key = (
+            workflow_name.to_owned(),
+            workflow_id.to_owned(),
+            snapshot.to_owned(),
+        );
+        if seen.key != key {
+            *seen = Seen {
+                key,
+                ..Seen::default()
+            };
+        }
+        let read = sql_profile::global().run(DbName::Runtime, site, waited, conn, |conn| {
+            seen.advance(conn)
+        });
+        let state = read.unwrap_or_else(|error| {
+            // A failed read starts over on a new connection.
+            *held = None;
+            Err(read_error(&error))
+        });
+        drop(held);
+        state
+    }
+}
+
+impl Seen {
+    /// Reads the events after the last read, and returns the state.
+    fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Result<EntityState, AgentError>> {
+        let (workflow_name, workflow_id, snapshot) = &self.key;
+        if let Some(exec) = &self.exec {
+            // The run of the last read, by its key.
+            let running: Option<bool> = conn
+                .query_row(
+                    "SELECT state = 'RUNNING' FROM harvest_executions WHERE exec_id = ?1",
+                    params![exec],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if running != Some(true) {
+                self.exec = None;
+            }
+        }
+        if self.exec.is_none() {
+            let exec: Option<String> = conn
+                .query_row(
+                    "SELECT exec_id FROM harvest_executions \
+                     WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![workflow_name, workflow_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(exec) = exec else {
+                return Ok(Ok(EntityState::NoRun));
+            };
+            self.exec = Some(exec);
+            self.last_seq = i64::MIN;
+            self.value = None;
+        }
+        let Some(exec) = &self.exec else {
+            return Ok(Ok(EntityState::NoRun));
+        };
+        // The newest event bounds the walk, so an event that the engine
+        // appends during it waits for the next read.
+        let newest: Option<i64> = conn.query_row(
+            "SELECT max(seq) FROM harvest_events WHERE exec_id = ?1",
+            params![exec],
             |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| read_error(&e))?;
-    let Some(exec) = exec else {
-        return Ok(EntityState::NoRun);
-    };
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT json_extract(event_json, '$.data.value') FROM harvest_events \
-             WHERE exec_id = ?1 \
-               AND json_extract(event_json, '$.type') = 'SideEffectRecorded' \
-               AND json_extract(event_json, '$.data.name') = ?2 \
-             ORDER BY seq DESC LIMIT 1",
-            params![exec, snapshot],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| read_error(&e))?
-        .flatten();
-    let Some(value) = value else {
-        return Ok(EntityState::Unknown);
-    };
-    let value = serde_json::from_str(&value).map_err(|e| {
-        AgentError::new(
-            ErrorKind::Tool,
-            format!("a state snapshot is not JSON: {e}"),
-        )
-    })?;
-    Ok(EntityState::Snapshot(value))
+        )?;
+        if let Some(newest) = newest.filter(|newest| *newest > self.last_seq) {
+            let value: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT json_extract(event_json, '$.data.value') FROM harvest_events \
+                     WHERE exec_id = ?1 AND seq > ?3 AND seq <= ?4 \
+                       AND json_extract(event_json, '$.type') = 'SideEffectRecorded' \
+                       AND json_extract(event_json, '$.data.name') = ?2 \
+                     ORDER BY seq DESC LIMIT 1",
+                    params![exec, snapshot, self.last_seq, newest],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(value) = value {
+                self.value = value;
+            }
+            self.last_seq = newest;
+        }
+        let Some(value) = &self.value else {
+            return Ok(Ok(EntityState::Unknown));
+        };
+        Ok(serde_json::from_str(value)
+            .map(EntityState::Snapshot)
+            .map_err(|e| {
+                AgentError::new(
+                    ErrorKind::Tool,
+                    format!("a state snapshot is not JSON: {e}"),
+                )
+            }))
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +280,91 @@ mod tests {
             state(""),
             EntityState::Snapshot(serde_json::json!({"state": {"segments": 4}}))
         );
+    }
+
+    fn event(conn: &Connection, exec: &str, seq: i64, json: &str) {
+        conn.execute(
+            "INSERT INTO harvest_events (exec_id, seq, event_json) VALUES (?1, ?2, ?3)",
+            params![exec, seq, json],
+        )
+        .unwrap();
+    }
+
+    fn snapshot(n: u32) -> String {
+        format!(
+            r#"{{"type":"SideEffectRecorded","data":{{"name":"harvest.entity.state","value":{{"n":{n}}}}}}}"#
+        )
+    }
+
+    const OTHER: &str = r#"{"type":"ActivityCompleted","data":{"result":"a long answer"}}"#;
+
+    #[test]
+    fn a_reader_walks_only_the_events_after_its_last_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::default();
+        let read = || {
+            reader
+                .read(&db, "agent", "", "harvest.entity.state")
+                .unwrap()
+        };
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &snapshot(1));
+        for seq in 2..=50 {
+            event(&conn, "r1", seq, OTHER);
+        }
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 1})));
+        let seen = |reader: &StateReader| {
+            let held = reader.held.lock().unwrap();
+            let seen = held.as_ref().unwrap().seen.clone();
+            drop(held);
+            (seen.exec, seen.last_seq)
+        };
+        assert_eq!(seen(&reader), (Some(String::from("r1")), 50));
+        // No new event: the read keeps the snapshot.
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 1})));
+        // A newer snapshot among new events replaces it.
+        event(&conn, "r1", 51, OTHER);
+        event(&conn, "r1", 52, &snapshot(2));
+        event(&conn, "r1", 53, OTHER);
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 2})));
+        assert_eq!(seen(&reader).1, 53);
+        // New events with no snapshot keep the newest one.
+        event(&conn, "r1", 54, OTHER);
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 2})));
+    }
+
+    #[test]
+    fn a_reader_follows_the_entity_to_its_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::default();
+        let read = || {
+            reader
+                .read(&db, "agent", "", "harvest.entity.state")
+                .unwrap()
+        };
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &snapshot(1));
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 1})));
+        // The run continues as new. The next run has no snapshot yet.
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'CONTINUED_AS_NEW' WHERE exec_id = 'r1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(), EntityState::NoRun);
+        run(&conn, "r2", "RUNNING", 2, None);
+        assert_eq!(read(), EntityState::Unknown);
+        event(&conn, "r2", 1, &snapshot(3));
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 3})));
+        // Another entity starts its own walk.
+        assert_eq!(
+            reader
+                .read(&db, "agent", "other", "harvest.entity.state")
+                .unwrap(),
+            EntityState::NoRun
+        );
+        assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 3})));
     }
 }

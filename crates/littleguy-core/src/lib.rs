@@ -16,6 +16,7 @@ pub mod compaction;
 pub mod config;
 pub mod embed;
 pub mod fact_key;
+pub mod find;
 pub mod house_keys;
 pub mod ids;
 pub mod lately;

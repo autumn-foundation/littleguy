@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, StatementStatus};
 
+pub mod pause;
+
 /// The connections that report to the profiler.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -312,6 +314,10 @@ pub struct Slow {
     pub took: Duration,
     /// The call site of the store call, when one was known.
     pub site: Option<String>,
+    /// How much of `took` the whole process stood still, as a Sprite does
+    /// between two wakes. Such time is not a stall ([`pause`]).
+    #[serde(default, skip_serializing_if = "Duration::is_zero")]
+    pub paused: Duration,
 }
 
 /// A copy of the totals, for the SQL page.
@@ -367,10 +373,59 @@ thread_local! {
 pub struct Profiler {
     book: Mutex<Book>,
     slow_us: AtomicU64,
+    watch: Mutex<pause::Watch>,
 }
 
-/// The profiler of the process.
-static GLOBAL: LazyLock<Arc<Profiler>> = LazyLock::new(|| Arc::new(Profiler::new(DEFAULT_SLOW)));
+/// The profiler of the process. A thread notes the time for its
+/// [`pause::Watch`].
+static GLOBAL: LazyLock<Arc<Profiler>> = LazyLock::new(|| {
+    let profiler = Arc::new(Profiler::new(DEFAULT_SLOW));
+    let watched = Arc::downgrade(&profiler);
+    let spawned = std::thread::Builder::new()
+        .name(String::from("lg-pause-watch"))
+        .spawn(move || {
+            while let Some(profiler) = watched.upgrade() {
+                profiler.note_time(Instant::now());
+                drop(profiler);
+                std::thread::sleep(pause::TICK);
+            }
+        });
+    if let Err(error) = spawned {
+        // The profile works without the watch. A slow call then does not
+        // say whether the process paused.
+        tracing::warn!(target: "littleguy::sql", %error, "the pause watch did not start");
+    }
+    profiler
+});
+
+/// Fails a test whose store call at `site` held the connection of `db`
+/// past [`HOLD_LIMIT`], less the `paused` time.
+///
+/// A store call takes a closure that is not `async`, so it cannot hold the
+/// connection across an await. It can still block on something other
+/// than SQLite, and every other call of the stores waits behind it.
+///
+/// # Panics
+///
+/// In a test, or with [`STRICT_VAR`] set to `1`, it panics on such a hold.
+#[track_caller]
+pub fn check_hold(db: DbName, site: &Location<'_>, held: Duration, paused: Duration) {
+    let stalled = held.saturating_sub(paused);
+    assert!(
+        !strict() || stalled <= HOLD_LIMIT,
+        "the {db} call at {} held the connection for {} ms. A store call runs \
+         SQL only, and every other call waits for it (ADR sql-profiling).",
+        short_site(site),
+        stalled.as_millis(),
+    );
+}
+
+/// The longest that a store call may hold its connection in a test, or
+/// with [`STRICT_VAR`] set.
+///
+/// The time that the process stood still does not count. The busy timeout of a write is 5 s, so a longer hold is a
+/// call that blocks on something other than SQLite.
+pub const HOLD_LIMIT: Duration = Duration::from_secs(10);
 
 /// The profiler of the process. Each store of littleguy reports to it.
 #[must_use]
@@ -425,6 +480,7 @@ impl Profiler {
         let profiler = Self {
             book: Mutex::new(Book::default()),
             slow_us: AtomicU64::new(0),
+            watch: Mutex::new(pause::Watch::new(Instant::now())),
         };
         profiler.set_slow(slow);
         profiler.reset();
@@ -433,6 +489,30 @@ impl Profiler {
 
     fn book(&self) -> std::sync::MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes the time `now` for the pause watch. The watch thread of
+    /// [`global`] calls it each [`pause::TICK`].
+    pub fn note_time(&self, now: Instant) {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(now);
+    }
+
+    /// How much of the `took` before `end` the process stood still.
+    fn paused_before(&self, end: Instant, took: Duration) -> Duration {
+        end.checked_sub(took)
+            .map_or(Duration::ZERO, |start| self.paused_within(start, end))
+    }
+
+    /// How much of the span from `start` to `end` the process stood still.
+    #[must_use]
+    pub fn paused_within(&self, start: Instant, end: Instant) -> Duration {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .paused_within(start, end)
     }
 
     /// Sets the slow threshold.
@@ -525,6 +605,11 @@ impl Profiler {
             return;
         }
         let slow = took >= self.slow();
+        let paused = if slow {
+            self.paused_before(Instant::now(), took)
+        } else {
+            Duration::ZERO
+        };
         let site = SITE.with(std::cell::Cell::get);
         let mut book = self.book();
         let full = book.statements.len() >= MAX_STATEMENTS;
@@ -572,6 +657,7 @@ impl Profiler {
                 kind: SlowKind::Statement(text),
                 took,
                 site,
+                paused,
             });
         }
     }
@@ -586,6 +672,12 @@ impl Profiler {
         held: Duration,
     ) {
         let slow = self.slow();
+        // The call held the connection up to now, and waited before that.
+        let end = Instant::now();
+        let paused_held = self.paused_before(end, held);
+        let paused_wait = end
+            .checked_sub(held)
+            .map_or(Duration::ZERO, |end| self.paused_before(end, waited));
         let mut book = self.book();
         let total = book.dbs.entry(db).or_default();
         total.calls = total.calls.saturating_add(1);
@@ -608,13 +700,17 @@ impl Profiler {
         stat.held = stat.held.saturating_add(held);
         stat.max_held = stat.max_held.max(held);
         stat.max_wait = stat.max_wait.max(waited);
-        for (kind, took) in [(SlowKind::Wait, waited), (SlowKind::Call, held)] {
+        for (kind, took, paused) in [
+            (SlowKind::Wait, waited, paused_wait),
+            (SlowKind::Call, held, paused_held),
+        ] {
             if took >= slow {
                 let site = short_site(site);
                 tracing::warn!(
                     target: "littleguy::sql",
                     db = db.as_str(),
                     ms = took.as_millis(),
+                    paused_ms = paused.as_millis(),
                     site = %site,
                     "slow store call ({})",
                     if kind == SlowKind::Wait { "waited" } else { "held" }
@@ -625,6 +721,7 @@ impl Profiler {
                     kind,
                     took,
                     site: Some(site),
+                    paused,
                 });
             }
         }
@@ -650,7 +747,16 @@ impl Profiler {
         }
         SITE.with(|cell| cell.set(previous));
         self.call(db, site, waited, held);
+        if !std::thread::panicking() {
+            check_hold(db, site, held, self.paused_before(Instant::now(), held));
+        }
         answer
+    }
+
+    /// Replaces the pause watch, for tests.
+    #[cfg(test)]
+    fn set_watch(&self, watch: pause::Watch) {
+        *self.watch.lock().unwrap_or_else(PoisonError::into_inner) = watch;
     }
 
     /// Reads the plan of each new statement of `db` on `conn`.

@@ -84,6 +84,33 @@ schema version. Four reads change:
   `user_version`. A test checks that a write leaves no `-journal` file and
   that a second open writes nothing. The memory sample also writes on the
   blocking pool, so a stalled write holds no runtime worker.
+- **The shared tenant database.** A fleet agent keeps its stores in the
+  tenant database, and each call opens its own connection
+  (`connect_shared`). That connection kept the default `synchronous =
+  FULL`, which syncs the WAL at each commit. On a Sprite the COMMITs of
+  the fetch log, the memory samples, the council marks and the plans took
+  50 ms to 1.5 s, and every store call waited behind them. The shared
+  connections now use `synchronous = NORMAL`, as `memory.db` does. The
+  replication still checkpoints, and a crash of the process loses no
+  commit. A test checks the mode.
+- **Sprite pauses.** A Sprite stops the whole machine between wakes. A
+  call in flight at the stop counts the stopped minutes, so the slow log
+  showed holds of 600 s and 1,800 s that stalled nothing. A thread notes
+  the time each second (`sql_profile::pause`). A gap past 6 s is a pause.
+  Each slow entry records how much of it was a pause, and the SQL page
+  says so.
+- **A bound on a hold.** A store call takes a closure that is not
+  `async`, so it cannot hold the connection across an await. It can still
+  block on something other than SQLite. In a test, or with
+  `LG_SQL_STRICT=1`, a call that holds the connection past
+  `HOLD_LIMIT` (10 s), less any pause, panics.
+- **The state of the assistant.** The owner pages read it from the
+  runtime database with a walk of the run's events, newest first, with
+  `json_extract` on each. That took 0.3 s to 1.5 s. The daemon now keeps
+  a `StateReader` with its connection, the running run and the newest
+  snapshot, and walks only the events after its last read. The engine
+  gains the `harvest_entity_state` projection on SQLite in
+  autumn-harvest#3088. littleguy reads it after the engine upgrade.
 
 ## Consequences
 

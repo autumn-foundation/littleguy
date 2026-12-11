@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::runtime_state::{EntityState, entity_state};
+use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
 
@@ -46,6 +46,8 @@ pub struct View {
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
     pub(super) runtime: PathBuf,
+    /// The reader of the state of the assistant, which the daemon keeps.
+    pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
@@ -201,12 +203,61 @@ impl View {
         })
     }
 
+    /// The turns of the owner that hold `words` (ADR
+    /// `the-owner-finds-a-past-conversation`).
+    #[cfg(feature = "history-find")]
+    fn find_past(&self, words: &str) -> Result<Response> {
+        super::history::find(&self.runtime, &self.assistant, words)
+    }
+
+    /// The find is off in a build without it.
+    #[cfg(not(feature = "history-find"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the find reads the runtime database of the view, which can fail"
+    )]
+    fn find_past(&self, _words: &str) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("finding past conversations", "history-find"),
+        })
+    }
+
     /// The look-ahead or the look-back list, for a request of either.
     /// `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
+            _ => None,
+        }
+    }
+
+    /// The past conversations (ADR 0039): the list, one conversation, or
+    /// a find. `None` for any other request.
+    fn past(&self, request: &Request) -> Option<Result<Response>> {
+        match request {
+            #[cfg(feature = "history")]
+            Request::Conversations => Some(super::history::listing(
+                &self.config,
+                &self.runtime,
+                &self.assistant,
+            )),
+            #[cfg(feature = "history")]
+            Request::Conversation { id } => Some(super::history::conversation(
+                &self.runtime,
+                &self.assistant,
+                *id,
+            )),
+            #[cfg(not(feature = "history"))]
+            Request::Conversations => Some(Ok(Response::Off {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            #[cfg(not(feature = "history"))]
+            Request::Conversation { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            Request::FindPast { words } => Some(self.find_past(words)),
             _ => None,
         }
     }
@@ -244,22 +295,9 @@ impl View {
                     Err(error) => Err(error),
                 }
             }
-            #[cfg(feature = "history")]
-            Request::Conversations => {
-                super::history::listing(&self.config, &self.runtime, &self.assistant)
+            Request::Conversations | Request::Conversation { .. } | Request::FindPast { .. } => {
+                return self.past(request);
             }
-            #[cfg(feature = "history")]
-            Request::Conversation { id } => {
-                super::history::conversation(&self.runtime, &self.assistant, *id)
-            }
-            #[cfg(not(feature = "history"))]
-            Request::Conversations => Ok(Response::Off {
-                message: crate::features::missing("past conversations", "history"),
-            }),
-            #[cfg(not(feature = "history"))]
-            Request::Conversation { .. } => Ok(Response::Error {
-                message: crate::features::missing("past conversations", "history"),
-            }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
@@ -373,7 +411,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -444,11 +482,15 @@ pub(super) enum Committed {
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
-pub(super) fn committed_state(db: &std::path::Path, id: &AgentId) -> Result<Committed> {
+pub(super) fn committed_state(
+    reader: &StateReader,
+    db: &std::path::Path,
+    id: &AgentId,
+) -> Result<Committed> {
     if !db.exists() {
         return Ok(Committed::NoRun);
     }
-    let read = entity_state(
+    let read = reader.read(
         db,
         autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id.as_str(),

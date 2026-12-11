@@ -1017,6 +1017,11 @@ pub fn connect_shared(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     // A connection that closes last does not checkpoint either.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    // The default FULL syncs the WAL at each commit. On a Sprite one sync
+    // took 50 ms to 1.5 s, and every store call waited behind it. In WAL
+    // mode NORMAL syncs at the checkpoint, which the replication runs. A
+    // crash of the process loses no commit, as in `memory.db`.
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
     Ok(conn)
 }
 

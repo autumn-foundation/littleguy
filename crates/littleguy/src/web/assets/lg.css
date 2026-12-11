@@ -780,6 +780,23 @@ ul.conversations .partial {
   color: var(--muted);
 }
 
+/* The find box of the History page (ADR the-owner-finds-a-past-conversation). */
+form.find {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+}
+
+form.find input[type="search"] {
+  flex: 1;
+}
+
+ul.conversations.found mark {
+  background: var(--mark, #fde68a);
+  color: inherit;
+  border-radius: 0.2em;
+}
+
 main.past .past-head {
   margin: 0.5rem auto;
   max-width: 48rem;

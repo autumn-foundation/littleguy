@@ -18,8 +18,8 @@
 //! `formal/verus/src/catalog.rs` proves that a hidden tool is always a
 //! catalog tool, and never a core or meta tool. It also proves that an
 //! unwrap reaches only an offered tool that the lens hides, in the exact
-//! form. Each body
-//! between the mirror markers matches the proof. `verus_mirror` fails when
+//! form. It proves that [`page`] lists each match once, in order. Each
+//! body between the mirror markers matches the proof. `verus_mirror` fails when
 //! they drift.
 
 /// The meta tool that finds catalog tools.
@@ -132,6 +132,40 @@ pub const fn lists_skill(lens_on: bool, kept: bool) -> bool {
     // mirror-end lists_skill
 }
 
+/// The default number of matches of a discover call with a query.
+pub const DEFAULT_LIMIT: usize = 20;
+
+/// The most matches of one discover call. A call with no query lists this
+/// many by default, so one call lists a catalog of this size whole.
+pub const MAX_LIMIT: usize = 100;
+
+/// The default number of matches of a discover call. A call with no query
+/// asks for the whole catalog, so it gets the most that one call holds.
+#[must_use]
+pub const fn default_limit(has_query: bool) -> usize {
+    if has_query { DEFAULT_LIMIT } else { MAX_LIMIT }
+}
+
+/// The page of a discover call: the start and the end of the window over
+/// `total` matches, from `offset`, of at most `limit` matches.
+///
+/// The next page starts at the end of this one. A page that ends before
+/// `total` holds `limit` matches. So pages that follow `end` list each
+/// match once, in order, and reach `total`. `formal/verus/src/catalog.rs`
+/// proves it.
+#[must_use]
+pub const fn page(total: usize, offset: usize, limit: usize) -> (usize, usize) {
+    // mirror-begin page
+    let start = if offset < total { offset } else { total };
+    let end = if limit < total - start {
+        start + limit
+    } else {
+        total
+    };
+    (start, end)
+    // mirror-end page
+}
+
 /// The fewest characters of a query word that matches a description.
 pub const MIN_TEXT_WORD: usize = 3;
 
@@ -143,6 +177,13 @@ fn words(query: &str) -> Vec<String> {
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect()
+}
+
+/// Whether `query` holds a word. A query with no word lists the whole
+/// catalog, as [`rank`] does.
+#[must_use]
+pub fn has_words(query: &str) -> bool {
+    !words(query).is_empty()
 }
 
 /// The positions of `items` that match `query`, best first.
@@ -251,6 +292,50 @@ mod tests {
         assert!(!is_skill_name("Triage"));
         assert!(!is_skill_name(""));
         assert!(!is_skill_name(&"x".repeat(65)));
+    }
+
+    #[test]
+    fn a_page_starts_at_the_offset_and_holds_the_limit() {
+        assert_eq!(page(33, 0, 20), (0, 20));
+        assert_eq!(page(33, 20, 20), (20, 33));
+        assert_eq!(page(33, 0, 100), (0, 33));
+    }
+
+    #[test]
+    fn a_page_past_the_end_is_empty() {
+        assert_eq!(page(33, 33, 20), (33, 33));
+        assert_eq!(page(33, 50, 20), (33, 33));
+        assert_eq!(page(0, 0, 20), (0, 0));
+    }
+
+    #[test]
+    fn a_call_with_no_query_asks_for_the_most() {
+        assert!(!has_words(""));
+        assert!(!has_words("  !? "));
+        assert!(has_words("mail"));
+        assert_eq!(default_limit(false), MAX_LIMIT);
+        assert_eq!(default_limit(true), DEFAULT_LIMIT);
+    }
+
+    proptest! {
+        /// Pages that follow `end` list each match once, in order.
+        #[test]
+        fn pages_list_each_match_once(total in 0usize..500, limit in 1usize..=MAX_LIMIT) {
+            let mut listed = Vec::new();
+            let mut offset = 0;
+            loop {
+                let (start, end) = page(total, offset, limit);
+                prop_assert_eq!(start, offset.min(total));
+                prop_assert!(end - start <= limit);
+                listed.extend(start..end);
+                if end == total {
+                    break;
+                }
+                prop_assert_eq!(end - start, limit);
+                offset = end;
+            }
+            prop_assert_eq!(listed, (0..total).collect::<Vec<_>>());
+        }
     }
 
     #[test]

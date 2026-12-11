@@ -23,19 +23,14 @@ use std::sync::Arc;
 use autumn_harvest_agent::skill::SKILLS_HEADING;
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
-    ContentPart, ErrorKind, LOAD_SKILL_TOOL, TokenUsage, Tool, ToolContext, ToolEffect,
+    ContentPart, LOAD_SKILL_TOOL, TokenUsage, Tool, ToolContext, ToolEffect,
 };
 use littleguy_core::catalog::{self as kernel, DISCOVER_SKILLS};
 use littleguy_models::prefix::split_snapshot;
 use serde_json::{Value, json};
 
+use crate::catalog::{Ask, discover_schema, more_hint};
 use crate::plans::SkillsDir;
-
-/// The default number of matches of `discover_skills`.
-pub const DEFAULT_LIMIT: usize = 20;
-
-/// The most matches of one `discover_skills` call.
-pub const MAX_LIMIT: usize = 100;
 
 /// The sentence of the engine listing after its heading.
 fn engine_sentence() -> String {
@@ -241,11 +236,6 @@ pub fn tool(skills: &SkillsDir) -> Arc<dyn Tool> {
     })
 }
 
-/// A tool error with `message`.
-fn refuse(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
-
 /// `discover_skills`: find skills by words.
 #[derive(Debug)]
 struct Discover {
@@ -255,19 +245,7 @@ struct Discover {
 
 impl Discover {
     fn run(&self, input: &Value) -> Result<Value, AgentError> {
-        let query = match input.get("query") {
-            None | Some(Value::Null) => "",
-            Some(Value::String(query)) => query,
-            Some(_) => return Err(refuse("`query` must be text")),
-        };
-        let limit = match input.get("limit") {
-            None | Some(Value::Null) => DEFAULT_LIMIT,
-            Some(value) => value
-                .as_u64()
-                .and_then(|limit| usize::try_from(limit).ok())
-                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
-                .ok_or_else(|| refuse(format!("`limit` must be from 1 to {MAX_LIMIT}")))?,
-        };
+        let ask = Ask::parse(input)?;
         let mut known: Vec<(String, String)> = self
             .skills
             .get()
@@ -283,14 +261,16 @@ impl Discover {
         // The engine lists skills in name order. The tool does too.
         known.sort();
         let found = kernel::rank(
-            query,
+            ask.query,
             known
                 .iter()
                 .map(|(name, about)| (name.as_str(), about.as_str())),
         );
+        let (start, end) = ask.page(found.len());
         let listed: Vec<Value> = found
+            .get(start..end)
+            .unwrap_or_default()
             .iter()
-            .take(limit)
             .filter_map(|index| known.get(*index))
             .map(|(name, about)| json!({"name": name, "description": about}))
             .collect();
@@ -299,11 +279,17 @@ impl Discover {
         } else if found.is_empty() {
             format!("No skill matches. Call {DISCOVER_SKILLS} with no query to list all.")
         } else {
-            format!("Call {LOAD_SKILL_TOOL} with a name to read the skill.")
+            let use_it = format!("Call {LOAD_SKILL_TOOL} with a name to read the skill.");
+            match more_hint(DISCOVER_SKILLS, start, end, found.len()) {
+                Some(more) => format!("{more} {use_it}"),
+                None => use_it,
+            }
         };
         Ok(json!({
             "skills": listed,
             "matches": found.len(),
+            "offset": start,
+            "more": found.len() - end,
             "catalog": known.len(),
             "next": next,
         }))
@@ -319,23 +305,12 @@ impl Tool for Discover {
         "Find a skill: know-how that you read with load_skill. The skill list in \
          your prompt shows only the core skills. Look here before a task that a \
          skill may cover. Give words to find in the name and the description. \
-         Give no query to list all skills."
+         Give no query to list all skills, up to 100 a call. When `more` is \
+         above 0, call again with the offset that `next` names."
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Words to find. Give no query to list all skills.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "The most matches to return. The default is 20.",
-                },
-            },
-        })
+        discover_schema("skills")
     }
 
     fn execute<'a>(

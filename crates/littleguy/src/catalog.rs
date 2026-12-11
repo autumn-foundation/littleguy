@@ -33,11 +33,7 @@ use littleguy_core::catalog::{
 };
 use serde_json::{Map, Value, json};
 
-/// The default number of matches of `discover_tools`.
-pub const DEFAULT_LIMIT: usize = 20;
-
-/// The most matches of one `discover_tools` call.
-pub const MAX_LIMIT: usize = 100;
+pub use littleguy_core::catalog::{DEFAULT_LIMIT, MAX_LIMIT};
 
 /// The most characters of one summary.
 pub const MAX_SUMMARY_CHARS: usize = 160;
@@ -198,6 +194,100 @@ fn text_field<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, AgentE
     }
 }
 
+/// The input of a discover call: `discover_tools` or `discover_skills`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask<'a> {
+    /// The words to find. Empty lists the whole catalog.
+    pub query: &'a str,
+    /// The most matches to return.
+    pub limit: usize,
+    /// The number of matches to skip.
+    pub offset: usize,
+}
+
+impl<'a> Ask<'a> {
+    /// The ask of `input`. A call with no query gets [`MAX_LIMIT`] by
+    /// default, so it lists a catalog of that size whole.
+    pub fn parse(input: &'a Value) -> Result<Self, AgentError> {
+        let query = text_field(input, "query")?.unwrap_or_default();
+        let limit = match input.get("limit") {
+            None | Some(Value::Null) => kernel::default_limit(kernel::has_words(query)),
+            Some(value) => value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+                .ok_or_else(|| refuse(format!("`limit` must be from 1 to {MAX_LIMIT}")))?,
+        };
+        let offset = match input.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(value) => value
+                .as_u64()
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or_else(|| refuse("`offset` must be a whole number, 0 or more"))?,
+        };
+        Ok(Self {
+            query,
+            limit,
+            offset,
+        })
+    }
+
+    /// The page of `total` matches that this ask lists.
+    pub const fn page(&self, total: usize) -> (usize, usize) {
+        kernel::page(total, self.offset, self.limit)
+    }
+}
+
+/// The hint of a page that lists `start..end` of `total` matches, when a
+/// match is left out. `tool` names the discover tool.
+pub fn more_hint(tool: &str, start: usize, end: usize, total: usize) -> Option<String> {
+    if end < total {
+        Some(format!(
+            "{} more. Call {tool} again with the same query and offset {end} to list them.",
+            total - end
+        ))
+    } else if start == end && total > 0 {
+        Some(format!(
+            "The offset is past the last match. Give an offset below {total}."
+        ))
+    } else {
+        None
+    }
+}
+
+/// The JSON schema of a discover tool: `query`, `limit` and `offset`.
+/// `what` names the items, such as "tools".
+pub fn discover_schema(what: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": format!(
+                    "Words to find. Give no query to list all {what}."
+                ),
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_LIMIT,
+                "description": format!(
+                    "The most {what} to return. The default is {MAX_LIMIT} with no \
+                     query, and {DEFAULT_LIMIT} with a query."
+                ),
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": format!(
+                    "The number of {what} to skip. To list the rest, give the offset \
+                     that `next` names. The default is 0."
+                ),
+            },
+        },
+    })
+}
+
 /// The three meta tools on `catalog`.
 #[must_use]
 pub fn tools(catalog: &Arc<Catalog>) -> Vec<Arc<dyn Tool>> {
@@ -222,19 +312,13 @@ struct Discover {
 
 impl Discover {
     fn run(&self, input: &Value) -> Result<Value, AgentError> {
-        let query = text_field(input, "query")?.unwrap_or_default();
-        let limit = match input.get("limit") {
-            None | Some(Value::Null) => DEFAULT_LIMIT,
-            Some(value) => value
-                .as_u64()
-                .and_then(|limit| usize::try_from(limit).ok())
-                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
-                .ok_or_else(|| refuse(format!("`limit` must be from 1 to {MAX_LIMIT}")))?,
-        };
-        let found = self.catalog.find(query);
+        let ask = Ask::parse(input)?;
+        let found = self.catalog.find(ask.query);
+        let (start, end) = ask.page(found.len());
         let tools: Vec<Value> = found
+            .get(start..end)
+            .unwrap_or_default()
             .iter()
-            .take(limit)
             .map(|entry| {
                 json!({
                     "name": entry.name(),
@@ -248,14 +332,20 @@ impl Discover {
         } else if found.is_empty() {
             format!("No tool matches. Call {DISCOVER_TOOLS} with no query to list all.")
         } else {
-            format!(
+            let use_it = format!(
                 "Call {DESCRIBE_TOOL} with a name to read its input schema. \
                  Then call {EXECUTE_TOOL} with the name and the arguments."
-            )
+            );
+            match more_hint(DISCOVER_TOOLS, start, end, found.len()) {
+                Some(more) => format!("{more} {use_it}"),
+                None => use_it,
+            }
         };
         Ok(json!({
             "tools": tools,
             "matches": found.len(),
+            "offset": start,
+            "more": found.len() - end,
             "catalog": self.catalog.entries.len(),
             "next": next,
         }))
@@ -270,26 +360,14 @@ impl Tool for Discover {
     fn description(&self) -> &'static str {
         "Find a tool that is not in your tool list. Many tools are in a catalog. \
          A prompt can name a catalog tool. Give words to find in the name and \
-         the description. Give no query to list all tools. The result shows the \
-         name, a summary and the effect of each match."
+         the description. Give no query to list the whole catalog, up to 100 \
+         tools a call. The result shows the name, a summary and the effect of \
+         each match. When `more` is above 0, call again with the offset that \
+         `next` names."
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Words to find. Give no query to list all tools.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_LIMIT,
-                    "description": "The most matches to return. The default is 20.",
-                },
-            },
-        })
+        discover_schema("tools")
     }
 
     fn execute<'a>(

@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use autumn_harvest_agent::{RunId, StopReason, ToolDefinition};
+use littleguy_core::catalog::{DEFAULT_LIMIT, MAX_LIMIT};
 use littleguy_models::prefix::MEMORY_HEAD;
 use proptest::prelude::*;
 
@@ -450,4 +451,71 @@ async fn discover_skills_refuses_a_bad_input() {
             "{input}: {text}"
         );
     }
+}
+
+fn skill_names(out: &Value) -> Vec<String> {
+    out["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Regression: a call with no query listed only the first 20 skills, but
+/// the description promised all of them. The engine takes at most
+/// `MAX_SKILLS` skills, so one call lists a full shelf.
+#[tokio::test]
+async fn discover_skills_with_no_query_lists_a_full_shelf_whole() {
+    let full = autumn_harvest_agent::skill::MAX_SKILLS;
+    assert!(full > DEFAULT_LIMIT && full <= MAX_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..full {
+        crate::skills::write(
+            dir.path(),
+            &format!("skill-{n:02}"),
+            "Do a thing.",
+            "1. Do it.",
+            "mark",
+        )
+        .unwrap();
+    }
+    let skills = SkillsDir::default();
+    skills.set(Some(dir.path().to_path_buf()));
+    let out = tool(&skills).execute(json!({}), &ctx()).await.unwrap();
+    assert_eq!(skill_names(&out).len(), full);
+    assert_eq!(out["more"], 0);
+}
+
+#[tokio::test]
+async fn discover_skills_pages_with_an_offset() {
+    let (_dir, skills) = shelf();
+    let found = tool(&skills);
+    let first = found.execute(json!({"limit": 2}), &ctx()).await.unwrap();
+    assert_eq!(skill_names(&first), ["refund", "triage-inbox"]);
+    assert_eq!(first["more"], 1);
+    let next = first["next"].as_str().unwrap();
+    assert!(next.contains("1 more"), "{next}");
+    assert!(next.contains("offset 2"), "{next}");
+    let rest = found
+        .execute(json!({"limit": 2, "offset": 2}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(skill_names(&rest), ["weekly-report"]);
+    assert_eq!(rest["offset"], 2);
+    assert_eq!(rest["more"], 0);
+    let past = found.execute(json!({"offset": 7}), &ctx()).await.unwrap();
+    assert_eq!(past["skills"], json!([]));
+    assert!(past["next"].as_str().unwrap().contains("below 3"));
+    assert!(found.execute(json!({"offset": -1}), &ctx()).await.is_err());
+}
+
+#[test]
+fn discover_skills_says_what_one_call_lists() {
+    let found = tool(&SkillsDir::default());
+    let about = found.description();
+    assert!(about.contains(&format!("up to {MAX_LIMIT}")), "{about}");
+    let schema = found.input_schema();
+    assert_eq!(schema["properties"]["limit"]["maximum"], MAX_LIMIT);
+    assert_eq!(schema["properties"]["offset"]["minimum"], 0);
 }

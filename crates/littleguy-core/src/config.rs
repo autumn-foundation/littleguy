@@ -3,10 +3,11 @@
 //! ```toml
 //! owner = "mark"
 //! system = "You are littleguy, a helpful assistant."
-//! window = 40
+//! window = 80
 //! max_request_bytes = 600000
 //! clock = true
 //! mask_tool_results_over = 1000
+//! steady_window = true
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
@@ -198,6 +199,14 @@
 //! answered the message that called it. The default is 1000. Set it to 0 to
 //! send each result in full.
 //!
+//! `steady_window` keeps the head of the window still for several messages
+//! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
+//! at the end of each message once the window is full, so the provider
+//! cache of the conversation misses each time. With the switch on, the
+//! model sees the window from an older user message on, and that head
+//! jumps by about half the window at a time. It is on by default. Set
+//! `steady_window = false` to send the whole window each time.
+//!
 //! The `[compaction]` section turns on compaction (ADR 0043). When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
 //! notes of at most `notes_bytes` bytes. Then the engine resets the window
@@ -211,7 +220,10 @@
 //! With no value, the call has no ceiling. `max_tokens_per_item` and
 //! `max_steps_per_item` bound each source run. `concurrency`
 //! runs that many sources at the same time, 1 by default. `max_items`
-//! bounds the sources of one call.
+//! bounds the sources of one call. With a `concurrency` over 1, the first
+//! call of each wave goes alone and warms the cache for the others (ADR
+//! `a-leader-warms-the-cache`). `warm_first = false` turns that off, and a
+//! follower waits `warm_wait_secs` at most, 120 by default.
 //!
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
@@ -322,7 +334,7 @@ pub const DEFAULT_SYSTEM: &str = concat!(
 );
 
 /// The transcript bound when the config names none, in messages.
-pub const DEFAULT_WINDOW: u32 = 40;
+pub const DEFAULT_WINDOW: u32 = 80;
 
 /// The default size in characters over which an old tool result is masked.
 ///
@@ -2080,7 +2092,19 @@ pub struct ResearchConfig {
     pub concurrency: std::num::NonZeroU32,
     /// The most sources of one call. `None` keeps the engine bound.
     pub max_items: Option<std::num::NonZeroU32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start (ADR `a-leader-warms-the-cache`).
+    /// On by default.
+    pub warm_first: bool,
+    /// The longest time that a source run waits for the first call of its
+    /// wave. [`DEFAULT_WARM_WAIT_SECS`] by default.
+    pub warm_wait: std::time::Duration,
 }
+
+/// The seconds that a source run waits at most for the first call of its
+/// wave, when `[research]` sets no `warm_wait_secs`. A slow first answer
+/// then costs a wave this much time at most.
+pub const DEFAULT_WARM_WAIT_SECS: u64 = 120;
 
 /// The settings of the research tool (ADR 0044). Every bound is the
 /// owner's, and no bound has a default of its own (ADR 0034).
@@ -2098,6 +2122,13 @@ struct RawResearch {
     concurrency: Option<u32>,
     /// The most sources of one call. When unset, it keeps the engine bound.
     max_items: Option<u32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start. The others then read the tools and
+    /// the system prompt from the cache. When unset, it is on.
+    warm_first: Option<bool>,
+    /// The longest time, in seconds, that a source run waits for the first
+    /// call of its wave. When unset, it is 120.
+    warm_wait_secs: Option<u32>,
 }
 
 /// A bound that is unset, or at least 1.
@@ -2136,6 +2167,11 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
         max_steps_per_item: at_least_one(raw.max_steps_per_item, "max_steps_per_item")?,
         concurrency,
         max_items,
+        warm_first: raw.warm_first.unwrap_or(true),
+        warm_wait: std::time::Duration::from_secs(
+            at_least_one(raw.warm_wait_secs, "warm_wait_secs")?
+                .map_or(DEFAULT_WARM_WAIT_SECS, |secs| u64::from(secs.get())),
+        ),
     })
 }
 
@@ -3173,6 +3209,11 @@ struct Raw {
     /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
     /// result in full.
     mask_tool_results_over: Option<u32>,
+    /// Keep the head of the window still, and move it by about half the
+    /// window at a time, so the provider cache of the conversation holds
+    /// across messages (ADR `the-window-moves-in-halves`). When unset, it
+    /// is on. False sends the whole window each time.
+    steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3886,6 +3927,10 @@ pub struct Config {
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,
+    /// The switch of the steady window head (ADR
+    /// `the-window-moves-in-halves`). `None` is the default, which is on.
+    /// A build without the `steady-window` feature refuses `Some(true)`.
+    pub steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3984,6 +4029,13 @@ impl Config {
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
     }
 
+    /// Whether the head of the window moves in halves: on unless
+    /// `steady_window = false` (ADR `the-window-moves-in-halves`).
+    #[must_use]
+    pub fn steady_window_on(&self) -> bool {
+        self.steady_window != Some(false)
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -3996,6 +4048,7 @@ impl Config {
             max_request_bytes: None,
             clock: None,
             mask_tool_results_over: None,
+            steady_window: None,
             compaction: None,
             research: None,
             discord: DiscordConfig::default(),
@@ -4089,6 +4142,7 @@ impl Config {
             max_request_bytes,
             clock: raw.clock,
             mask_tool_results_over: raw.mask_tool_results_over,
+            steady_window: raw.steady_window,
             compaction: compaction_section,
             research: research_section,
             discord: DiscordConfig {
@@ -5572,6 +5626,20 @@ mod tests {
     }
 
     #[test]
+    fn the_window_holds_80_messages_and_moves_in_halves_by_default() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.window, 80);
+        assert_eq!(bare.steady_window, None);
+        assert!(bare.steady_window_on());
+        let on = Config::parse("owner = \"mark\"\nsteady_window = true").unwrap();
+        assert_eq!(on.steady_window, Some(true));
+        assert!(on.steady_window_on());
+        let off = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
+        assert!(!off.steady_window_on());
+        assert!(Config::parse("owner = \"mark\"\nsteady_window = 1").is_err());
+    }
+
+    #[test]
     fn the_request_cap_is_the_owners_call() {
         let bare = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(bare.max_request_bytes, None, "the engine cap by default");
@@ -5614,6 +5682,27 @@ mod tests {
             "one source at a time, as in the engine"
         );
         assert_eq!(set.max_items, None, "the engine bound");
+        assert!(set.warm_first, "a leader warms the cache by default");
+        assert_eq!(
+            set.warm_wait,
+            std::time::Duration::from_secs(DEFAULT_WARM_WAIT_SECS)
+        );
+        assert_eq!(DEFAULT_WARM_WAIT_SECS, 120);
+    }
+
+    #[test]
+    fn the_research_section_reads_the_warm_switch_and_wait() {
+        let set =
+            Config::parse("owner = \"mark\"\n[research]\nwarm_first = false\nwarm_wait_secs = 30")
+                .unwrap()
+                .research
+                .unwrap();
+        assert!(!set.warm_first);
+        assert_eq!(set.warm_wait, std::time::Duration::from_secs(30));
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[research]\nwarm_wait_secs = 0"),
+            Err(ConfigError::ResearchZero("warm_wait_secs"))
+        ));
     }
 
     #[test]

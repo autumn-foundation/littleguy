@@ -92,6 +92,7 @@ mod reflection;
 mod research;
 #[cfg(feature = "self-debug")]
 mod runlog;
+mod same_tools;
 mod sandbox;
 #[cfg(feature = "scripts")]
 mod scripts;
@@ -99,6 +100,8 @@ mod scripts;
 mod skills;
 mod sprite_task;
 mod stamp;
+#[cfg(feature = "steady-window")]
+mod steady_window;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
@@ -108,6 +111,8 @@ mod tools;
 mod trace;
 mod unread;
 mod wake;
+#[cfg(feature = "research")]
+mod warm;
 mod web;
 
 use std::path::{Path, PathBuf};

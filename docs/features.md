@@ -75,14 +75,14 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `tracing` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `sha2`, `tracing` |
 | `otel` | yes | `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or any collector. Each hook, chat and wake is one trace, through the engine and each model and tool call (ADR `opentelemetry`). | `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `reqwest_otlp`, `rustls`, `tracing`, `tracing-opentelemetry`, `autumn-web/telemetry-otlp` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `projects` | no | `[projects]`: checkouts that littleguy codes in. The daemon clones and pushes through the git proxy of zerg, the model reads and edits the files, pushes `lg/<agent>/` branches and opens draft PRs (ADR `coding-in-a-project`). Needs `patches` for its edit kernel. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
 | `reflection` | yes | The reflection after a memory consolidation pass: the assistant files ideas and drafts skills from what the pass learned. | none |
-| `research` | yes | `[research]`: the `sweep` tool reads many sources in read-only `research` runs and returns one short row per source (ADR 0044). It adds no crate. | none |
+| `research` | yes | `[research]`: the `sweep` tool reads many sources in read-only `research` runs and returns one short row per source (ADR 0044). The first call of a wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It adds `sha2` for the key of the prefix. | `sha2` |
 | `sandbox` | yes | The `run_code` tool and `[sandbox]`. | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `scripts` | yes | `[scripts]`: `propose_script`, `run_script` and the Scripts tab. The owner accepts a script once, and a tick may run it (ADR 0046). Needs `sandbox`. | `sha2`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `sealed-keys` | yes | `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in house-keys.json, so the environment holds one secret (ADR 0040). | `san-mateo` |
@@ -91,6 +91,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. | none |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
+| `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
 
@@ -115,7 +116,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 |---|---|---|---|
 | `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
 | `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `tracing` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `sha2`, `tracing` |
 
 ### `littleguy-stores`
 

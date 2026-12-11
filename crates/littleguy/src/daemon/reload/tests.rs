@@ -189,6 +189,16 @@ fn a_reload_refuses_a_switch_that_this_build_leaves_out() {
     assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "clock"));
     config.clock = Some(false);
     assert!(refuse_left_out(&config).is_ok(), "the clock may be off");
+    config.steady_window = Some(true);
+    assert_eq!(
+        refuse_left_out(&config).is_ok(),
+        cfg!(feature = "steady-window")
+    );
+    config.steady_window = Some(false);
+    assert!(
+        refuse_left_out(&config).is_ok(),
+        "the head may move each time"
+    );
     config.tools.catalog = Some(true);
     assert_eq!(refuse_left_out(&config).is_ok(), cfg!(feature = "catalog"));
     config.tools.catalog = Some(false);

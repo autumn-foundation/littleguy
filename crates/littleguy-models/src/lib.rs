@@ -23,6 +23,9 @@ pub mod offline;
 #[cfg(feature = "openai")]
 pub mod openai;
 pub mod prefix;
+pub mod price;
+#[cfg(feature = "claude")]
+mod recent;
 #[cfg(feature = "claude")]
 mod turn_store;
 

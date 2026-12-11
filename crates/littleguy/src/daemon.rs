@@ -73,6 +73,40 @@ fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
     model
 }
 
+/// `model` with the head of the window moving in halves, when the build
+/// has the `steady-window` feature and the config does not turn it off
+/// (ADR `the-window-moves-in-halves`).
+#[cfg(feature = "steady-window")]
+fn steady(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    crate::steady_window::wrap(model, config.steady_window_on().then_some(config.window))
+}
+
+/// A build without the `steady-window` feature sends the whole window.
+#[cfg(not(feature = "steady-window"))]
+fn steady(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
+/// `model` with the first calls of a research wave behind one leader, when
+/// the build has the `research` feature and `[research]` turns it on (ADR
+/// `a-leader-warms-the-cache`). It wraps the provider of the main model
+/// only, so its key is the prefix as sent. The batch model has no gate: a
+/// batch call does not stream, and it waits for its batch anyway.
+#[cfg(feature = "research")]
+fn warmed(model: &Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    let model = Arc::clone(model);
+    match config.research.as_ref().and_then(crate::warm::wait_of) {
+        Some(wait) => crate::warm::wrap(model, wait),
+        None => model,
+    }
+}
+
+/// A build without the `research` feature runs no research wave.
+#[cfg(not(feature = "research"))]
+fn warmed(model: &Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    Arc::clone(model)
+}
+
 /// `model` behind the lens of the catalog of `tools`, when the build has
 /// the `catalog` feature (ADR `tools-behind-a-catalog`). With the catalog
 /// off, the lens only restores a marked history.
@@ -86,6 +120,39 @@ fn lensed(model: Arc<dyn AgentModel>, tools: &crate::tools::Tools) -> Arc<dyn Ag
 #[cfg(not(feature = "catalog"))]
 fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
     model
+}
+
+/// `provider` under the wrappers that every model of the harness gets.
+///
+/// With a memory store, a chat carries the memory tool first. A tick shows
+/// it too, so the two share the cache from byte 0. That wrapper sits next
+/// to the provider, under every wrapper that reads the request (ADR
+/// `a-tick-shows-the-chat-tools`). The profile stays out of the system
+/// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
+/// and the lens sit inside the mask and the recap, so the mask reads the
+/// whole window and both see the real tool names (ADRs
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`).
+fn stacked(
+    provider: Arc<dyn AgentModel>,
+    shows_memory: bool,
+    config: &Config,
+    tools: &crate::tools::Tools,
+) -> Arc<dyn AgentModel> {
+    let provider = if shows_memory {
+        crate::same_tools::wrap(provider)
+    } else {
+        provider
+    };
+    recapped(
+        masked(
+            steady(
+                lensed(crate::owner_profile::wrap(provider, &config.user), tools),
+                config,
+            ),
+            config,
+        ),
+        config,
+    )
 }
 
 /// `model` with the recap of a context reset, when the build has the
@@ -281,38 +348,22 @@ pub fn harness(
     if keep_notes || writes || tidy {
         profile = tick_base(profile, keep_notes || tidy, writes);
     }
-    // The profile stays out of the system prompt, so a refine overlay
-    // cannot drop it (ADR 0066). The lens sits inside the mask and the
-    // recap, so both see the real tool names (ADR `tools-behind-a-catalog`).
-    let model = recapped(
-        masked(
-            lensed(
-                crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
-                &tools,
-            ),
-            config,
-        ),
-        config,
-    );
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
-    let mut harness = AgentHarness::new(model).tool_output_limit(usize::MAX);
+    let mut harness = AgentHarness::new(stacked(
+        warmed(&models.main, config),
+        memory.is_some(),
+        config,
+        &tools,
+    ))
+    .tool_output_limit(usize::MAX);
     // The unattended calls run on the batch model, when the owner turned
     // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
     // the owner too.
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            recapped(
-                masked(
-                    lensed(
-                        crate::owner_profile::wrap(Arc::clone(batch), &config.user),
-                        &tools,
-                    ),
-                    config,
-                ),
-                config,
-            ),
+            stacked(Arc::clone(batch), memory.is_some(), config, &tools),
         );
     }
     let unattended = models.unattended();
@@ -8885,6 +8936,8 @@ mod tests {
     mod batch;
     #[cfg(feature = "catalog")]
     mod catalog;
+    #[cfg(feature = "claude")]
+    mod claude;
     #[cfg(all(
         feature = "memory-cleanup",
         any(feature = "discord", feature = "sandbox")

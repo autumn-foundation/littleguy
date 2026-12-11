@@ -5,8 +5,11 @@
 //! changes only at a reload. A provider that caches only at a breakpoint
 //! needs one after Tier 0, or each memory edit misses the cache for all of it
 //! (ADR `a-frozen-prefix-for-the-cache`). The Claude adapter and the
-//! OpenRouter route to such a provider both use [`system_blocks`].
+//! OpenRouter route to such a provider both use [`split_snapshot`]. The
+//! Claude adapter moves the snapshot to a message when the model takes one
+//! (ADR `the-memory-snapshot-follows-the-message`).
 
+use autumn_harvest_agent::{ChatRequest, ChatRole};
 use serde_json::{Value, json};
 
 /// The start of the memory snapshot that the engine appends to the system
@@ -18,12 +21,19 @@ pub const MEMORY_HEAD: &str = "## Memory\nYour own notes";
 /// last request that read or wrote it.
 ///
 /// A one-hour entry costs twice the input price to write, and a
-/// five-minute entry costs 1.25 times. A read costs a tenth or less.
+/// five-minute entry costs 1.25 times. A read costs 0.05 times the input
+/// price on Opus 5.5, and a tenth or less on the other models.
 /// An agent that waits more than five minutes between calls, as an owner
 /// who reads before they answer does, misses a five-minute entry and
 /// writes Tier 0 again. So a one-hour entry pays for itself at the second
 /// call that comes after five minutes and within the hour (ADR
 /// `a-frozen-prefix-for-the-cache`).
+///
+/// The hit rate is measured: each model span records
+/// `gen_ai.usage.cache_read.input_tokens`,
+/// `gen_ai.usage.cache_creation.input_tokens` and `lg.cache.miss_reason`,
+/// and the metric `lg.model.cache.tokens` sums the reads and writes (ADR
+/// `the-cache-is-measured-and-priced`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CacheTtl {
     /// The provider default of five minutes.
@@ -46,6 +56,64 @@ impl CacheTtl {
     }
 }
 
+/// Whether a later message can extend the conversation of `request`: it
+/// offers tools or holds an answer.
+///
+/// A request with no tool and no answer asks one question and gets one
+/// reply, as the reviewer, the consolidation pass and the refine proposer
+/// ask. No later request starts with its messages. So a mark on them
+/// writes the cache at 1.25 times the input price or more, and nothing
+/// reads it (ADR `the-conversation-is-cached-across-messages`).
+#[must_use]
+pub fn converses(request: &ChatRequest) -> bool {
+    !request.tools.is_empty()
+        || request
+            .messages
+            .iter()
+            .any(|message| message.role == ChatRole::Assistant)
+}
+
+/// Whether another request can read the cache of the messages of
+/// `request`.
+///
+/// A later message can extend them ([`converses`]), or the request is a
+/// draw. The sibling draws of a council ask the same messages within
+/// seconds, so they read the write of the first draw.
+///
+/// A request that is not extendable is one-shot. It carries the Tier 0
+/// mark alone, because Tier 0 is shared with the other requests of the
+/// agent.
+#[must_use]
+pub fn extendable(request: &ChatRequest) -> bool {
+    converses(request) || request.draw.is_some()
+}
+
+/// The system text `text` split into Tier 0 and the memory snapshot.
+///
+/// The engine builds one system prompt: the system text, the skill listing,
+/// then the memory snapshot. The last [`MEMORY_HEAD`] at the start of the
+/// text or after a blank line starts the snapshot, because the engine always
+/// appends it last. A head quoted earlier stays in Tier 0. Tier 0 loses the
+/// blank line before the snapshot. A text with no snapshot is all Tier 0.
+///
+/// [`system_blocks`] and the Claude adapter both split here, so the split
+/// is defined once (ADR `the-memory-snapshot-follows-the-message`).
+#[must_use]
+pub fn split_snapshot(text: &str) -> (&str, &str) {
+    let split = if text.starts_with(MEMORY_HEAD) {
+        Some(0)
+    } else {
+        text.rfind(&format!("\n\n{MEMORY_HEAD}"))
+            .map(|index| index + "\n\n".len())
+    };
+    let Some(index) = split else {
+        return (text, "");
+    };
+    let (frozen, snapshot) = text.split_at(index);
+    // The join put a blank line before the snapshot. Two parts need none.
+    (frozen.strip_suffix("\n\n").unwrap_or(frozen), snapshot)
+}
+
 /// The system prompt of a request as text blocks, or `None` when it holds
 /// no text.
 ///
@@ -59,29 +127,24 @@ impl CacheTtl {
 /// on, and the tools and Tier 0 still read from it
 /// (ADR `a-frozen-prefix-for-the-cache`).
 ///
-/// The last [`MEMORY_HEAD`] starts the snapshot, because the engine always
-/// appends it last. A prompt with no snapshot is one block with the
-/// breakpoint. A prompt that is all snapshot is one block with none.
-/// The breakpoint keeps Tier 0 for `ttl`.
+/// [`split_snapshot`] makes the split. A prompt with no snapshot is one
+/// block with the breakpoint. A prompt that is all snapshot is one block
+/// with none. The breakpoint keeps Tier 0 for `ttl`.
 #[must_use]
 pub fn system_blocks(system: &[&str], ttl: CacheTtl) -> Option<Value> {
     let text = system.join("\n\n");
-    if text.is_empty() {
-        return None;
-    }
-    let split = if text.starts_with(MEMORY_HEAD) {
-        Some(0)
-    } else {
-        text.rfind(&format!("\n\n{MEMORY_HEAD}"))
-            .map(|index| index + "\n\n".len())
-    };
-    let (frozen, snapshot) = split.map_or((text.as_str(), ""), |index| text.split_at(index));
-    // The join put a blank line before the snapshot. Two blocks need none.
-    let frozen = if snapshot.is_empty() {
-        frozen
-    } else {
-        frozen.strip_suffix("\n\n").unwrap_or(frozen)
-    };
+    let (frozen, snapshot) = split_snapshot(&text);
+    prefix_blocks(frozen, snapshot, ttl)
+}
+
+/// The blocks of a system prompt with the Tier 0 text `frozen` and the
+/// memory snapshot `snapshot`, or `None` when both are empty.
+///
+/// Tier 0 carries the breakpoint that keeps it for `ttl`. The snapshot
+/// carries none. An empty part has no block. The Claude adapter passes an
+/// empty snapshot when the snapshot goes in a message instead.
+#[must_use]
+pub fn prefix_blocks(frozen: &str, snapshot: &str, ttl: CacheTtl) -> Option<Value> {
     let mut blocks = Vec::with_capacity(2);
     if !frozen.is_empty() {
         blocks.push(json!({
@@ -199,6 +262,68 @@ mod tests {
         assert_eq!(got, vec![(quoted, true), (memory, false)]);
     }
 
+    #[test]
+    fn the_split_gives_tier_0_and_the_snapshot_that_the_blocks_hold() {
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let memory = snapshot(SnapshotAccess::Edit, "x");
+        let prompt = format!("Be brief.\n\n{memory}");
+        assert_eq!(split_snapshot(&prompt), ("Be brief.", memory.as_str()));
+        assert_eq!(split_snapshot("Be brief."), ("Be brief.", ""));
+        assert_eq!(split_snapshot(&memory), ("", memory.as_str()));
+        assert_eq!(split_snapshot(""), ("", ""));
+        // The quoted head stays in Tier 0, as in the blocks.
+        let quoted = format!("Say {MEMORY_HEAD:?}.\n\n{MEMORY_HEAD} here too.");
+        let prompt = format!("{quoted}\n\n{memory}");
+        assert_eq!(split_snapshot(&prompt), (quoted.as_str(), memory.as_str()));
+        // Tier 0 alone is one marked block, even when it quotes the head.
+        let tier_0 = prefix_blocks(&quoted, "", CacheTtl::OneHour).unwrap();
+        assert_eq!(tier_0.as_array().unwrap().len(), 1);
+        assert_eq!(tier_0[0]["text"], quoted.as_str());
+        assert!(prefix_blocks("", "", CacheTtl::OneHour).is_none());
+    }
+
+    #[test]
+    fn a_request_with_tools_an_answer_or_a_draw_can_grow() {
+        use autumn_harvest_agent::{ChatMessage, ChatRequest, ChatRole, DrawId, ToolDefinition};
+        let one_shot = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review this."),
+                ChatMessage::text(ChatRole::User, "The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        assert!(!extendable(&one_shot));
+        assert!(!converses(&one_shot));
+        let mut tools = one_shot.clone();
+        tools.tools.push(ToolDefinition {
+            name: "x".into(),
+            description: "Do x.".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+        });
+        assert!(extendable(&tools));
+        assert!(converses(&tools));
+        let mut answered = one_shot.clone();
+        answered
+            .messages
+            .push(ChatMessage::text(ChatRole::Assistant, "Fine."));
+        answered
+            .messages
+            .push(ChatMessage::text(ChatRole::User, "And now?"));
+        assert!(extendable(&answered));
+        assert!(converses(&answered));
+        // A draw shares its prefix with its sibling draws, not with a
+        // later message.
+        let drawn = ChatRequest {
+            draw: Some(DrawId::new(2)),
+            ..one_shot
+        };
+        assert!(extendable(&drawn));
+        assert!(!converses(&drawn));
+    }
+
     proptest::proptest! {
         /// The blocks hold the whole prompt, in order, and only the first
         /// block can carry the breakpoint.
@@ -223,6 +348,9 @@ mod tests {
                     if got.len() == 2 {
                         proptest::prop_assert!(texts[1].starts_with(MEMORY_HEAD));
                     }
+                    // The blocks are the split, so the split is defined once.
+                    let (frozen, memory) = split_snapshot(&text);
+                    proptest::prop_assert_eq!(prefix_blocks(frozen, memory, CacheTtl::OneHour), Some(Value::Array(got)));
                 }
                 Some(other) => proptest::prop_assert!(false, "not an array: {other}"),
             }

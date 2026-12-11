@@ -590,7 +590,7 @@ fn an_unwrapped_call_reads_back_as_the_call_of_the_model() {
 #[cfg(feature = "claude")]
 #[test]
 fn the_next_request_keeps_the_turn_key_of_claude() {
-    use littleguy_models::claude::{replayable, turn_context};
+    use littleguy_models::claude::{DEFAULT_MODEL, replayable, request_body, turn_context};
     let catalog = catalog();
     let input = json!({"name": "mail_send", "arguments": {"to": "dana"}});
     let first = request(vec![ChatMessage {
@@ -598,12 +598,20 @@ fn the_next_request_keeps_the_turn_key_of_claude() {
         content: vec![ContentPart::Text(String::from("mail dana"))],
     }]);
     let seen = shown(&first, &catalog).unwrap();
-    let before = turn_context(&seen);
+    let before = turn_context(&seen, DEFAULT_MODEL);
+    // The messages that the request sent, as the adapter keeps them.
+    let body = request_body(
+        &seen,
+        DEFAULT_MODEL,
+        littleguy_models::CacheTtl::OneHour,
+        |_, _| None,
+    );
+    let sent = body["messages"].as_array().unwrap().clone();
     let body = json!({"content": [
         {"type": "thinking", "thinking": "", "signature": "sig"},
         {"type": "tool_use", "id": "toolu_1", "name": EXECUTE_TOOL, "input": input},
     ]});
-    let (key, _) = replayable(&before, &body).unwrap();
+    let (key, _) = replayable(&before, &body, DEFAULT_MODEL, &sent).unwrap();
     // The engine stores the unwrapped call and its result.
     let engine_call = unwrapped(
         vec![call("toolu_1", EXECUTE_TOOL, input.clone())],
@@ -614,7 +622,7 @@ fn the_next_request_keeps_the_turn_key_of_claude() {
     messages.push(assistant(engine_call));
     messages.push(result(&marked("toolu_1")));
     let next = shown(&request(messages), &catalog).unwrap();
-    let after = turn_context(&next);
+    let after = turn_context(&next, DEFAULT_MODEL);
     assert_eq!(after[..before.len()], before[..]);
     let visible = json!([
         {"type": "tool_use", "id": "toolu_1", "name": EXECUTE_TOOL, "input": input},
@@ -626,6 +634,8 @@ fn the_next_request_keeps_the_turn_key_of_claude() {
             {"type": "thinking", "thinking": "", "signature": "sig"},
             after[before.len()]["content"][0].clone(),
         ]}),
+        DEFAULT_MODEL,
+        &sent,
     )
     .unwrap();
     assert_eq!(again, key);

@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 46] = [
+pub const ALL: [Feature; 47] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -139,6 +139,10 @@ pub const ALL: [Feature; 46] = [
     Feature {
         name: "masking",
         on: cfg!(feature = "masking"),
+    },
+    Feature {
+        name: "steady-window",
+        on: cfg!(feature = "steady-window"),
     },
     Feature {
         name: "catalog",
@@ -294,6 +298,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             config.mask_tool_results_over.is_some_and(|over| over > 0),
             "mask_tool_results_over",
             "masking",
+        ),
+        (
+            config.steady_window == Some(true),
+            "steady_window = true",
+            "steady-window",
         ),
         (
             config.tools.catalog == Some(true),
@@ -522,6 +531,20 @@ mod tests {
             littleguy_core::MemoryBackend::Sqlite
         };
         assert_eq!(crate::memory::backend(&config), expected);
+    }
+
+    #[test]
+    fn a_steady_window_set_on_needs_its_feature() {
+        let on = check(&parse("owner = \"mark\"\nsteady_window = true"));
+        if has("steady-window") {
+            on.unwrap();
+        } else {
+            let error = on.unwrap_err().to_string();
+            assert!(error.contains("steady_window = true"), "{error}");
+            assert!(error.contains("`steady-window`"), "{error}");
+        }
+        check(&parse("owner = \"mark\"\nsteady_window = false")).unwrap();
+        check(&parse("owner = \"mark\"")).unwrap();
     }
 
     #[test]

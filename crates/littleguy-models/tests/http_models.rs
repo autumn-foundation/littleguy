@@ -189,6 +189,44 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     assert_eq!(replayed["content"][0]["type"], "thinking");
     assert_eq!(replayed["content"][0]["signature"], "sig-1");
     assert_eq!(replayed["content"][1]["text"], "hello");
+    // The first ask is one-shot and carries no mark on the conversation.
+    // The second one marks the opening of each message for the hour, and
+    // its last block carries a mark, so the top level carries none.
+    assert!(head.body.get("cache_control").is_none());
+    let hour = json!({"type": "ephemeral", "ttl": "1h"});
+    let next = &requests[1].body;
+    assert_eq!(next["messages"][0]["content"][0]["cache_control"], hour);
+    assert_eq!(next["messages"][2]["content"][0]["cache_control"], hour);
+    assert!(next.get("cache_control").is_none());
+    Ok(())
+}
+
+/// A turn directory that cannot be written costs the restart its replay,
+/// not the paid call (ADR `the-turn-key-binds-tools-and-model`).
+#[tokio::test]
+async fn a_turn_dir_that_cannot_be_written_does_not_fail_the_chat() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer("hello")),
+        Canned::json(200, &answer("again")),
+    ])
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, b"x")?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .turn_dir(file.join("turns"));
+    let first = model.chat(&ask("hi")).await?;
+    assert_eq!(first.content, vec![ContentPart::Text("hello".into())]);
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    // The memory still replays the thinking block.
+    let replayed = &seen(&log)?[1].body["messages"][1];
+    assert_eq!(replayed["content"][0]["signature"], "sig-1");
     Ok(())
 }
 
@@ -214,9 +252,15 @@ async fn claude_keeps_tier_0_for_an_hour_unless_told_five_minutes() -> TestResul
         requests[1].body["system"][0]["cache_control"],
         json!({"type": "ephemeral"})
     );
-    // The transcript mark stays at five minutes, after the hour mark.
+    // One question with no tools is one-shot: nothing reads a mark on the
+    // conversation, so it carries none.
     for request in &requests {
-        assert_eq!(request.body["cache_control"], json!({"type": "ephemeral"}));
+        assert!(request.body.get("cache_control").is_none());
+        assert!(
+            request.body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
     }
     Ok(())
 }
@@ -248,6 +292,10 @@ async fn claude_on_openrouter_keeps_tier_0_for_the_ttl_it_is_given() -> TestResu
         requests[1].body["messages"][0]["content"][0]["cache_control"],
         json!({"type": "ephemeral"})
     );
+    // A one-shot ask carries no mark on the conversation.
+    for request in &requests {
+        assert!(request.body.get("cache_control").is_none());
+    }
     Ok(())
 }
 
@@ -347,6 +395,56 @@ async fn a_stream_passes_each_text_delta_and_returns_the_message() -> TestResult
     Ok(())
 }
 
+/// A plain answer with the id `id` and the text `text`.
+fn answer_with_id(id: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "id": id,
+        "model": "claude-opus-5-5",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 4},
+        "diagnostics": null,
+    })
+}
+
+#[tokio::test]
+async fn a_local_endpoint_sends_no_diagnostics_unless_asked() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer_with_id("msg_1", "hello")),
+        Canned::json(200, &answer_with_id("msg_2", "hello")),
+        Canned::json(200, &answer_with_id("msg_3", "again")),
+    ])
+    .await?;
+    // A proxy may refuse a field it does not know.
+    ClaudeModel::new("sk-test")
+        .endpoint(endpoint.clone())
+        .chat(&ask("hi"))
+        .await?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .diagnostics(true);
+    model.chat(&ask("hi")).await?;
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    let requests = seen(&log)?;
+    assert!(requests[0].body.get("diagnostics").is_none());
+    assert_eq!(
+        requests[1].body["diagnostics"],
+        json!({"previous_message_id": null})
+    );
+    assert_eq!(
+        requests[2].body["diagnostics"],
+        json!({"previous_message_id": "msg_2"})
+    );
+    Ok(())
+}
+
 #[test]
 fn the_model_id_names_the_settings() {
     let model = ClaudeModel::new("sk-test");
@@ -387,6 +485,10 @@ async fn openai_sends_a_bearer_key_and_reads_the_reply() -> TestResult {
     assert_eq!(head.header("x-title"), None);
     assert_eq!(head.body["model"], "gpt-test");
     assert_eq!(head.body["messages"][0]["role"], "system");
+    // A server at another URL than OpenAI's may refuse a field it does not
+    // know (ADR `requests-stick-to-a-warm-cache`).
+    assert!(head.body.get("prompt_cache_key").is_none());
+    assert!(head.body.get("session_id").is_none());
     Ok(())
 }
 
@@ -409,10 +511,11 @@ async fn openrouter_names_the_app_and_maps_an_upstream_error() -> TestResult {
     };
     assert_eq!(failure.kind(), ErrorKind::Provider);
     assert!(failure.message().contains("no credits"));
-    assert_eq!(
-        seen(&log)?[0].header("x-title").as_deref(),
-        Some("littleguy")
-    );
+    let requests = seen(&log)?;
+    assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // A live call sticks to the provider that holds its cache.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     Ok(())
 }
 
@@ -479,6 +582,9 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     let requests = seen(&log)?;
     assert_eq!(requests[0].body["stream"], true);
     assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // The stream sticks to the cache of the plain request.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     // An error status fails before any text, as a plain request does.
     let Err(failure) = model.chat_stream(&ask("hi"), &on_delta).await else {
         return Err("an error status gave a reply".into());

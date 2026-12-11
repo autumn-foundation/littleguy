@@ -68,6 +68,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
+| `history-find` | yes | `lg history --find` and the find box of the History page: the turns of the owner in the past conversations that hold a phrase, newest first, each with a snippet and a link to its conversation (ADR `the-owner-finds-a-past-conversation`). Needs `history`. | none |
 | `host-code` | yes | `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`, as its user, in a work folder that keeps its files, with the network and no namespace. For a throwaway task container only (ADR `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`. | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
 | `jobs` | yes | `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job runs code outside the turn, with the limits of `[jobs]`, holds the Sprite while it runs, and books a wake when it ends (ADR `background-jobs`). Needs `sandbox`. | `base64`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `lately` | yes | `lg lately` and the Lately page: what the assistant did on its own in a window, from the tick log. A tally of each kind of tick, how many ended with no model call, and the newest ticks with their outcomes (ADR `the-owner-looks-back`). It reads the tick log of `self-debug`. | none |
@@ -130,6 +131,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |
 | `followups` | no | The wakes that the assistant books (`wakes`). | none |
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |
+| `history-find` | no | Find a phrase in the turns of the past conversations (`conversations::find`, ADR `the-owner-finds-a-past-conversation`). | none |
 | `memory-cleanup` | no | The entries that left a memory block (`memory_left`, ADR `memory-makes-room`). | none |
 | `notes` | no | The notes of the assistant (`notes`, ADR 0029). | none |
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |

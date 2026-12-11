@@ -22,6 +22,9 @@ council = ["plans", "skills"]
 # The past conversations of the assistant, read from the runtime database
 # (`conversations`, ADR 0039).
 history = []
+# Find a phrase in the turns of the past conversations
+# (`conversations::find`, ADR `the-owner-finds-a-past-conversation`).
+history-find = ["history"]
 # The notes of the assistant (`notes`, ADR 0029).
 notes = []
 # The entries that left a memory block (`memory_left`, ADR

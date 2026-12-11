@@ -1478,6 +1478,7 @@ impl Daemon {
             | Request::SqlProfile
             | Request::Ahead { .. }
             | Request::Lately { .. }
+            | Request::FindPast { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -4398,6 +4399,88 @@ mod tests {
         assert!(
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
+        );
+    }
+
+    #[cfg(feature = "history-find")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_find_names_the_conversation_of_each_turn_that_holds_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon
+            .handle_request(UID, request("cli-1-1", "book the Dentist\nfor Friday"))
+            .await;
+        daemon.handle_request(UID, request("cli-2-1", "tea")).await;
+        daemon.handle_request(UID, Request::NewConversation).await;
+        daemon
+            .handle_request(UID, request("cli-3-1", "did THE dentist call?"))
+            .await;
+        let find = |words: &str| Request::FindPast {
+            words: words.to_owned(),
+        };
+        let Response::FoundPast { phrase, hits, more } =
+            daemon.handle_request(UID, find("  the   dentist ")).await
+        else {
+            panic!("a find");
+        };
+        assert_eq!(phrase, "the dentist");
+        assert!(!more);
+        let shape: Vec<(&str, &str, &str, bool)> = hits
+            .iter()
+            .map(|hit| {
+                let snippet = &hit.snippet;
+                (
+                    snippet.before.as_str(),
+                    snippet.hit.as_str(),
+                    snippet.after.as_str(),
+                    hit.live,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("did ", "THE dentist", " call?", true),
+                ("book ", "the Dentist", " for Friday", false),
+            ],
+            "the newest first, each run of white space as one space"
+        );
+        let Response::Conversations { entries, .. } =
+            daemon.handle_request(UID, Request::Conversations).await
+        else {
+            panic!("a listing");
+        };
+        assert_eq!(
+            hits[1].conversation, entries[1].id,
+            "it links its conversation"
+        );
+        // The clock line before each turn is no text of the owner.
+        let Response::FoundPast { hits, .. } = daemon
+            .handle_request(UID, find(littleguy_core::clock::CLOCK_MARK))
+            .await
+        else {
+            panic!("a find");
+        };
+        assert_eq!(hits, Vec::new());
+        // An empty find says so, and the reads answer beside the loop.
+        assert!(matches!(
+            daemon.handle_request(UID, find(" \n ")).await,
+            Response::Error { .. }
+        ));
+        assert!(matches!(
+            daemon.handle_request(UID, find(&"x".repeat(201))).await,
+            Response::Error { .. }
+        ));
+        daemon.publish();
+        let beside = daemon.reads().answer(UID, &find("tea")).await;
+        assert!(
+            matches!(&beside, Some(Response::FoundPast { hits, .. }) if hits.len() == 1),
+            "{beside:?}"
+        );
+        let stranger = daemon.handle_request(UID + 1, find("tea")).await;
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger cannot find in the history"
         );
     }
 

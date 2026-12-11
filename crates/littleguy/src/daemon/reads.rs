@@ -201,12 +201,61 @@ impl View {
         })
     }
 
+    /// The turns of the owner that hold `words` (ADR
+    /// `the-owner-finds-a-past-conversation`).
+    #[cfg(feature = "history-find")]
+    fn find_past(&self, words: &str) -> Result<Response> {
+        super::history::find(&self.runtime, &self.assistant, words)
+    }
+
+    /// The find is off in a build without it.
+    #[cfg(not(feature = "history-find"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the find reads the runtime database of the view, which can fail"
+    )]
+    fn find_past(&self, _words: &str) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("finding past conversations", "history-find"),
+        })
+    }
+
     /// The look-ahead or the look-back list, for a request of either.
     /// `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
+            _ => None,
+        }
+    }
+
+    /// The past conversations (ADR 0039): the list, one conversation, or
+    /// a find. `None` for any other request.
+    fn past(&self, request: &Request) -> Option<Result<Response>> {
+        match request {
+            #[cfg(feature = "history")]
+            Request::Conversations => Some(super::history::listing(
+                &self.config,
+                &self.runtime,
+                &self.assistant,
+            )),
+            #[cfg(feature = "history")]
+            Request::Conversation { id } => Some(super::history::conversation(
+                &self.runtime,
+                &self.assistant,
+                *id,
+            )),
+            #[cfg(not(feature = "history"))]
+            Request::Conversations => Some(Ok(Response::Off {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            #[cfg(not(feature = "history"))]
+            Request::Conversation { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            Request::FindPast { words } => Some(self.find_past(words)),
             _ => None,
         }
     }
@@ -244,22 +293,9 @@ impl View {
                     Err(error) => Err(error),
                 }
             }
-            #[cfg(feature = "history")]
-            Request::Conversations => {
-                super::history::listing(&self.config, &self.runtime, &self.assistant)
+            Request::Conversations | Request::Conversation { .. } | Request::FindPast { .. } => {
+                return self.past(request);
             }
-            #[cfg(feature = "history")]
-            Request::Conversation { id } => {
-                super::history::conversation(&self.runtime, &self.assistant, *id)
-            }
-            #[cfg(not(feature = "history"))]
-            Request::Conversations => Ok(Response::Off {
-                message: crate::features::missing("past conversations", "history"),
-            }),
-            #[cfg(not(feature = "history"))]
-            Request::Conversation { .. } => Ok(Response::Error {
-                message: crate::features::missing("past conversations", "history"),
-            }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),

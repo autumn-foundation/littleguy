@@ -23,6 +23,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::sql_profile::{DbName, Profiled};
 
+#[cfg(feature = "history-find")]
+pub mod find;
+
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -446,14 +449,14 @@ mod tests {
 
     use super::*;
 
-    const AGENT: Agent<'static> = Agent {
+    pub(super) const AGENT: Agent<'static> = Agent {
         workflow: "agent",
         id: "assistant/mark",
         key_prefix: "cli-",
         snapshot: "harvest.entity.state",
     };
 
-    fn database(dir: &Path) -> (PathBuf, Connection) {
+    pub(super) fn database(dir: &Path) -> (PathBuf, Connection) {
         let db = dir.join("lg.db");
         drop(autumn_harvest_sqlite::SqliteRuntime::open(&db).unwrap());
         let conn = Connection::open(&db).unwrap();
@@ -467,7 +470,7 @@ mod tests {
     }
 
     /// Adds an op signal with `key` and `op`, at `at` ms.
-    fn op(conn: &Connection, key: &str, op: &serde_json::Value, at: i64) {
+    pub(super) fn op(conn: &Connection, key: &str, op: &serde_json::Value, at: i64) {
         let payload = serde_json::json!({"kind": "op", "op": op});
         conn.execute(
             "INSERT INTO harvest_signals \
@@ -478,7 +481,7 @@ mod tests {
         .unwrap();
     }
 
-    fn say(conn: &Connection, key: &str, text: &str, at: i64) {
+    pub(super) fn say(conn: &Connection, key: &str, text: &str, at: i64) {
         op(
             conn,
             key,
@@ -487,7 +490,7 @@ mod tests {
         );
     }
 
-    fn clear(conn: &Connection, key: &str, at: i64) {
+    pub(super) fn clear(conn: &Connection, key: &str, at: i64) {
         op(
             conn,
             key,

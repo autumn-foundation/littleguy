@@ -51,7 +51,9 @@ tool with the offline model and no web tools, sends the messages through
 `target/profile/`: with `--idle SECS` the daemon runs its one-second
 tick for that long before the stop, and the callgrind summary prints the
 cost of one tick. The tick count follows the wall clock, so compare the
-cost of one tick, not the total. `daemon.callgrind.txt` lists the functions by
+cost of one tick, not the total. The summary also prints the cost of one
+op (one message) and of the memory work of one op: the episode append
+and the read of the stored episode log. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 

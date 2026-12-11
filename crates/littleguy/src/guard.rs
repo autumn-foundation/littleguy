@@ -364,11 +364,19 @@ pub const MAX_HELD_RUNS: usize = 64;
 #[derive(Debug, Default)]
 pub struct Unattended {
     held: Mutex<VecDeque<String>>,
+    /// Every run may only read: an eval trial of a skill (ADR
+    /// `a-skill-proves-its-gain`).
+    all: AtomicBool,
     learning: AtomicBool,
     learned: Mutex<Vec<String>>,
 }
 
 impl Unattended {
+    /// Holds every run read-only, for the life of the process.
+    pub fn hold_all(&self) {
+        self.all.store(true, Ordering::SeqCst);
+    }
+
     /// Holds `run_id` read-only.
     pub fn hold(&self, run_id: &str) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -406,6 +414,9 @@ impl Unattended {
     /// Whether `run_id`, or the run that started it, is read-only. While
     /// learning, it holds the run.
     pub fn holds(&self, run_id: &str) -> bool {
+        if self.all.load(Ordering::SeqCst) {
+            return true;
+        }
         if self.learning.load(Ordering::SeqCst) {
             self.hold(run_id);
             let mut learned = self.learned.lock().unwrap_or_else(PoisonError::into_inner);

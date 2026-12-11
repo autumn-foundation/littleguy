@@ -1042,6 +1042,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// The link to the eval task of skill drafts (ADR
+    /// `a-skill-proves-its-gain`). Only `lg serve` sets it.
+    #[cfg(feature = "skills")]
+    skill_evals: Option<crate::skill_evals::Link>,
     chats: Arc<Chats>,
     clock: Clock,
     /// The store of the calls that wait, when a call can wait.
@@ -1252,6 +1256,8 @@ impl Daemon {
             planned: None,
             #[cfg(feature = "skills")]
             skills_default: None,
+            #[cfg(feature = "skills")]
+            skill_evals: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
             chats,
@@ -1513,6 +1519,8 @@ impl Daemon {
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
             | Request::AcceptSkill { .. }
+            | Request::RerunSkillEvals { .. }
+            | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
@@ -3648,6 +3656,8 @@ async fn serve(
     start_chats(&daemon, links, &tx, &mut tasks);
     #[cfg(feature = "aletheia")]
     start_memory_upkeep(&mut daemon, &mut tasks);
+    #[cfg(feature = "skills")]
+    tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -8626,6 +8636,21 @@ mod tests {
         (daemon, model)
     }
 
+    /// Ends the next eval run of a skill draft with a gain, as the runner
+    /// does after its trials.
+    #[cfg(feature = "council")]
+    fn end_next_run_with_a_gain(stores: &SqliteStores) {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let gain = littleguy_stores::skill_evals::Ending {
+            state: "gain",
+            with_mean: Some(1000),
+            without_mean: Some(0),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, gain, 1).unwrap());
+    }
+
     #[cfg(feature = "council")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_council_decides_clean_proposals_and_leaves_tainted_ones() {
@@ -8673,10 +8698,13 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen."}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
+        // The council decides a skill draft only once its evals show a
+        // gain (ADR `a-skill-proves-its-gain`).
+        end_next_run_with_a_gain(&stores);
         daemon.tick().await.unwrap();
         let written = std::fs::read_to_string(shelf.join("pick-a-lock/SKILL.md")).unwrap();
         assert!(written.contains("author: council"));
@@ -8890,7 +8918,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch."{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
                 ),
             )
         };
@@ -9149,7 +9177,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up."}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9209,6 +9237,99 @@ mod tests {
 
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_drafted_skill_waits_for_its_evals() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.skills.catalog = Some(false);
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        crate::skills::write(&shelf, "deploy", "Ship the site.", "1. Build.", "mark").unwrap();
+        daemon.tick().await.unwrap();
+        let drafted = daemon
+            .handle_request(
+                UID,
+                request(
+                    "s-1",
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                ),
+            )
+            .await;
+        assert!(reply_text(&drafted).starts_with("log: "));
+        let Response::Skills { drafts, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no skills");
+        };
+        // The draft still measures, so a plain accept waits for its evals
+        // (ADR `a-skill-proves-its-gain`).
+        let measuring = drafts[0].evals.as_ref().map(|run| run.state.clone());
+        assert_eq!(measuring.as_deref(), Some("queued"));
+        assert_eq!(drafts[0].null_hypothesis, "I did it by hand.");
+        let accept = |anyway| Request::AcceptSkill {
+            draft: drafts[0].id,
+            anyway,
+        };
+        assert!(matches!(
+            daemon.handle_request(UID, accept(false)).await,
+            Response::Error { message } if message.contains("still run") && message.contains("anyway")
+        ));
+        // Accepted anyway, the skill keeps its evals for a re-run.
+        let Response::Skills { kept_evals, .. } = daemon.handle_request(UID, accept(true)).await
+        else {
+            panic!("the accept failed");
+        };
+        assert_eq!(kept_evals, ["weekly-digest"]);
+        // A draft that is gone runs no evals again.
+        assert!(matches!(
+            daemon
+                .handle_request(
+                    UID,
+                    Request::RerunDraftEvals {
+                        draft: drafts[0].id,
+                        reason: String::from("owner"),
+                    },
+                )
+                .await,
+            Response::Error { message } if message.contains("not a waiting draft")
+        ));
+        // A retired skill forgets its evals, so it is never measured again.
+        let Response::Skills { kept_evals, .. } = daemon
+            .handle_request(
+                UID,
+                Request::RetireSkill {
+                    name: String::from("weekly-digest"),
+                },
+            )
+            .await
+        else {
+            panic!("the retire failed");
+        };
+        assert_eq!(kept_evals, Vec::<String>::new());
+        // A re-run of a skill that keeps no evals is refused by name.
+        assert!(matches!(
+            daemon
+                .handle_request(
+                    UID,
+                    Request::RerunSkillEvals {
+                        skill: Some(String::from("deploy")),
+                        reason: String::from("owner"),
+                    },
+                )
+                .await,
+            Response::Error { message } if message.contains("keeps no evals")
+        ));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn skills_from_the_folder_and_from_littleguy_reach_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let shelf = dir.path().join("skills");
@@ -9240,7 +9361,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week."}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9254,17 +9375,25 @@ mod tests {
         // Only the owner decides.
         assert!(matches!(
             daemon
-                .handle_request(UID + 1, Request::AcceptSkill { draft: drafts[0].id })
+                .handle_request(
+                    UID + 1,
+                    Request::AcceptSkill {
+                        draft: drafts[0].id,
+                        anyway: true,
+                    },
+                )
                 .await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
 
-        // The owner accepts: a SKILL.md by littleguy, live at once.
+        // The owner accepts anyway, before its evals end: a SKILL.md by
+        // littleguy, live at once.
         let Response::Skills { skills, drafts, .. } = daemon
             .handle_request(
                 UID,
                 Request::AcceptSkill {
                     draft: drafts[0].id,
+                    anyway: true,
                 },
             )
             .await
@@ -9403,7 +9532,13 @@ mod tests {
         ));
         assert!(matches!(
             daemon
-                .handle_request(UID, Request::AcceptSkill { draft: 1 })
+                .handle_request(
+                    UID,
+                    Request::AcceptSkill {
+                        draft: 1,
+                        anyway: false,
+                    },
+                )
                 .await,
             Response::Error { message } if message.contains("refine")
         ));

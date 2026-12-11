@@ -273,6 +273,14 @@ fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
 }
 
 #[test]
+fn the_skill_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/skill_gate.rs",
+        "formal/verus/src/skill_gate.rs",
+    )
+}
+
+#[test]
 fn the_gate_proof_covers_the_shipped_kernels() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/gate.rs",

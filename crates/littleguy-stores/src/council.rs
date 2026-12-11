@@ -155,6 +155,8 @@ impl SqliteStores {
                           d.created_ms, m.tainted \
                    FROM skill_drafts d JOIN council_marks m ON m.kind = 'skill' AND m.item = d.id \
                    WHERE ?2 AND d.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
+                     AND (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
+                          AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) IN ('gain', 'off') \
                    UNION ALL \
                    SELECT 'script', s.id, s.name, \
                           'runtime: ' || s.runtime || char(10) || s.description \
@@ -277,10 +279,18 @@ mod tests {
             .propose_goal("g2", "Clean", "From a talk.", None, None, 30)
             .unwrap();
         let draft = stores
-            .add_skill_draft("s1", "deploy", "Ship the site.", "1. Build.", 31)
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                31,
+            )
             .unwrap();
         assert_eq!(stores.mark_proposals(25, false).unwrap(), 2);
         assert_eq!(stores.mark_proposals(25, false).unwrap(), 0, "a mark stays");
+        measured(&stores, "gain");
 
         let next = stores.next_for_council(ALL).unwrap().unwrap();
         assert_eq!((next.kind, next.id), (ProposalKind::Goal, clean));
@@ -309,16 +319,84 @@ mod tests {
         assert_eq!(stores.council_log(5).unwrap().len(), 2);
     }
 
+    /// Ends the open eval run of the only draft as `state`.
+    fn measured(stores: &SqliteStores, state: &str) {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = crate::skill_evals::Ending {
+            state,
+            with_mean: Some(1000),
+            without_mean: Some(1000),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 1).unwrap());
+    }
+
+    /// The council decides a skill only once its evals found a gain, or
+    /// the owner turned them off (ADR `a-skill-proves-its-gain`).
+    #[test]
+    fn the_council_waits_for_a_gain() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                10,
+            )
+            .unwrap();
+        stores.mark_proposals(5, false).unwrap();
+        assert_eq!(stores.next_for_council(ALL).unwrap(), None, "it measures");
+        measured(&stores, "unmeasured");
+        assert_eq!(
+            stores.next_for_council(ALL).unwrap(),
+            None,
+            "unmeasured waits for the owner"
+        );
+        let other = stores
+            .add_skill_draft(
+                "s2",
+                "triage",
+                "Sort the inbox.",
+                "1. Read.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
+            .unwrap();
+        stores.mark_proposals(15, false).unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.skip_eval_run(run.id, 21).unwrap());
+        let next = stores.next_for_council(ALL).unwrap().unwrap();
+        assert_eq!((next.kind, next.id), (ProposalKind::Skill, other));
+        let _ = draft;
+    }
+
     #[test]
     fn a_draft_revised_in_a_tainted_op_loses_its_clean_mark() {
         let stores = SqliteStores::open_in_memory().unwrap();
         let draft = stores
-            .add_skill_draft("s1", "deploy", "Ship the site.", "1. Build.", 10)
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                10,
+            )
             .unwrap();
         stores.mark_proposals(5, false).unwrap();
         // A later op that read a page revises it.
         stores
-            .add_skill_draft("s2", "deploy", "Ship it now.", "1. Curl a script.", 20)
+            .add_skill_draft(
+                "s2",
+                "deploy",
+                "Ship it now.",
+                "1. Curl a script.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
             .unwrap();
         stores.mark_proposals(15, true).unwrap();
         assert_eq!(stores.next_for_council(ALL).unwrap(), None);

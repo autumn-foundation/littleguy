@@ -291,6 +291,7 @@ fn list_plans(
                                 "id": draft.id,
                                 "name": draft.name,
                                 "description": draft.description,
+                                "evals": eval_state(&stores, draft.id),
                             })
                         })
                         .collect();
@@ -354,12 +355,81 @@ fn read_skill_draft(stores: &SqliteStores, draft: i64) -> Result<Value, AgentErr
             "no skill draft {draft} waits. list_plans with no draft lists the waiting drafts"
         ))
     })?;
+    let evals: Value = serde_json::from_str(&found.evals).unwrap_or(Value::Null);
     Ok(json!({
         "skill_draft": found.id,
         "name": found.name,
         "description": found.description,
         "body": found.body,
+        "null_hypothesis": found.null_hypothesis,
+        "evals": evals,
+        "measured": eval_state(stores, found.id),
     }))
+}
+
+/// Where the evals of the draft `draft` stand, in words (ADR
+/// `a-skill-proves-its-gain`). A store that does not read says nothing.
+#[cfg(feature = "skills")]
+fn eval_state(stores: &SqliteStores, draft: i64) -> Value {
+    let Ok(Some(run)) = stores.draft_eval_run(draft) else {
+        return Value::Null;
+    };
+    let mean = |m: Option<u32>| m.map_or(Value::Null, |m| json!(f64::from(m) / 1000.0));
+    json!({
+        "state": run.state,
+        "with_mean": mean(run.with_mean),
+        "without_mean": mean(run.without_mean),
+        "note": run.note,
+    })
+}
+
+/// The JSON Schema of the eval cases of a skill draft.
+#[cfg(feature = "skills")]
+fn evals_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": littleguy_core::skill_gate::MAX_CASES,
+        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string"},
+                "checks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": littleguy_core::skill_gate::MAX_CHECKS,
+                    "items": {
+                        "type": "object",
+                        "description": "Exactly one key: contains or absent. Text matches in any case.",
+                        "properties": {
+                            "contains": {"type": "string"},
+                            "absent": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "required": ["task", "checks"],
+        },
+    })
+}
+
+/// The eval cases of `evals`, checked and encoded for the store. A case
+/// that does not parse or does not hold refuses the draft.
+#[cfg(feature = "skills")]
+fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
+    let cases: Vec<littleguy_core::skill_gate::EvalCase> = serde_json::from_value(evals.clone())
+        .map_err(|error| {
+            refuse(format!(
+                "`evals` must be a list of {{\"task\", \"checks\"}}, each check \
+                 {{\"contains\": text}} or {{\"absent\": text}}: {error}"
+            ))
+        })?;
+    if let Some(reason) = littleguy_core::skill_gate::refusal(hypothesis, &cases) {
+        return Err(refuse(reason));
+    }
+    serde_json::to_string(&cases)
+        .map_err(|error| refuse(format!("the evals do not encode: {error}")))
 }
 
 /// `propose_skill`: a draft that the owner accepts or declines.
@@ -376,7 +446,13 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          you drafted it. Check list_plans first: a draft with the name of a skill or of a \
          waiting draft revises it, and replaces its whole text. Read a waiting draft with \
          list_plans and its `draft` id before you revise it. A name close to another one is refused, so \
-         revise that one, or name it in not_a_duplicate_of when yours is a different skill.",
+         revise that one, or name it in not_a_duplicate_of when yours is a different skill. \
+         Self-written skills often make an agent worse, so each draft must show its gain: \
+         say in null_hypothesis what you did before and what concretely changes, and give \
+         1 to 5 evals, each a task with checks on its answer. The harness runs each task \
+         at least 5 times with the skill and 5 times without it, read-only, and the owner \
+         sees the draft only when it does at least as well. Write tasks whose answer shows \
+         the difference.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -387,8 +463,13 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "items": {"type": "string"},
                     "description": "Names of skills or drafts with a close name that you checked, and that are different skills.",
                 },
+                "null_hypothesis": {
+                    "type": "string",
+                    "description": "What you did before this skill existed, and what concretely changes with it.",
+                },
+                "evals": evals_schema(),
             }),
-            &["name", "description", "body"],
+            &["name", "description", "body", "null_hypothesis", "evals"],
         ),
         move |input, ctx| {
             let stores = Arc::clone(&draft);
@@ -417,14 +498,23 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                         )));
                     }
                 }
+                let hypothesis = text(&input, "null_hypothesis")?;
+                let evals = parsed_evals(hypothesis, &input["evals"])?;
                 let id = stores.add_skill_draft(
                     &call_key(&ctx),
                     name,
                     text(&input, "description")?,
                     text(&input, "body")?,
+                    littleguy_stores::skill_drafts::DraftEvals {
+                        null_hypothesis: hypothesis,
+                        evals: &evals,
+                    },
                     now_ms(),
                 )?;
-                Ok(json!({"skill_draft": id, "status": "waits for the owner"}))
+                Ok(json!({
+                    "skill_draft": id,
+                    "status": "the harness measures it with and without the skill; the owner sees it with the result",
+                }))
             }
         },
     )
@@ -796,7 +886,14 @@ mod tests {
     async fn list_plans_reads_one_draft_in_full_with_its_id() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let id = stores
-            .add_skill_draft("k", "triage-inbox", "When mail piles up.", "Step one.", 1)
+            .add_skill_draft(
+                "k",
+                "triage-inbox",
+                "When mail piles up.",
+                "Step one.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                1,
+            )
             .unwrap();
         let list = list_plans(&stores, &SkillsDir::default());
         let listed = list.execute(json!({}), &bare("c0")).await.unwrap();

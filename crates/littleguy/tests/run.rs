@@ -475,6 +475,46 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// An eval trial of a skill changes nothing (ADR
+    /// `a-skill-proves-its-gain`): the model asks to run code, the call is
+    /// denied, and the model reads the denial. A section that `lg run`
+    /// does not start is dropped, not refused.
+    #[test]
+    fn a_trial_only_reads_and_drops_the_sections_that_lg_run_does_not_start() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Code(json!({"runtime": "sh", "code": "echo hi > made.txt"})),
+            Canned::Text("Could not make it."),
+        ])?;
+        let text = format!(
+            "{}[hooks]\ntoken_env = \"LG_HOOK_TOKEN\"\n",
+            coding_config(&place.path("work"))
+        );
+        let config = place.config(&text)?;
+        let skills = place.path("skills");
+        std::fs::create_dir(&skills)?;
+        let output = on_provider(&place, &provider.base, &config)
+            .arg("--trial")
+            .arg("--skills-dir")
+            .arg(&skills)
+            .arg("make the file")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(stdout(&output)?, "Could not make it.");
+        assert!(!place.path("work/made.txt").exists(), "a trial ran code");
+        let requests = provider.requests()?;
+        let result = requests[1]["messages"]
+            .as_array()
+            .ok_or("no messages")?
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .ok_or("no tool result in the second request")?;
+        assert!(!result["content"].to_string().contains("hi\\n"), "{result}");
+        assert!(stderr(&output).contains("1 rounds"), "{output:?}");
+        assert_eq!(place.leftovers()?, Vec::<String>::new());
+        Ok(())
+    }
+
     /// The trajectory of the coding task holds the `run_code` call and its
     /// result, and its steps follow the ATIF rules that Harbor checks.
     #[cfg(feature = "trajectory")]

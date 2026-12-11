@@ -1051,6 +1051,7 @@ impl Daemon {
         #[cfg(feature = "skills")]
         {
             self.skills_stamp = None;
+            self.send_eval_settings();
         }
         tracing::info!(applied = ?merge.applied, profile = ?merge.profile, restart = ?merge.restart, "the config reloaded");
         Ok(merge)

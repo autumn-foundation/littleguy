@@ -29,12 +29,18 @@ midnight.
   ticks that ended with no model call, and a bar.
 - **The days of the owner.** A day runs from one local midnight in
   `[memory] timezone` to the next, so a day of a clock change has 23 or
-  25 hours. A zone that the tz database lost reads as UTC.
+  25 hours. Each bound is the start of its own day, so in a zone that
+  skips its midnight, such as Santiago, that day starts at 01:00 and the
+  day before it ends there. A zone that the tz database lost reads as UTC.
 - **The ledger in slots.** The ledger read groups the rows of the window
   in slots of a quarter hour, with one fixed query on the index of
   `recorded_at`. Every offset of the tz database is a whole quarter hour,
   so no slot crosses a midnight. Thirty days are 2,880 slots at most, so
   the read never carries one row per call.
+- **Skill trials count.** Each eval trial of a skill runs on its own
+  temporary database, so its calls miss the ledger of the runtime. The
+  diary adds the trial usage that the stores keep, in the same slots, as
+  the spend does (ADR `a-skill-proves-its-gain`).
 - **The bar.** The bar of a day is its share of the busiest day, in whole
   percent, rounded up so a day that spent anything shows. It measures the
   cost, or the calls when no day has a price, as with the offline model.

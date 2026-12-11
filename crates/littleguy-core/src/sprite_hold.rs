@@ -16,7 +16,7 @@
 //! exactly while the count is above zero, puts it only when it does not
 //! hold it, and deletes it only when it holds it. It also proves that the
 //! lapse hold ends at its cap. Each body between the mirror markers matches
-//! the proof. `verus_mirror` fails when they drift.
+//! the proof. `cargo xtask mirror` fails when they drift.
 
 /// The longest time that one lapse holds the Sprite, in milliseconds.
 pub const LAPSE_HOLD_MS: u64 = 120_000;

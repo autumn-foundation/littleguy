@@ -247,6 +247,39 @@ impl SqliteStores {
         })
     }
 
+    /// Starts each open run that has trials again under `reason`: the old
+    /// run ends `superseded` and keeps its trials, so the spend and the
+    /// daily cap still count them, and a fresh run of the same skill or
+    /// draft waits. A run whose trials ran on another model must not mix
+    /// them with new ones. Returns how many.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn restart_open_eval_runs(&self, reason: &str, now_ms: i64) -> Result<u32, AgentError> {
+        self.write(|tx| {
+            let open = "state IN ('queued', 'running') \
+                 AND EXISTS (SELECT 1 FROM skill_trials t WHERE t.run = skill_eval_runs.id)";
+            let restarted = tx.execute(
+                &format!(
+                    "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
+                     SELECT subject, draft, name, ?1, evals, ?2 FROM skill_eval_runs \
+                     WHERE {open} ORDER BY id"
+                ),
+                params![reason, now_ms],
+            )?;
+            // The new runs have no trials yet, so this ends only the old ones.
+            tx.execute(
+                &format!(
+                    "UPDATE skill_eval_runs SET state = 'superseded', finished_ms = ?1 \
+                     WHERE {open}"
+                ),
+                params![now_ms],
+            )?;
+            Ok(u32::try_from(restarted).unwrap_or(u32::MAX))
+        })
+    }
+
     /// The oldest run that waits.
     ///
     /// # Errors
@@ -803,6 +836,47 @@ mod tests {
         assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
         assert_eq!(stores.requeue_running_eval_runs().unwrap(), 1);
         assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_model_change_restarts_only_the_runs_that_have_trials() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let measured = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        stores
+            .add_skill_draft("j", "digest", "Sum up.", "1. Read.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        stores
+            .record_skill_trial(run.id, &trial(0, Arm::With, 1000, 11), &[])
+            .unwrap();
+        assert!(stores.pause_eval_run(run.id, "the daily cap").unwrap());
+
+        assert_eq!(
+            stores.restart_open_eval_runs("model changed", 20).unwrap(),
+            1
+        );
+        // The old run ends with its trial, which the daily cap still counts.
+        assert_eq!(
+            stores.eval_run(run.id).unwrap().unwrap().state,
+            "superseded"
+        );
+        assert_eq!(stores.skill_trials_since(0).unwrap(), 1);
+        // A fresh run of the same draft waits, with no trials.
+        let fresh = stores.draft_eval_run(measured).unwrap().unwrap();
+        assert_ne!(fresh.id, run.id);
+        assert_eq!(
+            (fresh.state.as_str(), fresh.reason.as_str()),
+            ("queued", "model changed")
+        );
+        assert_eq!(stores.eval_run_trials(fresh.id).unwrap(), []);
+        // A run with no trials yet needs no restart.
+        assert_eq!(
+            stores.restart_open_eval_runs("model changed", 21).unwrap(),
+            0
+        );
     }
 
     #[test]

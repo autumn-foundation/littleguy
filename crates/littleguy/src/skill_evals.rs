@@ -197,7 +197,11 @@ pub async fn run_forever(
     }
     loop {
         let current = settings.borrow_and_update().clone();
-        let pass = pass(&stores, &current, trials.as_ref(), now_ms).await;
+        // A pass reads the eval settings again before each trial, so an
+        // owner who turns the evals off or lowers the cap stops it.
+        let latest = settings.clone();
+        let fresh = move || latest.borrow().evals;
+        let pass = pass(&stores, &current, &fresh, trials.as_ref(), now_ms).await;
         let wait = match pass {
             Ok(Pass::Ended | Pass::Superseded) => continue,
             Ok(Pass::Idle | Pass::AtCap) => POLL,
@@ -221,6 +225,9 @@ fn now_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
 }
 
+/// The note of a run that stopped because the owner turned the evals off.
+const EVALS_OFF: &str = "the evals were turned off";
+
 /// One pass: a re-run of every kept skill when the model changed, then
 /// the oldest run that waits, to its end or to the daily cap.
 ///
@@ -230,6 +237,7 @@ fn now_ms() -> i64 {
 pub async fn pass(
     stores: &SqliteStores,
     settings: &Settings,
+    fresh: &(dyn Fn() -> SkillEvalsConfig + Sync),
     trials: &dyn Trials,
     now: fn() -> i64,
 ) -> Result<Pass> {
@@ -288,10 +296,8 @@ pub async fn pass(
                 if have > usize::try_from(round).unwrap_or(usize::MAX) {
                     continue;
                 }
-                let day_ago = now().saturating_sub(littleguy_core::tick_calls::DAY_MS);
-                if stores.skill_trials_since(day_ago)? >= config.daily_trials {
-                    stores.pause_eval_run(run.id, AT_THE_CAP)?;
-                    return Ok(Pass::AtCap);
+                if let Some(stop) = stop_before_trial(stores, run.id, fresh, now())? {
+                    return Ok(stop);
                 }
                 let started_ms = now();
                 let clock = Instant::now();
@@ -333,6 +339,29 @@ pub async fn pass(
     Ok(Pass::Ended)
 }
 
+/// Why the run `run` stops before its next trial, if it does: the owner
+/// turned the evals off, or the trials of the last day reached the cap.
+/// The settings are read again here, so a change stops a pass mid-way.
+fn stop_before_trial(
+    stores: &SqliteStores,
+    run: i64,
+    fresh: &(dyn Fn() -> SkillEvalsConfig + Sync),
+    now_ms: i64,
+) -> Result<Option<Pass>> {
+    let latest = fresh();
+    if !latest.on {
+        // The next pass ends the run as off. Its trials stay.
+        stores.pause_eval_run(run, EVALS_OFF)?;
+        return Ok(Some(Pass::Superseded));
+    }
+    let day_ago = now_ms.saturating_sub(littleguy_core::tick_calls::DAY_MS);
+    if stores.skill_trials_since(day_ago)? >= latest.daily_trials {
+        stores.pause_eval_run(run, AT_THE_CAP)?;
+        return Ok(Some(Pass::AtCap));
+    }
+    Ok(None)
+}
+
 /// Records the model `model` of the trials. When it changed since the last
 /// pass, the evals of every kept skill run again.
 fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
@@ -341,11 +370,15 @@ fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
         return Ok(());
     }
     if known.is_some() {
+        // A run with trials of the old model starts again, so no verdict
+        // mixes two models.
+        let restarted = stores.restart_open_eval_runs(MODEL_CHANGED, now_ms)?;
         let queued = stores.queue_skill_reruns(None, MODEL_CHANGED, now_ms)?;
         tracing::info!(
+            restarted,
             queued,
             model,
-            "the model changed: the kept skill evals run again"
+            "the model changed: the skill evals run again"
         );
     }
     stores.set_skill_evals_meta(MODEL_KEY, model)?;

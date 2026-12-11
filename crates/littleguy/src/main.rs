@@ -1693,6 +1693,22 @@ fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
     flags
 }
 
+/// Copies the config file `file` beside the database `db`, at an absolute
+/// path, for the eval trials. A trial runs in its own folder, so a relative
+/// path would not find the file. The copy keeps the config as the daemon
+/// started, so a trial never runs on a `[model]` that waits for a restart.
+#[cfg(feature = "skills")]
+fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<PathBuf>> {
+    let Some(file) = file.filter(|file| file.exists()) else {
+        return Ok(None);
+    };
+    let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let snapshot = std::path::absolute(db.with_extension("evals-config.toml"))
+        .context("finding the folder of the database")?;
+    std::fs::write(&snapshot, text).with_context(|| format!("writing {}", snapshot.display()))?;
+    Ok(Some(snapshot))
+}
+
 /// The label of the model that `args` and a `[model]` section name, as
 /// `<provider>:<name>`. A change of it runs every kept skill eval again.
 #[cfg(feature = "skills")]
@@ -1881,12 +1897,16 @@ async fn start_owner(
             host.durability.ship_runtime()?;
         }
         // The eval trials of skill drafts run as `lg run` with the flags
-        // and the config file of this daemon (ADR `a-skill-proves-its-gain`).
+        // and the config of this daemon (ADR `a-skill-proves-its-gain`).
+        // They read a copy of the config as it started, since an edit of
+        // `[model]` waits for a restart of the daemon.
+        #[cfg(feature = "skills")]
+        let snapshot = config_snapshot(&db, file.as_deref())?;
         #[cfg(feature = "skills")]
         let daemon = daemon.with_skill_evals(skill_evals::Link::new(
             skill_evals::Launch {
                 exe: std::env::current_exe().context("finding the lg program")?,
-                args: run_flags(args, file.as_deref()),
+                args: run_flags(args, snapshot.as_deref()),
                 db: db.clone(),
             },
             model_label(args.clone()),
@@ -2294,6 +2314,25 @@ mod tests {
             Cli::try_parse_from(["lg", "history", "7", "--find", "x"]).is_err(),
             "a find reads every conversation, not one"
         );
+    }
+
+    /// The trials read a copy of the config at an absolute path, as the
+    /// daemon started (ADR `a-skill-proves-its-gain`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_trials_read_an_absolute_copy_of_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
+        let db = dir.path().join("lg.db");
+        let copy = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        assert!(copy.is_absolute());
+        // An edit after the start does not reach the trials.
+        std::fs::write(&file, "[model]\nname = \"b\"\n").unwrap();
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("\"a\""));
+        assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
+        let missing = dir.path().join("none.toml");
+        assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);
     }
 
     #[test]

@@ -52,6 +52,12 @@ fn settings(dir: &Path) -> Settings {
     }
 }
 
+/// Eval settings that do not change during the pass.
+fn fixed(settings: &Settings) -> impl Fn() -> SkillEvalsConfig + Sync + use<> {
+    let evals = settings.evals;
+    move || evals
+}
+
 const fn clock() -> i64 {
     1_000_000
 }
@@ -69,9 +75,15 @@ fn setup() -> (tempfile::TempDir, SqliteStores, i64) {
 async fn a_skill_that_helps_gains_and_waits_for_the_owner() {
     let (dir, stores, draft) = setup();
     let fake = Fake::default();
-    let pass = pass(&stores, &settings(dir.path()), &fake, clock)
-        .await
-        .unwrap();
+    let pass = pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &fake,
+        clock,
+    )
+    .await
+    .unwrap();
     assert_eq!(pass, Pass::Ended);
     let run = stores.draft_eval_run(draft).unwrap().unwrap();
     assert_eq!(run.state, "gain");
@@ -97,9 +109,15 @@ async fn a_skill_that_helps_gains_and_waits_for_the_owner() {
 }
 
 async fn pass_again(stores: &SqliteStores, dir: &Path) -> Pass {
-    pass(stores, &settings(dir), &Fake::default(), clock)
-        .await
-        .unwrap()
+    pass(
+        stores,
+        &settings(dir),
+        &fixed(&settings(dir)),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -109,9 +127,15 @@ async fn a_skill_that_hurts_closes_into_the_log() {
         flip: true,
         ..Fake::default()
     };
-    pass(&stores, &settings(dir.path()), &fake, clock)
-        .await
-        .unwrap();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &fake,
+        clock,
+    )
+    .await
+    .unwrap();
     let run = stores.draft_eval_run(draft).unwrap().unwrap();
     assert_eq!(run.state, "no_gain");
     assert_eq!(stores.skill_drafts().unwrap(), []);
@@ -127,7 +151,9 @@ async fn the_daily_cap_pauses_a_run_that_goes_on_later() {
     capped.evals.daily_trials = 3;
     let fake = Fake::default();
     assert_eq!(
-        pass(&stores, &capped, &fake, clock).await.unwrap(),
+        pass(&stores, &capped, &fixed(&capped), &fake, clock)
+            .await
+            .unwrap(),
         Pass::AtCap
     );
     let run = stores.draft_eval_run(draft).unwrap().unwrap();
@@ -137,9 +163,15 @@ async fn the_daily_cap_pauses_a_run_that_goes_on_later() {
     // The next day, it runs only what it lacks.
     let later = || clock() + littleguy_core::tick_calls::DAY_MS + 1;
     assert_eq!(
-        pass(&stores, &settings(dir.path()), &fake, later)
-            .await
-            .unwrap(),
+        pass(
+            &stores,
+            &settings(dir.path()),
+            &fixed(&settings(dir.path())),
+            &fake,
+            later
+        )
+        .await
+        .unwrap(),
         Pass::Ended
     );
     assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 20);
@@ -151,9 +183,15 @@ async fn the_daily_cap_pauses_a_run_that_goes_on_later() {
 async fn the_arms_alternate_and_name_each_trial() {
     let (dir, stores, _) = setup();
     let fake = Fake::default();
-    pass(&stores, &settings(dir.path()), &fake, clock)
-        .await
-        .unwrap();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &fake,
+        clock,
+    )
+    .await
+    .unwrap();
     let seen = fake.seen.lock().unwrap().clone();
     assert!(seen[0].ends_with("-0-with-0"), "{seen:?}");
     assert!(seen[1].ends_with("-0-without-0"), "{seen:?}");
@@ -170,11 +208,69 @@ async fn evals_off_end_the_run_off() {
     off.evals.on = false;
     let fake = Fake::default();
     assert_eq!(
-        pass(&stores, &off, &fake, clock).await.unwrap(),
+        pass(&stores, &off, &fixed(&off), &fake, clock)
+            .await
+            .unwrap(),
         Pass::Ended
     );
     assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().state, "off");
     assert!(fake.seen.lock().unwrap().is_empty(), "no trial ran");
+}
+
+#[tokio::test]
+async fn evals_turned_off_mid_run_stop_before_the_next_trial() {
+    let (dir, stores, draft) = setup();
+    let fake = Fake::default();
+    // The owner turns the evals off once the first trial has run.
+    let turned_off = || SkillEvalsConfig {
+        on: fake.seen.lock().unwrap().is_empty(),
+        ..SkillEvalsConfig::default()
+    };
+    let on = settings(dir.path());
+    assert_eq!(
+        pass(&stores, &on, &turned_off, &fake, clock).await.unwrap(),
+        Pass::Superseded
+    );
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "one trial ran");
+    let mut off = on.clone();
+    off.evals.on = false;
+    pass(&stores, &off, &fixed(&off), &fake, clock)
+        .await
+        .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "off");
+    assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_model_change_starts_a_paused_run_again() {
+    let (dir, stores, draft) = setup();
+    let mut capped = settings(dir.path());
+    capped.evals.daily_trials = 2;
+    let fake = Fake::default();
+    assert_eq!(
+        pass(&stores, &capped, &fixed(&capped), &fake, clock)
+            .await
+            .unwrap(),
+        Pass::AtCap
+    );
+    let paused = stores.draft_eval_run(draft).unwrap().unwrap();
+    let mut moved = settings(dir.path());
+    moved.model = String::from("openrouter:other");
+    // The cap still counts the two trials of the old model, so a later
+    // clock lets the fresh run go.
+    let later = || 1_000_000 + littleguy_core::tick_calls::DAY_MS + 1;
+    pass(&stores, &moved, &fixed(&moved), &fake, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        stores.eval_run(paused.id).unwrap().unwrap().state,
+        "superseded"
+    );
+    let fresh = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_ne!(fresh.id, paused.id);
+    assert_eq!(fresh.reason, "model changed");
+    assert_eq!(fresh.state, "gain");
 }
 
 #[tokio::test]
@@ -184,9 +280,15 @@ async fn a_draft_with_no_cases_or_no_folder_is_unmeasured() {
         .add_skill_draft("k", "deploy", "Ship.", "1. Build.", DraftEvals::NONE, 1)
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
-        .await
-        .unwrap();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap();
     let run = stores.draft_eval_run(draft).unwrap().unwrap();
     assert_eq!(run.state, "unmeasured");
     assert_eq!(run.note.as_deref(), Some("it has no eval cases"));
@@ -194,7 +296,7 @@ async fn a_draft_with_no_cases_or_no_folder_is_unmeasured() {
     let (_, stores, draft) = setup();
     let mut no_dir = settings(dir.path());
     no_dir.skills_dir = None;
-    pass(&stores, &no_dir, &Fake::default(), clock)
+    pass(&stores, &no_dir, &fixed(&no_dir), &Fake::default(), clock)
         .await
         .unwrap();
     assert_eq!(
@@ -211,9 +313,15 @@ async fn a_draft_with_no_cases_or_no_folder_is_unmeasured() {
 #[tokio::test]
 async fn a_kept_skill_runs_against_the_folder_without_it() {
     let (dir, stores, draft) = setup();
-    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
-        .await
-        .unwrap();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap();
     // The owner accepts: the skill is in the folder and keeps its evals.
     crate::skills::write(
         dir.path(),
@@ -244,13 +352,19 @@ async fn a_kept_skill_runs_against_the_folder_without_it() {
 #[tokio::test]
 async fn a_new_model_runs_every_kept_skill_again() {
     let (dir, stores, draft) = setup();
-    pass(&stores, &settings(dir.path()), &Fake::default(), clock)
-        .await
-        .unwrap();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &Fake::default(),
+        clock,
+    )
+    .await
+    .unwrap();
     assert!(stores.accept_skill_draft(draft, 2).unwrap());
     let mut moved = settings(dir.path());
     moved.model = String::from("anthropic:claude-opus-5-5");
-    pass(&stores, &moved, &Fake::default(), clock)
+    pass(&stores, &moved, &fixed(&moved), &Fake::default(), clock)
         .await
         .unwrap();
     let run = &stores.eval_runs(1).unwrap()[0];

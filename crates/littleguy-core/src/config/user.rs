@@ -17,14 +17,23 @@ use super::ConfigError;
 
 /// The most characters of `[user] about`.
 ///
-/// The text goes into every model call, so it costs about a token for each
-/// four characters. `OpenClaw` gives its `USER.md` the same budget.
+/// The text goes into every model call, so it costs tokens. Four characters
+/// to a token is an English figure: measured on cl100k_base, Simplified
+/// Chinese is 0.99 characters to a token and Traditional 0.78, so this
+/// count is a larger budget in Chinese than in English. `OpenClaw` gives
+/// its `USER.md` the same 4,000-character budget.
 pub const MAX_ABOUT_CHARS: usize = 4000;
 
 /// The most characters of `[user] agents_md`.
 ///
-/// The text goes into every model call too. Studies of `AGENTS.md` files
-/// find that passive context over about 8 KB costs more than it helps.
+/// The text goes into every model call too, so a long one costs tokens on
+/// every call. No study prices that cost as a function of size:
+/// Gloaguen et al., "Evaluating AGENTS.md" (arXiv:2602.11988), binned
+/// success by context-file length and found "no correlation". Anthropic's
+/// guidance for the same kind of file is a line count -- "target under 200
+/// lines per CLAUDE.md file. Longer files consume more context and reduce
+/// adherence." This bound is therefore a judgement, chosen to sit near
+/// that advice for ordinary prose, and not a measured threshold.
 pub const MAX_AGENTS_MD_CHARS: usize = 8000;
 
 /// The `[user]` section as the file holds it.
@@ -40,7 +49,8 @@ pub(super) struct RawUser {
     /// The standing instructions of the owner for every agent, as an
     /// `AGENTS.md`: the rules and the habits that each agent of the owner
     /// keeps. Each model call of the assistant starts with it, before the
-    /// profile. At most 8000 characters. An empty text sets none.
+    /// profile. At most 8000 characters, a judgement rather than a measured
+    /// threshold. An empty text sets none.
     #[schemars(extend("maxLength" = MAX_AGENTS_MD_CHARS))]
     agents_md: Option<String>,
 }

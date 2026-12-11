@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::runtime_state::{EntityState, entity_state};
+use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
 
@@ -46,6 +46,8 @@ pub struct View {
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
     pub(super) runtime: PathBuf,
+    /// The reader of the state of the assistant, which the daemon keeps.
+    pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
@@ -392,7 +394,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -463,11 +465,15 @@ pub(super) enum Committed {
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
-pub(super) fn committed_state(db: &std::path::Path, id: &AgentId) -> Result<Committed> {
+pub(super) fn committed_state(
+    reader: &StateReader,
+    db: &std::path::Path,
+    id: &AgentId,
+) -> Result<Committed> {
     if !db.exists() {
         return Ok(Committed::NoRun);
     }
-    let read = entity_state(
+    let read = reader.read(
         db,
         autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id.as_str(),

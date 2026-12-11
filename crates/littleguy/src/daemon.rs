@@ -1077,6 +1077,9 @@ pub struct Daemon {
     purged_at: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
+    /// The reader of the committed state of the assistant. It keeps what
+    /// it read, so a read walks only the newer events.
+    state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
@@ -1260,6 +1263,7 @@ impl Daemon {
             rolls: 0,
             purged_at: None,
             reads: Arc::default(),
+            state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
         })
     }
@@ -1309,6 +1313,7 @@ impl Daemon {
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
             runtime: self.kit.runtime.clone(),
+            state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
             #[cfg(feature = "refine")]
@@ -4237,7 +4242,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
         let mut daemon = open(&db, Arc::new(OfflineModel::new()));
-        let before = reads::committed_state(&db, daemon.assistant()).unwrap();
+        let reader = littleguy_stores::runtime_state::StateReader::default();
+        let before = reads::committed_state(&reader, &db, daemon.assistant()).unwrap();
         assert!(
             matches!(before, reads::Committed::NoRun),
             "no run, no state"
@@ -4249,7 +4255,7 @@ mod tests {
         }
         let engine = daemon.state().await.unwrap().unwrap();
         let reads::Committed::State(file) =
-            reads::committed_state(&db, daemon.assistant()).unwrap()
+            reads::committed_state(&reader, &db, daemon.assistant()).unwrap()
         else {
             panic!("the run has a snapshot");
         };

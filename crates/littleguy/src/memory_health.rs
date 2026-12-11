@@ -309,7 +309,8 @@ pub async fn sample_forever(
     loop {
         ticker.tick().await;
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        if let Err(error) = sample_if_due(&memory, &stores, now_ms).await {
+        let sample = sample_if_due(&memory, &stores, now_ms);
+        if let Err(error) = crate::sprite_task::while_busy(sample).await {
             tracing::warn!(error = %format!("{error:#}"), "the memory sample waits for the next tick");
         }
     }

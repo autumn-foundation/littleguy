@@ -2047,6 +2047,9 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     check_free(&db)?;
     // The tenant database opens before the daemon, which keeps its stores
     // there.
+    // Background work holds the Sprite from here on: each store call,
+    // each ship of a replica and each pass of a loop (issue #289).
+    sprite_task::install();
     let durable = open_durability(&config, &db).await?;
     let fence = watch_fence(durable.as_ref());
     let plan = web::Plan::of(&config);

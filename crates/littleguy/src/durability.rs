@@ -777,6 +777,8 @@ async fn watch_epoch(
     let mut lapse: Option<LapseHold> = None;
     loop {
         every.tick().await;
+        // A renewal that a pause freezes looks like a lapse at the wake.
+        let _pass = littleguy_core::sprite_hold::busy_soon();
         let Some(ownership) = fleet.ownership().cloned() else {
             return;
         };
@@ -858,9 +860,12 @@ fn ship_runtime_loop(
     owner: &OwnerName,
 ) {
     while !stop.load(Ordering::Acquire) {
+        // A pause in the middle of a ship cuts its upload (issue #289).
+        let shipping = littleguy_core::sprite_hold::busy_soon();
         if let Err(error) = replicator.tick() {
             tracing::warn!(%owner, %error, "the runtime did not ship");
         }
+        drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
             fence.raise(format!(
                 "epoch {newest} took the runtime replica of {owner}"
@@ -875,6 +880,7 @@ fn ship_runtime_loop(
     }
     // The final ship: one segment a tick, until the WAL is caught up.
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
+    let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
         match replicator.tick() {
             Ok(report) if report.segments == 0 && report.pending_bytes == 0 => return,

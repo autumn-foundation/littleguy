@@ -395,6 +395,38 @@ fn longest(socket: &Path, listing: &Value, report: &mut String) -> Result<()> {
     phase(report, &title, &before, &after)
 }
 
+/// The other owner reads of the web pages and the CLI, each once.
+const PAGES: [&str; 9] = [
+    r#"{"kind": "history"}"#,
+    r#"{"kind": "unread"}"#,
+    r#"{"kind": "approvals"}"#,
+    r#"{"kind": "plans"}"#,
+    r#"{"kind": "notes"}"#,
+    r#"{"kind": "memory_left"}"#,
+    r#"{"kind": "spend", "since_ms": 0}"#,
+    r#"{"kind": "lately", "hours": 168}"#,
+    r#"{"kind": "ahead", "hours": 168}"#,
+];
+
+/// Asks each of [`PAGES`] once, and reports them as one phase.
+fn pages(socket: &Path, report: &mut String) -> Result<()> {
+    let before = snapshot(socket)?;
+    for page in PAGES {
+        let request: Value = serde_json::from_str(page)?;
+        let answer = ask(socket, &request)?;
+        if answer["kind"] == "error" {
+            bail!("{page} failed: {answer}");
+        }
+    }
+    let after = snapshot(socket)?;
+    phase(
+        report,
+        "Read the other owner pages once each",
+        &before,
+        &after,
+    )
+}
+
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let lg_bin = build_lg(root)?;
@@ -404,7 +436,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let daemon = serve(&lg_bin, &home, &out.join("sql.stderr"))?;
 
     let started = Instant::now();
+    let before_seed = snapshot(&socket)?;
     let past = seed(&lg_bin, &home, args.turns)?;
+    let after_seed = snapshot(&socket)?;
     println!(
         "{} turns in {past} past conversations after {:.1}s",
         args.turns,
@@ -424,6 +458,16 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         args.turns
     )?;
     let ids = reads(&socket, &mut report)?;
+    pages(&socket, &mut report)?;
+    phase(
+        &mut report,
+        &format!(
+            "Send the turns ({} turns, {past} new conversations, the messages from another source)",
+            args.turns
+        ),
+        &before_seed,
+        &after_seed,
+    )?;
     if let Some(path) = &args.answers {
         let mut all = Vec::with_capacity(ids.len());
         for id in &ids {

@@ -294,3 +294,67 @@ async fn a_named_tool_leaves_each_other_tool_refused() {
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick ran a tool that no one named");
 }
+
+/// A call through `execute_tool`, as the catalog lens unwraps it (ADR
+/// `tools-behind-a-catalog`).
+#[cfg(feature = "catalog")]
+const EXECUTE_SEND: &str = r#"use execute_tool {"name": "send", "arguments": {}}"#;
+
+/// A tick cannot act outside. A call through `execute_tool` meets the same
+/// rule as a call by name.
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_cannot_act_outside_through_execute_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let config = tick_config(TickWrites::Workspace, EXECUTE_SEND);
+    let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(outside.calls(), 0, "the tick sent");
+    #[cfg(feature = "self-debug")]
+    {
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
+        // The rule of the tick refused `send`. `execute_tool` did not.
+        assert!(
+            outcome.contains("no one is present on this tick"),
+            "{outcome}"
+        );
+        assert!(!outcome.contains("execute_tool"), "{outcome}");
+    }
+    // A person still sends through the catalog.
+    clock.set("2026-11-14T13:30:00Z");
+    let answer = daemon
+        .handle_request(UID, request("p-2", EXECUTE_SEND))
+        .await;
+    assert_eq!(reply_text(&answer), "got: done");
+}
+
+/// The cap of a named tool stays exact through `execute_tool`.
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_cap_holds_through_execute_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, EXECUTE_SEND);
+    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 1)]);
+    let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(
+        outside.sends.load(Ordering::SeqCst),
+        1,
+        "the named tool ran"
+    );
+    run_the_tick_at(&mut daemon, &clock, "2026-11-14T14:00:01Z").await;
+    assert_eq!(
+        outside.sends.load(Ordering::SeqCst),
+        1,
+        "a tick passed the cap"
+    );
+    #[cfg(feature = "self-debug")]
+    {
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
+        assert!(outcome.contains("which is its cap"), "{outcome}");
+    }
+}

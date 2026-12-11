@@ -883,7 +883,7 @@ async fn the_mark_holds_after_a_restart_when_the_server_of_the_page_is_down() {
         .await;
     assert!(
         matches!(after, Response::Waiting { .. }),
-        "the page is still in the transcript, so the code waits: {after:?}"
+        "the page is still in the transcript, so the code waits"
     );
     assert_eq!(
         backend.runs.load(Ordering::SeqCst),

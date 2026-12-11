@@ -1467,6 +1467,26 @@ impl Daemon {
                     message: String::from("only the owner of the daemon may do that"),
                 })
             }
+            // The socket server streams `editor_chat`. Here it is a chat,
+            // and only the owner may send one.
+            #[cfg(feature = "acp")]
+            Request::EditorChat { message_id, text } => {
+                self.chat_request(uid, message_id, text).await
+            }
+            #[cfg(feature = "acp")]
+            Request::EditorCommand { line } => {
+                match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
+                    Ok(request) => {
+                        let response = Box::pin(self.handle_request(uid, request)).await;
+                        Ok(crate::editor::answer(&response))
+                    }
+                    Err(text) => Ok(Response::Reply { text, usage: None }),
+                }
+            }
+            #[cfg(not(feature = "acp"))]
+            Request::EditorChat { .. } | Request::EditorCommand { .. } => Ok(Response::Error {
+                message: String::from("this lg was built without editor support (feature acp)"),
+            }),
             Request::Approve { id } => {
                 self.decide_and_resume(id, crate::approvals::Choice::Approve)
                     .await
@@ -3897,21 +3917,61 @@ async fn write_line(
 ///
 /// The reader of the message id goes in before the op reaches the owner,
 /// so no piece of the op comes too early.
+/// Answers one request of the socket: a read at once, any other request
+/// through the loop.
+async fn answer_socket(
+    uid: u32,
+    request: Request,
+    tx: &mpsc::Sender<Sent>,
+    reads: &Reads,
+) -> Result<Response> {
+    // A read answers at once, also while a run holds the loop.
+    if let Some(answer) = reads.answer(uid, &request).await {
+        return Ok(answer);
+    }
+    let (reply, answer) = oneshot::channel();
+    tx.send(Sent::from(Job::Socket {
+        uid,
+        request,
+        reply,
+    }))
+    .await
+    .context("the daemon is stopping")?;
+    answer.await.context("the daemon dropped the request")
+}
+
+/// What a stream of a chat shows of its message.
+#[derive(Debug, Clone, Copy)]
+enum Watch<'a> {
+    /// The text of the message with this id.
+    Text(&'a str),
+    /// The text and the tool calls of the message with this id (ADR
+    /// `the-assistant-in-an-editor`).
+    #[cfg(feature = "acp")]
+    Tools(&'a str),
+}
+
 async fn stream_chat(
     uid: u32,
-    message_id: String,
-    text: String,
+    request: Request,
+    watch: Watch<'_>,
     tx: &mpsc::Sender<Sent>,
     taps: &live::Live,
     write: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
-    taps.watch(&message_id, pieces);
-    let (reply, answer) = oneshot::channel();
-    let request = Request::Chat {
-        message_id: message_id.clone(),
-        text,
+    let message_id = match watch {
+        Watch::Text(message_id) => {
+            taps.watch(message_id, pieces);
+            message_id
+        }
+        #[cfg(feature = "acp")]
+        Watch::Tools(message_id) => {
+            taps.watch_tools(message_id, pieces);
+            message_id
+        }
     };
+    let (reply, answer) = oneshot::channel();
     let job = Job::Socket {
         uid,
         request,
@@ -3922,7 +3982,7 @@ async fn stream_chat(
     } else {
         Err(anyhow::anyhow!("the daemon is stopping"))
     };
-    taps.forget(&message_id);
+    taps.forget(message_id);
     result
 }
 
@@ -3962,6 +4022,7 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
     match piece {
         live::Piece::Restart => Some(crate::protocol::Piece::Restart),
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
+        live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
         live::Piece::Answer(_) => None,
     }
 }
@@ -4028,23 +4089,33 @@ async fn serve_connection(
     } else {
         match serde_json::from_slice::<Request>(&line) {
             Ok(Request::ChatStream { message_id, text }) => {
-                stream_chat(uid, message_id, text, &tx, taps, &mut write).await?
+                let request = Request::Chat {
+                    message_id: message_id.clone(),
+                    text,
+                };
+                let watch = Watch::Text(&message_id);
+                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
             }
-            Ok(request) => {
-                // A read answers at once, also while a run holds the loop.
-                if let Some(answer) = reads.answer(uid, &request).await {
-                    return write_line(&mut write, &answer).await;
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorChat { message_id, text }) => {
+                let request = Request::EditorChat {
+                    message_id: message_id.clone(),
+                    text,
+                };
+                let watch = Watch::Tools(&message_id);
+                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
+            }
+            // A command answers at once when its request is a read.
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorCommand { line }) => {
+                match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
+                    Ok(request) => {
+                        crate::editor::answer(&answer_socket(uid, request, &tx, reads).await?)
+                    }
+                    Err(text) => Response::Reply { text, usage: None },
                 }
-                let (reply, answer) = oneshot::channel();
-                tx.send(Sent::from(Job::Socket {
-                    uid,
-                    request,
-                    reply,
-                }))
-                .await
-                .context("the daemon is stopping")?;
-                answer.await.context("the daemon dropped the request")?
             }
+            Ok(request) => answer_socket(uid, request, &tx, reads).await?,
             Err(error) => Response::Error {
                 message: format!("the request is not valid: {error}"),
             },
@@ -9619,6 +9690,8 @@ mod tests {
     mod colleague;
     #[cfg(feature = "compaction")]
     mod compaction;
+    #[cfg(all(feature = "acp", feature = "clock"))]
+    mod editor;
     #[cfg(feature = "mcp")]
     mod flow;
     #[cfg(feature = "google")]

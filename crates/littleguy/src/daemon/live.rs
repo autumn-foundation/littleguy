@@ -28,8 +28,22 @@ pub enum Piece {
     Restart,
     /// Text that the model wrote.
     Text(String),
+    /// A tool call starts or ends. Only a reader that asks for tool pieces
+    /// gets one (ADR `the-assistant-in-an-editor`).
+    Tool(ToolPiece),
     /// The answer of the daemon. It is the last piece.
     Answer(Response),
+}
+
+/// A tool call of the watched run, as an editor shows it.
+pub type ToolPiece = crate::protocol::ToolPiece;
+
+/// One reader of live pieces.
+#[derive(Debug)]
+struct Reader {
+    pieces: mpsc::Sender<Piece>,
+    /// Whether the reader takes [`Piece::Tool`].
+    tools: bool,
 }
 
 /// The readers of live answers, keyed by message id.
@@ -44,7 +58,7 @@ pub struct Live {
 #[derive(Debug, Default)]
 struct Taps {
     /// The reader of each watched message.
-    readers: HashMap<String, mpsc::Sender<Piece>>,
+    readers: HashMap<String, Reader>,
     /// The message of the drive that runs now.
     current: Option<String>,
     /// Which run is the op of that message.
@@ -69,9 +83,48 @@ impl Live {
         self.taps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends the live pieces of `message_id` to `reader`.
+    /// Sends the live text of `message_id` to `reader`.
     pub fn watch(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
-        self.taps().readers.insert(message_id.to_owned(), reader);
+        self.watch_as(message_id, reader, false);
+    }
+
+    /// Sends the live text and the tool calls of `message_id` to `reader`.
+    pub fn watch_tools(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
+        self.watch_as(message_id, reader, true);
+    }
+
+    fn watch_as(&self, message_id: &str, pieces: mpsc::Sender<Piece>, tools: bool) {
+        self.taps()
+            .readers
+            .insert(message_id.to_owned(), Reader { pieces, tools });
+    }
+
+    /// The reader of the current message, when `run_id` is the run of its
+    /// op. The first run that writes becomes that run when it is not known
+    /// yet.
+    fn reader_of(&self, run_id: &str, tool: bool) -> Option<mpsc::Sender<Piece>> {
+        let mut taps = self.taps();
+        if taps.run == Run::First {
+            taps.run = Run::Id(run_id.to_owned());
+            #[cfg(feature = "self-debug")]
+            self.traces.person(run_id);
+        }
+        let ours = taps.run == Run::Id(run_id.to_owned());
+        taps.current
+            .as_ref()
+            .filter(|_| ours)
+            .and_then(|current| taps.readers.get(current))
+            .filter(|reader| reader.tools || !tool)
+            .map(|reader| reader.pieces.clone())
+    }
+
+    /// A tool call of `run_id` starts or ends. Only the reader of the op of
+    /// the current message gets it, and only when it asked for tool pieces.
+    pub fn tool(&self, run_id: &str, piece: ToolPiece) {
+        if let Some(reader) = self.reader_of(run_id, true) {
+            // A sink must not block. A full or closed reader loses the piece.
+            let _ = reader.try_send(Piece::Tool(piece));
+        }
     }
 
     /// Stops the pieces of `message_id`.
@@ -80,14 +133,14 @@ impl Live {
     }
 
     /// Marks `message_id` as the message of the drive that starts.
-    pub(super) fn begin(&self, message_id: &str) {
+    pub(crate) fn begin(&self, message_id: &str) {
         let mut taps = self.taps();
         taps.current = Some(message_id.to_owned());
         taps.run = Run::Unknown;
     }
 
     /// Names `run_id` as the run of the op of the current message.
-    pub(super) fn expect(&self, run_id: &str) {
+    pub(crate) fn expect(&self, run_id: &str) {
         self.taps().run = Run::Id(run_id.to_owned());
         #[cfg(feature = "self-debug")]
         self.traces.person(run_id);
@@ -122,21 +175,7 @@ impl LiveSink for Live {
             LiveEvent::Start { .. } => self.traces.started(run_id),
             LiveEvent::Delta { text, .. } => self.traces.wrote(run_id, text),
         }
-        let reader = {
-            let mut taps = self.taps();
-            if taps.run == Run::First {
-                taps.run = Run::Id(run_id.clone());
-                #[cfg(feature = "self-debug")]
-                self.traces.person(run_id);
-            }
-            let ours = taps.run == Run::Id(run_id.clone());
-            taps.current
-                .as_ref()
-                .filter(|_| ours)
-                .and_then(|current| taps.readers.get(current))
-                .cloned()
-        };
-        let Some(reader) = reader else {
+        let Some(reader) = self.reader_of(run_id, false) else {
             return;
         };
         let piece = match event {

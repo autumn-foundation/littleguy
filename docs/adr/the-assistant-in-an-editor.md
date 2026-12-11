@@ -45,7 +45,12 @@ the editor. These facts were checked on 2026-12-11:
   capabilities.
   ([session setup](https://agentclientprotocol.com/protocol/session-setup))
 - The Rust crate is `agent-client-protocol` (5.9.0 today), with
-  `agent-client-protocol-rmcp` beside it.
+  `agent-client-protocol-rmcp` beside it. The bridge does not depend on
+  it. It and its schema crate turn on the `preserve_order` feature of
+  `serde_json`, and Cargo unifies features, so the key order of every
+  JSON map in `lg` would change, the stored and hashed ones too. The
+  bridge keeps its own copy of the few messages that it uses
+  (`littleguy-acp::schema`), with tests that pin their shape.
 
 ### Zed
 
@@ -120,10 +125,14 @@ socket. So the bridge is its own small crate, `littleguy-acp`, with no
 engine, store or model in it. It builds on Linux, macOS and Windows. Its
 binary is `lg-acp`, and `lg acp` runs the same code on Unix. The release
 adds an `lg-acp` asset for each of the three systems. The local transport
-is Unix only. On Windows the bridge reaches a Sprite through zerg. The
-wire types that the bridge needs (`Request`, `Response` and `Piece`) move
-from `crates/littleguy/src/protocol.rs` to `littleguy-core`, with a
-`pub use` at the old path.
+is Unix only. On Windows the bridge reaches a Sprite through zerg.
+
+The bridge keeps its own copy of the few wire kinds that it uses
+(`littleguy_acp::wire`). The `Request` and `Response` of the daemon reach
+into the stores, so they cannot move to `littleguy-core`. A test of the
+`littleguy` crate checks that each copy reads and writes the same JSON as
+the daemon. A response kind that the bridge does not know reads as
+`other`, so a newer daemon never breaks an older bridge.
 
 ```mermaid
 flowchart LR
@@ -141,19 +150,20 @@ a new agent.
 
 | ACP | littleguy |
 |---|---|
-| `initialize` | The bridge checks that the assistant answers. It offers `embeddedContext`, no images, no `loadSession`, no MCP capability and no auth method. |
+| `initialize` | No `embeddedContext`, no images, no `loadSession`, no MCP capability and no auth method. |
 | `session/new` | The session attaches to the one conversation. It does not start it over. The session id is random. `cwd` becomes the root of the editor tools. |
 | forwarded MCP servers | Ignored, with one line on stderr. Tools come from the config of the assistant and the zerg gateway (ADR 0012 of zerg). A server on this machine is out of reach of a Sprite. |
 | `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. |
 | text block | The text of the owner. |
 | resource link | The path, in the text. |
-| embedded resource | The file text, framed with its path and marked as outside text (`untrusted_input`), capped as a fetched page is. |
-| `agent_message_chunk` | Each `Piece::Delta`. |
+| embedded resource | Not offered, so the editor sends a link. The assistant reads the file with `editor_read`, which brings outside text (`untrusted_input`), so the Rule of Two holds. A text in the prompt could not carry that label. |
+| `agent_message_chunk` | Each `Piece::Delta`. Each model call is its own paragraph. A piece that the stream lost comes from the response line at the end. A model that does not stream shows only its answer. |
 | `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call id, the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
+| `session/request_permission` | A `busy` answer: another call holds the assistant. The bridge asks about that call, then sends the message again with the same id, up to three times. The answer after an approval comes whole, not as a stream. |
 | `session/request_permission` | A `waiting` answer. The bridge reads the call from `approvals`, and offers `allow_once` and `reject_once`. A choice sends `approve` or `deny`. `cancelled` leaves the wait open for the other channels. |
-| `session/cancel` | The bridge ends the prompt with `cancelled` at once. The op runs on in the daemon, and its answer stays in the conversation. A `stop` request is a later step. |
-| `available_commands_update` | `/new` (`new_conversation`), `/approvals`, `/ahead`, `/lately`, `/spend` and `/recall`. The answer is a message. |
-| `session/set_mode` | Two modes: `ask` (each `editor_edit` waits for a permission) and `edit` (edits go without asking; Zed still shows each one for review). `ask` is the default. |
+| `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The op runs on in the daemon, and its answer stays in the conversation. A `stop` request is a later step. |
+| `available_commands_update` | `/new` (`new_conversation`), `/approvals`, `/ahead`, `/lately`, `/spend` and `/recall`, sent after `session/new`. A prompt that is one of them goes as an `editor_command`. The daemon runs the owner request that it names and answers with the text that `lg` prints. |
+| `session/set_mode` (step 2, with `editor_edit`) | Two modes: `ask` (each `editor_edit` waits for a permission) and `edit` (edits go without asking; Zed still shows each one for review). `ask` is the default. |
 | stop reasons | `end_turn` for a reply. `cancelled` for a cancel. `refusal` for `no_answer` and `dropped`. |
 
 ### Editor tools
@@ -245,12 +255,13 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
 
 One PR each. Each starts with its spec and a failing test.
 
-1. The `littleguy-acp` crate and `lg acp` over the local socket: the
-   wire types in `littleguy-core`, `editor_chat`, `Piece::Tool`, the
-   permission mapping, the commands and the modes. A test drives `lg acp`
+1. The `littleguy-acp` crate and `lg acp` over the local socket: a copy
+   of the wire types in the bridge with drift tests, `editor_chat`,
+   `editor_command`, `Piece::Tool`, the permission mapping and the
+   commands. A test drives `lg acp`
    with a scripted ACP client against a daemon with a scripted model.
 2. `editor_read` and `editor_edit`: `Piece::EditorCall`, `editor_answer`,
-   the path kernel and its proof.
+   the path kernel and its proof, and the modes.
 3. The zerg transport and the `lg-acp` release assets for Linux, macOS
    and Windows, with zerg ADR `an-editor-reaches-an-agent`.
 4. `editor_run` behind `[editor] run`.

@@ -39,8 +39,9 @@ pub struct SqlArgs {
     /// Write the report to this file too, such as a baseline in `docs/`.
     #[arg(long)]
     pub write: Option<std::path::PathBuf>,
-    /// After the measured reads, open every past conversation and write
-    /// each answer to this file, so a change can show the same answers.
+    /// After the measured reads, open every past conversation, find each
+    /// phrase of the find phase, and write each answer to this file, so a
+    /// change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
 }
@@ -504,6 +505,12 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
             all.push(ask(
                 &socket,
                 &serde_json::json!({"kind": "conversation", "id": id}),
+            )?);
+        }
+        for words in FINDS {
+            all.push(ask(
+                &socket,
+                &serde_json::json!({"kind": "find_past", "words": words}),
             )?);
         }
         fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;

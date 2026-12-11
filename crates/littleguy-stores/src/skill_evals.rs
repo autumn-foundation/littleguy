@@ -176,6 +176,22 @@ const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trial
                            (SELECT d.status FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft)";
 
+/// The id of the newest run of each skill that keeps evals. A skill with
+/// no run of its own counts the run of its accepted draft. One run per
+/// name, so old accepted revisions of a skill never pile up.
+const KEPT_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     JOIN skill_evals k ON k.name = r.name \
+     WHERE r.state <> 'superseded' AND (r.subject = 'skill' \
+         OR r.draft IN (SELECT id FROM skill_drafts WHERE status = 'accepted')) \
+     GROUP BY r.name";
+
+/// The ids of the runs whose verdict still stands: the newest run of each
+/// draft that waits, and the newest run of each skill that keeps evals.
+const STANDING_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     WHERE r.state <> 'superseded' AND r.subject = 'draft' \
+     AND r.draft IN (SELECT id FROM skill_drafts WHERE status = 'draft') \
+     GROUP BY r.draft";
+
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
@@ -405,7 +421,10 @@ impl SqliteStores {
     }
 
     /// Records a trial of the running run `run`, with its model calls.
-    /// Returns whether the run still runs. A superseded run takes no trial.
+    /// Returns whether the run still runs. A trial that ends after its run
+    /// was superseded is kept with its calls, so the daily cap and the
+    /// spend count them, but it returns `false`: a superseded run never
+    /// gets a verdict.
     ///
     /// # Errors
     ///
@@ -417,14 +436,18 @@ impl SqliteStores {
         usage: &[TrialUsage],
     ) -> Result<bool, AgentError> {
         self.write(|tx| {
-            let running: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM skill_eval_runs WHERE id = ?1 AND state = 'running')",
-                params![run],
-                |row| row.get(0),
-            )?;
-            if !running {
-                return Ok(false);
-            }
+            let state: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM skill_eval_runs WHERE id = ?1",
+                    params![run],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let running = match state.as_deref() {
+                Some("running") => true,
+                Some("superseded") => false,
+                _ => return Ok(false),
+            };
             tx.execute(
                 "INSERT INTO skill_trials \
                  (run, case_no, arm, score, status, rounds, tokens, ms, started_ms) \
@@ -459,7 +482,7 @@ impl SqliteStores {
                     ],
                 )?;
             }
-            Ok(true)
+            Ok(running)
         })
     }
 
@@ -557,19 +580,26 @@ impl SqliteStores {
                 )
                 .optional()?;
             if let Some(cutoff) = cutoff {
+                // The newest verdict of a draft that waits and of a kept
+                // skill stays, however many runs came after it: the owner
+                // still decides on it.
+                let old = format!(
+                    "SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL \
+                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS})"
+                );
                 tx.execute(
-                    "DELETE FROM skill_trial_usage WHERE trial IN \
-                     (SELECT t.id FROM skill_trials t JOIN skill_eval_runs r ON r.id = t.run \
-                      WHERE r.id <= ?1 AND r.finished_ms IS NOT NULL)",
+                    &format!(
+                        "DELETE FROM skill_trial_usage WHERE trial IN \
+                         (SELECT id FROM skill_trials WHERE run IN ({old}))"
+                    ),
                     params![cutoff],
                 )?;
                 tx.execute(
-                    "DELETE FROM skill_trials WHERE run IN \
-                     (SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL)",
+                    &format!("DELETE FROM skill_trials WHERE run IN ({old})"),
                     params![cutoff],
                 )?;
                 tx.execute(
-                    "DELETE FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL",
+                    &format!("DELETE FROM skill_eval_runs WHERE id IN ({old})"),
                     params![cutoff],
                 )?;
             }
@@ -634,6 +664,25 @@ impl SqliteStores {
                  ORDER BY id DESC LIMIT ?1"
             ))?;
             let rows = statement.query_map(params![limit], run_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The newest run of each skill that keeps evals, newest first. A skill
+    /// with no run of its own has the run of the draft that the owner
+    /// accepted. The log of [`Self::eval_runs`] is bounded, so a page
+    /// adds these to keep each kept skill's verdict in view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_skill_runs(&self) -> Result<Vec<EvalRun>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE id IN ({KEPT_RUNS}) \
+                 ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map([], run_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -826,12 +875,23 @@ mod tests {
         stores
             .add_skill_draft("k2", "deploy", "Ship, then tag.", "1. Tag.", evals(), 20)
             .unwrap();
+        let used = TrialUsage {
+            model: String::from("m"),
+            calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 300,
+            unpriced: 0,
+        };
         assert!(
             !stores
-                .record_skill_trial(first.id, &trial(0, Arm::With, 1000, 21), &[])
+                .record_skill_trial(first.id, &trial(0, Arm::With, 1000, 21), &[used])
                 .unwrap(),
             "a trial of old text never counts"
         );
+        // Its calls were paid for, so the cap and the spend still count it.
+        assert_eq!(stores.skill_trials_since(0).unwrap(), 1);
+        assert_eq!(stores.skill_trial_spend(0).unwrap()[0].calls, 2);
         assert!(!stores.finish_eval_run(first.id, gain(), 22).unwrap());
         let second = stores.next_eval_run().unwrap().unwrap();
         assert_ne!(second.id, first.id);
@@ -1128,5 +1188,94 @@ mod tests {
         assert_eq!(stores.next_eval_run().unwrap(), None);
         assert_eq!(stores.queue_skill_reruns(None, "owner", 15).unwrap(), 0);
         assert!(!stores.forget_skill_evals("deploy", 16).unwrap());
+    }
+
+    /// Ends the next run that waits with `ending`.
+    fn end_next(stores: &SqliteStores, ending: Ending<'_>, now_ms: i64) -> i64 {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(stores.finish_eval_run(run.id, ending, now_ms).unwrap());
+        run.id
+    }
+
+    #[test]
+    fn the_prune_keeps_the_verdicts_that_still_stand() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        // A kept skill whose verdict went bad, and a draft that waits.
+        let kept = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        end_next(&stores, gain(), 11);
+        assert!(stores.accept_skill_draft(kept, 12).unwrap());
+        stores
+            .queue_skill_reruns(Some("deploy"), "owner", 13)
+            .unwrap();
+        let no_gain = Ending {
+            state: "no_gain",
+            with_mean: Some(0),
+            without_mean: Some(1000),
+            note: None,
+        };
+        let verdict = end_next(&stores, no_gain, 14);
+        let waiting = stores
+            .add_skill_draft("j", "digest", "Sum up.", "1. Read.", evals(), 15)
+            .unwrap();
+        let waits = end_next(&stores, gain(), 16);
+        // Another kept skill fills the log past its bound.
+        let other = stores
+            .add_skill_draft("o", "triage", "Sort.", "1. Sort.", evals(), 17)
+            .unwrap();
+        end_next(&stores, gain(), 18);
+        assert!(stores.accept_skill_draft(other, 19).unwrap());
+        for at in 0..=MAX_LOGGED_RUNS {
+            stores
+                .queue_skill_reruns(Some("triage"), "owner", 20 + at)
+                .unwrap();
+            end_next(&stores, gain(), 20 + at);
+        }
+        assert_eq!(
+            stores.draft_eval_run(waiting).unwrap().map(|run| run.id),
+            Some(waits),
+            "the draft that waits keeps its verdict"
+        );
+        let standing = stores.kept_skill_runs().unwrap();
+        let deploy = standing.iter().find(|run| run.name == "deploy").unwrap();
+        assert_eq!((deploy.id, deploy.state.as_str()), (verdict, "no_gain"));
+        // The log stays bounded otherwise. It keeps the newest runs and two
+        // older ones that stand: the newest deploy run and the digest
+        // draft. The runs of accepted drafts go, since each skill keeps
+        // one standing run, however often the owner accepts a revision.
+        let finished: i64 = stores
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM skill_eval_runs WHERE finished_ms IS NOT NULL",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(finished, MAX_LOGGED_RUNS + 2);
+    }
+
+    #[test]
+    fn a_kept_skill_without_a_run_of_its_own_has_its_accepted_draft_run() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let accepted = end_next(&stores, gain(), 11);
+        assert_eq!(stores.kept_skill_runs().unwrap(), [], "not kept yet");
+        assert!(stores.accept_skill_draft(draft, 12).unwrap());
+        let runs = stores.kept_skill_runs().unwrap();
+        assert_eq!(
+            runs.iter().map(|run| run.id).collect::<Vec<_>>(),
+            [accepted]
+        );
+        stores
+            .queue_skill_reruns(Some("deploy"), "owner", 13)
+            .unwrap();
+        let own = end_next(&stores, gain(), 14);
+        let runs = stores.kept_skill_runs().unwrap();
+        assert_eq!(runs.iter().map(|run| run.id).collect::<Vec<_>>(), [own]);
     }
 }

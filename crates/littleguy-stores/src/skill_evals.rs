@@ -65,6 +65,10 @@ pub struct EvalRun {
     pub created_ms: i64,
     /// When it ended.
     pub finished_ms: Option<i64>,
+    /// For a run of a draft, the status of the draft now: `draft` while it
+    /// waits, then `accepted`, `declined` or `no_gain`. A page tells the
+    /// run of an accepted draft from that of a rejected revision.
+    pub draft_status: Option<String>,
 }
 
 impl EvalRun {
@@ -168,7 +172,9 @@ pub struct Ending<'a> {
 }
 
 const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
-                           with_mean, without_mean, note, created_ms, finished_ms";
+                           with_mean, without_mean, note, created_ms, finished_ms, \
+                           (SELECT d.status FROM skill_drafts d \
+                            WHERE d.id = skill_eval_runs.draft)";
 
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
@@ -186,6 +192,7 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         note: row.get(11)?,
         created_ms: row.get(12)?,
         finished_ms: row.get(13)?,
+        draft_status: row.get(14)?,
     })
 }
 
@@ -795,7 +802,17 @@ mod tests {
         assert_eq!(stores.eval_runs(10).unwrap()[0].state, "no_gain");
         assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
         // The owner may still accept it, and the skill keeps its evals.
+        assert_eq!(
+            stores.eval_runs(10).unwrap()[0].draft_status.as_deref(),
+            Some("no_gain")
+        );
         assert!(stores.accept_skill_draft(draft, 13).unwrap());
+        // The run of an accepted draft says so, so a page counts it for the
+        // skill and not a rejected revision.
+        assert_eq!(
+            stores.eval_runs(10).unwrap()[0].draft_status.as_deref(),
+            Some("accepted")
+        );
         let kept = stores.kept_skill_evals().unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].name, "deploy");
@@ -872,6 +889,7 @@ mod tests {
             ("queued", "model changed")
         );
         assert_eq!(stores.eval_run_trials(fresh.id).unwrap(), []);
+        assert_eq!(fresh.draft_status.as_deref(), Some("draft"));
         // A run with no trials yet needs no restart.
         assert_eq!(
             stores.restart_open_eval_runs("model changed", 21).unwrap(),

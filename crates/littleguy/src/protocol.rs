@@ -515,6 +515,10 @@ pub struct EvalRunEntry {
     /// The cases that it ran, in order.
     #[serde(default)]
     pub evals: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// For a run of a draft, the status of the draft now: `draft`,
+    /// `accepted`, `declined` or `no_gain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_status: Option<String>,
     /// The trials of each case, in the order of `evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,

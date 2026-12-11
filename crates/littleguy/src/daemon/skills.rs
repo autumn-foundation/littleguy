@@ -484,6 +484,7 @@ fn eval_run_entry(
         note: run.note,
         created_ms: run.created_ms,
         finished_ms: run.finished_ms,
+        draft_status: run.draft_status,
         evals,
         cases,
     }
@@ -536,6 +537,7 @@ mod tests {
             note: None,
             created_ms: 0,
             finished_ms: None,
+            draft_status: Some(String::from("draft")),
         }
     }
 

@@ -1491,7 +1491,7 @@ fn eval_log_doc(
                                 td { (share(run.with_mean)) }
                                 td { (share(run.without_mean)) }
                                 td {
-                                    @if let (Some(draft), "no_gain") = (run.draft, run.state.as_str()) {
+                                    @if let (Some(draft), "no_gain", Some("no_gain")) = (run.draft, run.state.as_str(), run.draft_status.as_deref()) {
                                         (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
                                     }
                                 }

@@ -66,6 +66,11 @@ pub struct RunArgs {
     /// The skills folder of the task. It wins over `[skills] dir`.
     #[arg(long)]
     pub skills_dir: Option<PathBuf>,
+    /// The folder that relative paths of the config start from, in place
+    /// of the folder of `--config`. A trial reads a copy of the config of
+    /// its daemon, and the paths keep the folder of the original.
+    #[arg(long)]
+    pub config_folder: Option<PathBuf>,
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -92,6 +97,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     }
     let user = std::env::var("USER").ok();
     let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
+    let folder = args.config_folder.clone().or(folder);
     crate::features::check(&config)?;
     if args.trial {
         drop_unstarted(&mut config);

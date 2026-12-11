@@ -273,6 +273,38 @@ async fn a_model_change_starts_a_paused_run_again() {
     assert_eq!(fresh.state, "gain");
 }
 
+/// A runner whose trials all fail to start.
+struct Broken;
+
+impl Trials for Broken {
+    fn run<'a>(&'a self, _spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            TrialResult {
+                answer: String::new(),
+                status: -1,
+                rounds: None,
+                tokens: None,
+                usage: Vec::new(),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn trials_that_never_answer_leave_the_draft_unmeasured() {
+    let (dir, stores, draft) = setup();
+    let on = settings(dir.path());
+    pass(&stores, &on, &fixed(&on), &Broken, clock)
+        .await
+        .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    assert_eq!(
+        run.note.as_deref(),
+        Some("no trial with the skill ended with an answer")
+    );
+}
+
 #[tokio::test]
 async fn a_draft_with_no_cases_or_no_folder_is_unmeasured() {
     let stores = SqliteStores::open_in_memory().unwrap();

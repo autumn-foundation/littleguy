@@ -326,6 +326,9 @@ pub async fn pass(
             }
         }
     }
+    if let Some(note) = silent_side(&done) {
+        return unmeasured(note);
+    }
     let judged = skill_gate::judge(&scores(&done, cases.len()), config.trials, config.margin());
     let ending = Ending {
         state: judged.verdict.label(),
@@ -383,6 +386,24 @@ fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
     }
     stores.set_skill_evals_meta(MODEL_KEY, model)?;
     Ok(())
+}
+
+/// Why `trials` measured nothing, if they did not: a side where no trial
+/// ended with an answer. Those trials could not start, sign in or finish,
+/// and a tie of zeros must not pass as a gain.
+fn silent_side(trials: &[Trial]) -> Option<&'static str> {
+    let answered = |arm: Arm| {
+        trials
+            .iter()
+            .any(|trial| trial.arm == arm && trial.status == 0)
+    };
+    if !answered(Arm::With) {
+        Some("no trial with the skill ended with an answer")
+    } else if !answered(Arm::Without) {
+        Some("no trial without the skill ended with an answer")
+    } else {
+        None
+    }
 }
 
 /// The scores of `trials`, by case.

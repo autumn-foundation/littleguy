@@ -1693,20 +1693,48 @@ fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
     flags
 }
 
-/// Copies the config file `file` beside the database `db`, at an absolute
-/// path, for the eval trials. A trial runs in its own folder, so a relative
-/// path would not find the file. The copy keeps the config as the daemon
-/// started, so a trial never runs on a `[model]` that waits for a restart.
+/// A copy of the config for the eval trials, and the folder of the
+/// original, both absolute.
 #[cfg(feature = "skills")]
-fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<PathBuf>> {
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    /// The copy, beside the database.
+    file: PathBuf,
+    /// The folder of the original config. Relative paths of the config,
+    /// such as the scripts and the projects, start here.
+    folder: PathBuf,
+}
+
+/// Copies the config file `file` beside the database `db`, for the eval
+/// trials. A trial runs in its own folder, so each path is absolute. The
+/// copy keeps the config as the daemon started, so a trial never runs on
+/// a `[model]` that waits for a restart.
+#[cfg(feature = "skills")]
+fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
     let Some(file) = file.filter(|file| file.exists()) else {
         return Ok(None);
     };
     let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-    let snapshot = std::path::absolute(db.with_extension("evals-config.toml"))
+    let original = std::path::absolute(file).context("finding the config folder")?;
+    let folder = original
+        .parent()
+        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
-    std::fs::write(&snapshot, text).with_context(|| format!("writing {}", snapshot.display()))?;
-    Ok(Some(snapshot))
+    std::fs::write(&copy, text).with_context(|| format!("writing {}", copy.display()))?;
+    Ok(Some(Snapshot { file: copy, folder }))
+}
+
+/// The flags of an eval trial: those of `lg serve`, the copy of the
+/// config, and the folder of the original config.
+#[cfg(feature = "skills")]
+fn trial_flags(args: &ServeArgs, snapshot: Option<&Snapshot>) -> Vec<std::ffi::OsString> {
+    let mut flags = run_flags(args, snapshot.map(|snapshot| snapshot.file.as_path()));
+    if let Some(snapshot) = snapshot {
+        flags.push("--config-folder".into());
+        flags.push(snapshot.folder.as_os_str().to_owned());
+    }
+    flags
 }
 
 /// The label of the model that `args` and a `[model]` section name, as
@@ -1906,7 +1934,7 @@ async fn start_owner(
         let daemon = daemon.with_skill_evals(skill_evals::Link::new(
             skill_evals::Launch {
                 exe: std::env::current_exe().context("finding the lg program")?,
-                args: run_flags(args, snapshot.as_deref()),
+                args: trial_flags(args, snapshot.as_ref()),
                 db: db.clone(),
             },
             model_label(args.clone()),
@@ -2325,7 +2353,10 @@ mod tests {
         let file = dir.path().join("lg.toml");
         std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
         let db = dir.path().join("lg.db");
-        let copy = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        // Relative paths of the config keep the folder of the original.
+        assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
+        let copy = snapshot.file;
         assert!(copy.is_absolute());
         // An edit after the start does not reach the trials.
         std::fs::write(&file, "[model]\nname = \"b\"\n").unwrap();

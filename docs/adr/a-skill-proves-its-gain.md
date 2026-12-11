@@ -79,6 +79,11 @@ decides from the scores alone, with no model:
   still decides.
 - `no_gain` otherwise.
 
+Before the kernel, the runner ends a run `unmeasured` when no trial of
+one side ended with an answer (exit status 0). Such trials could not
+start, sign in or finish, so their zeros are no measurement, and a tie
+of zeros never passes as a gain.
+
 The comparison is exact integer arithmetic: `a/n >= b/m` is
 `a*m >= b*n`. `formal/verus/src/skill_gate.rs` proves that a `gain`
 always means both rules hold, that `unmeasured` comes first, and that the

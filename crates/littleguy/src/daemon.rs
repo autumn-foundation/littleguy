@@ -122,6 +122,23 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
     model
 }
 
+/// `model` behind the skill lens, when the build has the `skill-catalog`
+/// feature and `[skills] catalog` is on (ADR `skills-behind-a-catalog`).
+#[cfg(feature = "skill-catalog")]
+fn skilled(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    if config.skills.catalog_on() {
+        crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
+    } else {
+        model
+    }
+}
+
+/// A build without the `skill-catalog` feature lists each skill.
+#[cfg(not(feature = "skill-catalog"))]
+fn skilled(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// `provider` under the wrappers that every model of the harness gets.
 ///
 /// With a memory store, a chat carries the memory tool first. A tick shows
@@ -131,7 +148,10 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
 /// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
 /// and the lens sit inside the mask and the recap, so the mask reads the
 /// whole window and both see the real tool names (ADRs
-/// `the-window-moves-in-halves` and `tools-behind-a-catalog`).
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The skill
+/// lens sits outside them all, so each wrapper and the provider see the
+/// same system prompt for each set of skills that are not core (ADR
+/// `skills-behind-a-catalog`).
 fn stacked(
     provider: Arc<dyn AgentModel>,
     shows_memory: bool,
@@ -143,10 +163,13 @@ fn stacked(
     } else {
         provider
     };
-    recapped(
-        masked(
-            steady(
-                lensed(crate::owner_profile::wrap(provider, &config.user), tools),
+    skilled(
+        recapped(
+            masked(
+                steady(
+                    lensed(crate::owner_profile::wrap(provider, &config.user), tools),
+                    config,
+                ),
                 config,
             ),
             config,
@@ -8599,6 +8622,75 @@ mod tests {
         assert_eq!(drafts(daemon.handle_request(UID, Request::Skills).await), 1);
     }
 
+    /// Only a core skill reaches the system prompt. A new skill that is not
+    /// core leaves the prompt byte for byte as it was. `discover_skills`
+    /// finds it, and `load_skill` reads it (ADR `skills-behind-a-catalog`).
+    /// The engine builds the listing here, so a change of its form fails
+    /// this test.
+    #[cfg(feature = "skill-catalog")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_core_skills_reach_the_prompt_and_discover_skills_finds_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.skills.catalog_keep = vec![String::from("read-a-page")];
+        let model = Arc::new(MemoryModel::default());
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        // The body is a JSON text, so the test model echoes it as "got: ...".
+        // A missing skill echoes the error of the engine instead.
+        let write = |name: &str, about: &str| {
+            crate::skills::write(&shelf, name, about, "\"Do it well.\"", "mark").unwrap();
+        };
+        write("read-a-page", "Read one web page.");
+        write("triage-inbox", "Sort the inbox by sender.");
+        daemon.tick().await.unwrap();
+        daemon.handle_request(UID, request("s-1", "hello")).await;
+        let prompt = |model: &MemoryModel| {
+            let seen = model.seen.lock().unwrap().clone();
+            littleguy_models::prefix::split_snapshot(&seen).0.to_owned()
+        };
+        let first = prompt(&model);
+        assert!(
+            first.contains("- `read-a-page`: Read one web page."),
+            "{first}"
+        );
+        assert!(first.contains("`discover_skills`"), "{first}");
+        assert!(!first.contains("triage-inbox"), "{first}");
+
+        // A new skill that is not core changes no byte before the snapshot.
+        write("weekly-report", "Write the report of the week.");
+        daemon.tick().await.unwrap();
+        daemon
+            .handle_request(UID, request("s-2", "hello again"))
+            .await;
+        assert_eq!(prompt(&model), first);
+
+        // The model finds the new skill, and the engine loads it.
+        let found = daemon
+            .handle_request(
+                UID,
+                request("s-3", "use discover_skills {\"query\": \"report\"}"),
+            )
+            .await;
+        assert!(reply_text(&found).contains(r#""name":"weekly-report""#));
+        let loaded = daemon
+            .handle_request(
+                UID,
+                request("s-4", "use load_skill {\"name\": \"weekly-report\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&loaded), "got: Do it well.");
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_waiting_draft_reads_in_full_by_id_and_lists_without_its_body() {
@@ -8684,6 +8776,9 @@ mod tests {
         let shelf = dir.path().join("skills");
         let mut with_refine = config();
         with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        // The test reads each skill in the listing, so the skill catalog
+        // is off (ADR `skills-behind-a-catalog`).
+        with_refine.skills.catalog = Some(false);
         let mut daemon = Daemon::open(
             &dir.path().join("lg.db"),
             &with_refine,
@@ -8776,6 +8871,9 @@ mod tests {
         let shelf = dir.path().join("skills");
         let mut with_refine = config();
         with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        // The test reads each skill in the listing, so the skill catalog
+        // is off (ADR `skills-behind-a-catalog`).
+        with_refine.skills.catalog = Some(false);
         let mut daemon = Daemon::open(
             &dir.path().join("lg.db"),
             &with_refine,

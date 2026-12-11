@@ -101,7 +101,10 @@ taints the run.
 ## Consequences
 
 - The tool list stays the same when an MCP server adds tools. The tools
-  block and Tier 0 stay in the cache.
+  block and Tier 0 stay in the cache. ADR `skills-behind-a-catalog` adds
+  the meta tools even when the catalog holds no tool, so the first MCP
+  server keeps the cache too. It also puts `discover_skills` in the
+  core.
 - A new budget, `CORE_BUDGET` (16), counts the core, the meta tools and
   the engine tools. `TOOL_BUDGET` (24) still counts each tool of the
   daemon.

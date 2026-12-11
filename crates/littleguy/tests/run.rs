@@ -560,6 +560,19 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// The config lines that keep `triage-inbox` in the skill listing. The
+    /// skill catalog lists only the core skills (ADR
+    /// `skills-behind-a-catalog`). A build without it lists each skill and
+    /// refuses the key.
+    #[cfg(feature = "skills")]
+    const fn core_skill() -> &'static str {
+        if cfg!(feature = "skill-catalog") {
+            "[skills]\ncatalog_keep = [\"triage-inbox\"]\n"
+        } else {
+            ""
+        }
+    }
+
     /// The skills folder beside the config file reaches the assistant as
     /// under `lg serve`, though `lg run` never ticks: the first request
     /// lists the skill. The task changes no file beside the config.
@@ -568,7 +581,10 @@ mod on_a_provider {
     fn a_skill_beside_the_config_file_reaches_the_first_request() -> TestResult {
         let place = Place::new()?;
         let provider = Provider::start(vec![Canned::Text("Done.")])?;
-        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n")?;
+        let config = place.config(&format!(
+            "owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n{}",
+            core_skill()
+        ))?;
         let skill = place.path("skills/triage-inbox/SKILL.md");
         std::fs::create_dir_all(skill.parent().ok_or("no folder")?)?;
         std::fs::write(
@@ -622,7 +638,10 @@ mod on_a_provider {
             .lg()
             .env(
                 "LG_CONFIG_TOML",
-                "owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n",
+                format!(
+                    "owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n{}",
+                    core_skill()
+                ),
             )
             .args(["--model", "openai", "--model-name", "fake-coder"])
             .args(["--base-url", &provider.base])

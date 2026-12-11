@@ -656,12 +656,9 @@ impl Kit {
     }
 
     /// Builds the assistant and the parts around it from `config`.
-    #[cfg_attr(
-        feature = "gate",
-        expect(
-            clippy::too_many_lines,
-            reason = "the assembly wires each part in one order, most behind its own feature"
-        )
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the assembly wires each part in one order, most behind its own feature"
     )]
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(

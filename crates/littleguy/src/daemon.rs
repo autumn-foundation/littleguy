@@ -1710,12 +1710,9 @@ impl Daemon {
 
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
-    #[cfg_attr(
-        feature = "gate",
-        expect(
-            clippy::too_many_lines,
-            reason = "the op runs its steps in one order: route, send, drive, settle, record"
-        )
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the op runs its steps in one order: route, send, drive, settle, record"
     )]
     async fn handle_op(
         &mut self,

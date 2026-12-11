@@ -1371,6 +1371,14 @@ impl Daemon {
         let applied = apply.batch.apply(&mut self.rt);
         // The writes are durable now, so the camel task may ack them.
         let _ = apply.reply.send(applied);
+        // Camel text comes from outside (ADR 0054). The drive below runs
+        // its op, so the op holds the mark of outside text (ADR 0033). A
+        // restart builds the marks clear, so they are read first: a later
+        // read would clear this mark again.
+        if let Err(error) = self.know_marks().await {
+            tracing::warn!(error = %format!("{error:#}"), "reading the marks failed");
+        }
+        self.kit.untrusted.see();
         if let Err(error) = self.tick().await {
             tracing::warn!(error = %format!("{error:#}"), "driving after a camel batch failed");
             return;

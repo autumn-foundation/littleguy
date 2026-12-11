@@ -4,7 +4,9 @@
 
 Proposed, 2026-12-11. Mark: "littleguy and zed interop". Nothing is built
 until Mark agrees to this design. zerg ADR `an-editor-reaches-an-agent` is
-the other half, for an agent on a Sprite.
+the other half, for an agent on a Sprite. Mark chose "both, existing
+first" (2026-12-11): the bridge reaches the existing assistant first, and
+a fresh local agent (`lg acp --run`) comes after.
 
 ## Context
 
@@ -210,11 +212,10 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
 
 ## Alternatives
 
-- **A fresh `lg` in each session, as `lg run`.** It works with no daemon,
-  but it starts with no memory and no conversation. It cannot open the
-  database of a running `lg serve`. It is a coding agent, not the
-  assistant. Kept as an option for later: `lg acp --run` on a fresh
-  database.
+- **Only a fresh `lg` in each session, as `lg run`.** It works with no
+  daemon, but it starts with no memory and no conversation. It cannot open
+  the database of a running `lg serve`. It is a coding agent, not the
+  assistant. So it comes second, as `lg acp --run` (build step 6).
 - **Wait for the HTTP transport of ACP.** It is a draft, and Zed has no
   setting for it. The bridge can take it later in place of the zerg
   transport.
@@ -254,3 +255,8 @@ One PR each. Each starts with its spec and a failing test.
    and Windows, with zerg ADR `an-editor-reaches-an-agent`.
 4. `editor_run` behind `[editor] run`.
 5. A `stop` request, so a cancel stops the op.
+6. `lg acp --run`: a fresh agent in the bridge process, as `lg run` opens
+   one, on a temp database of its own for each ACP session. It needs no
+   `lg serve`, so it is Unix only, as `lg run` is. Its editor tools call
+   the editor directly, with no `editor_answer` hop. `session/new` makes a
+   new database, and the session ends with its process.

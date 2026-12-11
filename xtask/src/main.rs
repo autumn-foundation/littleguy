@@ -15,6 +15,7 @@ mod features;
 mod onramp;
 mod profile;
 mod roadmap;
+mod runner;
 mod sql;
 mod verus;
 
@@ -33,6 +34,9 @@ enum Command {
     Fmt,
     /// Run clippy on every target with warnings denied.
     Clippy,
+    /// Prepare a CI runner host. Each step uses sudo and runs only in CI.
+    #[command(subcommand)]
+    Runner(Runner),
     /// Run every test of the workspace.
     Test,
     /// Measure line coverage and fail under the bound.
@@ -79,6 +83,14 @@ enum Profile {
     /// Run `lg serve` with no valgrind, fill a long history, and report
     /// the SQL counters of the owner reads of it.
     Sql(sql::SqlArgs),
+}
+
+/// The steps of `cargo xtask runner`.
+#[derive(Debug, Subcommand)]
+enum Runner {
+    /// Let an unprivileged process make a user namespace, for the private
+    /// files of the sandbox (ADR 0064).
+    AllowUserns,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -249,6 +261,7 @@ fn run(command: &Command) -> Result<()> {
     match command {
         Command::Fmt => fmt(),
         Command::Clippy => clippy(),
+        Command::Runner(Runner::AllowUserns) => runner::allow_userns(),
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
@@ -352,6 +365,7 @@ mod tests {
                 "--messages",
                 "3",
             ],
+            &["xtask", "runner", "allow-userns"],
         ] {
             assert!(Cli::try_parse_from(words).is_ok(), "{words:?}");
         }

@@ -1656,10 +1656,10 @@ const fn tenant_files(_host: Option<&HostDurability>) -> (Option<PathBuf>, Optio
 
 /// `args` with each key of `[model]` that is set over its flag (ADR 0060).
 /// A control plane that writes the config so picks the model of each agent.
-/// The flags of `args` that `lg run` takes, as `lg serve` got them, and
-/// `--config` with `file` when it exists (ADR `a-skill-proves-its-gain`).
+/// The flags of `args` that `lg run` takes, as `lg serve` got them (ADR
+/// `a-skill-proves-its-gain`).
 #[cfg(feature = "skills")]
-fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
+fn run_flags(args: &ServeArgs) -> Vec<std::ffi::OsString> {
     use clap::ValueEnum as _;
     let mut flags: Vec<std::ffi::OsString> = Vec::new();
     let mut flag = |name: &str, value: Option<String>| {
@@ -1688,10 +1688,6 @@ fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
             .as_ref()
             .map(|path| path.display().to_string()),
     );
-    if let Some(file) = file.filter(|file| file.exists()) {
-        flags.push("--config".into());
-        flags.push(file.as_os_str().to_owned());
-    }
     flags
 }
 
@@ -1738,11 +1734,13 @@ fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
     }))
 }
 
-/// The flags of an eval trial: those of `lg serve`, the copy of the
-/// config, and the folder of the original config.
+/// The flags of an eval trial: those of `lg serve` and the folder of the
+/// original config. The trial adds the config copy of its run.
 #[cfg(feature = "skills")]
 fn trial_flags(args: &ServeArgs, snapshot: Option<&Snapshot>) -> Vec<std::ffi::OsString> {
-    let mut flags = run_flags(args, snapshot.map(|snapshot| snapshot.file.as_path()));
+    // Each trial adds `--config` itself, with a private copy of the
+    // config that its run pinned.
+    let mut flags = run_flags(args);
     if let Some(snapshot) = snapshot {
         flags.push("--config-folder".into());
         flags.push(snapshot.folder.as_os_str().to_owned());
@@ -1950,6 +1948,7 @@ async fn start_owner(
                     exe: std::env::current_exe().context("finding the lg program")?,
                     args: trial_flags(args, snapshot.as_ref()),
                     db: db.clone(),
+                    config: snapshot.as_ref().map(|snapshot| snapshot.file.clone()),
                 },
                 model_label(args.clone()),
             )
@@ -2388,6 +2387,7 @@ mod tests {
                 exe: PathBuf::from("lg"),
                 args: Vec::new(),
                 db: db.clone(),
+                config: None,
             },
             std::sync::Arc::new(|_: &littleguy_core::ModelConfig| String::from("m")),
         )

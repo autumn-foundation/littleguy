@@ -53,7 +53,9 @@ alternating the arms. A trial is a child process, `lg run --trial`:
   model flags. A reload writes the copy again: the reloaded file, with
   each section that waits for a restart (`[model]` among them) kept as
   the daemon started it. So a trial never runs on a model that the
-  daemon does not run yet. `--trial` drops the sections that `lg run`
+  daemon does not run yet. Each trial reads a private copy of that
+  file, and starts only when its digest is the config of its run.
+  `--trial` drops the sections that `lg run`
   does not start, rather than refusing them.
 - `--skills-dir` names its skills folder: a copy of the folder of the
   agent, with the draft for the `with` arm and without it for the

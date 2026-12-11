@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod code_text;
 pub mod colleague;
 pub mod compaction;
+pub mod fact_key;
 pub mod house_keys;
 pub mod lately;
 pub mod latency;

@@ -196,6 +196,36 @@ fn recapped(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel>
     model
 }
 
+/// `model` with the facts of each consolidation pass keyed, when the build
+/// has the `fact-overwrite` feature and the daemon keeps memory. A newer
+/// fact then replaces the older one (ADR `a-newer-fact-replaces-the-older`).
+#[cfg(feature = "fact-overwrite")]
+fn keyed(
+    model: Arc<dyn AgentModel>,
+    config: &Config,
+    stores: Option<&crate::memory::Stores>,
+) -> Arc<dyn AgentModel> {
+    match stores {
+        Some(stores) => crate::facts::wrap_model(
+            model,
+            stores.store(),
+            crate::memory::assistant_scope(config.owner.as_str()),
+            autumn_harvest_agent::EpisodeSettings::default().facts_block,
+        ),
+        None => model,
+    }
+}
+
+/// A build without the feature adds each fact as it comes.
+#[cfg(not(feature = "fact-overwrite"))]
+fn keyed(
+    model: Arc<dyn AgentModel>,
+    _config: &Config,
+    _stores: Option<&crate::memory::Stores>,
+) -> Arc<dyn AgentModel> {
+    model
+}
+
 /// The sender id of `user` on `service`.
 ///
 /// # Errors
@@ -373,11 +403,18 @@ pub fn harness(
     }
     // Each tool cuts its own result, by a setting of the owner such as
     // `fetch_max_chars`. The engine cuts no result again (ADR 0034).
-    let mut harness = AgentHarness::new(stacked(
-        warmed(&models.main, config),
-        memory.is_some(),
+    // A consolidation pass sees the current facts, and a newer fact
+    // replaces the older (ADR `a-newer-fact-replaces-the-older`).
+    let stores = memory.as_ref().map(|(stores, _)| stores);
+    let mut harness = AgentHarness::new(keyed(
+        stacked(
+            warmed(&models.main, config),
+            memory.is_some(),
+            config,
+            &tools,
+        ),
         config,
-        &tools,
+        stores,
     ))
     .tool_output_limit(usize::MAX);
     // The unattended calls run on the batch model, when the owner turned
@@ -386,7 +423,11 @@ pub fn harness(
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            stacked(Arc::clone(batch), memory.is_some(), config, &tools),
+            keyed(
+                stacked(Arc::clone(batch), memory.is_some(), config, &tools),
+                config,
+                stores,
+            ),
         );
     }
     let unattended = models.unattended();
@@ -6201,6 +6242,15 @@ mod tests {
         }
     }
 
+    /// The fact of the tea episodes, as the pass writes it. With the
+    /// `fact-overwrite` feature, the subject and the relation end with `|`
+    /// (ADR `a-newer-fact-replaces-the-older`).
+    #[cfg(feature = "fact-overwrite")]
+    const TEA: &str = "mark | likes | tea";
+    /// The fact of the tea episodes, as the engine writes it.
+    #[cfg(not(feature = "fact-overwrite"))]
+    const TEA: &str = "mark likes tea";
+
     fn notes(db: &Path) -> Vec<String> {
         use autumn_harvest_agent::memory::{MemoryScope, MemoryStore};
         let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(db)).unwrap();
@@ -6283,7 +6333,7 @@ mod tests {
         let facts = notes(&db);
         assert_eq!(facts.len(), 1, "{facts:?}");
         assert!(
-            facts[0].starts_with("mark likes tea [episodes: "),
+            facts[0].starts_with(&format!("{TEA} [episodes: ")),
             "{facts:?}"
         );
 
@@ -6298,6 +6348,128 @@ mod tests {
             .unwrap();
         daemon.rt.run_until_idle().await.unwrap();
         assert_eq!(model.passes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A model that answers each op with "ok". Its first pass says that
+    /// Mark lives in Paris, and each later pass says Rome.
+    #[cfg(feature = "fact-overwrite")]
+    #[derive(Debug, Default)]
+    struct MovingModel {
+        passes: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(feature = "fact-overwrite")]
+    impl AgentModel for MovingModel {
+        fn chat<'a>(
+            &'a self,
+            request: &'a autumn_harvest_agent::ChatRequest,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+        > {
+            use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
+            Box::pin(async move {
+                let pass = request.messages.first().is_some_and(|first| {
+                    MemoryModel::text(first) == autumn_harvest_agent::consolidate::PASS_SYSTEM
+                });
+                let text = if pass {
+                    let user = request
+                        .messages
+                        .last()
+                        .map(MemoryModel::text)
+                        .unwrap_or_default();
+                    let count = {
+                        let mut passes = self.passes.lock().unwrap();
+                        passes.push(user.clone());
+                        passes.len()
+                    };
+                    let id = user
+                        .split("id=\"")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let place = if count > 1 { "Rome" } else { "Paris" };
+                    serde_json::json!({"facts": [{
+                        "subject": "Mark", "relation": "lives in", "object": place,
+                        "episodes": [id],
+                    }]})
+                    .to_string()
+                } else {
+                    String::from("ok")
+                };
+                Ok(ChatResponse {
+                    content: vec![ContentPart::Text(text)],
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::new(1, 1),
+                })
+            })
+        }
+    }
+
+    /// A later pass replaces the fact that changed, and the record of ADR
+    /// `memory-makes-room` keeps the older one.
+    #[cfg(feature = "fact-overwrite")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_pass_replaces_a_fact_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MovingModel::default());
+        let mut daemon = Daemon::open(
+            &db,
+            &config(),
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap();
+        let pass = |daemon: &mut Daemon| {
+            daemon
+                .rt
+                .trigger_schedule(
+                    autumn_harvest_agent::consolidate_all::CONSOLIDATE_ALL_WORKFLOW_NAME,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        daemon
+            .handle_request(UID, request("m-1", "I live in Paris"))
+            .await;
+        pass(&mut daemon);
+        daemon.rt.run_until_idle().await.unwrap();
+        let first = notes(&db);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].starts_with("Mark | lives in | Paris [episodes: "));
+
+        daemon
+            .handle_request(UID, request("m-2", "I moved to Rome"))
+            .await;
+        pass(&mut daemon);
+        daemon.rt.run_until_idle().await.unwrap();
+        let second = notes(&db);
+        assert_eq!(second.len(), 1, "one current fact: {second:?}");
+        assert!(
+            second[0].starts_with("Mark | lives in | Rome [episodes: "),
+            "{second:?}"
+        );
+
+        // The second pass read the known fact and the rule.
+        let passes = model.passes.lock().unwrap().clone();
+        assert_eq!(passes.len(), 2);
+        assert!(passes[0].contains("(none)"));
+        assert!(passes[1].contains(&format!("<fact>{}</fact>", first[0])));
+        assert!(passes[1].contains(crate::facts::RULE));
+
+        #[cfg(feature = "memory-cleanup")]
+        {
+            let stores =
+                littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
+            let left = stores.memory_left(10).unwrap();
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert_eq!(left[0].entry, first[0]);
+            assert_eq!(left[0].replaced_by.as_deref(), Some(second[0].as_str()));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6856,14 +7028,11 @@ mod tests {
         assert!(last.text.contains("read 1 episode ("));
         assert!(last.text.contains("and sent 1 fact to your memory store:"));
         assert!(!last.text.contains("added"));
-        assert!(last.text.contains("mark likes tea"));
+        assert!(last.text.contains(TEA));
         // The memory block of the reflection op holds the fact already: the
         // op reads its snapshot when it starts, after the pass ended.
         let seen = model.seen.lock().unwrap().clone();
-        assert!(
-            seen.contains("mark likes tea"),
-            "the snapshot holds the fact"
-        );
+        assert!(seen.contains(TEA), "the snapshot holds the fact");
 
         // The pass counts once, and nothing else is planned: the timer stops.
         let after = model.calls.load(Ordering::SeqCst);

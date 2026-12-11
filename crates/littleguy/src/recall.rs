@@ -16,7 +16,6 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
-use littleguy_core::ASSISTANT_KIND;
 use littleguy_stores::aletheia::{AletheiaStores, Recall, RecallKind, Recalled, Window};
 use serde_json::{Value, json};
 
@@ -33,7 +32,7 @@ fn refuse(message: impl Into<String>) -> AgentError {
 /// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
 #[must_use]
 pub fn scope_of(owner: &str) -> MemoryScope {
-    MemoryScope::new(format!("agent:{ASSISTANT_KIND}/{owner}"))
+    crate::memory::assistant_scope(owner)
 }
 
 /// The recall that `input` asks for. With no `as_of`, it searches every

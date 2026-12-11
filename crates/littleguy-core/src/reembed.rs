@@ -15,7 +15,7 @@
 //! one. `formal/verus/src/reembed.rs` proves both for every input.
 //!
 //! The bodies between the mirror markers match that proof token for
-//! token. `verus_mirror` fails when they drift.
+//! token. `cargo xtask mirror` fails when they drift.
 
 /// The phase that the journal records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

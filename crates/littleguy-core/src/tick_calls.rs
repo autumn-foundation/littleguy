@@ -14,7 +14,7 @@
 //! `formal/verus/src/tick_calls.rs` proves that a call of a tool that the
 //! owner did not name never passes. It also proves that the calls that pass
 //! never take the count of a day past its cap. Each body between the mirror
-//! markers matches the proof. `verus_mirror` fails when they drift.
+//! markers matches the proof. `cargo xtask mirror` fails when they drift.
 
 /// The window of a cap: one day, in milliseconds.
 pub const DAY_MS: i64 = 86_400_000;

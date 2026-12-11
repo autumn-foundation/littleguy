@@ -12,8 +12,8 @@
 //! and at most twice it.
 //!
 //! `formal/verus/src/latency.rs` proves [`reach`] and [`rank`]. Each body
-//! between the mirror markers matches the proof. `verus_mirror` fails when
-//! they drift.
+//! between the mirror markers matches the proof. `cargo xtask mirror` fails
+//! when they drift.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

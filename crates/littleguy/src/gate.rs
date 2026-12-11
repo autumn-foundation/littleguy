@@ -219,8 +219,8 @@ pub fn loaded(op: &[ChatMessage], catalog: &[String]) -> Vec<(Kind, String)> {
 }
 
 /// The messages of the op that `asked` opened: from the last user message
-/// whose text is `asked`, to the end. An op that the transcript does not
-/// hold has no messages.
+/// whose text is `asked`, up to the next user message. An op that the
+/// transcript does not hold has no messages.
 #[must_use]
 pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatMessage] {
     let asked = littleguy_core::clock::unstamped(asked.trim()).trim();
@@ -233,7 +233,15 @@ pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatM
                         if littleguy_core::clock::unstamped(text.trim()).trim() == asked)
                 })
         })
-        .map_or(&[], |start| &transcript[start..])
+        .map_or(&[], |start| {
+            // A tick can run after the op in the same drive. The op ends
+            // at the next user message, so a tick load is not counted.
+            let end = transcript[start + 1..]
+                .iter()
+                .position(|message| message.role == ChatRole::User)
+                .map_or(transcript.len(), |at| start + 1 + at);
+            &transcript[start..end]
+        })
 }
 
 /// The rows of one op: each piece that the line named or that the op

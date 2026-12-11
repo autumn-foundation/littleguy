@@ -230,6 +230,26 @@ fn the_op_starts_at_its_message_under_the_head_lines() {
     assert_eq!(op_messages(&transcript, "other"), &[] as &[ChatMessage]);
 }
 
+#[test]
+fn the_op_ends_at_the_next_user_message() {
+    let user = |text: &str| ChatMessage {
+        role: ChatRole::User,
+        content: vec![ContentPart::Text(text.to_owned())],
+    };
+    let answer = ChatMessage {
+        role: ChatRole::Assistant,
+        content: vec![ContentPart::Text(String::from("ok"))],
+    };
+    // A tick that runs after the op in the same drive is not the op.
+    let transcript = vec![
+        user("hi"),
+        answer.clone(),
+        user("[littleguy tick] look around"),
+        answer,
+    ];
+    assert_eq!(op_messages(&transcript, "hi").len(), 2);
+}
+
 #[tokio::test]
 async fn each_named_or_loaded_piece_is_one_row() {
     let config = config(GateBackend::Words);

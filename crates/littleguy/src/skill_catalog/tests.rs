@@ -266,6 +266,7 @@ fn the_lens_acts_only_when_the_request_offers_discover_skills() {
     assert_eq!(seen.tools, request(&text).tools);
 }
 
+#[cfg(feature = "claude")]
 #[test]
 fn a_new_skill_keeps_the_claude_system_and_tools_byte_for_byte() {
     let body = |skills: &[(&str, &str)]| {

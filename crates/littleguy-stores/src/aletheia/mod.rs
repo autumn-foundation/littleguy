@@ -149,7 +149,9 @@ pub struct AletheiaStores {
     /// How long the open of the engine took, in milliseconds.
     open_millis: u64,
     embedder: Arc<dyn Embedder>,
-    writer: tokio::sync::Mutex<()>,
+    /// The lock of each write. It also holds the episode log that the
+    /// store wrote last, for the next change of that log.
+    writer: tokio::sync::Mutex<Option<Written>>,
     /// The background fill of the vectors that wait.
     filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
@@ -464,7 +466,7 @@ impl AletheiaStores {
             opened_ms: now_ms(),
             open_millis,
             embedder,
-            writer: tokio::sync::Mutex::new(()),
+            writer: tokio::sync::Mutex::new(None),
             filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),
@@ -789,18 +791,33 @@ impl AletheiaStores {
 
     /// Runs `change` on the log of `scope` and writes what changed, in one
     /// transaction. Each new episode is embedded first.
+    ///
+    /// The store is the only writer of its directory, and each write of a
+    /// log holds the lock. So the log that the last change wrote is the
+    /// stored log, and the next change of the same scope starts from it.
+    /// It does not read each entry and decode each episode again. A write
+    /// that fails forgets it, and the next change reads the store.
     async fn change_log<T: Send + 'static>(
         &self,
         scope: &MemoryScope,
         change: impl FnOnce(&mut EpisodeLog) -> T,
     ) -> Result<T, AgentError> {
-        let _writer = self.writer.lock().await;
+        let mut writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
-        let old = self.read_log(&scope).await?;
-        let mut log = old.parts.log().map_err(undecodable)?;
+        let (old, mut log) = match writer.take() {
+            Some(written) if written.scope == scope => (written.stored, written.log),
+            _ => {
+                let old = self.read_log(&scope).await?;
+                let log = old.parts.log().map_err(undecodable)?;
+                (old, log)
+            }
+        };
         let value = change(&mut log);
         let new = Parts::of(&log).map_err(undecodable)?;
-        self.write_log(scope, old, new).await?;
+        if let Some(stored) = self.write_log(scope.clone(), old, new).await? {
+            *writer = Some(Written { scope, stored, log });
+        }
+        drop(writer);
         Ok(value)
     }
 
@@ -813,8 +830,15 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))
     }
 
-    /// Writes the change from `old` to `new`.
-    async fn write_log(&self, scope: String, old: StoredLog, new: Parts) -> Result<(), AgentError> {
+    /// Writes the change from `old` to `new`. Returns the stored log after
+    /// the write, or `None` when the write cannot tell it (see
+    /// [`write_log`](fn@write_log)).
+    async fn write_log(
+        &self,
+        scope: String,
+        old: StoredLog,
+        new: Parts,
+    ) -> Result<Option<StoredLog>, AgentError> {
         let gone = align(&old.entries, &new.entries, |a, b| {
             a.episode_id == b.episode.id
         });
@@ -999,7 +1023,7 @@ fn write_facts(
 }
 
 /// One stored place in the log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredEntry {
     node: u64,
     episode_id: String,
@@ -1007,14 +1031,14 @@ struct StoredEntry {
 }
 
 /// One stored string of the log: a key or a hash.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredItem {
     node: u64,
     value: String,
 }
 
 /// The stored log of one scope.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StoredLog {
     log_node: Option<u64>,
     next: u64,
@@ -1024,6 +1048,15 @@ struct StoredLog {
     entries: Vec<StoredEntry>,
     keys: Vec<StoredItem>,
     derived: Vec<StoredItem>,
+}
+
+/// The episode log that the store wrote last. `stored` is what a read of
+/// the store gives, and `log` is the log that its parts make.
+#[derive(Debug)]
+struct Written {
+    scope: String,
+    stored: StoredLog,
+    log: EpisodeLog,
 }
 
 /// The nodes of `label` in `scope`, oldest place first.
@@ -1079,7 +1112,10 @@ fn read_log(tx: &impl Reads, scope: &str) -> Result<StoredLog, AletheiaDbError> 
     Ok(stored)
 }
 
-/// Writes the change from `old` to `new` in one transaction.
+/// Writes the change from `old` to `new` in one transaction. Returns the
+/// stored log after the write, as [`read_log`] reads it. It is `None` when
+/// an entry points at an episode node that was there before: its body may
+/// not be the episode of `new`.
 fn write_log(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -1087,7 +1123,7 @@ fn write_log(
     new: &Parts,
     vectors: &[Option<Vec<f32>>],
     cleared: bool,
-) -> Result<(), AletheiaDbError> {
+) -> Result<Option<StoredLog>, AletheiaDbError> {
     let at = now()?;
     let mut next = old.next;
     if cleared {
@@ -1102,6 +1138,7 @@ fn write_log(
         tx.retract_node(entry.node, at)?;
     }
     let kept = old.entries.len() - gone;
+    let mut entries = Vec::with_capacity(new.entries.len());
     for (stored, entry) in old.entries[gone..].iter().zip(&new.entries) {
         if stored.consolidated != entry.consolidated {
             tx.update_node(
@@ -1109,7 +1146,12 @@ fn write_log(
                 &patch(vec![("consolidated", Value::Bool(entry.consolidated))]),
             )?;
         }
+        entries.push(StoredEntry {
+            consolidated: entry.consolidated,
+            ..stored.clone()
+        });
     }
+    let mut exact = true;
     // A clear retracts the episodes, so the next one starts a new chain.
     // A log from before keeps no `last`, so it reads the ids once.
     let mut last = if cleared {
@@ -1129,8 +1171,10 @@ fn write_log(
             }
             edges::link_run(tx, episode, &entry.episode.id)?;
             last = Some(episode);
+        } else {
+            exact = false;
         }
-        tx.create_node(
+        let node = tx.create_node(
             LOG_ENTRY,
             &props(
                 LOG_ENTRY,
@@ -1143,32 +1187,32 @@ fn write_log(
                 ],
             ),
         )?;
+        entries.push(StoredEntry {
+            node,
+            episode_id: entry.episode.id.clone(),
+            consolidated: entry.consolidated,
+        });
         next += 1;
     }
     // The keys and the hashes.
-    for (label, property, stored, values) in [
-        (LOG_KEY, "key", &old.keys, &new.keys),
-        (DERIVED, "hash", &old.derived, &new.derived),
-    ] {
-        let gone = align(stored, values, |a, b| a.value == *b);
-        for item in &stored[..gone] {
-            tx.retract_node(item.node, at)?;
-        }
-        for value in &values[stored.len() - gone..] {
-            tx.create_node(
-                label,
-                &props(
-                    label,
-                    scope,
-                    vec![
-                        (property, Value::from(value.clone())),
-                        ("seq", Value::from(next)),
-                    ],
-                ),
-            )?;
-            next += 1;
-        }
-    }
+    let keys = write_items(
+        tx,
+        (LOG_KEY, "key"),
+        scope,
+        &old.keys,
+        &new.keys,
+        &mut next,
+        at,
+    )?;
+    let derived = write_items(
+        tx,
+        (DERIVED, "hash"),
+        scope,
+        &old.derived,
+        &new.derived,
+        &mut next,
+        at,
+    )?;
     // The scalars.
     let scalars = vec![
         ("generation", Value::from(new.generation)),
@@ -1177,8 +1221,54 @@ fn write_log(
         ("last", last.map_or(Value::Null, Value::from)),
     ];
     let node = old.log_node.map(|id| tx.get_node(id)).transpose()?;
-    put_version(tx, LOG, scope, node.as_ref(), scalars, at)?;
-    Ok(())
+    let log_node = put_version(tx, LOG, scope, node.as_ref(), scalars, at)?;
+    Ok(exact.then(|| StoredLog {
+        log_node: Some(log_node),
+        next,
+        last,
+        parts: new.clone(),
+        entries,
+        keys,
+        derived,
+    }))
+}
+
+/// Writes the change of one list of strings of the log, the keys or the
+/// hashes, from `stored` to `values`. Each `(label, property)` node holds
+/// one string. Returns the stored list after the write.
+fn write_items(
+    tx: &mut WriteTx<'_>,
+    (label, property): (&str, &str),
+    scope: &str,
+    stored: &[StoredItem],
+    values: &[String],
+    next: &mut u64,
+    at: AletheiaTime,
+) -> Result<Vec<StoredItem>, AletheiaDbError> {
+    let gone = align(stored, values, |a, b| a.value == *b);
+    for item in &stored[..gone] {
+        tx.retract_node(item.node, at)?;
+    }
+    let mut items = stored[gone..].to_vec();
+    for value in &values[stored.len() - gone..] {
+        let node = tx.create_node(
+            label,
+            &props(
+                label,
+                scope,
+                vec![
+                    (property, Value::from(value.clone())),
+                    ("seq", Value::from(*next)),
+                ],
+            ),
+        )?;
+        items.push(StoredItem {
+            node,
+            value: value.clone(),
+        });
+        *next += 1;
+    }
+    Ok(items)
 }
 
 /// The node of `episode` in `scope`: the one that exists, or a new one.
@@ -1299,7 +1389,9 @@ impl EpisodeStore for AletheiaStores {
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<Cleared, AgentError>> {
         Box::pin(async move {
-            let _writer = self.writer.lock().await;
+            // The clear writes the log itself, so the next change reads it.
+            let mut writer = self.writer.lock().await;
+            *writer = None;
             let name = scope.as_str().to_owned();
             let last = {
                 let name = name.clone();
@@ -1333,6 +1425,7 @@ impl EpisodeStore for AletheiaStores {
                 })
                 .await
                 .map_err(|e| agent(&e))?;
+            drop(writer);
             Ok(cleared)
         })
     }
@@ -1393,7 +1486,9 @@ impl AletheiaStores {
         if self.imported().await? {
             return Ok(false);
         }
-        let writer = self.writer.lock().await;
+        let mut writer = self.writer.lock().await;
+        // The import writes the logs itself, so the next change reads them.
+        *writer = None;
         let mut logs = Vec::new();
         for (scope, log) in &rows.logs {
             logs.push((scope.clone(), Parts::of(log).map_err(undecodable)?));

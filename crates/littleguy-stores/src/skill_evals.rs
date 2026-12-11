@@ -176,15 +176,21 @@ const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trial
                            (SELECT d.status FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft)";
 
+/// The id of the newest run of each skill that keeps evals. A skill with
+/// no run of its own counts the run of its accepted draft. One run per
+/// name, so old accepted revisions of a skill never pile up.
+const KEPT_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     JOIN skill_evals k ON k.name = r.name \
+     WHERE r.state <> 'superseded' AND (r.subject = 'skill' \
+         OR r.draft IN (SELECT id FROM skill_drafts WHERE status = 'accepted')) \
+     GROUP BY r.name";
+
 /// The ids of the runs whose verdict still stands: the newest run of each
-/// draft that waits, and the newest run of each skill that keeps evals,
-/// counting the run of the draft that the owner accepted as it.
+/// draft that waits, and the newest run of each skill that keeps evals.
 const STANDING_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
-     WHERE r.state <> 'superseded' AND ( \
-         (r.subject = 'draft' AND r.draft IN (SELECT id FROM skill_drafts WHERE status = 'draft')) \
-         OR (r.name IN (SELECT name FROM skill_evals) AND (r.subject = 'skill' \
-             OR r.draft IN (SELECT id FROM skill_drafts WHERE status = 'accepted')))) \
-     GROUP BY r.subject, r.draft, r.name";
+     WHERE r.state <> 'superseded' AND r.subject = 'draft' \
+     AND r.draft IN (SELECT id FROM skill_drafts WHERE status = 'draft') \
+     GROUP BY r.draft";
 
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
@@ -579,7 +585,7 @@ impl SqliteStores {
                 // still decides on it.
                 let old = format!(
                     "SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL \
-                     AND id NOT IN ({STANDING_RUNS})"
+                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS})"
                 );
                 tx.execute(
                     &format!(
@@ -673,12 +679,7 @@ impl SqliteStores {
     pub fn kept_skill_runs(&self) -> Result<Vec<EvalRun>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!(
-                "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE id IN ( \
-                     SELECT MAX(r.id) FROM skill_eval_runs r \
-                     JOIN skill_evals k ON k.name = r.name \
-                     WHERE r.state <> 'superseded' AND (r.subject = 'skill' \
-                         OR r.draft IN (SELECT id FROM skill_drafts WHERE status = 'accepted')) \
-                     GROUP BY r.name) \
+                "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE id IN ({KEPT_RUNS}) \
                  ORDER BY id DESC"
             ))?;
             let rows = statement.query_map([], run_of)?;
@@ -1240,9 +1241,10 @@ mod tests {
         let standing = stores.kept_skill_runs().unwrap();
         let deploy = standing.iter().find(|run| run.name == "deploy").unwrap();
         assert_eq!((deploy.id, deploy.state.as_str()), (verdict, "no_gain"));
-        // The log stays bounded otherwise. It keeps the newest runs and
-        // four older ones that stand: both deploy runs, the digest draft
-        // and the triage draft that the owner accepted.
+        // The log stays bounded otherwise. It keeps the newest runs and two
+        // older ones that stand: the newest deploy run and the digest
+        // draft. The runs of accepted drafts go, since each skill keeps
+        // one standing run, however often the owner accepts a revision.
         let finished: i64 = stores
             .read(|conn| {
                 Ok(conn.query_row(
@@ -1252,7 +1254,7 @@ mod tests {
                 )?)
             })
             .unwrap();
-        assert_eq!(finished, MAX_LOGGED_RUNS + 4);
+        assert_eq!(finished, MAX_LOGGED_RUNS + 2);
     }
 
     #[test]

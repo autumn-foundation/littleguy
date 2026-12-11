@@ -84,6 +84,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         max_request_bytes,
         clock,
         mask_tool_results_over,
+        steady_window,
         compaction
     );
     live!(discord, slack, camel);
@@ -188,6 +189,14 @@ mod tests {
         let merge = merge(&parse(""), parse("mask_tool_results_over = 0"));
         assert_eq!(merge.profile, ["mask_tool_results_over"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn the_steady_window_switch_applies_from_the_next_message() {
+        let merge = merge(&parse(""), parse("steady_window = false"));
+        assert_eq!(merge.profile, ["steady_window"]);
+        assert_eq!(merge.restart, [] as [&str; 0]);
+        assert_eq!(merge.config.steady_window, Some(false));
     }
 
     #[test]

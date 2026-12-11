@@ -201,6 +201,14 @@ fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_fact_key_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/fact_key.rs",
+        "formal/verus/src/fact_key.rs",
+    )
+}
+
+#[test]
 fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/run_key.rs",
@@ -245,6 +253,14 @@ fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/lately.rs",
         "formal/verus/src/lately.rs",
+    )
+}
+
+#[test]
+fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/catalog.rs",
+        "formal/verus/src/catalog.rs",
     )
 }
 

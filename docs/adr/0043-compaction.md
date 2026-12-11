@@ -115,6 +115,7 @@ Two facts bind the setting:
   needs no lower cap (ADR 0034).
 - A reset drops the tool results of the op from the window. The model
   keeps only what it saved. A model that saves too little repeats work.
+  ADR `a-recap-keeps-what-failed` asks the notes to keep what failed too.
 - The flow labels belong to the run, so a reset clears no taint. The
   notes carry the labels of the run that saved them.
 - A lower `max_request_bytes` also cuts each tool result harder in the

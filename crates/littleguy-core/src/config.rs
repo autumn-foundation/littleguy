@@ -3,10 +3,11 @@
 //! ```toml
 //! owner = "mark"
 //! system = "You are littleguy, a helpful assistant."
-//! window = 40
+//! window = 80
 //! max_request_bytes = 600000
 //! clock = true
 //! mask_tool_results_over = 1000
+//! steady_window = true
 //!
 //! [user]
 //! about = "I am Mark. I write Rust, and I like short answers."
@@ -71,6 +72,8 @@
 //! plans = true
 //! fetch_max_chars = 20000
 //! tick_writes = "workspace"
+//! catalog = true
+//! catalog_keep = ["run_log"]
 //!
 //! [tools.tick_calls]
 //! fleet__fleet_chat = 6
@@ -185,11 +188,24 @@
 //! such as a character of a story, so that it reads only the date of its
 //! prompt.
 //!
+//! `[tools] catalog` puts each tool that is not core behind three meta
+//! tools: `discover_tools`, `describe_tool` and `execute_tool` (ADR
+//! `tools-behind-a-catalog`). It is on by default. `catalog_keep` names
+//! more tools that stay in each model call.
+//!
 //! `mask_tool_results_over` hides the tool results of earlier messages from
 //! each model call (ADR `old-tool-results-are-masked`). A result of more
 //! than that many characters becomes a short placeholder once the model
 //! answered the message that called it. The default is 1000. Set it to 0 to
 //! send each result in full.
+//!
+//! `steady_window` keeps the head of the window still for several messages
+//! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
+//! at the end of each message once the window is full, so the provider
+//! cache of the conversation misses each time. With the switch on, the
+//! model sees the window from an older user message on, and that head
+//! jumps by about half the window at a time. It is on by default. Set
+//! `steady_window = false` to send the whole window each time.
 //!
 //! The `[compaction]` section turns on compaction (ADR 0043). When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
@@ -204,12 +220,22 @@
 //! With no value, the call has no ceiling. `max_tokens_per_item` and
 //! `max_steps_per_item` bound each source run. `concurrency`
 //! runs that many sources at the same time, 1 by default. `max_items`
-//! bounds the sources of one call.
+//! bounds the sources of one call. With a `concurrency` over 1, the first
+//! call of each wave goes alone and warms the cache for the others (ADR
+//! `a-leader-warms-the-cache`). `warm_first = false` turns that off, and a
+//! follower waits `warm_wait_secs` at most, 120 by default.
 //!
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
 //! config file. The skills reach the assistant through the refine overlay,
 //! so they need a `[refine]` section.
+//!
+//! `[skills] catalog` keeps only the core skills in the skill listing of
+//! the system prompt. The model finds each other skill with
+//! `discover_skills` and reads it with `load_skill` (ADR
+//! `skills-behind-a-catalog`). It is on by default. `catalog_keep` names
+//! the core skills. A new skill that is not core then leaves the system
+//! prompt as it was, and the prompt cache holds.
 //!
 //! The `[tools]` section is optional. By default the assistant can read a
 //! public web page, search the web when `LG_BRAVE_API_KEY` is set, and keep
@@ -278,6 +304,7 @@ mod jobs;
 mod projects;
 mod run_env;
 mod schema;
+mod secret_vars;
 mod telemetry;
 mod user;
 
@@ -314,7 +341,7 @@ pub const DEFAULT_SYSTEM: &str = concat!(
 );
 
 /// The transcript bound when the config names none, in messages.
-pub const DEFAULT_WINDOW: u32 = 40;
+pub const DEFAULT_WINDOW: u32 = 80;
 
 /// The default size in characters over which an old tool result is masked.
 ///
@@ -467,6 +494,14 @@ pub enum ConfigError {
          such as fleet__fleet_chat"
     )]
     TickCallName(String),
+    /// A name in `[tools] catalog_keep` cannot be a tool name.
+    #[error(
+        "tools.catalog_keep: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`"
+    )]
+    CatalogKeepName(String),
+    /// A name in `[skills] catalog_keep` cannot be a skill name.
+    #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
+    SkillKeepName(String),
     /// A cap in `[tools.tick_calls]` is out of range.
     #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
@@ -1608,6 +1643,12 @@ pub struct ToolsConfig {
     /// The tools that a tick may call beyond its workspace, each with the
     /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
     pub tick_calls: BTreeMap<String, u32>,
+    /// Whether the tools that are not core wait behind the meta tools (ADR
+    /// `tools-behind-a-catalog`). `None` means on.
+    pub catalog: Option<bool>,
+    /// More tools that stay in each model call, in addition to the core
+    /// tools.
+    pub catalog_keep: Vec<String>,
 }
 
 /// What a tick may change: a heartbeat, a brief, a reflection or a
@@ -1643,7 +1684,17 @@ impl Default for ToolsConfig {
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
             tick_writes: TickWrites::None,
             tick_calls: BTreeMap::new(),
+            catalog: None,
+            catalog_keep: Vec::new(),
         }
+    }
+}
+
+impl ToolsConfig {
+    /// Whether the catalog is on. It is on by default.
+    #[must_use]
+    pub fn catalog_on(&self) -> bool {
+        self.catalog.unwrap_or(true)
     }
 }
 
@@ -1671,6 +1722,12 @@ struct RawTools {
     /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
     /// needs `tick_writes = "workspace"`.
     tick_calls: Option<BTreeMap<String, u32>>,
+    /// Whether the tools that are not core wait behind `discover_tools`,
+    /// `describe_tool` and `execute_tool`. It is on by default.
+    catalog: Option<bool>,
+    /// More tools that stay in each model call, in addition to the core
+    /// tools, such as `run_log`.
+    catalog_keep: Option<Vec<String>>,
 }
 
 /// Checks `[tools.tick_calls]`. A name is one that a tool can have, and a
@@ -1686,11 +1743,7 @@ fn tick_calls(
         return Err(ConfigError::TickCallsNoWrites);
     }
     for (name, cap) in &calls {
-        let fits = (1..=64).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !fits {
+        if !crate::catalog::is_tool_name(name) {
             return Err(ConfigError::TickCallName(name.clone()));
         }
         if !(1..=crate::tick_calls::MAX_TICK_CALLS).contains(cap) {
@@ -1723,7 +1776,19 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         fetch_max_chars,
         tick_writes,
         tick_calls,
+        catalog: raw.catalog,
+        catalog_keep: catalog_keep(raw.catalog_keep.as_ref())?,
     })
+}
+
+/// Checks `[tools] catalog_keep`: each entry is a name that a tool can
+/// have.
+fn catalog_keep(raw: Option<&Vec<String>>) -> Result<Vec<String>, ConfigError> {
+    let keep = raw.cloned().unwrap_or_default();
+    if let Some(bad) = keep.iter().find(|name| !crate::catalog::is_tool_name(name)) {
+        return Err(ConfigError::CatalogKeepName(bad.clone()));
+    }
+    Ok(keep)
 }
 
 /// The default schedule of the morning brief: 07:30 on weekdays.
@@ -2037,7 +2102,19 @@ pub struct ResearchConfig {
     pub concurrency: std::num::NonZeroU32,
     /// The most sources of one call. `None` keeps the engine bound.
     pub max_items: Option<std::num::NonZeroU32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start (ADR `a-leader-warms-the-cache`).
+    /// On by default.
+    pub warm_first: bool,
+    /// The longest time that a source run waits for the first call of its
+    /// wave. [`DEFAULT_WARM_WAIT_SECS`] by default.
+    pub warm_wait: std::time::Duration,
 }
+
+/// The seconds that a source run waits at most for the first call of its
+/// wave, when `[research]` sets no `warm_wait_secs`. A slow first answer
+/// then costs a wave this much time at most.
+pub const DEFAULT_WARM_WAIT_SECS: u64 = 120;
 
 /// The settings of the research tool (ADR 0044). Every bound is the
 /// owner's, and no bound has a default of its own (ADR 0034).
@@ -2055,6 +2132,13 @@ struct RawResearch {
     concurrency: Option<u32>,
     /// The most sources of one call. When unset, it keeps the engine bound.
     max_items: Option<u32>,
+    /// Whether the first call of a wave of source runs warms the prompt
+    /// cache before the others start. The others then read the tools and
+    /// the system prompt from the cache. When unset, it is on.
+    warm_first: Option<bool>,
+    /// The longest time, in seconds, that a source run waits for the first
+    /// call of its wave. When unset, it is 120.
+    warm_wait_secs: Option<u32>,
 }
 
 /// A bound that is unset, or at least 1.
@@ -2093,6 +2177,11 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
         max_steps_per_item: at_least_one(raw.max_steps_per_item, "max_steps_per_item")?,
         concurrency,
         max_items,
+        warm_first: raw.warm_first.unwrap_or(true),
+        warm_wait: std::time::Duration::from_secs(
+            at_least_one(raw.warm_wait_secs, "warm_wait_secs")?
+                .map_or(DEFAULT_WARM_WAIT_SECS, |secs| u64::from(secs.get())),
+        ),
     })
 }
 
@@ -2102,6 +2191,20 @@ pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
     /// the config file.
     pub dir: Option<std::path::PathBuf>,
+    /// Whether the skills that are not core wait behind `discover_skills`
+    /// (ADR `skills-behind-a-catalog`). `None` means on.
+    pub catalog: Option<bool>,
+    /// The core skills: each stays in the skill listing of the system
+    /// prompt.
+    pub catalog_keep: Vec<String>,
+}
+
+impl SkillsConfig {
+    /// Whether the skill catalog is on. It is on by default.
+    #[must_use]
+    pub fn catalog_on(&self) -> bool {
+        self.catalog.unwrap_or(true)
+    }
 }
 
 /// Where the skills of the assistant live (ADR 0024).
@@ -2111,6 +2214,26 @@ struct RawSkills {
     /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
     /// the config file.
     dir: Option<String>,
+    /// Whether the skills that are not core wait behind `discover_skills`,
+    /// so a new skill leaves the system prompt as it was. It is on by
+    /// default.
+    catalog: Option<bool>,
+    /// The core skills, such as `triage-inbox`. Each stays in the skill
+    /// listing of the system prompt.
+    catalog_keep: Option<Vec<String>>,
+}
+
+/// Checks `[skills] catalog_keep`: each entry is a name that a skill can
+/// have.
+fn skill_keep(raw: Option<&Vec<String>>) -> Result<Vec<String>, ConfigError> {
+    let keep = raw.cloned().unwrap_or_default();
+    if let Some(bad) = keep
+        .iter()
+        .find(|name| !crate::catalog::is_skill_name(name))
+    {
+        return Err(ConfigError::SkillKeepName(bad.clone()));
+    }
+    Ok(keep)
 }
 
 /// The San Mateo provider that the Google tools need.
@@ -2386,6 +2509,16 @@ pub enum SandboxBackend {
     /// A host process with limits. It shares the host kernel, so it does not
     /// contain hostile code. Use it for development only.
     Process,
+    /// A plain process of `lg`: its user, its network, and a work folder
+    /// that keeps its files between calls. No namespace and no limit but
+    /// the wall clock. Nothing stands between the code and the machine, so
+    /// use it only on a throwaway box, such as a task container (ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
+    Host {
+        /// The folder that the code runs in. `None` is the current folder
+        /// of `lg` at start.
+        work_dir: Option<PathBuf>,
+    },
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2460,14 +2593,26 @@ pub enum SandboxApprove {
     /// as `Auto`. It needs a backend that hides the daemon: Firecracker,
     /// or the process backend with `files = "private"` (ADR 0064).
     Local,
+    /// DANGEROUS: each call runs at once. No call waits for a person, no
+    /// reviewer model looks at it, and outside text such as a web page
+    /// does not hold it. A page can steer the model into code that runs
+    /// with the network and, on the `host` backend, as the owner. Use it
+    /// only where the machine or the container is thrown away after the
+    /// task (ADR `code-runs-unasked-on-a-throwaway-box`).
+    Dangerous,
 }
 
 impl SandboxConfig {
-    /// Whether a `run_code` call never waits: `approve = "local"` with no
-    /// network (ADR 0064).
+    /// Whether a `run_code` call never waits: `approve = "dangerous"`, or
+    /// `"local"` with no network (ADR 0064, ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
     #[must_use]
-    pub fn runs_unasked(&self) -> bool {
-        self.approve == SandboxApprove::Local && !self.network
+    pub const fn runs_unasked(&self) -> bool {
+        match self.approve {
+            SandboxApprove::Dangerous => true,
+            SandboxApprove::Local => !self.network,
+            SandboxApprove::Always | SandboxApprove::Untrusted | SandboxApprove::Auto => false,
+        }
     }
 
     /// Whether a reviewer model decides a call that waits: `approve =
@@ -2477,7 +2622,7 @@ impl SandboxConfig {
         match self.approve {
             SandboxApprove::Auto => true,
             SandboxApprove::Local => self.network,
-            SandboxApprove::Always | SandboxApprove::Untrusted => false,
+            SandboxApprove::Always | SandboxApprove::Untrusted | SandboxApprove::Dangerous => false,
         }
     }
 }
@@ -2486,7 +2631,7 @@ impl SandboxConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
-    /// Where the code runs.
+    /// Where the code runs: `process`, `firecracker` or `host`.
     backend: String,
     /// Whether the code may use the network of the backend.
     network: Option<bool>,
@@ -2500,6 +2645,9 @@ struct RawSandbox {
     files: Option<String>,
     /// More absolute paths that the code reads with `files = "private"`.
     read_only: Option<Vec<PathBuf>>,
+    /// The absolute folder that the code of the `host` backend runs in.
+    /// When unset, it is the current folder of `lg` at start.
+    work_dir: Option<PathBuf>,
     /// The limits of each `run_code` and `run_script` call.
     #[serde(default)]
     limits: SandboxLimits,
@@ -2560,12 +2708,21 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
                 "the process backend takes no [sandbox.firecracker] section",
             )));
         }
+        ("host", None) => SandboxBackend::Host {
+            work_dir: raw.work_dir.clone(),
+        },
+        ("host", Some(_)) => {
+            return Err(ConfigError::Sandbox(String::from(
+                "the host backend takes no [sandbox.firecracker] section",
+            )));
+        }
         (other, _) => {
             return Err(ConfigError::Sandbox(format!(
-                "backend `{other}` is not one of firecracker, process"
+                "backend `{other}` is not one of firecracker, process, host"
             )));
         }
     };
+    host_keys(&backend, raw.work_dir.is_some(), raw.network, raw.approve)?;
     let files = sandbox_files(&backend, raw.files.as_deref(), raw.read_only)?;
     if raw.approve == SandboxApprove::Local
         && matches!(backend, SandboxBackend::Process)
@@ -2575,6 +2732,8 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "approve = \"local\" needs files = \"private\" on the process backend, so the code cannot reach the daemon",
         )));
     }
+    // `dangerous` needs no backend that hides the daemon. The owner who
+    // sets it says that the machine is the boundary.
     raw.limits.check()?;
     let mut env = run_env::run_env(raw.path, raw.env)?;
     env.toolchains =
@@ -2589,6 +2748,47 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
     })
 }
 
+/// Checks the keys of `[sandbox]` that the `host` backend refuses, and
+/// `work_dir`, which only it takes.
+fn host_keys(
+    backend: &SandboxBackend,
+    has_work_dir: bool,
+    network: Option<bool>,
+    approve: SandboxApprove,
+) -> Result<(), ConfigError> {
+    let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
+    let SandboxBackend::Host { work_dir } = backend else {
+        if has_work_dir {
+            return refuse("work_dir is a key of the host backend");
+        }
+        return Ok(());
+    };
+    if let Some(dir) = work_dir
+        && (!dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir))
+    {
+        return Err(ConfigError::Sandbox(format!(
+            "work_dir `{}` is not absolute, or holds `..`",
+            dir.display()
+        )));
+    }
+    // Nothing on the host can take the network away, so the owner says
+    // that the code has it.
+    if network != Some(true) {
+        return refuse(
+            "the host backend cannot take the network from the code, so it needs network = true",
+        );
+    }
+    if approve == SandboxApprove::Local {
+        return refuse(
+            "approve = \"local\" needs a backend that hides the daemon, and the host backend hides nothing",
+        );
+    }
+    Ok(())
+}
+
 /// Checks `files` and `read_only` of `[sandbox]` against `backend`.
 fn sandbox_files(
     backend: &SandboxBackend,
@@ -2596,8 +2796,7 @@ fn sandbox_files(
     read_only: Option<Vec<PathBuf>>,
 ) -> Result<SandboxFiles, ConfigError> {
     let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
-    if matches!(backend, SandboxBackend::Firecracker(_)) && (files.is_some() || read_only.is_some())
-    {
+    if !matches!(backend, SandboxBackend::Process) && (files.is_some() || read_only.is_some()) {
         return refuse("files and read_only are keys of the process backend");
     }
     match (files.unwrap_or("shared"), read_only) {
@@ -2674,6 +2873,23 @@ fn sandbox_and_scripts(
     jobs_raw: Option<&jobs::RawJobs>,
 ) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
+    // A script runs on a tick, and a job outlives its turn. On the host
+    // backend, either would run code as the owner that no call asked for.
+    if sandbox_section
+        .as_ref()
+        .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
+    {
+        if scripts_raw.is_some() {
+            return Err(ConfigError::Scripts(String::from(
+                "the host backend runs no scripts: a tick would run code as the owner",
+            )));
+        }
+        if jobs_raw.is_some() {
+            return Err(ConfigError::Jobs(String::from(
+                "the host backend runs no jobs: a job would outlive its turn as the owner",
+            )));
+        }
+    }
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
         .transpose()?;
@@ -3037,6 +3253,11 @@ struct Raw {
     /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
     /// result in full.
     mask_tool_results_over: Option<u32>,
+    /// Keep the head of the window still, and move it by about half the
+    /// window at a time, so the provider cache of the conversation holds
+    /// across messages (ADR `the-window-moves-in-halves`). When unset, it
+    /// is on. False sends the whole window each time.
+    steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     compaction: Option<RawCompaction>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3750,6 +3971,10 @@ pub struct Config {
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,
+    /// The switch of the steady window head (ADR
+    /// `the-window-moves-in-halves`). `None` is the default, which is on.
+    /// A build without the `steady-window` feature refuses `Some(true)`.
+    pub steady_window: Option<bool>,
     /// Compaction, when the config has the section (ADR 0043).
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
@@ -3848,6 +4073,13 @@ impl Config {
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
     }
 
+    /// Whether the head of the window moves in halves: on unless
+    /// `steady_window = false` (ADR `the-window-moves-in-halves`).
+    #[must_use]
+    pub fn steady_window_on(&self) -> bool {
+        self.steady_window != Some(false)
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -3860,6 +4092,7 @@ impl Config {
             max_request_bytes: None,
             clock: None,
             mask_tool_results_over: None,
+            steady_window: None,
             compaction: None,
             research: None,
             discord: DiscordConfig::default(),
@@ -3953,6 +4186,7 @@ impl Config {
             max_request_bytes,
             clock: raw.clock,
             mask_tool_results_over: raw.mask_tool_results_over,
+            steady_window: raw.steady_window,
             compaction: compaction_section,
             research: research_section,
             discord: DiscordConfig {
@@ -3974,6 +4208,8 @@ impl Config {
             brief,
             heartbeat,
             skills: SkillsConfig {
+                catalog_keep: skill_keep(raw.skills.catalog_keep.as_ref())?,
+                catalog: raw.skills.catalog,
                 dir: raw.skills.dir.map(std::path::PathBuf::from),
             },
             tools: tools_section,
@@ -4064,6 +4300,8 @@ mod tests {
                 fetch_max_chars: 500,
                 tick_writes: TickWrites::None,
                 tick_calls: BTreeMap::new(),
+                catalog: None,
+                catalog_keep: Vec::new(),
             }
         );
         let ticks =
@@ -4099,6 +4337,66 @@ mod tests {
         );
         let none = Config::parse("owner = \"mark\"").unwrap();
         assert!(none.tools.tick_calls.is_empty());
+    }
+
+    #[test]
+    fn the_catalog_is_on_by_default_and_keeps_the_named_tools() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.tools.catalog, None);
+        assert!(none.tools.catalog_on());
+        assert_eq!(none.tools.catalog_keep, Vec::<String>::new());
+        let on = Config::parse("owner = \"mark\"\n[tools]\ncatalog = true").unwrap();
+        assert_eq!(on.tools.catalog, Some(true));
+        assert!(on.tools.catalog_on());
+        let off = Config::parse("owner = \"mark\"\n[tools]\ncatalog = false").unwrap();
+        assert!(!off.tools.catalog_on());
+        let kept = Config::parse(
+            "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\", \"fleet__fleet_chat\"]",
+        )
+        .unwrap();
+        assert_eq!(kept.tools.catalog_keep, ["run_log", "fleet__fleet_chat"]);
+    }
+
+    #[test]
+    fn the_skill_catalog_is_on_by_default_and_keeps_the_named_skills() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.catalog, None);
+        assert!(none.skills.catalog_on());
+        assert_eq!(none.skills.catalog_keep, Vec::<String>::new());
+        let off = Config::parse("owner = \"mark\"\n[skills]\ncatalog = false").unwrap();
+        assert!(!off.skills.catalog_on());
+        let kept = Config::parse(
+            "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\", \"refund\"]",
+        )
+        .unwrap();
+        assert_eq!(kept.skills.catalog_keep, ["triage-inbox", "refund"]);
+        assert!(kept.skills.dir.is_none());
+    }
+
+    #[test]
+    fn a_core_skill_needs_a_skill_name() {
+        for bad in ["\"Triage\"", "\"\"", "\"a.b\""] {
+            let parsed = Config::parse(&format!(
+                "owner = \"mark\"\n[skills]\ncatalog_keep = [{bad}]"
+            ));
+            assert!(
+                matches!(parsed, Err(ConfigError::SkillKeepName(_))),
+                "{bad}: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_tool_needs_a_tool_name() {
+        for bad in ["\"two words\"", "\"\"", "\"a.b\""] {
+            let parsed = Config::parse(&format!(
+                "owner = \"mark\"\n[tools]\ncatalog_keep = [{bad}]"
+            ));
+            assert!(
+                matches!(parsed, Err(ConfigError::CatalogKeepName(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -4577,6 +4875,99 @@ mod tests {
                 netns: None,
             })
         );
+    }
+
+    #[test]
+    fn approve_dangerous_runs_each_call_unasked_on_every_backend() {
+        let parse = |head: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\n{head}\napprove = \"dangerous\""
+            ))
+            .unwrap()
+            .sandbox
+            .unwrap()
+        };
+        for head in [
+            "backend = \"process\"",
+            "backend = \"process\"\nnetwork = true",
+            "backend = \"process\"\nfiles = \"private\"",
+            "backend = \"host\"\nnetwork = true",
+        ] {
+            let sandbox = parse(head);
+            assert_eq!(sandbox.approve, SandboxApprove::Dangerous, "{head}");
+            assert!(sandbox.runs_unasked(), "{head}");
+            assert!(!sandbox.reviews(), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_host_backend_runs_in_its_work_dir_with_the_network() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\n{rest}"
+            ))
+        };
+        let app = parse("network = true\nwork_dir = \"/app\"")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert_eq!(
+            app.backend,
+            SandboxBackend::Host {
+                work_dir: Some(PathBuf::from("/app"))
+            }
+        );
+        assert!(app.network);
+        assert_eq!(app.approve, SandboxApprove::Always, "it still asks");
+        let here = parse("network = true").unwrap().sandbox.unwrap();
+        assert_eq!(here.backend, SandboxBackend::Host { work_dir: None });
+        let untrusted = parse("network = true\napprove = \"untrusted\"")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert!(!untrusted.runs_unasked());
+    }
+
+    #[test]
+    fn the_host_backend_refuses_what_it_cannot_keep() {
+        let bad = |rest: &str| match Config::parse(&format!(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\n{rest}"
+        )) {
+            Err(ConfigError::Sandbox(why)) => why,
+            other => panic!("{rest}: {other:?}"),
+        };
+        assert!(bad("").contains("network = true"), "no network by default");
+        assert!(bad("network = false").contains("network = true"));
+        assert!(bad("network = true\napprove = \"local\"").contains("local"));
+        assert!(bad("network = true\nfiles = \"private\"").contains("files"));
+        assert!(bad("network = true\nfiles = \"shared\"").contains("files"));
+        assert!(bad("network = true\nread_only = [\"/opt\"]").contains("read_only"));
+        assert!(bad("network = true\ntoolchains = [\"rust\"]").contains("process backend"));
+        assert!(bad("network = true\nwork_dir = \"app\"").contains("absolute"));
+        assert!(bad("network = true\nwork_dir = \"/app/../etc\"").contains(".."));
+        let fc = "[sandbox.firecracker]\nfirecracker = \"/fc\"\njailer = \"/j\"\n\
+                  kernel = \"/k\"\nrootfs = \"/r\"\nuid = 1\ngid = 1";
+        assert!(bad(&format!("network = true\n{fc}")).contains("no [sandbox"));
+        let process = Config::parse(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\nwork_dir = \"/app\"",
+        );
+        assert!(
+            matches!(process, Err(ConfigError::Sandbox(why)) if why.contains("host")),
+            "work_dir is a key of the host backend"
+        );
+    }
+
+    #[test]
+    fn the_host_backend_runs_no_scripts_and_no_jobs() {
+        let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n";
+        assert!(matches!(
+            Config::parse(&format!("{host}[scripts]\n")),
+            Err(ConfigError::Scripts(why)) if why.contains("host")
+        ));
+        assert!(matches!(
+            Config::parse(&format!("{host}[jobs]\n")),
+            Err(ConfigError::Jobs(why)) if why.contains("host")
+        ));
     }
 
     #[test]
@@ -5310,6 +5701,20 @@ mod tests {
     }
 
     #[test]
+    fn the_window_holds_80_messages_and_moves_in_halves_by_default() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.window, 80);
+        assert_eq!(bare.steady_window, None);
+        assert!(bare.steady_window_on());
+        let on = Config::parse("owner = \"mark\"\nsteady_window = true").unwrap();
+        assert_eq!(on.steady_window, Some(true));
+        assert!(on.steady_window_on());
+        let off = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
+        assert!(!off.steady_window_on());
+        assert!(Config::parse("owner = \"mark\"\nsteady_window = 1").is_err());
+    }
+
+    #[test]
     fn the_request_cap_is_the_owners_call() {
         let bare = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(bare.max_request_bytes, None, "the engine cap by default");
@@ -5352,6 +5757,27 @@ mod tests {
             "one source at a time, as in the engine"
         );
         assert_eq!(set.max_items, None, "the engine bound");
+        assert!(set.warm_first, "a leader warms the cache by default");
+        assert_eq!(
+            set.warm_wait,
+            std::time::Duration::from_secs(DEFAULT_WARM_WAIT_SECS)
+        );
+        assert_eq!(DEFAULT_WARM_WAIT_SECS, 120);
+    }
+
+    #[test]
+    fn the_research_section_reads_the_warm_switch_and_wait() {
+        let set =
+            Config::parse("owner = \"mark\"\n[research]\nwarm_first = false\nwarm_wait_secs = 30")
+                .unwrap()
+                .research
+                .unwrap();
+        assert!(!set.warm_first);
+        assert_eq!(set.warm_wait, std::time::Duration::from_secs(30));
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[research]\nwarm_wait_secs = 0"),
+            Err(ConfigError::ResearchZero("warm_wait_secs"))
+        ));
     }
 
     #[test]

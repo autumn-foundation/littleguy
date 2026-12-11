@@ -20,7 +20,12 @@
 //! Claude and Qwen on OpenRouter cache only at a `cache_control` mark. So
 //! [`cache_marks`] gives those routes a mark after the frozen prefix of the
 //! system prompt, and Claude a top-level mark for the conversation too
-//! (ADR `a-frozen-prefix-for-the-cache`).
+//! (ADR `a-frozen-prefix-for-the-cache`). A one-shot request gets no
+//! top-level mark (ADR `the-conversation-is-cached-across-messages`).
+//!
+//! A live request carries a key that routes it to the machine that holds
+//! its cache: `session_id` on OpenRouter, and `prompt_cache_key` at the URL
+//! of OpenAI (ADR `requests-stick-to-a-warm-cache`). A batch carries none.
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -30,6 +35,10 @@ use serde_json::{Value, json};
 
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
+
+mod sticky;
+
+pub use sticky::{cache_key, route_field};
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -165,6 +174,27 @@ impl OpenAiModel {
         body
     }
 
+    /// The JSON body of a live call of `request`: [`Self::body`] and the
+    /// key that routes it to a warm cache.
+    ///
+    /// The key goes in a live call only. A batch runs where the provider
+    /// likes, and the batch book keys each request by its body (ADR
+    /// `requests-stick-to-a-warm-cache`).
+    fn live_body(&self, request: &ChatRequest) -> Value {
+        let mut body = self.body(request);
+        if let Some(field) = route_field(self.provider, &self.base_url)
+            && let Some(key) = cache_key(&self.model, request)
+        {
+            body[field] = json!(key);
+        }
+        body
+    }
+
+    /// The JSON body of a streamed live call of `request`.
+    fn stream_body(&self, request: &ChatRequest) -> Value {
+        streaming_body(self.live_body(request))
+    }
+
     /// Send each request under `base_url` in place of the provider default.
     #[must_use]
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -266,7 +296,7 @@ impl AgentModel for OpenAiModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.body(request);
+            let body = self.live_body(request);
             let text = read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
@@ -280,7 +310,7 @@ impl AgentModel for OpenAiModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(self.body(request));
+            let body = self.stream_body(request);
             let mut response = self.send(&body).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();
@@ -529,8 +559,10 @@ pub fn request_body(
         "model": model,
         "messages": messages,
     });
-    if marks == CacheMarks::PrefixAndConversation {
-        body["cache_control"] = json!({"type": "ephemeral"});
+    // A one-shot request gets no conversation mark: nothing reads it
+    // (ADR `the-conversation-is-cached-across-messages`).
+    if marks == CacheMarks::PrefixAndConversation && crate::prefix::extendable(request) {
+        body["cache_control"] = CacheTtl::FiveMinutes.mark();
     }
     if let Some(cap) = request.max_tokens {
         body[provider.cap_field()] = json!(cap);
@@ -631,6 +663,9 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
         count(&usage["completion_tokens"]),
     );
     tokens.cache_read_tokens = count(&usage["prompt_tokens_details"]["cached_tokens"]);
+    // OpenRouter counts the prompt tokens that a call wrote to the cache of
+    // a provider that caches at a mark, such as Anthropic.
+    tokens.cache_write_tokens = count(&usage["prompt_tokens_details"]["cache_write_tokens"]);
     Ok(ChatResponse {
         content,
         stop_reason,
@@ -995,6 +1030,38 @@ mod tests {
     }
 
     #[test]
+    fn claude_on_openrouter_marks_no_conversation_that_nothing_extends() {
+        let one_shot = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review the plan."),
+                ChatMessage::text(ChatRole::User, "The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let claude = "anthropic/claude-opus-5-5";
+        let body = request_body(&one_shot, claude, Provider::OpenRouter, CacheTtl::OneHour);
+        assert!(
+            body.get("cache_control").is_none(),
+            "a write that nothing reads costs 1.25 times the input"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            "Tier 0 keeps its mark"
+        );
+        // A draw shares its prefix with its sibling draws.
+        let drawn = ChatRequest {
+            draw: Some(autumn_harvest_agent::DrawId::new(1)),
+            ..one_shot
+        };
+        let body = request_body(&drawn, claude, Provider::OpenRouter, CacheTtl::OneHour);
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
     fn a_vendor_that_caches_by_itself_gets_the_plain_request() {
         for (model, provider) in [
             ("google/gemini-4-neon", Provider::OpenRouter),
@@ -1164,6 +1231,20 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 30);
         assert_eq!(response.usage.output_tokens, 7);
         assert_eq!(response.usage.cache_read_tokens, 20);
+        assert_eq!(response.usage.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn openrouter_cache_writes_are_read_from_the_prompt_details() {
+        let body = json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 3_000, "completion_tokens": 5,
+                      "prompt_tokens_details": {"cached_tokens": 1_000, "cache_write_tokens": 1_800}},
+        });
+        let usage = parse_response(&body).unwrap().usage;
+        assert_eq!(usage.input_tokens, 3_000);
+        assert_eq!(usage.cache_read_tokens, 1_000);
+        assert_eq!(usage.cache_write_tokens, 1_800);
     }
 
     #[test]

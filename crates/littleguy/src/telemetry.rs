@@ -13,7 +13,9 @@
 //!   parent of the request span. So a chat or a wake is one trace, from
 //!   zerg through the daemon, the engine and each model and tool call.
 //! - [`SpannedModel`]: one model call, with the `gen_ai` attributes of the
-//!   OpenTelemetry semantic conventions.
+//!   OpenTelemetry semantic conventions. It records the cache reads and
+//!   writes of the call, and `lg.cache.miss_reason` when the model says why
+//!   the prompt cache missed (ADR `the-cache-is-measured-and-priced`).
 //! - [`SpannedTool`]: one tool call. An MCP call sends the context on in
 //!   its `_meta` (`littleguy_core::trace_context`).
 
@@ -74,7 +76,10 @@ impl SpannedModel {
             gen_ai.request.model = model,
             gen_ai.usage.input_tokens = Empty,
             gen_ai.usage.output_tokens = Empty,
+            gen_ai.usage.cache_read.input_tokens = Empty,
+            gen_ai.usage.cache_creation.input_tokens = Empty,
             gen_ai.response.finish_reasons = Empty,
+            lg.cache.miss_reason = Empty,
             error.type = Empty,
         )
     }
@@ -96,6 +101,14 @@ impl SpannedModel {
                 span.record(
                     "gen_ai.usage.output_tokens",
                     i64::from(response.usage.output_tokens),
+                );
+                span.record(
+                    "gen_ai.usage.cache_read.input_tokens",
+                    i64::from(response.usage.cache_read_tokens),
+                );
+                span.record(
+                    "gen_ai.usage.cache_creation.input_tokens",
+                    i64::from(response.usage.cache_write_tokens),
                 );
                 span.record(
                     "gen_ai.response.finish_reasons",

@@ -229,9 +229,24 @@ impl Kit {
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
         let tools = self.own_tools(config, tools)?;
+        #[cfg(feature = "skill-catalog")]
+        let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
+    }
+
+    /// The `discover_skills` tool, when `config` turns the skill catalog on.
+    /// Skills reach the assistant only through the refine overlay, so it
+    /// needs a `[refine]` section. It finds the skills that the listing
+    /// leaves out (ADR `skills-behind-a-catalog`). The engine offers
+    /// `load_skill` only with a skill, and the skill lens shows
+    /// `discover_skills` only beside it. So the first skill adds both tools
+    /// once, and each later skill that is not core changes no tool.
+    #[cfg(feature = "skill-catalog")]
+    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        (config.skills.catalog_on() && config.refine.is_some())
+            .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
@@ -593,6 +608,7 @@ impl Kit {
             untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
+            host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
         }
@@ -689,6 +705,10 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
@@ -748,7 +768,10 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "research",
         feature = "scripts",
         feature = "clock",
-        feature = "masking"
+        feature = "masking",
+        feature = "steady-window",
+        feature = "catalog",
+        feature = "skill-catalog"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -778,6 +801,38 @@ fn refuse_left_out(config: &Config) -> Result<()> {
         anyhow::bail!(crate::features::missing(
             "mask_tool_results_over",
             "masking"
+        ));
+    }
+    #[cfg(not(feature = "steady-window"))]
+    if config.steady_window == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "steady_window = true",
+            "steady-window"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if config.skills.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog = true",
+            "skill-catalog"
+        ));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if !config.skills.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog_keep",
+            "skill-catalog"
         ));
     }
     let _ = config;

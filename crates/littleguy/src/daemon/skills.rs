@@ -123,6 +123,15 @@ impl Daemon {
                     for file in &found.invalid {
                         tracing::warn!(path = %file.path.display(), reason = %file.reason, "a skill does not load");
                     }
+                    // A typo in `[skills] catalog_keep` keeps no skill in
+                    // the listing (ADR `skills-behind-a-catalog`).
+                    #[cfg(feature = "skill-catalog")]
+                    {
+                        let missing = unkept(&found.skills, &self.kit.config.skills.catalog_keep);
+                        if self.kit.config.skills.catalog_on() && !missing.is_empty() {
+                            tracing::warn!(names = ?missing, "[skills] catalog_keep names no skill");
+                        }
+                    }
                     match refine.set_skills(found.texts()).await {
                         Ok(Some(version)) => {
                             tracing::info!(
@@ -230,6 +239,15 @@ impl Daemon {
     }
 }
 
+/// The names of `keep` that name no skill of `skills`.
+#[cfg(feature = "skill-catalog")]
+fn unkept<'a>(skills: &[skills::Skill], keep: &'a [String]) -> Vec<&'a str> {
+    keep.iter()
+        .map(String::as_str)
+        .filter(|name| !skills.iter().any(|skill| skill.name == *name))
+        .collect()
+}
+
 /// The skills of `dir` and the drafts of `stores`.
 fn listing(
     dir: Option<&std::path::Path>,
@@ -300,6 +318,15 @@ mod tests {
                 .collect(),
             invalid: Vec::new(),
         }
+    }
+
+    #[cfg(feature = "skill-catalog")]
+    #[test]
+    fn a_core_skill_that_matches_no_skill_is_named() {
+        let shelf = shelf(2);
+        let keep = vec![shelf.skills[0].name.clone(), String::from("typo")];
+        assert_eq!(unkept(&shelf.skills, &keep), ["typo"]);
+        assert_eq!(unkept(&shelf.skills, &[]), Vec::<&str>::new());
     }
 
     #[test]

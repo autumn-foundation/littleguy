@@ -160,8 +160,11 @@ fn web_tools(
 /// The tools that `config` turns on, and the workspace store they need.
 #[derive(Debug, Default)]
 pub struct Tools {
-    tools: Vec<Arc<dyn Tool>>,
+    list: Vec<Arc<dyn Tool>>,
     workspace: Option<PathBuf>,
+    /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    catalog: Option<Arc<crate::catalog::Catalog>>,
 }
 
 impl Tools {
@@ -191,24 +194,60 @@ impl Tools {
             tools.push(littleguy_tools::grep_files_tool());
         }
         Self {
-            tools,
+            list: tools,
             workspace: config.files.then(|| workspace_for(db)),
+            #[cfg(feature = "catalog")]
+            catalog: None,
         }
     }
 
     /// Adds `extra`, such as the tools of the MCP servers.
     #[must_use]
     pub fn with(mut self, extra: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
-        self.tools.extend(extra);
+        self.list.extend(extra);
         self
+    }
+
+    /// The tools, with each tool that is not core behind the meta tools,
+    /// when `config` turns the catalog on (ADR `tools-behind-a-catalog`).
+    /// The meta tools join even with no tool to hide. So the first tool of
+    /// a new MCP server joins the catalog, and the tools that the provider
+    /// sees stay the same.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalogued(mut self, config: &ToolsConfig) -> Self {
+        if !config.catalog_on() {
+            return self;
+        }
+        let unmatched = crate::catalog::unmatched(&self.list, &config.catalog_keep);
+        if !unmatched.is_empty() {
+            tracing::warn!(names = ?unmatched, "[tools] catalog_keep names no tool");
+        }
+        let catalog = crate::catalog::Catalog::new(&self.list, &config.catalog_keep);
+        if catalog.is_empty() {
+            tracing::info!("the catalog has no tool yet: the meta tools wait for one");
+        } else {
+            tracing::info!(tools = ?catalog.names(), "the catalog tools");
+        }
+        let catalog = Arc::new(catalog);
+        self.list.extend(crate::catalog::tools(&catalog));
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// The catalog of the meta tools, when the catalog is on.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalog(&self) -> Option<Arc<crate::catalog::Catalog>> {
+        self.catalog.clone()
     }
 
     /// Each tool, with its calls recorded in `traces` (ADR 0028).
     #[cfg(feature = "self-debug")]
     #[must_use]
     pub fn traced(mut self, traces: &Arc<crate::trace::Traces>) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(|tool| crate::trace::Traced::wrap(tool, traces))
             .collect();
@@ -219,8 +258,8 @@ impl Tools {
     /// `opentelemetry`).
     #[must_use]
     pub fn spanned(mut self) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(crate::telemetry::SpannedTool::wrap)
             .collect();
@@ -230,13 +269,13 @@ impl Tools {
     /// The tools, in order.
     #[must_use]
     pub fn all(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+        &self.list
     }
 
     /// The names of the tools, in order.
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
-        self.tools.iter().map(|tool| tool.name()).collect()
+        self.list.iter().map(|tool| tool.name()).collect()
     }
 
     /// Gives the harness the tools and the workspace store, and the
@@ -247,7 +286,7 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
-        let harness = harness.tools(self.tools);
+        let harness = harness.tools(self.list);
         match self.workspace {
             Some(root) => (
                 harness.workspace(workspace_store(root)),
@@ -309,6 +348,69 @@ mod tests {
         let empty = Tools::new(&none, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
+    }
+
+    /// When each tool is kept, the catalog is empty. The meta tools still
+    /// join the list, so a later tool changes no tool that the provider
+    /// sees.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_list_with_each_tool_kept_still_gets_the_meta_tools() {
+        let mut config = ToolsConfig::default();
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = tools.names().iter().map(ToString::to_string).collect();
+        let before = tools.names().len();
+        let tools = tools.catalogued(&config);
+        assert_eq!(tools.names().len(), before + 3);
+        assert!(tools.catalog().is_some_and(|catalog| catalog.is_empty()));
+        for meta in littleguy_core::catalog::META_TOOLS {
+            assert!(tools.names().contains(&meta), "{meta}");
+        }
+    }
+
+    /// A new tool, such as one of a new MCP server, joins the catalog. The
+    /// tools that the provider sees stay byte for byte the same, from the
+    /// first tool of the catalog on (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_new_tool_changes_no_tool_that_the_provider_sees() {
+        use autumn_harvest_agent::{ChatRequest, FnTool};
+        let mcp = |name: &str| -> Arc<dyn Tool> {
+            Arc::new(FnTool::new(
+                name,
+                "A tool of a new server.",
+                serde_json::json!({"type": "object"}),
+                |_| async { Ok(serde_json::json!("done")) },
+            ))
+        };
+        let mut config = ToolsConfig::default();
+        let base = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = base.names().iter().map(ToString::to_string).collect();
+        let sent = |extra: Vec<Arc<dyn Tool>>| {
+            let tools = Tools::new(
+                &ToolsConfig::default(),
+                Path::new("/var/lg/lg.db"),
+                None,
+                None,
+            )
+            .with(extra)
+            .catalogued(&config);
+            let request = ChatRequest {
+                messages: Vec::new(),
+                tools: tools.all().iter().map(|tool| tool.definition()).collect(),
+                max_tokens: None,
+                temperature: None,
+                draw: None,
+            };
+            let catalog = tools.catalog().unwrap_or_default();
+            crate::catalog::shown(&request, &catalog).map_or(request.tools, |seen| seen.tools)
+        };
+        let none = sent(Vec::new());
+        assert_eq!(sent(vec![mcp("fleet__fleet_chat")]), none);
+        assert_eq!(
+            sent(vec![mcp("fleet__fleet_chat"), mcp("mail__send")]),
+            none
+        );
     }
 
     #[cfg(not(feature = "mcp"))]

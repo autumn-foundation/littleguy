@@ -192,8 +192,11 @@ pub enum Code {
     /// A call waits once the conversation holds untrusted input. The gate
     /// and the daemon share the mark.
     Untrusted(Arc<Untrusted>),
-    /// No call waits: the code has no network, and the backend hides the
-    /// daemon from it (ADR 0064).
+    /// No call waits. With `approve = "local"`, the code has no network
+    /// and the backend hides the daemon from it (ADR 0064). With `approve =
+    /// "dangerous"`, the owner says that the machine is the boundary (ADR
+    /// `code-runs-unasked-on-a-throwaway-box`). The colleague rule still
+    /// holds.
     Never,
 }
 
@@ -216,9 +219,13 @@ pub struct Guard {
     /// With `approve = "untrusted"`, the mark of untrusted input. `None`
     /// makes each `run_code` call wait (ADR 0033).
     pub untrusted: Option<Arc<Untrusted>>,
-    /// With `approve = "local"` and no network, no `run_code` call waits
-    /// (ADR 0064).
+    /// With `approve = "dangerous"`, or `"local"` and no network, no
+    /// `run_code` call waits (ADR 0064, ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
     pub code_unasked: bool,
+    /// The work folder of the `host` backend. `run_code` then says that
+    /// it runs there, and returns each stream whole.
+    pub host: Option<std::path::PathBuf>,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
     /// The mark of a message from a colleague. While it holds, each call
@@ -285,7 +292,7 @@ impl Guard {
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox);
+        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
             .with_colleague(self.colleague);
         if !self.flow.is_empty() {

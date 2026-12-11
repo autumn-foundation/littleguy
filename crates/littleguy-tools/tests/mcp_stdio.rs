@@ -90,13 +90,13 @@ async fn a_child_server_gives_its_tools_and_only_the_named_variables() -> Outcom
     check(
         names
             == [
-                "kid__echo",
-                "kid__fail",
-                "kid__env",
-                "kid__structured",
-                "kid__picture",
                 "kid__count",
+                "kid__echo",
+                "kid__env",
+                "kid__fail",
                 "kid__has_space",
+                "kid__picture",
+                "kid__structured",
             ],
         "the tool names differ",
     )?;

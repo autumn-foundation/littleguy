@@ -593,6 +593,7 @@ impl Kit {
             untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
+            host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
         }

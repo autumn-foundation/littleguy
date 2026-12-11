@@ -206,9 +206,13 @@ pub fn choose(questions: &[Question], asks: &[Ask], scores: &[u16], limits: Limi
     let mut out = Vec::new();
     for kind in kinds {
         let need = passes(&Ask::Need(kind));
-        let members: Vec<usize> = (0..questions.len())
+        let mut members: Vec<usize> = (0..questions.len())
             .filter(|&index| questions[index].kind == kind)
             .collect();
+        // A closed kind or group damps each piece to one score. The pick
+        // sorts stably, so this order by the raw score breaks those ties
+        // by relevance, not by the order of the library.
+        members.sort_by_key(|&index| std::cmp::Reverse(score_of(&Ask::Piece(index)).unwrap_or(0)));
         let effective: Vec<u16> = members
             .iter()
             .map(|&index| {
@@ -545,6 +549,22 @@ mod tests {
             choose(&questions, &flat, &[950, 800, 990], LIMITS),
             [0, 1, 2]
         );
+    }
+
+    #[test]
+    fn the_floor_of_a_closed_kind_takes_the_most_relevant_piece() {
+        let questions = [
+            question(Kind::Skill, "a", "x"),
+            question(Kind::Skill, "b", "x"),
+        ];
+        let asks = asks(&questions, true);
+        // Need skill is closed, so both pieces damp to one score.
+        let scores = [100, 600, 990];
+        let floor = Limits {
+            at_least: 1,
+            ..LIMITS
+        };
+        assert_eq!(choose(&questions, &asks, &scores, floor), [1]);
     }
 
     #[test]

@@ -263,6 +263,9 @@ bind = "127.0.0.1:3004"
 # [gate]
 # backend = "jev"                   ## "jev", or "words" (no network)
 # key_env = "TYPESAFE_API_KEY"      ## the default; set it with `lg keys`
+## Through OpenRouter instead, with the key you already have, set
+## url = "https://openrouter.ai/api/alpha/decisions",
+## model = "typesafe/jev-latest" and key_env = "OPENROUTER_API_KEY".
 # kinds = ["skills", "tools"]       ## the default
 # threshold = 0.5                   ## the default
 # max = 4                           ## the most of each kind, the default

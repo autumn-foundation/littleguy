@@ -673,8 +673,8 @@ async fn the_jev_gate_posts_nouls_with_the_key_and_reads_the_answers() -> TestRe
         }),
     )])
     .await?;
-    let base = endpoint.trim_end_matches("/v1/messages");
-    let gate = JevGate::new(base, "jev-latest", "ts-key");
+    let url = endpoint.replace("/v1/messages", "/v1/systemone");
+    let gate = JevGate::new(&url, "jev-latest", "ts-key");
     let questions = [Question {
         kind: Kind::Skill,
         name: String::from("triage-inbox"),
@@ -700,7 +700,7 @@ async fn the_jev_gate_posts_nouls_with_the_key_and_reads_the_answers() -> TestRe
 async fn a_jev_error_maps_to_its_kind() -> TestResult {
     use littleguy_core::gate::{Ask, Gate, Kind, Question};
     let (endpoint, _log) = serve(vec![Canned::json(429, &json!({"error": "slow"}))]).await?;
-    let gate = littleguy_models::JevGate::new(endpoint.trim_end_matches("/v1/messages"), "m", "k");
+    let gate = littleguy_models::JevGate::new(&endpoint, "m", "k");
     let questions = [Question {
         kind: Kind::Tool,
         name: String::from("t"),

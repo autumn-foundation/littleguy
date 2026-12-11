@@ -62,8 +62,12 @@ prefix at each op and cost more than it saves.
   what it is for. A gate never writes context. It only picks from the
   list, so an untrusted message can pick a piece but cannot add one.
 - **Two gates.** `jev` asks the Jev model of TypeSafe: one Noul question
-  per piece, all in one request to `POST /v1/systemone`. The key is a
-  house key, `TYPESAFE_API_KEY` by default, never a config value. `words`
+  per piece, all in one request. `url` is the full endpoint:
+  `https://api.typesafe.ai/v1/systemone` by default. `OpenRouter` serves
+  the same request and answer at `https://openrouter.ai/api/alpha/decisions`
+  with the model `typesafe/jev-latest`, so an owner with an `OpenRouter` key
+  needs no second account. The key is a house key, `TYPESAFE_API_KEY` by
+  default (`OPENROUTER_API_KEY` through `OpenRouter`), never a config value. `words`
   counts shared words, with no network. It is the stand-in for tests and
   for an owner with no key. It is the fixed rule that a model gate
   replaces, so the ADR does not recommend it.

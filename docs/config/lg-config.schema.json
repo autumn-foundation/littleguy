@@ -833,8 +833,8 @@
           ]
         },
         "url": {
-          "default": "https://api.typesafe.ai",
-          "description": "The base URL of the Jev API. The default is `https://api.typesafe.ai`.",
+          "default": "https://api.typesafe.ai/v1/systemone",
+          "description": "The full URL of the Jev endpoint. The default is\n`https://api.typesafe.ai/v1/systemone`. Through `OpenRouter`, it is\n`https://openrouter.ai/api/alpha/decisions`, with the model\n`typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.",
           "type": [
             "string",
             "null"

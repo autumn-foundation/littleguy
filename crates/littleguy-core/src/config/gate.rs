@@ -11,8 +11,9 @@ use serde::Deserialize;
 use super::ConfigError;
 use crate::gate::{Kind, SURE};
 
-/// The default API of the `jev` gate.
-pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai";
+/// The default endpoint of the `jev` gate. `OpenRouter` serves the same
+/// request at `https://openrouter.ai/api/alpha/decisions`.
+pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 
 /// The default model of the `jev` gate.
 pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
@@ -111,7 +112,10 @@ pub(super) struct RawGate {
     /// Which gate answers: `jev` (the Jev model of `TypeSafe`) or `words`
     /// (shared words, with no network). The default is `jev`.
     backend: Option<RawBackend>,
-    /// The base URL of the Jev API. The default is `https://api.typesafe.ai`.
+    /// The full URL of the Jev endpoint. The default is
+    /// `https://api.typesafe.ai/v1/systemone`. Through `OpenRouter`, it is
+    /// `https://openrouter.ai/api/alpha/decisions`, with the model
+    /// `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.
     url: Option<String>,
     /// The Jev model. The default is `jev-latest`.
     model: Option<String>,

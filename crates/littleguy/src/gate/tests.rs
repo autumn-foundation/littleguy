@@ -99,7 +99,7 @@ fn the_questions_follow_the_kinds_of_the_config() {
 #[test]
 fn a_jev_gate_needs_its_key() {
     let jev = config(GateBackend::Jev {
-        url: String::from("https://api.typesafe.ai"),
+        url: String::from("https://api.typesafe.ai/v1/systemone"),
         model: String::from("jev-latest"),
         key_env: String::from("TYPESAFE_API_KEY"),
     });

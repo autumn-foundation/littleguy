@@ -5,7 +5,10 @@
 //! typed questions, and answers each one in a single pass. A Noul question
 //! asks yes or no and answers the probability of yes. The gate sends the
 //! message as the state and one Noul question for each ask, in one
-//! request to `POST <url>/v1/systemone`.
+//! request to the Jev endpoint. `TypeSafe` serves it at
+//! `POST https://api.typesafe.ai/v1/systemone`, and `OpenRouter` serves the
+//! same request and answer at `POST https://openrouter.ai/api/alpha/decisions`,
+//! with the model `typesafe/jev-latest`.
 //!
 //! arXiv 2612.10543 used Jev as the skill router: it restored skill
 //! loading from 2 of 24 sessions to 23 of 24 on `SkillsBench`.
@@ -49,13 +52,13 @@ impl std::fmt::Debug for JevGate {
 }
 
 impl JevGate {
-    /// A gate on `model` at the base URL `url`, such as
-    /// `https://api.typesafe.ai`, with the bearer token `key`.
+    /// A gate on `model` at the full endpoint `url`, such as
+    /// `https://api.typesafe.ai/v1/systemone`, with the bearer token `key`.
     #[must_use]
     pub fn new(url: &str, model: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             client: http::Http::new(),
-            endpoint: format!("{}/v1/systemone", url.trim_end_matches('/')),
+            endpoint: url.to_owned(),
             model: model.into(),
             key: key.into(),
         }
@@ -180,6 +183,22 @@ mod tests {
     }
 
     #[test]
+    fn the_openrouter_answer_reads_the_same() {
+        // `OpenRouter` adds an id, a confidence and a cost to the answer.
+        let value = json!({
+            "id": "gen-1",
+            "model": "typesafe/jev-1.14",
+            "answers": {
+                "q0": {"type": "noul", "noul": 0.75, "confidence": 0.9},
+            },
+            "usage": {"input_tokens": 40, "output_tokens": 0, "cost": 0.0},
+        });
+        let answers = answers(&value, 1, "hi").unwrap();
+        assert_eq!(answers.scores, [750]);
+        assert_eq!(answers.model, "typesafe/jev-1.14");
+    }
+
+    #[test]
     fn the_body_asks_one_noul_per_ask() {
         let asks = [Ask::Need(Kind::Skill), Ask::Piece(0)];
         let body = body("jev-latest", "fit the waveforms", &asks, &questions());
@@ -227,7 +246,11 @@ mod tests {
 
     #[test]
     fn the_key_stays_out_of_the_debug_text() {
-        let gate = JevGate::new("https://api.typesafe.ai/", "jev-latest", "secret");
+        let gate = JevGate::new(
+            "https://api.typesafe.ai/v1/systemone",
+            "jev-latest",
+            "secret",
+        );
         let text = format!("{gate:?}");
         assert!(!text.contains("secret"));
         assert!(text.contains("https://api.typesafe.ai/v1/systemone"));

@@ -363,16 +363,34 @@ async fn a_reload_between_trials_pauses_the_run_and_starts_it_again() {
 fn the_basis_follows_the_skills_and_the_config() {
     let dir = tempfile::tempdir().unwrap();
     let one = settings(dir.path());
-    let first = basis(&one, dir.path()).unwrap();
-    assert_eq!(basis(&one, dir.path()).unwrap(), first);
+    let first = basis(&one, &[dir.path()]).unwrap();
+    assert_eq!(basis(&one, &[dir.path()]).unwrap(), first);
     crate::skills::write(dir.path(), "triage", "Sort.", "1. Sort.", "mark").unwrap();
-    let added = basis(&one, dir.path()).unwrap();
+    let added = basis(&one, &[dir.path()]).unwrap();
     assert_ne!(added, first);
     let other = Settings {
         config: String::from("other"),
-        ..one
+        ..one.clone()
     };
-    assert_ne!(basis(&other, dir.path()).unwrap(), added);
+    assert_ne!(basis(&other, &[dir.path()]).unwrap(), added);
+    // A skill that moves to another group of the context gate changes it.
+    let file = dir.path().join("triage").join("SKILL.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("---\n", "---\ncategory: ops\n", 1)).unwrap();
+    assert_eq!(
+        crate::skills::load(dir.path()).unwrap().skills[0]
+            .category
+            .as_deref(),
+        Some("ops")
+    );
+    assert_ne!(basis(&one, &[dir.path()]).unwrap(), added);
+    // Each folder counts apart: a skill in the second arm is not one in
+    // the first.
+    let empty = tempfile::tempdir().unwrap();
+    assert_ne!(
+        basis(&one, &[dir.path(), empty.path()]).unwrap(),
+        basis(&one, &[empty.path(), dir.path()]).unwrap()
+    );
 }
 
 /// A runner whose trials all fail to start.

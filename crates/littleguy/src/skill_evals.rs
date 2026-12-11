@@ -128,18 +128,34 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
 }
 
 /// The basis of a run: the digest of the config of `settings` and of the
-/// skills in `dir`, by name. A trial reads both, so a change of either
-/// changes what a run measures.
-fn basis(settings: &Settings, dir: &Path) -> Result<String> {
-    let mut skills = crate::skills::load(dir)?.skills;
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
+/// skills in each folder of `dirs`, by name. The folders are the arms that
+/// the trials read, not the folder of the agent, which may change while
+/// they are made. A trial reads the config and its arm, so a change of
+/// either changes what a run measures. The category counts too, since the
+/// context gate groups the skills by it.
+fn basis(settings: &Settings, dirs: &[&Path]) -> Result<String> {
+    let mut folders = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let mut skills = crate::skills::load(dir)?.skills;
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        folders.push(skills);
+    }
+    let counts: Vec<[u8; 8]> = folders
+        .iter()
+        .map(|skills| (skills.len() as u64).to_le_bytes())
+        .collect();
     let mut parts: Vec<&[u8]> = vec![settings.config.as_bytes()];
-    for skill in &skills {
-        parts.extend([
-            skill.name.as_bytes(),
-            skill.description.as_bytes(),
-            skill.body.as_bytes(),
-        ]);
+    for (skills, count) in folders.iter().zip(&counts) {
+        // The count of each folder marks where it ends.
+        parts.push(count);
+        for skill in skills {
+            parts.extend([
+                skill.name.as_bytes(),
+                skill.description.as_bytes(),
+                skill.category.as_deref().unwrap_or_default().as_bytes(),
+                skill.body.as_bytes(),
+            ]);
+        }
     }
     Ok(digest(parts))
 }
@@ -527,7 +543,7 @@ fn prepare(
     dir: &Path,
 ) -> Result<(Arms, String), &'static str> {
     let arms = build_arms(stores, run, dir)?;
-    match basis(settings, dir) {
+    match basis(settings, &[&arms.with, &arms.without]) {
         Ok(basis) => Ok((arms, basis)),
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), run = run.id, "the skills folder of an eval run does not read");
@@ -747,8 +763,14 @@ fn fresh_dir(prefix: &str) -> Result<PathBuf> {
 /// makes an empty `to`. Links are not followed.
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
-    let Ok(entries) = std::fs::read_dir(from) else {
-        return Ok(());
+    // A folder that is not there yet holds no skills. One that is there
+    // and does not read is an error, never an empty arm.
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", from.display()));
+        }
     };
     for entry in entries {
         let entry = entry?;

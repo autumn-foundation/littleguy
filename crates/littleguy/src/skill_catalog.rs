@@ -29,7 +29,7 @@ use littleguy_core::catalog::{self as kernel, DISCOVER_SKILLS};
 use littleguy_models::prefix::split_snapshot;
 use serde_json::{Value, json};
 
-use crate::catalog::{Ask, discover_schema, more_hint};
+use crate::discover::{Ask, discover_schema, more_hint};
 use crate::plans::SkillsDir;
 
 /// The sentence of the engine listing after its heading.

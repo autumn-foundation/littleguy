@@ -5,7 +5,9 @@ use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatMessage, ChatResponse, ChatRole, FnTool, RunId, StopReason,
     TokenUsage, ToolContext,
 };
-use littleguy_core::catalog::{DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, META_TOOLS, marked};
+use littleguy_core::catalog::{
+    DEFAULT_LIMIT, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, MAX_LIMIT, META_TOOLS, marked,
+};
 use serde_json::{Value, json};
 
 use super::*;

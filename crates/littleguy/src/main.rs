@@ -50,6 +50,8 @@ mod config_view;
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod daemon;
+#[cfg(any(feature = "catalog", feature = "skill-catalog"))]
+mod discover;
 #[cfg(feature = "durability")]
 mod durability;
 #[cfg(feature = "fact-overwrite")]

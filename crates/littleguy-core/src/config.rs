@@ -290,6 +290,7 @@ mod jobs;
 mod projects;
 mod run_env;
 mod schema;
+mod secret_vars;
 mod telemetry;
 mod user;
 
@@ -2422,6 +2423,16 @@ pub enum SandboxBackend {
     /// A host process with limits. It shares the host kernel, so it does not
     /// contain hostile code. Use it for development only.
     Process,
+    /// A plain process of `lg`: its user, its network, and a work folder
+    /// that keeps its files between calls. No namespace and no limit but
+    /// the wall clock. Nothing stands between the code and the machine, so
+    /// use it only on a throwaway box, such as a task container (ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
+    Host {
+        /// The folder that the code runs in. `None` is the current folder
+        /// of `lg` at start.
+        work_dir: Option<PathBuf>,
+    },
 }
 
 /// The Firecracker files and the jail of the `firecracker` backend.
@@ -2496,14 +2507,26 @@ pub enum SandboxApprove {
     /// as `Auto`. It needs a backend that hides the daemon: Firecracker,
     /// or the process backend with `files = "private"` (ADR 0064).
     Local,
+    /// DANGEROUS: each call runs at once. No call waits for a person, no
+    /// reviewer model looks at it, and outside text such as a web page
+    /// does not hold it. A page can steer the model into code that runs
+    /// with the network and, on the `host` backend, as the owner. Use it
+    /// only where the machine or the container is thrown away after the
+    /// task (ADR `code-runs-unasked-on-a-throwaway-box`).
+    Dangerous,
 }
 
 impl SandboxConfig {
-    /// Whether a `run_code` call never waits: `approve = "local"` with no
-    /// network (ADR 0064).
+    /// Whether a `run_code` call never waits: `approve = "dangerous"`, or
+    /// `"local"` with no network (ADR 0064, ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
     #[must_use]
-    pub fn runs_unasked(&self) -> bool {
-        self.approve == SandboxApprove::Local && !self.network
+    pub const fn runs_unasked(&self) -> bool {
+        match self.approve {
+            SandboxApprove::Dangerous => true,
+            SandboxApprove::Local => !self.network,
+            SandboxApprove::Always | SandboxApprove::Untrusted | SandboxApprove::Auto => false,
+        }
     }
 
     /// Whether a reviewer model decides a call that waits: `approve =
@@ -2513,7 +2536,7 @@ impl SandboxConfig {
         match self.approve {
             SandboxApprove::Auto => true,
             SandboxApprove::Local => self.network,
-            SandboxApprove::Always | SandboxApprove::Untrusted => false,
+            SandboxApprove::Always | SandboxApprove::Untrusted | SandboxApprove::Dangerous => false,
         }
     }
 }
@@ -2522,7 +2545,7 @@ impl SandboxConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
-    /// Where the code runs.
+    /// Where the code runs: `process`, `firecracker` or `host`.
     backend: String,
     /// Whether the code may use the network of the backend.
     network: Option<bool>,
@@ -2536,6 +2559,9 @@ struct RawSandbox {
     files: Option<String>,
     /// More absolute paths that the code reads with `files = "private"`.
     read_only: Option<Vec<PathBuf>>,
+    /// The absolute folder that the code of the `host` backend runs in.
+    /// When unset, it is the current folder of `lg` at start.
+    work_dir: Option<PathBuf>,
     /// The limits of each `run_code` and `run_script` call.
     #[serde(default)]
     limits: SandboxLimits,
@@ -2596,12 +2622,21 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
                 "the process backend takes no [sandbox.firecracker] section",
             )));
         }
+        ("host", None) => SandboxBackend::Host {
+            work_dir: raw.work_dir.clone(),
+        },
+        ("host", Some(_)) => {
+            return Err(ConfigError::Sandbox(String::from(
+                "the host backend takes no [sandbox.firecracker] section",
+            )));
+        }
         (other, _) => {
             return Err(ConfigError::Sandbox(format!(
-                "backend `{other}` is not one of firecracker, process"
+                "backend `{other}` is not one of firecracker, process, host"
             )));
         }
     };
+    host_keys(&backend, raw.work_dir.is_some(), raw.network, raw.approve)?;
     let files = sandbox_files(&backend, raw.files.as_deref(), raw.read_only)?;
     if raw.approve == SandboxApprove::Local
         && matches!(backend, SandboxBackend::Process)
@@ -2611,6 +2646,8 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
             "approve = \"local\" needs files = \"private\" on the process backend, so the code cannot reach the daemon",
         )));
     }
+    // `dangerous` needs no backend that hides the daemon. The owner who
+    // sets it says that the machine is the boundary.
     raw.limits.check()?;
     let mut env = run_env::run_env(raw.path, raw.env)?;
     env.toolchains =
@@ -2625,6 +2662,47 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
     })
 }
 
+/// Checks the keys of `[sandbox]` that the `host` backend refuses, and
+/// `work_dir`, which only it takes.
+fn host_keys(
+    backend: &SandboxBackend,
+    has_work_dir: bool,
+    network: Option<bool>,
+    approve: SandboxApprove,
+) -> Result<(), ConfigError> {
+    let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
+    let SandboxBackend::Host { work_dir } = backend else {
+        if has_work_dir {
+            return refuse("work_dir is a key of the host backend");
+        }
+        return Ok(());
+    };
+    if let Some(dir) = work_dir
+        && (!dir.is_absolute()
+            || dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir))
+    {
+        return Err(ConfigError::Sandbox(format!(
+            "work_dir `{}` is not absolute, or holds `..`",
+            dir.display()
+        )));
+    }
+    // Nothing on the host can take the network away, so the owner says
+    // that the code has it.
+    if network != Some(true) {
+        return refuse(
+            "the host backend cannot take the network from the code, so it needs network = true",
+        );
+    }
+    if approve == SandboxApprove::Local {
+        return refuse(
+            "approve = \"local\" needs a backend that hides the daemon, and the host backend hides nothing",
+        );
+    }
+    Ok(())
+}
+
 /// Checks `files` and `read_only` of `[sandbox]` against `backend`.
 fn sandbox_files(
     backend: &SandboxBackend,
@@ -2632,8 +2710,7 @@ fn sandbox_files(
     read_only: Option<Vec<PathBuf>>,
 ) -> Result<SandboxFiles, ConfigError> {
     let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
-    if matches!(backend, SandboxBackend::Firecracker(_)) && (files.is_some() || read_only.is_some())
-    {
+    if !matches!(backend, SandboxBackend::Process) && (files.is_some() || read_only.is_some()) {
         return refuse("files and read_only are keys of the process backend");
     }
     match (files.unwrap_or("shared"), read_only) {
@@ -2710,6 +2787,23 @@ fn sandbox_and_scripts(
     jobs_raw: Option<&jobs::RawJobs>,
 ) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
+    // A script runs on a tick, and a job outlives its turn. On the host
+    // backend, either would run code as the owner that no call asked for.
+    if sandbox_section
+        .as_ref()
+        .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
+    {
+        if scripts_raw.is_some() {
+            return Err(ConfigError::Scripts(String::from(
+                "the host backend runs no scripts: a tick would run code as the owner",
+            )));
+        }
+        if jobs_raw.is_some() {
+            return Err(ConfigError::Jobs(String::from(
+                "the host backend runs no jobs: a job would outlive its turn as the owner",
+            )));
+        }
+    }
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
         .transpose()?;
@@ -4631,6 +4725,99 @@ mod tests {
                 netns: None,
             })
         );
+    }
+
+    #[test]
+    fn approve_dangerous_runs_each_call_unasked_on_every_backend() {
+        let parse = |head: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\n{head}\napprove = \"dangerous\""
+            ))
+            .unwrap()
+            .sandbox
+            .unwrap()
+        };
+        for head in [
+            "backend = \"process\"",
+            "backend = \"process\"\nnetwork = true",
+            "backend = \"process\"\nfiles = \"private\"",
+            "backend = \"host\"\nnetwork = true",
+        ] {
+            let sandbox = parse(head);
+            assert_eq!(sandbox.approve, SandboxApprove::Dangerous, "{head}");
+            assert!(sandbox.runs_unasked(), "{head}");
+            assert!(!sandbox.reviews(), "{head}");
+        }
+    }
+
+    #[test]
+    fn the_host_backend_runs_in_its_work_dir_with_the_network() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\n{rest}"
+            ))
+        };
+        let app = parse("network = true\nwork_dir = \"/app\"")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert_eq!(
+            app.backend,
+            SandboxBackend::Host {
+                work_dir: Some(PathBuf::from("/app"))
+            }
+        );
+        assert!(app.network);
+        assert_eq!(app.approve, SandboxApprove::Always, "it still asks");
+        let here = parse("network = true").unwrap().sandbox.unwrap();
+        assert_eq!(here.backend, SandboxBackend::Host { work_dir: None });
+        let untrusted = parse("network = true\napprove = \"untrusted\"")
+            .unwrap()
+            .sandbox
+            .unwrap();
+        assert!(!untrusted.runs_unasked());
+    }
+
+    #[test]
+    fn the_host_backend_refuses_what_it_cannot_keep() {
+        let bad = |rest: &str| match Config::parse(&format!(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\n{rest}"
+        )) {
+            Err(ConfigError::Sandbox(why)) => why,
+            other => panic!("{rest}: {other:?}"),
+        };
+        assert!(bad("").contains("network = true"), "no network by default");
+        assert!(bad("network = false").contains("network = true"));
+        assert!(bad("network = true\napprove = \"local\"").contains("local"));
+        assert!(bad("network = true\nfiles = \"private\"").contains("files"));
+        assert!(bad("network = true\nfiles = \"shared\"").contains("files"));
+        assert!(bad("network = true\nread_only = [\"/opt\"]").contains("read_only"));
+        assert!(bad("network = true\ntoolchains = [\"rust\"]").contains("process backend"));
+        assert!(bad("network = true\nwork_dir = \"app\"").contains("absolute"));
+        assert!(bad("network = true\nwork_dir = \"/app/../etc\"").contains(".."));
+        let fc = "[sandbox.firecracker]\nfirecracker = \"/fc\"\njailer = \"/j\"\n\
+                  kernel = \"/k\"\nrootfs = \"/r\"\nuid = 1\ngid = 1";
+        assert!(bad(&format!("network = true\n{fc}")).contains("no [sandbox"));
+        let process = Config::parse(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\nwork_dir = \"/app\"",
+        );
+        assert!(
+            matches!(process, Err(ConfigError::Sandbox(why)) if why.contains("host")),
+            "work_dir is a key of the host backend"
+        );
+    }
+
+    #[test]
+    fn the_host_backend_runs_no_scripts_and_no_jobs() {
+        let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n";
+        assert!(matches!(
+            Config::parse(&format!("{host}[scripts]\n")),
+            Err(ConfigError::Scripts(why)) if why.contains("host")
+        ));
+        assert!(matches!(
+            Config::parse(&format!("{host}[jobs]\n")),
+            Err(ConfigError::Jobs(why)) if why.contains("host")
+        ));
     }
 
     #[test]

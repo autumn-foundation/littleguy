@@ -255,11 +255,17 @@ bind = "127.0.0.1:3004"
 ## The run_code tool: python3, node, bash and sh. "process" runs code in a
 ## namespace on this machine, for the container or development. The
 ## firecracker backend needs a [sandbox.firecracker] section, see the README.
+## "host" runs code as lg itself in work_dir, with the network and no
+## isolation, for a throwaway task container only (ADR
+## code-runs-unasked-on-a-throwaway-box).
 # [sandbox]
 # backend = "process"
 # network = false                   ## the code gets no network
 # approve = "always"                ## or "untrusted": ask only after outside text (ADR 0033),
-                                    ## or "auto": a reviewer model decides first (ADR 0037)
+                                    ## or "auto": a reviewer model decides first (ADR 0037),
+                                    ## or "local": never ask with no network and private files (ADR 0064),
+                                    ## or "dangerous": never ask and never review, even after
+                                    ## outside text, only on a throwaway box
 # path = ["/home/mark/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin"]  ## before PATH
 # toolchains = ["rust"]             ## lg finds the Rust toolchain of this host at start
                                     ## (ADR sandbox-toolchains)

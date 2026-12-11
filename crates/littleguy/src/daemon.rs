@@ -995,6 +995,9 @@ pub struct Daemon {
     purged_at: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
+    /// Who drives the rest of an op that has not ended when its first
+    /// drive returns.
+    finish: one_shot::Finish,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1030,7 +1033,7 @@ impl Daemon {
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(crate::sandbox::runtime)
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
             .transpose()?;
         let extras = Extras {
             sandbox,
@@ -1175,6 +1178,7 @@ impl Daemon {
             rolls: 0,
             purged_at: None,
             reads: Arc::default(),
+            finish: one_shot::Finish::Ticker,
         })
     }
 
@@ -1673,7 +1677,10 @@ impl Daemon {
             .map_or(Requester::Cli, |service| {
                 Requester::Chat(service, reply_to.to_owned())
             });
-        if let Some(approval) = self.settle(run.as_ref(), Some(&requester)).await? {
+        if let Some(approval) = self
+            .settle_op(&id, before.as_ref(), run, &requester)
+            .await?
+        {
             return Ok(Response::Waiting { approval });
         }
         let state = sqlite::state(&self.rt, &id).await?;
@@ -3900,6 +3907,7 @@ mod history;
 #[cfg(feature = "lately")]
 mod lately;
 pub mod live;
+mod one_shot;
 pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
@@ -8887,6 +8895,7 @@ mod tests {
     // follow-ups.
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
+    mod one_shot;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]

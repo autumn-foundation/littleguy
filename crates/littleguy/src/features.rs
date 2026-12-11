@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 44] = [
+pub const ALL: [Feature; 46] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -71,6 +71,10 @@ pub const ALL: [Feature; 44] = [
     Feature {
         name: "auto-approve",
         on: cfg!(feature = "auto-approve"),
+    },
+    Feature {
+        name: "host-code",
+        on: cfg!(feature = "host-code"),
     },
     Feature {
         name: "history",
@@ -139,6 +143,10 @@ pub const ALL: [Feature; 44] = [
     Feature {
         name: "steady-window",
         on: cfg!(feature = "steady-window"),
+    },
+    Feature {
+        name: "trajectory",
+        on: cfg!(feature = "trajectory"),
     },
     Feature {
         name: "otel",
@@ -248,6 +256,13 @@ pub fn check(config: &Config) -> Result<()> {
                 .is_some_and(littleguy_core::SandboxConfig::reviews),
             "approve = \"auto\", or \"local\" with the network",
             "auto-approve",
+        ),
+        (
+            config.sandbox.as_ref().is_some_and(|sandbox| {
+                matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. })
+            }),
+            "backend = \"host\"",
+            "host-code",
         ),
         (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
@@ -375,6 +390,11 @@ mod tests {
                 "owner = \"mark\"\n[sandbox]\nbackend = \"process\"",
                 "[sandbox]",
                 "sandbox",
+            ),
+            (
+                "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true",
+                "backend = \"host\"",
+                "host-code",
             ),
             (
                 "owner = \"mark\"\n[[mcp.server]]\nid = \"m\"\ncommand = \"m\"",

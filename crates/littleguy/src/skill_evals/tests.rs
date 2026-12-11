@@ -435,6 +435,7 @@ async fn a_new_model_runs_every_kept_skill_again() {
     assert_eq!(run.subject, "skill");
 }
 
+#[cfg(feature = "gate")]
 #[tokio::test]
 async fn a_new_routing_runs_every_kept_skill_again_once() {
     let (dir, stores, draft) = setup();

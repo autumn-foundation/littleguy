@@ -44,9 +44,11 @@ const MODEL_KEY: &str = "model";
 pub const MODEL_CHANGED: &str = "model changed";
 
 /// The meta key of the routing fingerprint of the context gate.
+#[cfg(feature = "gate")]
 const ROUTING_KEY: &str = "routing";
 
 /// The reason of the re-runs that a change of the routing queues.
+#[cfg(feature = "gate")]
 pub const ROUTING_CHANGED: &str = "routing changed";
 
 /// The note of a run that waits for the daily cap.
@@ -404,6 +406,7 @@ fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error when the store fails.
+#[cfg(feature = "gate")]
 pub fn note_routing(stores: &SqliteStores, fingerprint: &str, now_ms: i64) -> Result<u32> {
     let known = stores.skill_evals_meta(ROUTING_KEY)?;
     if known.as_deref() == Some(fingerprint) {

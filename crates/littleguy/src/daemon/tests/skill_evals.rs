@@ -42,7 +42,7 @@ async fn a_reload_writes_the_text_it_accepted_into_the_config_copy() {
     )
     .unwrap();
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     let running = std::fs::read_to_string(&copy).unwrap();
     assert!(
         running.contains("\"new\"") && running.contains("\"a\"") && !running.contains("\"b\""),
@@ -53,7 +53,10 @@ async fn a_reload_writes_the_text_it_accepted_into_the_config_copy() {
     // reload that fails keeps the text of the last one.
     std::fs::write(&file, "owner = \"mark\"\nsystem = \"later\"\nbrief = [").unwrap();
     let failed = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(failed, Response::Error { .. }), "{failed:?}");
+    assert!(
+        matches!(failed, Response::Error { .. }),
+        "the reload went through"
+    );
     daemon.send_eval_settings();
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), running);
 }

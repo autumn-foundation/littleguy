@@ -214,6 +214,23 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "catalog": cfg!(feature = "skill-catalog") && config.skills.catalog_on(),
             "catalog_keep": config.skills.catalog_keep,
         },
+        // The context gate names the skills and tools that fit a message
+        // (ADR `a-gate-picks-the-context`). The key name shows, never the key.
+        "gate": config.gate.as_ref().map(|gate| json!({
+            "backend": match &gate.backend {
+                littleguy_core::config::GateBackend::Jev { .. } => "jev",
+                littleguy_core::config::GateBackend::Words => "words",
+            },
+            "model": match &gate.backend {
+                littleguy_core::config::GateBackend::Jev { model, .. } => Some(model.as_str()),
+                littleguy_core::config::GateBackend::Words => None,
+            },
+            "kinds": gate.kinds.iter().map(|kind| kind.word()).collect::<Vec<_>>(),
+            "threshold": f64::from(gate.threshold) / 1000.0,
+            "max": gate.max,
+            "at_least": gate.at_least,
+            "timeout_ms": u64::try_from(gate.timeout.as_millis()).unwrap_or(u64::MAX),
+        })),
         "model": {
             "provider": config.model.provider.map(|provider| format!("{provider:?}").to_lowercase()),
             "name": config.model.name,

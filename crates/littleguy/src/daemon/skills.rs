@@ -291,6 +291,7 @@ impl Daemon {
                     description: description.clone(),
                     body: body.clone(),
                     author: Some(String::from(OWNER_AUTHOR)),
+                    category: None,
                     path: dir.join(&name).join(skills::SKILL_FILE),
                 };
                 if let Err(reason) = skills::check(&candidate) {
@@ -540,6 +541,7 @@ mod tests {
                     description: String::from("d"),
                     body: String::new(),
                     author: None,
+                    category: None,
                     path: PathBuf::from(format!("s{index}/SKILL.md")),
                 })
                 .collect(),

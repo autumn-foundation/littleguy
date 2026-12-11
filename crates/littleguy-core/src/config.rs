@@ -300,6 +300,7 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod gate;
 mod jobs;
 mod projects;
 mod run_env;
@@ -309,6 +310,7 @@ mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
     DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
 };
@@ -467,6 +469,9 @@ pub enum ConfigError {
     /// The embeddings section does not work.
     #[error("memory.embeddings.{0}")]
     Embeddings(&'static str),
+    /// The `[gate]` section is not valid.
+    #[error("gate: {0}")]
+    Gate(String),
     /// The heartbeat interval is zero.
     #[error("heartbeat.every_minutes must be at least 1")]
     HeartbeatEvery,
@@ -3425,6 +3430,8 @@ struct Raw {
     /// Where the `SKILL.md` files live.
     #[serde(default)]
     skills: RawSkills,
+    /// The context gate, when the config has the section.
+    gate: Option<gate::RawGate>,
     /// The tools of the assistant.
     #[serde(default)]
     tools: RawTools,
@@ -4137,6 +4144,9 @@ pub struct Config {
     pub heartbeat: Option<HeartbeatConfig>,
     /// Where the `SKILL.md` files live.
     pub skills: SkillsConfig,
+    /// The context gate, when the config has the section (ADR
+    /// `a-gate-picks-the-context`).
+    pub gate: Option<GateConfig>,
     /// The tools of the assistant.
     pub tools: ToolsConfig,
     /// The `run_code` tool, when the config has the section.
@@ -4238,6 +4248,7 @@ impl Config {
             brief: None,
             heartbeat: None,
             skills: SkillsConfig::default(),
+            gate: None,
             tools: ToolsConfig::default(),
             sandbox: None,
             scripts: None,
@@ -4343,6 +4354,7 @@ impl Config {
                 evals: skill_evals(&raw.skills.evals)?,
                 dir: raw.skills.dir.map(std::path::PathBuf::from),
             },
+            gate: raw.gate.map(gate::gate).transpose()?,
             tools: tools_section,
             sandbox: sandbox_section,
             scripts: scripts_section,

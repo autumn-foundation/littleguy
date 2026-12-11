@@ -55,6 +55,7 @@ pub mod conversations;
 pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
+pub mod gate_log;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -241,6 +242,17 @@ CREATE TABLE IF NOT EXISTS fetch_log (
     thin  TEXT
 );
 CREATE INDEX IF NOT EXISTS fetch_log_at ON fetch_log (at_ms);
+CREATE TABLE IF NOT EXISTS gate_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms       INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    p           INTEGER,
+    routed      INTEGER NOT NULL,
+    loaded      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS gate_log_at ON gate_log (at_ms);
 CREATE TABLE IF NOT EXISTS tick_calls (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     tool  TEXT NOT NULL,
@@ -416,6 +428,8 @@ pub enum StoreError {
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
 /// copy adds a row, so the old file would never go (ADR 0063).
+/// `gate_log` is not copied for the same reason (ADR
+/// `a-gate-picks-the-context`).
 /// `model_batches` is not copied either. A row only matters for the 25
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again

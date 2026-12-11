@@ -19,7 +19,7 @@
 //! reason, and the others still load.
 //!
 //! The frontmatter reader takes the keys that a skill needs, `name`,
-//! `description` and `author`, as plain, quoted or block (`>`, `|`) values.
+//! `description`, `author` and `category`, as plain, quoted or block (`>`, `|`) values.
 //! It skips every other key, so a skill from another tool still loads.
 
 use std::collections::BTreeMap;
@@ -47,6 +47,10 @@ pub struct Skill {
     pub body: String,
     /// Who wrote it, when the file says.
     pub author: Option<String>,
+    /// The group of the skill, when the file says, such as `mail`. The
+    /// context gate asks about the group first (ADR
+    /// `a-gate-picks-the-context`).
+    pub category: Option<String>,
     /// The file.
     pub path: PathBuf,
 }
@@ -193,6 +197,10 @@ pub fn parse(text: &str, path: &Path) -> Result<Skill, String> {
         description,
         body,
         author: keys.remove("author").filter(|author| !author.is_empty()),
+        category: keys
+            .remove("category")
+            .map(|category| category.trim().to_lowercase())
+            .filter(|category| !category.is_empty()),
         path: path.to_path_buf(),
     };
     check(&skill)?;
@@ -301,6 +309,7 @@ pub fn write(
         description: description.to_owned(),
         body: body.to_owned(),
         author: Some(author.to_owned()),
+        category: None,
         path: path.clone(),
     };
     if let Err(reason) = check(&skill) {
@@ -582,6 +591,20 @@ mod tests {
         }
         let kept = std::fs::read_dir(dir.path().join(RETIRED)).unwrap().count();
         assert_eq!(kept, 5);
+    }
+
+    #[test]
+    fn a_category_is_read_in_lower_case() {
+        let text =
+            "---\nname: surrogate\ndescription: Build a surrogate.\ncategory: Physics \n---\nBody";
+        let skill = parse(text, Path::new("s/SKILL.md")).unwrap();
+        assert_eq!(skill.category.as_deref(), Some("physics"));
+        let none = parse(
+            "---\nname: a\ndescription: b\ncategory:\n---\nx",
+            Path::new("a"),
+        )
+        .unwrap();
+        assert_eq!(none.category, None);
     }
 
     #[test]

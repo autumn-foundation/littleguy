@@ -135,6 +135,27 @@ pub(super) struct Kit {
     /// The skills folder that the skill tools read, set at each sync.
     #[cfg(feature = "skills")]
     pub(super) skills_dir: crate::plans::SkillsDir,
+    /// The context gate of `[gate]`, built at each assembly (ADR
+    /// `a-gate-picks-the-context`). `None` asks nothing.
+    #[cfg(feature = "gate")]
+    pub(super) gate: Option<Arc<dyn littleguy_core::gate::Gate>>,
+    /// The name and the summary of each catalog tool, set at each
+    /// assembly. The gate asks about each one.
+    #[cfg(feature = "gate")]
+    pub(super) gate_tools: Vec<(String, String)>,
+    /// The routing fingerprint of the last op. A change starts a new
+    /// measure of the load rate.
+    #[cfg(feature = "gate")]
+    pub(super) gate_print: Option<String>,
+    /// The gate line of the message that the daemon sends next. The send
+    /// takes it.
+    #[cfg(feature = "gate")]
+    pub(super) gate_line: Option<String>,
+    /// The routing and the words of the message op that waits for a
+    /// decision. `resume` records its loads once the op ends. A restart
+    /// loses it, so such an op has no rows.
+    #[cfg(feature = "gate")]
+    pub(super) gate_waiting: Option<(crate::gate::Routed, String)>,
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
@@ -658,6 +679,10 @@ impl Kit {
     }
 
     /// Builds the assistant and the parts around it from `config`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the assembly wires each part in one order, most behind its own feature"
+    )]
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(
             config.brief.as_ref(),
@@ -726,6 +751,10 @@ impl Kit {
             });
         let model = Arc::clone(&self.model);
         let tools = self.final_tools(tools, config);
+        // The context gate asks about each catalog tool (ADR
+        // `a-gate-picks-the-context`).
+        #[cfg(feature = "gate")]
+        let armed = arm_gate(config, &tools, &self.keys);
         let assistant = harness(
             config,
             &models,
@@ -749,6 +778,10 @@ impl Kit {
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let assistant = assistant.precheck(Arc::new(precheck));
+        #[cfg(feature = "gate")]
+        {
+            (self.gate, self.gate_tools) = armed;
+        }
         Ok(Assembled {
             harness: assistant,
             wake,
@@ -760,12 +793,55 @@ impl Kit {
     }
 }
 
+/// A context gate and the name and summary of each catalog tool.
+#[cfg(feature = "gate")]
+type Armed = (
+    Option<Arc<dyn littleguy_core::gate::Gate>>,
+    Vec<(String, String)>,
+);
+
+/// The context gate of `config`, and the name and summary of each catalog
+/// tool of `tools` that it asks about (ADR `a-gate-picks-the-context`).
+#[cfg(feature = "gate")]
+fn arm_gate(
+    config: &Config,
+    tools: &crate::tools::Tools,
+    keys: &crate::house_keys::HouseKeys,
+) -> Armed {
+    let gate = config
+        .gate
+        .as_ref()
+        .and_then(|gate| crate::gate::build(gate, |name| keys.get(name)));
+    #[cfg(feature = "catalog")]
+    let listed = tools.catalog().map_or_else(Vec::new, |catalog| {
+        catalog
+            .names()
+            .into_iter()
+            .filter_map(|name| {
+                catalog.get(name).map(|entry| {
+                    (
+                        name.to_owned(),
+                        crate::catalog::summary(&entry.definition.description),
+                    )
+                })
+            })
+            .collect()
+    });
+    #[cfg(not(feature = "catalog"))]
+    let listed = {
+        let _ = tools;
+        Vec::new()
+    };
+    (gate, listed)
+}
+
 /// Whether a load of `config` opens the memory store. The brief keeps its
 /// sent reports there, and the guard keeps its calls that wait, when `asks`.
 /// The tick rule counts the calls of named tools there too. So each opens
 /// the store even when memory is off.
 fn needs_stores(config: &Config, asks: bool) -> bool {
     config.memory.enabled
+        || config.gate.is_some()
         || config.brief.is_some()
         || asks
         || config.tools.plans

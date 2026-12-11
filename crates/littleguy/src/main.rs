@@ -56,6 +56,8 @@ mod durability;
 mod facts;
 mod features;
 mod fnv;
+#[cfg(feature = "gate")]
+mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;

@@ -160,8 +160,11 @@ fn web_tools(
 /// The tools that `config` turns on, and the workspace store they need.
 #[derive(Debug, Default)]
 pub struct Tools {
-    tools: Vec<Arc<dyn Tool>>,
+    list: Vec<Arc<dyn Tool>>,
     workspace: Option<PathBuf>,
+    /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    catalog: Option<Arc<crate::catalog::Catalog>>,
 }
 
 impl Tools {
@@ -191,24 +194,57 @@ impl Tools {
             tools.push(littleguy_tools::grep_files_tool());
         }
         Self {
-            tools,
+            list: tools,
             workspace: config.files.then(|| workspace_for(db)),
+            #[cfg(feature = "catalog")]
+            catalog: None,
         }
     }
 
     /// Adds `extra`, such as the tools of the MCP servers.
     #[must_use]
     pub fn with(mut self, extra: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
-        self.tools.extend(extra);
+        self.list.extend(extra);
         self
+    }
+
+    /// The tools, with each tool that is not core behind the meta tools,
+    /// when `config` turns the catalog on (ADR `tools-behind-a-catalog`).
+    /// With no tool to hide, nothing changes.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalogued(mut self, config: &ToolsConfig) -> Self {
+        if !config.catalog_on() {
+            return self;
+        }
+        let unmatched = crate::catalog::unmatched(&self.list, &config.catalog_keep);
+        if !unmatched.is_empty() {
+            tracing::warn!(names = ?unmatched, "[tools] catalog_keep names no tool");
+        }
+        let catalog = crate::catalog::Catalog::new(&self.list, &config.catalog_keep);
+        if catalog.is_empty() {
+            return self;
+        }
+        tracing::info!(tools = ?catalog.names(), "the catalog tools");
+        let catalog = Arc::new(catalog);
+        self.list.extend(crate::catalog::tools(&catalog));
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// The catalog of the meta tools, when the catalog is on.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalog(&self) -> Option<Arc<crate::catalog::Catalog>> {
+        self.catalog.clone()
     }
 
     /// Each tool, with its calls recorded in `traces` (ADR 0028).
     #[cfg(feature = "self-debug")]
     #[must_use]
     pub fn traced(mut self, traces: &Arc<crate::trace::Traces>) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(|tool| crate::trace::Traced::wrap(tool, traces))
             .collect();
@@ -219,8 +255,8 @@ impl Tools {
     /// `opentelemetry`).
     #[must_use]
     pub fn spanned(mut self) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(crate::telemetry::SpannedTool::wrap)
             .collect();
@@ -230,13 +266,13 @@ impl Tools {
     /// The tools, in order.
     #[must_use]
     pub fn all(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+        &self.list
     }
 
     /// The names of the tools, in order.
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
-        self.tools.iter().map(|tool| tool.name()).collect()
+        self.list.iter().map(|tool| tool.name()).collect()
     }
 
     /// Gives the harness the tools and the workspace store, and the
@@ -247,7 +283,7 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
-        let harness = harness.tools(self.tools);
+        let harness = harness.tools(self.list);
         match self.workspace {
             Some(root) => (
                 harness.workspace(workspace_store(root)),
@@ -309,6 +345,20 @@ mod tests {
         let empty = Tools::new(&none, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
+    }
+
+    /// When each tool is kept, the catalog is empty. So no meta tool joins
+    /// the list, and the lens has nothing to do.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_list_with_each_tool_kept_gets_no_catalog() {
+        let mut config = ToolsConfig::default();
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = tools.names().iter().map(ToString::to_string).collect();
+        let before = tools.names().len();
+        let tools = tools.catalogued(&config);
+        assert_eq!(tools.names().len(), before);
+        assert!(tools.catalog().is_none());
     }
 
     #[cfg(not(feature = "mcp"))]

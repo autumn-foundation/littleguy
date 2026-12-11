@@ -919,6 +919,32 @@ async fn a_look_at_the_setup_leaves_no_mark() {
     assert_eq!(reply_text(&ran), "ran: hi", "the code runs unasked");
 }
 
+/// The meta tools of the catalog bring no outside text, so a search of
+/// the catalog leaves no mark (ADR `tools-behind-a-catalog`).
+#[cfg(feature = "catalog")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_of_the_catalog_leaves_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.tools.runs = true;
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = littleguy_core::SandboxApprove::Untrusted;
+    }
+    let mut daemon = open_trusting_with(&dir.path().join("lg.db"), &backend, &config);
+    let found = daemon
+        .handle_request(UID, request("k-1", "use discover_tools"))
+        .await;
+    assert!(
+        matches!(found, Response::Reply { .. }),
+        "a read never waits"
+    );
+    let ran = daemon
+        .handle_request(UID, request("k-2", "run echo hi"))
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi", "the code runs unasked");
+}
+
 /// A model that a page steers. It reads the page when the owner says
 /// `use page`, and runs code when the owner says `run <code>`. After the
 /// first `run_code` result of an op, it calls `run_code` once more, as a

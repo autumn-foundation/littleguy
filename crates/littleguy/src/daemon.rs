@@ -30,7 +30,7 @@ use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{
     AgentHarness, AgentId, AgentModel, AgentOp, AgentProfile, Control, sqlite,
 };
-use autumn_harvest_sqlite::SqliteRuntime;
+use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
 use jiff::Timestamp;
 use littleguy_channels::{DmMessage, Service};
 use littleguy_core::{
@@ -70,6 +70,21 @@ fn masked(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
 /// A build without the `masking` feature sends each result in full.
 #[cfg(not(feature = "masking"))]
 fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
+}
+
+/// `model` behind the lens of the catalog of `tools`, when the build has
+/// the `catalog` feature (ADR `tools-behind-a-catalog`). With the catalog
+/// off, the lens only restores a marked history.
+#[cfg(feature = "catalog")]
+fn lensed(model: Arc<dyn AgentModel>, tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
+    crate::catalog::wrap(model, tools.catalog())
+}
+
+/// A build without the `catalog` feature sends each tool. It has no lens,
+/// so it cannot restore a history that a build with the catalog marked.
+#[cfg(not(feature = "catalog"))]
+fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn AgentModel> {
     model
 }
 
@@ -267,10 +282,14 @@ pub fn harness(
         profile = tick_base(profile, keep_notes || tidy, writes);
     }
     // The profile stays out of the system prompt, so a refine overlay
-    // cannot drop it (ADR 0066).
+    // cannot drop it (ADR 0066). The lens sits inside the mask and the
+    // recap, so both see the real tool names (ADR `tools-behind-a-catalog`).
     let model = recapped(
         masked(
-            crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+            lensed(
+                crate::owner_profile::wrap(Arc::clone(&models.main), &config.user),
+                &tools,
+            ),
             config,
         ),
         config,
@@ -286,7 +305,10 @@ pub fn harness(
             crate::batch::BATCH_MODEL,
             recapped(
                 masked(
-                    crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                    lensed(
+                        crate::owner_profile::wrap(Arc::clone(batch), &config.user),
+                        &tools,
+                    ),
                     config,
                 ),
                 config,
@@ -2593,7 +2615,7 @@ impl Daemon {
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read its runs or its wakes.
-    fn poll_needed(&self) -> Result<bool> {
+    fn poll_plan(&self) -> Result<Poll> {
         let running = autumn_harvest_sqlite::ExecutionFilter::new()
             .state("RUNNING")
             .limit(2);
@@ -2606,10 +2628,18 @@ impl Daemon {
                     || run.workflow_id.value().map(String::as_str) != Some(assistant)
             });
         if others {
-            return Ok(true);
+            return Ok(Poll::Needed);
         }
         let now = (self.clock)().as_millisecond();
-        Ok(self.rt.next_wake_at()?.is_some_and(|at| at <= now))
+        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+            return Ok(Poll::Needed);
+        }
+        // Every run in the list is the assistant. The list reads the newest
+        // run first, as `sqlite::current_run` does, so the first is the run
+        // that a drive would find.
+        Ok(Poll::Idle(page.executions.iter().find_map(
+            autumn_harvest_sqlite::ExecutionSummary::execution_id,
+        )))
     }
 
     /// Drives the assistant until it blocks, so a due timer fires. Then it
@@ -2627,10 +2657,15 @@ impl Daemon {
         // A poll fires each due schedule, such as the nightly consolidation,
         // and drives every run once. The drive below drives the assistant
         // anyway, so the tick polls only when the poll has more to do.
-        if self.poll_needed()? {
-            self.rt.poll_once().await?;
-        }
-        let first = sqlite::drive(&mut self.rt, self.routing.assistant()).await?;
+        // An idle tick knows the run of the assistant from its check. A
+        // second lookup lists the runs again for the same run.
+        let first = match self.poll_plan()? {
+            Poll::Needed => {
+                self.rt.poll_once().await?;
+                sqlite::drive(&mut self.rt, self.routing.assistant()).await?
+            }
+            Poll::Idle(run) => drive_run(&mut self.rt, run).await?,
+        };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
         self.notice_passes().await?;
@@ -2671,6 +2706,33 @@ impl Daemon {
             tracing::warn!(error = %format!("{error:#}"), "the purge of the ended runs failed");
         }
         Ok(())
+    }
+}
+
+/// What an idle tick does before it drives the assistant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Poll {
+    /// Another run runs or a wake is due, so the tick polls every run.
+    Needed,
+    /// Only the assistant runs, if anything: its run, as the check found it.
+    Idle(Option<ExecutionId>),
+}
+
+/// Drives the run `exec` until it blocks, as `sqlite::drive` does. Each
+/// checkpoint leads to the next run. Returns `None` with no run.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot drive the run.
+async fn drive_run(rt: &mut SqliteRuntime, exec: Option<ExecutionId>) -> Result<Option<RunState>> {
+    let Some(mut exec) = exec else {
+        return Ok(None);
+    };
+    loop {
+        match rt.run_until_blocked(exec).await? {
+            RunState::ContinuedAsNew(next) => exec = next,
+            other => return Ok(Some(other)),
+        }
     }
 }
 
@@ -5730,6 +5792,9 @@ mod tests {
                 "route",
                 "job",
                 "jobs",
+                // The meta tools of the catalog.
+                "tools",
+                "input_schema",
             ]
             .iter()
             .any(|key| result.get(key).is_some())
@@ -8818,6 +8883,8 @@ mod tests {
         any(feature = "discord", feature = "sandbox", feature = "clock")
     ))]
     mod batch;
+    #[cfg(feature = "catalog")]
+    mod catalog;
     #[cfg(all(
         feature = "memory-cleanup",
         any(feature = "discord", feature = "sandbox")

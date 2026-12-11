@@ -99,6 +99,12 @@ fn masks_over(config: &Config) -> Option<usize> {
     }
 }
 
+/// Whether the tools that are not core wait behind the meta tools (ADR
+/// `tools-behind-a-catalog`). A build without the feature has no catalog.
+fn catalog_on(config: &Config) -> bool {
+    cfg!(feature = "catalog") && config.tools.catalog_on()
+}
+
 /// Whether the environment variable `name` holds a value. Only that.
 fn is_set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
@@ -153,6 +159,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "runs": config.tools.runs,
             "plans": config.tools.plans,
             "fetch_max_chars": config.tools.fetch_max_chars,
+            "catalog": catalog_on(config),
+            "catalog_keep": config.tools.catalog_keep,
         },
         "memory": {
             "enabled": config.memory.enabled,
@@ -386,6 +394,20 @@ mod tests {
         assert_eq!(value["research"]["max_tokens_per_call"], 640_000);
         assert_eq!(value["research"]["concurrency"], 8);
         assert_eq!(value["research"]["max_tokens_per_item"], Value::Null);
+    }
+
+    #[test]
+    fn the_summary_shows_the_catalog_and_the_kept_tools() {
+        let plain = Config::parse("owner = \"mark\"").unwrap();
+        let value = summary(&plain, &boot());
+        assert_eq!(value["tools"]["catalog"], cfg!(feature = "catalog"));
+        assert_eq!(value["tools"]["catalog_keep"], serde_json::json!([]));
+        let mut off = plain;
+        off.tools.catalog = Some(false);
+        off.tools.catalog_keep = vec![String::from("run_log")];
+        let value = summary(&off, &boot());
+        assert_eq!(value["tools"]["catalog"], false);
+        assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
     }
 
     #[test]

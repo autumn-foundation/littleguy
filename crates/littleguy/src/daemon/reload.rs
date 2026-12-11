@@ -690,8 +690,12 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
         // The mark counts a call of a tool that it does not know, so it
-        // learns the final list.
+        // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
@@ -783,6 +787,17 @@ fn refuse_left_out(config: &Config) -> Result<()> {
             "mask_tool_results_over",
             "masking"
         ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
     }
     let _ = config;
     Ok(())

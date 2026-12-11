@@ -82,9 +82,10 @@ impl Dir {
 /// Returns an error when the backend does not start.
 pub fn runtime(config: &Config) -> Result<Option<Arc<SandboxRuntime>>> {
     match (&config.scripts, &config.sandbox) {
-        (Some(scripts), Some(sandbox)) => {
-            Ok(Some(crate::sandbox::runtime(&scripts.sandbox(sandbox))?))
-        }
+        (Some(scripts), Some(sandbox)) => Ok(Some(crate::sandbox::runtime(
+            &scripts.sandbox(sandbox),
+            &config.secret_vars(),
+        )?)),
         _ => Ok(None),
     }
 }

@@ -1526,10 +1526,11 @@
           "description": "When a call waits for a person."
         },
         "backend": {
-          "description": "Where the code runs.",
+          "description": "Where the code runs: `process`, `firecracker` or `host`.",
           "enum": [
             "process",
-            "firecracker"
+            "firecracker",
+            "host"
           ],
           "type": "string"
         },
@@ -1598,6 +1599,13 @@
             "$ref": "#/$defs/Toolchain"
           },
           "type": "array"
+        },
+        "work_dir": {
+          "description": "The absolute folder that the code of the `host` backend runs in.\nWhen unset, it is the current folder of `lg` at start.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1952,6 +1960,11 @@
         {
           "const": "local",
           "description": "The code stays on this machine. With `network = false`, a call\nnever waits, even after untrusted input. With the network, it acts\nas `Auto`. It needs a backend that hides the daemon: Firecracker,\nor the process backend with `files = \"private\"` (ADR 0064).",
+          "type": "string"
+        },
+        {
+          "const": "dangerous",
+          "description": "DANGEROUS: each call runs at once. No call waits for a person, no\nreviewer model looks at it, and outside text such as a web page\ndoes not hold it. A page can steer the model into code that runs\nwith the network and, on the `host` backend, as the owner. Use it\nonly where the machine or the container is thrown away after the\ntask (ADR `code-runs-unasked-on-a-throwaway-box`).",
           "type": "string"
         }
       ]

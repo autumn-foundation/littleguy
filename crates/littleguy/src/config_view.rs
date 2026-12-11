@@ -238,8 +238,10 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "backend": match sandbox.backend {
                 SandboxBackend::Process => "process",
                 SandboxBackend::Firecracker(_) => "firecracker",
+                SandboxBackend::Host { .. } => "host",
             },
             "network": sandbox.network,
+            "approve": sandbox.approve,
         })),
         "mcp_servers": config.mcp.iter().map(|server| json!({
             "id": server.id,
@@ -406,6 +408,20 @@ mod tests {
         let value = summary(&off, &boot());
         assert_eq!(value["tools"]["catalog"], false);
         assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
+    }
+
+    #[test]
+    fn the_summary_names_the_sandbox_backend_and_its_approve() {
+        let host = Config::parse(
+            "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+             work_dir = \"/private/app\"\napprove = \"dangerous\"",
+        )
+        .unwrap();
+        let value = summary(&host, &boot());
+        assert_eq!(value["sandbox"]["backend"], "host");
+        assert_eq!(value["sandbox"]["network"], true);
+        assert_eq!(value["sandbox"]["approve"], "dangerous");
+        assert!(!value.to_string().contains("/private/app"), "no path");
     }
 
     #[test]

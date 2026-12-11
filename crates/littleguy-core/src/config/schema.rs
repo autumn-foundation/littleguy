@@ -176,7 +176,10 @@ fn host_defaults() -> Vec<KeyValue> {
 /// The allowed values of a key that the parse reads as a string.
 fn choices() -> Vec<KeyValue> {
     vec![
-        (&["sandbox", "backend"], json!(["process", "firecracker"])),
+        (
+            &["sandbox", "backend"],
+            json!(["process", "firecracker", "host"]),
+        ),
         (&["heartbeat", "deliver"], json!(["web"])),
     ]
 }

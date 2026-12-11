@@ -2,6 +2,9 @@
 //!
 //! - `lg serve` runs the daemon. It owns the database and the assistant.
 //! - `lg chat <text>` sends one message to the daemon and prints the answer.
+//! - `lg run <task>` runs one task in its own process, with no daemon and
+//!   no socket, prints the answer and exits ([`one_shot`]). A harness such
+//!   as Harbor calls it once per task, then reads the trajectory.
 //! - `lg pair <code>`, `lg pairs` and `lg unpair <sender>` manage who may
 //!   talk to the assistant on Discord and Slack.
 //! - `lg connect <integration>`, `lg connections` and `lg disconnect` manage
@@ -26,6 +29,8 @@
 //! a feature that this build leaves out fails at start.
 
 mod approvals;
+#[cfg(feature = "trajectory")]
+mod atif;
 mod batch;
 mod brief;
 #[cfg(feature = "camel")]
@@ -65,6 +70,7 @@ mod mirror;
 mod notes;
 #[cfg(feature = "oauth")]
 mod oauth;
+mod one_shot;
 mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]
@@ -142,6 +148,16 @@ enum Command {
     Serve(ServeArgs),
     /// Send one message and print the answer.
     Chat(ChatArgs),
+    /// Run one task in this process and exit: no daemon, no socket.
+    ///
+    /// The answer goes to stdout and the log to stderr. The exit status is
+    /// 0 when the task ended with an answer, 1 when it did not (an error, a
+    /// call that waits for an approval, an early stop or `--timeout`), and
+    /// 2 when it could not start. `SIGINT`, `SIGTERM` and `SIGHUP` stop it
+    /// as `--timeout` does, with 128 and the number of the signal. Without
+    /// `--db`, it runs on a fresh database in a private temp folder that
+    /// goes at the end.
+    Run(one_shot::RunArgs),
     /// Let the stranger who got `code` talk to the assistant.
     Pair {
         /// The code from the pairing message, such as `ABCD-1234`.
@@ -1202,37 +1218,39 @@ struct HookTokens {
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the skills and scripts folders beside the file, unless
-/// `[skills]` or `[scripts]` names one.
+/// reads, and the folders beside the file (see [`with_config_folder`]).
 fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
     let folder = file.parent().map(Path::to_path_buf);
-    #[cfg(feature = "skills")]
-    let skills = folder.as_ref().map(|folder| folder.join("skills"));
-    #[cfg(feature = "scripts")]
-    let scripts = folder.as_ref().map(|folder| folder.join("scripts"));
+    let daemon = daemon.with_config_file(file);
+    match folder {
+        Some(folder) => with_config_folder(daemon, &folder),
+        None => daemon,
+    }
+}
+
+/// The daemon with the folders beside a config file in `folder`: the
+/// skills and scripts folders, unless `[skills]` or `[scripts]` names one,
+/// and the base of a relative `[projects] dir`. It arms no watcher, so
+/// `lg run` uses it too.
+#[cfg_attr(
+    not(any(feature = "skills", feature = "scripts", feature = "projects")),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "a build with the skills, the scripts or the projects sets a folder, which is not const"
+    )
+)]
+fn with_config_folder(daemon: daemon::Daemon, folder: &Path) -> daemon::Daemon {
     #[cfg(feature = "projects")]
-    let projects = folder;
+    let daemon = daemon.with_projects_base(folder.to_path_buf());
+    #[cfg(feature = "skills")]
+    let daemon = daemon.with_skills_dir(folder.join("skills"));
+    #[cfg(feature = "scripts")]
+    let daemon = daemon.with_scripts_dir(folder.join("scripts"));
     #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
     let _ = folder;
-    let daemon = daemon.with_config_file(file);
-    #[cfg(feature = "projects")]
-    let daemon = match projects {
-        Some(dir) => daemon.with_projects_base(dir),
-        None => daemon,
-    };
-    #[cfg(feature = "skills")]
-    let daemon = match skills {
-        Some(dir) => daemon.with_skills_dir(dir),
-        None => daemon,
-    };
-    #[cfg(feature = "scripts")]
-    let daemon = match scripts {
-        Some(dir) => daemon.with_scripts_dir(dir),
-        None => daemon,
-    };
     daemon
 }
 
@@ -1421,8 +1439,12 @@ struct Owner {
 fn check_free(db: &Path) -> Result<()> {
     if db.exists() {
         drop(
-            autumn_harvest_sqlite::FileWriterLock::acquire(db)
-                .with_context(|| format!("another lg serve holds the lock of {}", db.display()))?,
+            autumn_harvest_sqlite::FileWriterLock::acquire(db).with_context(|| {
+                format!(
+                    "another lg serve or lg run holds the lock of {}",
+                    db.display()
+                )
+            })?,
         );
     }
     Ok(())
@@ -1655,6 +1677,63 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
     args
 }
 
+/// The extras that `lg serve` and `lg run` both open beside the daemon:
+/// the sandbox, the saved scripts and the jobs, the MCP tools, the memory
+/// store and the side models. One function builds them for both, so the
+/// two cannot drift. The parts that only `lg serve` starts keep their
+/// defaults: the chats, San Mateo with its Google and API tools, camel and
+/// the durable files.
+///
+/// # Errors
+///
+/// Returns an error when a sandbox runtime does not build, or a side model
+/// misses its key or its name.
+async fn shared_extras(
+    config: &Config,
+    args: &ServeArgs,
+    db: &Path,
+    keys: &Arc<house_keys::HouseKeys>,
+    durable: Option<&HostDurability>,
+) -> Result<daemon::Extras> {
+    #[cfg(any(feature = "auto-approve", feature = "council", feature = "batch"))]
+    let secret = |var: &str| keys.get(var);
+    // The code of the host backend never gets a variable that the config
+    // names for a secret.
+    let secrets = config.secret_vars();
+    let sandbox = config
+        .sandbox
+        .as_ref()
+        .map(|section| sandbox::runtime(section, &secrets))
+        .transpose()?;
+    let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
+    #[cfg(feature = "aletheia")]
+    let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
+    #[cfg(not(feature = "aletheia"))]
+    let _ = durable;
+    #[cfg(not(any(feature = "auto-approve", feature = "council")))]
+    let _ = (args, db);
+    Ok(daemon::Extras {
+        sandbox,
+        #[cfg(feature = "scripts")]
+        scripts: scripts::runtime(config)?,
+        #[cfg(feature = "jobs")]
+        jobs: jobs::runtime(config)?,
+        mcp,
+        #[cfg(feature = "auto-approve")]
+        reviewer: build_reviewer(args, db, secret)?,
+        #[cfg(feature = "council")]
+        council: build_council(args, db, secret)?,
+        #[cfg(feature = "batch")]
+        batch: build_batch(args, config, secret)?,
+        keys: Arc::clone(keys),
+        #[cfg(feature = "aletheia")]
+        aletheia,
+        #[cfg(feature = "aletheia")]
+        memory_down,
+        ..daemon::Extras::default()
+    })
+}
+
 /// Opens the daemon of `owner`, its socket, its camel routes, its chat
 /// channels and its hooks.
 #[expect(
@@ -1696,17 +1775,7 @@ async fn start_owner(
     // failed step stops San Mateo, so it does not write to the tenant
     // while the durable files close.
     let opened = async {
-        let sandbox = config.sandbox.as_ref().map(sandbox::runtime).transpose()?;
-        let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
-        #[cfg(feature = "aletheia")]
-        let (aletheia, memory_down) = open_memory(&config, &db, &keys, durable).await;
         let extras = daemon::Extras {
-            sandbox,
-            #[cfg(feature = "scripts")]
-            scripts: scripts::runtime(&config)?,
-            #[cfg(feature = "jobs")]
-            jobs: jobs::runtime(&config)?,
-            mcp,
             #[cfg(feature = "google")]
             google: google_api(&config, connections.as_ref()),
             #[cfg(feature = "api")]
@@ -1724,19 +1793,7 @@ async fn start_owner(
             slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
-            #[cfg(feature = "auto-approve")]
-            reviewer: build_reviewer(args, &db, secret)?,
-            #[cfg(feature = "council")]
-            council: build_council(args, &db, secret)?,
-            #[cfg(feature = "batch")]
-            batch: build_batch(args, &config, secret)?,
-            #[cfg(not(feature = "batch"))]
-            batch: None,
-            keys: Arc::clone(&keys),
-            #[cfg(feature = "aletheia")]
-            aletheia,
-            #[cfg(feature = "aletheia")]
-            memory_down,
+            ..shared_extras(&config, args, &db, &keys, durable).await?
         };
         #[cfg(feature = "discord")]
         let discord = links.discord.is_some() || relayed(&links);
@@ -1955,11 +2012,18 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
 
 async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
+    // A task needs no socket, so it needs no HOME for one.
+    let command = match cli.command {
+        Command::Run(args) => return Box::pin(one_shot::run(args, &env)).await,
+        command => command,
+    };
     let socket = match cli.socket {
         Some(socket) => socket,
         None => env.socket()?,
     };
-    match cli.command {
+    match command {
+        // The task ran above, before the socket.
+        Command::Run(_) => anyhow::bail!("lg run takes no socket"),
         Command::Serve(args) => Box::pin(serve(socket, args, &env)).await.map(|()| true),
         Command::Chat(args) => {
             let request = Request::Chat {
@@ -2732,5 +2796,78 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn run_args(words: &[&str]) -> one_shot::RunArgs {
+        match Cli::try_parse_from(words).unwrap().command {
+            Command::Run(args) => args,
+            other => panic!("not run: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_cli_parses_run_with_the_flags_of_serve() {
+        let args = run_args(&[
+            "lg",
+            "run",
+            "--model",
+            "openai",
+            "--model-name",
+            "m",
+            "--base-url",
+            "http://meter/v1",
+            "--reasoning",
+            "high",
+            "--config",
+            "/c.toml",
+            "--db",
+            "/d.db",
+            "--message-id",
+            "task-7",
+            "--timeout",
+            "600",
+            "--max-steps",
+            "40",
+            "fix the bug",
+        ]);
+        assert_eq!(args.task, "fix the bug");
+        assert_eq!(args.serve.model, ModelChoice::OpenAi);
+        assert_eq!(args.serve.model_name.as_deref(), Some("m"));
+        assert_eq!(args.serve.base_url.as_deref(), Some("http://meter/v1"));
+        assert_eq!(args.serve.reasoning, Some(ReasoningChoice::High));
+        assert_eq!(args.serve.config, Some(PathBuf::from("/c.toml")));
+        assert_eq!(args.serve.db, Some(PathBuf::from("/d.db")));
+        assert_eq!(args.message_id.as_deref(), Some("task-7"));
+        assert_eq!(args.timeout, Some(600));
+        assert_eq!(args.max_steps, Some(40));
+    }
+
+    #[test]
+    fn run_takes_a_dash_and_a_task_that_starts_with_a_hyphen() {
+        assert_eq!(run_args(&["lg", "run", "-"]).task, "-");
+        let args = run_args(&["lg", "run", "--timeout", "5", "-- task text"]);
+        assert_eq!(args.task, "-- task text");
+        assert_eq!(args.timeout, Some(5));
+        assert_eq!(
+            run_args(&["lg", "run", "--", "--help me"]).task,
+            "--help me"
+        );
+        let args = run_args(&["lg", "run", "hi"]);
+        assert_eq!(args.serve.model, ModelChoice::Offline);
+        assert_eq!((args.timeout, args.max_steps), (None, None));
+    }
+
+    #[test]
+    fn run_needs_a_task_and_a_timeout_of_a_second_or_more() {
+        assert!(Cli::try_parse_from(["lg", "run"]).is_err());
+        assert!(Cli::try_parse_from(["lg", "run", "--timeout", "0", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["lg", "run", "--max-steps", "0", "hi"]).is_err());
+    }
+
+    #[cfg(feature = "trajectory")]
+    #[test]
+    fn run_takes_a_trajectory_file() {
+        let args = run_args(&["lg", "run", "--trajectory", "/logs/agent/t.json", "hi"]);
+        assert_eq!(args.trajectory, Some(PathBuf::from("/logs/agent/t.json")));
     }
 }

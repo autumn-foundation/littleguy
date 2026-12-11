@@ -9082,7 +9082,7 @@ mod tests {
                 ),
             )
             .await;
-        assert!(reply_text(&drafted).starts_with("log: "), "{drafted:?}");
+        assert!(reply_text(&drafted).starts_with("log: "));
         let Response::Skills { drafts, .. } = daemon.handle_request(UID, Request::Skills).await
         else {
             panic!("no skills");

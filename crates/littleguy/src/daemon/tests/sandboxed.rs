@@ -909,7 +909,10 @@ async fn a_look_at_the_setup_leaves_no_mark() {
     let looked = daemon
         .handle_request(UID, request("s-1", "use config_summary"))
         .await;
-    assert!(matches!(looked, Response::Reply { .. }), "a read never waits");
+    assert!(
+        matches!(looked, Response::Reply { .. }),
+        "a read never waits"
+    );
     let ran = daemon
         .handle_request(UID, request("s-2", "run echo hi"))
         .await;

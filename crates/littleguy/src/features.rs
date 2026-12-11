@@ -311,6 +311,13 @@ pub fn check(config: &Config) -> Result<()> {
             problems.join("; ")
         );
     }
+    note_quiet_offs(config);
+    Ok(())
+}
+
+/// Logs each part that `config` turns on and this build leaves out, where
+/// the part only adds to the agent and its absence breaks nothing.
+fn note_quiet_offs(config: &Config) {
     if !has("reflection") && config.memory.enabled && config.memory.reflect {
         tracing::info!(
             "the reflection after consolidation is off: this lg is built without the `reflection` feature"
@@ -332,7 +339,6 @@ pub fn check(config: &Config) -> Result<()> {
     if !has("web") && (config.tools.web_fetch || config.tools.web_search) {
         tracing::info!("the web tools are off: this lg is built without the `web` feature");
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -565,7 +565,7 @@ mod on_a_provider {
     /// `skills-behind-a-catalog`). A build without it lists each skill and
     /// refuses the key.
     #[cfg(feature = "skills")]
-    fn core_skill() -> &'static str {
+    const fn core_skill() -> &'static str {
         if cfg!(feature = "skill-catalog") {
             "[skills]\ncatalog_keep = [\"triage-inbox\"]\n"
         } else {

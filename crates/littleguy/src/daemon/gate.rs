@@ -308,6 +308,13 @@ impl Daemon {
         if let Some(next) = self.settle(run.as_ref(), requester.as_ref()).await? {
             return Ok(Response::Waiting { approval: next });
         }
+        // The message op that waited has ended, so its loads count now
+        // (ADR `a-gate-picks-the-context`).
+        #[cfg(feature = "gate")]
+        if let Some((routed, asked)) = self.kit.gate_waiting.take() {
+            let state = sqlite::state(&self.rt, &id).await?;
+            self.record_loads(&routed, state.as_ref(), &asked);
+        }
         if requester != Some(Requester::Cli) {
             return Ok(Response::Decided {
                 approval: record.id,

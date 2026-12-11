@@ -64,6 +64,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `fact-overwrite` | yes | A newer memory fact replaces the older one of the same subject and relation. The AletheiaDB store keeps the older one as history (ADR `a-newer-fact-replaces-the-older`). It adds no crate. | none |
 | `followups` | yes | `wake`: the assistant books a wake to look at something again later, or cancels one. | none |
 | `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-core`, `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `regex`, `reqwest`, `reqwest_otlp`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `thiserror`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `tracing-opentelemetry`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/fleet`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite`, `autumn-web/telemetry-otlp`, `tokio/process` |
+| `gate` | yes | `[gate]`: before each message op, a fast decision model (the Jev model of TypeSafe, or a word gate with no network) picks the skills and catalog tools that fit the message, and one line at its head names them. `gate_log` records which pieces the line named and which ones the run loaded (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `tracing` |
 | `google` | no | `[google]`: the Gmail and Google Calendar tools. Needs `oauth`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
@@ -119,6 +120,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 |---|---|---|---|
 | `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
 | `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `jev` | yes | The context gate over the Jev decision model of TypeSafe (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `tracing` |
 | `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `sha2`, `tracing` |
 
 ### `littleguy-stores`

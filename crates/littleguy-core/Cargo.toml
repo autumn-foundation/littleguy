@@ -27,6 +27,7 @@ pq-tls = ["dep:rustls", "dep:tracing"]
 [dev-dependencies]
 gungraun = { workspace = true }
 proptest = { workspace = true }
+tokio = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 
 # The core kernels under callgrind: `cargo xtask profile bench`.

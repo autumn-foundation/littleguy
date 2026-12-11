@@ -1211,6 +1211,16 @@ impl Daemon {
             pending_pass: Arc::default(),
             #[cfg(feature = "skills")]
             skills_dir: crate::plans::SkillsDir::default(),
+            #[cfg(feature = "gate")]
+            gate: None,
+            #[cfg(feature = "gate")]
+            gate_tools: Vec::new(),
+            #[cfg(feature = "gate")]
+            gate_print: None,
+            #[cfg(feature = "gate")]
+            gate_line: None,
+            #[cfg(feature = "gate")]
+            gate_waiting: None,
             untrusted: Arc::default(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
@@ -1636,20 +1646,30 @@ impl Daemon {
         #[cfg(not(feature = "camel"))]
         let _ = (held, before);
         let key = inbound.message_id.as_str();
+        // The gate line of `route_gate` goes under the clock line (ADR
+        // `a-gate-picks-the-context`). A send takes it, so it names the
+        // context of one message only.
+        #[cfg(feature = "gate")]
+        let headed = self.kit.gate_line.take().map_or_else(
+            || inbound.text.clone(),
+            |line| format!("{line}\n{}", inbound.text),
+        );
+        #[cfg(not(feature = "gate"))]
+        let headed = inbound.text.clone();
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
             // The model reads the time at the head of the message (ADR 0065).
             #[cfg(feature = "clock")]
             let stamped = self.kit.config.clock_on().then(|| {
                 crate::clock::stamped(
-                    &inbound.text,
+                    &headed,
                     (self.clock)(),
                     &crate::clock::zone(&self.kit.config.memory.timezone),
                 )
             });
             #[cfg(feature = "clock")]
-            let text = stamped.as_deref().unwrap_or(&inbound.text);
+            let text = stamped.as_deref().unwrap_or(&headed);
             #[cfg(not(feature = "clock"))]
-            let text = inbound.text.as_str();
+            let text = headed.as_str();
             let op = AgentOp::message_with_id(text, key);
             let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
             Ok((mark, outcome.signal_delivered))
@@ -1696,6 +1716,10 @@ impl Daemon {
 
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the op runs its steps in one order: route, send, drive, settle, record"
+    )]
     async fn handle_op(
         &mut self,
         inbound: &Inbound,
@@ -1738,6 +1762,10 @@ impl Daemon {
             None => self.live.expect_first(),
         }
         let attend = self.attendance(before.as_ref());
+        // The gate names the context that fits the message (ADR
+        // `a-gate-picks-the-context`).
+        #[cfg(feature = "gate")]
+        let routed = self.route_gate(inbound).await;
         let sent = self.send_op(&id, inbound, held, before.as_ref());
         let run = match sent {
             Ok((mark, true)) => {
@@ -1769,9 +1797,16 @@ impl Daemon {
             .settle_op(&id, before.as_ref(), run, &requester)
             .await?
         {
+            // The op ends after the decision, so `resume` records its loads.
+            #[cfg(feature = "gate")]
+            {
+                self.kit.gate_waiting = Some((routed, inbound.text.clone()));
+            }
             return Ok(Response::Waiting { approval });
         }
         let state = sqlite::state(&self.rt, &id).await?;
+        #[cfg(feature = "gate")]
+        self.record_loads(&routed, state.as_ref(), &inbound.text);
         // The proposals of this op get their marks before any answer.
         #[cfg(feature = "council")]
         self.mark_proposals(started, state.as_ref())?;
@@ -4025,6 +4060,8 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+#[cfg(feature = "gate")]
+mod context_gate;
 #[cfg(feature = "council")]
 mod council;
 #[cfg(feature = "discord")]
@@ -8947,6 +8984,149 @@ mod tests {
             )
             .await;
         assert_eq!(reply_text(&loaded), "got: Do it well.");
+    }
+
+    /// The gate names the skill that fits the message under the clock line,
+    /// the model reads it, and the load log counts the name and the load
+    /// (ADR `a-gate-picks-the-context`).
+    #[cfg(feature = "gate")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gate_names_a_fitting_skill_and_the_load_log_counts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut gated = config();
+        gated.refine = Some(littleguy_core::RefineConfig::default());
+        gated.memory.enabled = true;
+        gated.gate = Some(
+            littleguy_core::Config::parse("owner = \"mark\"\n[gate]\nbackend = \"words\"")
+                .unwrap()
+                .gate
+                .unwrap(),
+        );
+        let model = Arc::new(MemoryModel::default());
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &gated,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        crate::skills::write(
+            &shelf,
+            "triage-inbox",
+            "Sort the inbox.",
+            "\"Oldest first.\"",
+            "mark",
+        )
+        .unwrap();
+        crate::skills::write(
+            &shelf,
+            "weekly-report",
+            "Write the report.",
+            "\"Short.\"",
+            "mark",
+        )
+        .unwrap();
+        daemon.tick().await.unwrap();
+        let loaded = daemon
+            .handle_request(
+                UID,
+                request("g-1", "use load_skill {\"name\": \"triage-inbox\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&loaded), "got: Oldest first.");
+        let state = sqlite::state(&daemon.rt, daemon.assistant())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = state
+            .transcript
+            .iter()
+            .find_map(|message| match message.content.first() {
+                Some(autumn_harvest_agent::ContentPart::Text(text))
+                    if message.role == autumn_harvest_agent::ChatRole::User =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let mut lines = sent.lines();
+        assert!(
+            lines.next().unwrap().starts_with("[littleguy clock]"),
+            "{sent}"
+        );
+        let gate_line = lines.next().unwrap();
+        assert!(
+            gate_line.starts_with(littleguy_core::gate::GATE_MARK),
+            "{sent}"
+        );
+        assert!(gate_line.contains("`triage-inbox`"), "{sent}");
+        assert!(!gate_line.contains("weekly-report"), "{sent}");
+        let counts = daemon
+            .kit
+            .stores
+            .as_ref()
+            .unwrap()
+            .load_stats(0, 10)
+            .unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].name, "triage-inbox");
+        assert!(counts[0].fingerprint.starts_with("words/words/"));
+        assert_eq!(
+            (
+                counts[0].routed,
+                counts[0].loaded,
+                counts[0].routed_and_loaded
+            ),
+            (1, 1, 1)
+        );
+
+        // A message that fits no skill adds no row.
+        daemon.handle_request(UID, request("g-2", "hello")).await;
+        let counts = daemon
+            .kit
+            .stores
+            .as_ref()
+            .unwrap()
+            .load_stats(0, 10)
+            .unwrap();
+        assert_eq!(counts.len(), 1);
+    }
+
+    /// Without `[refine]`, the run has no `load_skill`, so the gate names
+    /// no skill.
+    #[cfg(feature = "gate")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_refine_the_gate_names_no_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut gated = config();
+        gated.refine = None;
+        gated.gate = littleguy_core::Config::parse("owner = \"mark\"\n[gate]\nbackend = \"words\"")
+            .unwrap()
+            .gate;
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &gated,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        crate::skills::write(&shelf, "triage-inbox", "Sort the inbox.", "\"x\"", "mark").unwrap();
+        let inbound = cli_inbound(UID, String::from("n-1"), String::from("triage inbox")).unwrap();
+        let routed = daemon.route_gate(&inbound).await;
+        assert_eq!(routed.line, None);
+        assert!(
+            routed
+                .scored
+                .iter()
+                .all(|(piece, _)| piece.kind != littleguy_core::gate::Kind::Skill)
+        );
     }
 
     #[cfg(feature = "skills")]

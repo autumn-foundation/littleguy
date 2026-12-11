@@ -119,6 +119,9 @@ fn views(memory: Option<&Arc<SqliteStores>>, fetches: bool) -> Vec<&'static str>
         if fetches {
             views.push("fetches");
         }
+        if cfg!(feature = "gate") {
+            views.push("loads");
+        }
     }
     views
 }
@@ -153,6 +156,15 @@ fn run_log_description(views: &[&str]) -> String {
              browser.",
         );
     }
+    if views.contains(&"loads") {
+        text.push_str(
+            "\n- loads (hours, limit): for each skill and catalog tool, how often the context \
+             gate named it at the head of a message, how often you loaded it, and both, in the \
+             last hours (default 168). Rows are grouped by routing fingerprint, newest first: \
+             a new gate model, threshold or set of skills starts a new group. Use it when the \
+             owner asks whether a skill gets used.",
+        );
+    }
     text
 }
 
@@ -184,7 +196,7 @@ fn run_log(
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": format!("runs, failures, wakes: the most rows. Default {DEFAULT_ROWS}."),
+                        "description": format!("runs, failures, wakes, loads: the most rows. Default {DEFAULT_ROWS}."),
                     },
                     "failed_only": {
                         "type": "boolean",
@@ -194,7 +206,7 @@ fn run_log(
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_HOURS,
-                        "description": "fetches: the window, in hours.",
+                        "description": "fetches, loads: the window, in hours.",
                     },
                 },
                 "required": ["view"],
@@ -242,6 +254,25 @@ fn run_log(
                             let stats =
                                 blocking(move || stores.fetch_stats(since_ms, TOP_HOSTS)).await?;
                             Ok(stats_json(since_ms, &stats))
+                        }
+                        ("loads", Some(stores)) => {
+                            let hours = bounded(&input, "hours", 7 * 24, MAX_HOURS);
+                            let since = Timestamp::now()
+                                - jiff::SignedDuration::from_hours(i64::from(hours));
+                            let since_ms = since.as_millisecond();
+                            let rows =
+                                blocking(move || stores.load_stats(since_ms, limit)).await?;
+                            Ok(json!({
+                                "since": time(Some(since_ms)),
+                                "loads": rows.iter().map(|row| json!({
+                                    "fingerprint": row.fingerprint,
+                                    "kind": row.kind,
+                                    "name": row.name,
+                                    "named": row.routed,
+                                    "loaded": row.loaded,
+                                    "named_and_loaded": row.routed_and_loaded,
+                                })).collect::<Vec<_>>(),
+                            }))
                         }
                         _ => Err(refuse()),
                     }
@@ -444,11 +475,23 @@ mod tests {
     #[test]
     fn the_views_follow_the_stores_that_the_daemon_has() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        // The load log of the context gate comes with the `gate` feature.
+        let loads: &[&str] = if cfg!(feature = "gate") {
+            &["loads"]
+        } else {
+            &[]
+        };
+        let with = |base: &[&'static str]| -> Vec<&'static str> {
+            base.iter().copied().chain(loads.iter().copied()).collect()
+        };
         assert_eq!(views(None, true), ["runs", "failures"]);
-        assert_eq!(views(Some(&stores), false), ["runs", "failures", "wakes"]);
+        assert_eq!(
+            views(Some(&stores), false),
+            with(&["runs", "failures", "wakes"])
+        );
         assert_eq!(
             views(Some(&stores), true),
-            ["runs", "failures", "wakes", "fetches"]
+            with(&["runs", "failures", "wakes", "fetches"])
         );
         let bare = tools(Path::new("lg.db"), None, true).remove(0);
         assert_eq!(
@@ -459,6 +502,39 @@ mod tests {
         let full = tools(Path::new("lg.db"), Some(&stores), true).remove(0);
         assert!(full.description().contains("- wakes (limit)"));
         assert!(full.description().contains("- fetches (hours)"));
+        assert_eq!(
+            full.description().contains("- loads (hours, limit)"),
+            cfg!(feature = "gate")
+        );
+    }
+
+    #[cfg(feature = "gate")]
+    #[tokio::test]
+    async fn the_loads_view_counts_each_piece_of_the_gate_log() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let now = Timestamp::now().as_millisecond();
+        stores
+            .record_loads(&[littleguy_stores::gate_log::Load {
+                at_ms: now,
+                fingerprint: String::from("jev/jev-1/t500/m4/a0/00"),
+                kind: String::from("skill"),
+                name: String::from("triage-inbox"),
+                p: Some(900),
+                routed: true,
+                loaded: true,
+            }])
+            .unwrap();
+        let ctx = autumn_harvest_agent::ToolContext {
+            run_id: autumn_harvest_agent::RunId::new("run-1"),
+            call_id: String::from("call-1"),
+            session_id: None,
+            step: 0,
+            workspace: None,
+        };
+        let tool = tools(Path::new("lg.db"), Some(&stores), false).remove(0);
+        let out = tool.execute(json!({"view": "loads"}), &ctx).await.unwrap();
+        assert_eq!(out["loads"][0]["name"], "triage-inbox");
+        assert_eq!(out["loads"][0]["named_and_loaded"], 1);
     }
 
     #[tokio::test]

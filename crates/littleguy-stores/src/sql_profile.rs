@@ -123,6 +123,7 @@ pub const fn growing(db: DbName) -> &'static [&'static str] {
             "skill_drafts",
             "tick_log",
             "fetch_log",
+            "gate_log",
             "tick_calls",
             "council_log",
             "patches",

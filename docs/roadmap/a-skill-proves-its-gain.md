@@ -1,5 +1,6 @@
 ---
-status: next
+status: done
+pr: 281
 ---
 
 A skill proves its gain: `propose_skill` takes a null hypothesis and one

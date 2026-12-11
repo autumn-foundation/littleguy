@@ -151,6 +151,13 @@ impl LapseHold {
     }
 }
 
+/// Whether a pass of the epoch watch holds the Sprite. A lapse past its
+/// cap holds nothing, so an outage of zerg does not keep an idle Sprite
+/// running through the renewal of each pass. The next wake holds again.
+fn pass_holds(lapse: Option<&LapseHold>) -> bool {
+    lapse.is_none_or(|lapse| lapse.guard.is_some())
+}
+
 /// The pause of a runtime shipper between two checks of its stop flag.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
@@ -778,7 +785,8 @@ async fn watch_epoch(
     loop {
         every.tick().await;
         // A renewal that a pause freezes looks like a lapse at the wake.
-        let _pass = littleguy_core::sprite_hold::busy_soon();
+        // A lapse past its cap does not hold.
+        let _pass = pass_holds(lapse.as_ref()).then(littleguy_core::sprite_hold::busy_soon);
         let Some(ownership) = fleet.ownership().cloned() else {
             return;
         };

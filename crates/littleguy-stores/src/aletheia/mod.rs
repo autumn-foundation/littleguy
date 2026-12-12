@@ -659,10 +659,14 @@ impl AletheiaStores {
                 "the stored blocks of a scope do not decode"
             );
         }
-        Err(undecodable(format!(
+        let error = undecodable(format!(
             "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
             unread.len()
-        )))
+        ));
+        // The write committed the readable scopes, so it counted as a
+        // success. Health still shows the scope that did not decode.
+        self.db.write_failed(error.to_string());
+        Err(error)
     }
 
     /// [`set_limits`](Self::set_limits) from code that cannot wait: a new

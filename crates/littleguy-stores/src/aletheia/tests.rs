@@ -288,6 +288,10 @@ async fn set_limits_resizes_the_other_scopes_past_one_that_does_not_decode() {
     let kept = MemoryStore::load(&store, &scope()).await.unwrap();
     let memory = kept.iter().find(|block| block.label == "memory").unwrap();
     assert_eq!(memory.limit_chars, 9_000);
+    let health = store.health().await.unwrap();
+    let last = health.last_error.expect("health keeps the error");
+    assert_eq!(last.kind, "write");
+    assert!(last.message.contains("\"broken\""), "{}", last.message);
 }
 
 #[tokio::test]

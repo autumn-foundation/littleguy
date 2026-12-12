@@ -147,6 +147,18 @@ pub async fn run(
     }
 }
 
+/// The file that `path` names on this machine, after each link resolves.
+/// A new file counts by its folder and its name.
+fn identity(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Reads `full` through the editor, so a buffer that the owner has not
 /// saved counts, also one with no file on disk. A file that neither the
 /// editor nor the disk has is missing.
@@ -211,6 +223,17 @@ async fn write(
             return outside(&file.path);
         }
         full.push((path, file));
+    }
+    // Two paths of one edit may name one file through a link. Each write
+    // would then replace the other, so the edit goes nowhere.
+    let mut seen = std::collections::HashSet::new();
+    for (path, file) in &full {
+        if !seen.insert(identity(path)) {
+            return failed(format!(
+                "`{}` names a file that another path of this edit names too: edit it once",
+                file.path
+            ));
+        }
     }
     peer.notify("session/update", diffs(session, tool_call, &full));
     if mode == Mode::Ask {

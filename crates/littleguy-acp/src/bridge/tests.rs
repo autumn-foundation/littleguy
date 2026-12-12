@@ -830,3 +830,69 @@ async fn an_edit_checks_each_file_again_and_undoes_a_half_write() {
         "{answers:?}"
     );
 }
+
+/// A cancel while the owner looks at an edit refuses the editor call, so
+/// the op does not wait for an answer that never comes.
+#[tokio::test]
+async fn a_cancel_refuses_the_editor_call_that_waits() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("new.rs"),
+                old: None,
+                new: String::from("x"),
+            }],
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "add it").await;
+    editor.asked("session/request_permission").await;
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    assert_eq!(answers(&script), vec![EditorAnswer::Refused]);
+}
+
+/// Two paths of one edit that name one file write nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_of_one_file_under_two_names_writes_nothing() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("a.rs"), dir.path().join("b.rs")).unwrap();
+    let file = |path: &str, new: &str| FileWrite {
+        path: path.to_owned(),
+        old: Some(String::from("a")),
+        new: new.to_owned(),
+    };
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Write {
+                files: vec![file("a.rs", "a1"), file("b.rs", "a2")],
+            }),
+            Line::Response(reply("No.")),
+        ])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "edit").await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before
+            .iter()
+            .all(|m| m["method"] != "session/request_permission")
+    );
+    let answers = answers(&script);
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("another path")),
+        "{answers:?}"
+    );
+}

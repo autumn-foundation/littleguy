@@ -3427,7 +3427,7 @@ impl Handle {
             live.watch_tools(message_id, pieces.clone(), editor.clone());
         }
         let handle = self.clone();
-        tokio::spawn(
+        crate::sprite_task::spawn(
             async move {
                 let answer = handle
                     .ask(request)

@@ -268,28 +268,36 @@ impl MemoryKeys {
     }
 }
 
+// Each call holds the Sprite once it runs for a second (issue #289). The
+// replication loop of autumn-web ships on its own thread, and a pause in
+// the middle of an upload cut it, which left a `snapshot.backup.tmp` file.
 impl ReplicaDestination for MemoryKeys {
     fn describe(&self) -> String {
         self.inner.describe()
     }
 
     fn put(&self, key: &str, body: &[u8]) -> Result<(), DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         self.inner.put(&self.to_inner(key), body)
     }
 
     fn put_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         self.inner.put_file(&self.to_inner(key), path)
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>, DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         self.inner.get(&self.to_inner(key))
     }
 
     fn get_to_file(&self, key: &str, path: &Path) -> Result<(), DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         self.inner.get_to_file(&self.to_inner(key), path)
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         Ok(self
             .inner
             .list(&self.to_inner(prefix))?
@@ -302,6 +310,7 @@ impl ReplicaDestination for MemoryKeys {
     }
 
     fn delete(&self, key: &str) -> Result<(), DestinationError> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         self.inner.delete(&self.to_inner(key))
     }
 }

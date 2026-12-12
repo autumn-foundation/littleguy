@@ -164,7 +164,13 @@ impl Db {
         &self.calls
     }
 
+    /// Runs one call, counts it, and holds the Sprite while it runs (issue
+    /// #289). A pause would freeze the call, and its timeout would count
+    /// the pause, so the call would fail on the next wake. The guard covers
+    /// every caller, held work or not. A call of a few milliseconds holds
+    /// nothing.
     async fn timed<T>(&self, kind: Kind, call: impl Future<Output = DbResult<T>>) -> DbResult<T> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         let started = Instant::now();
         let result = call.await;
         self.calls.record(kind, started, &result);
@@ -517,7 +523,60 @@ pub(super) fn dir_of(path: &str, on_disk: bool) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use littleguy_core::embed::HashingEmbedder;
+
     use super::*;
+
+    /// The guards of the test holder that are alive.
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+
+    struct Counted;
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted() -> Box<dyn Send + Sync> {
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        Box::new(Counted)
+    }
+
+    /// Regression for issue #289: the background fill read the store with
+    /// no hold, a pause froze the read, and the read timed out at the wake.
+    /// Each call through `Db` now holds the Sprite while it runs, whoever
+    /// calls it.
+    #[tokio::test]
+    async fn every_store_call_holds_the_sprite_while_it_runs() {
+        littleguy_core::sprite_hold::install(counted);
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let in_read = stores
+            .db
+            .read(|_| Ok(LIVE.load(Ordering::SeqCst)))
+            .await
+            .unwrap();
+        assert!(in_read >= 1, "a read runs under a guard");
+        let in_write = stores
+            .db
+            .write(|_| Ok(LIVE.load(Ordering::SeqCst)))
+            .await
+            .unwrap();
+        assert!(in_write >= 1, "a write runs under a guard");
+        let in_engine = stores
+            .db
+            .with_engine("count", |_| {
+                Ok::<_, AletheiaDbError>(LIVE.load(Ordering::SeqCst))
+            })
+            .await
+            .unwrap();
+        assert!(in_engine >= 1, "an engine call runs under a guard");
+    }
 
     #[test]
     fn a_failed_call_counts_and_keeps_its_error() {

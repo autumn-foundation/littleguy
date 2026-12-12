@@ -13,6 +13,14 @@
 //! block, and while a lapsed lease renews (M5.5). The keeper holds the task
 //! `lg-runs` while any guard lives, and deletes it when the last one drops.
 //! `littleguy_core::sprite_hold` decides each step.
+//!
+//! Background work holds the Sprite too (issue #289). A pause freezes the
+//! work, and a store call then counts the pause toward its timeout. So
+//! [`install`] gives the keeper to `sprite_hold::busy_soon`, and each call
+//! to the memory store takes a guard. A background loop holds each pass
+//! with [`while_busy`], and a detached task starts through [`spawn`]. The
+//! test `background_work_holds_the_sprite` fails on a new detached task
+//! that nobody classified.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -63,6 +71,26 @@ pub fn busy() -> Busy {
     keeper().busy()
 }
 
+/// Starts the keeper of the process on this runtime, and installs it as
+/// the holder of `sprite_hold::busy_soon`. Call it once, inside the runtime
+/// of `lg serve`. A guard from a thread outside the runtime then still
+/// holds the Sprite, as the ship of a replica does.
+pub fn install() {
+    let _ = keeper();
+    littleguy_core::sprite_hold::install(|| Box::new(keeper().soon(HOLD_AFTER)));
+}
+
+/// Spawns `work` as a detached task that holds the Sprite once it runs for
+/// longer than a second, until it ends. Use it for finite work only: a
+/// loop that runs forever holds each pass with [`while_busy`] instead.
+pub fn spawn<F>(work: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(while_busy(work))
+}
+
 /// Runs `work`, and holds the Sprite once it runs for longer than a
 /// second, until it ends. Quick work, such as a tick with nothing due,
 /// holds nothing.
@@ -74,6 +102,8 @@ pub async fn while_busy<F: Future>(work: F) -> F::Output {
 #[derive(Debug, Clone)]
 pub struct Keeper {
     count: Arc<watch::Sender<u64>>,
+    /// The runtime of the keep loop. `None` when the keeper holds nothing.
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 impl Keeper {
@@ -87,14 +117,37 @@ impl Keeper {
     /// after `retry`.
     fn start_with(socket: &Path, name: &str, every: Duration, retry: Duration) -> Self {
         let (count, seen) = watch::channel(0);
-        if socket.exists()
+        let held_on = if socket.exists()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let pace = Pace { every, retry };
             runtime.spawn(keep(socket.to_path_buf(), name.to_owned(), pace, seen));
-        }
+            Some(runtime)
+        } else {
+            None
+        };
         Self {
             count: Arc::new(count),
+            runtime: held_on,
+        }
+    }
+
+    /// A guard that takes a [`Busy`] guard once `after` passes, and keeps
+    /// it until it drops. It works from any thread, so a blocking call can
+    /// hold the Sprite. A keeper that holds nothing gives an empty guard,
+    /// with no timer.
+    pub fn soon(&self, after: Duration) -> Soon {
+        let Some(runtime) = &self.runtime else {
+            return Soon { timer: None };
+        };
+        let keeper = self.clone();
+        let timer = runtime.spawn(async move {
+            tokio::time::sleep(after).await;
+            let _busy = keeper.busy();
+            std::future::pending::<()>().await;
+        });
+        Soon {
+            timer: Some(timer.abort_handle()),
         }
     }
 
@@ -129,6 +182,22 @@ pub struct Busy {
 impl Drop for Busy {
     fn drop(&mut self) {
         self.count.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Work that holds the Sprite once it runs for a while: see
+/// [`Keeper::soon`]. The drop ends the timer, and the hold with it.
+#[derive(Debug)]
+#[must_use = "the Sprite may pause as soon as the guard drops"]
+pub struct Soon {
+    timer: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for Soon {
+    fn drop(&mut self) {
+        if let Some(timer) = &self.timer {
+            timer.abort();
+        }
     }
 }
 
@@ -490,6 +559,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quick_work_under_a_soon_guard_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let seen = fake(&socket);
+        let keeper = Keeper::start_at(&socket, "lg-runs", Duration::from_secs(3600));
+        let quick = keeper.soon(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(quick);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(*keeper.count.borrow(), 0);
+        assert!(seen.lock().unwrap().is_empty(), "quick work calls no API");
+    }
+
+    #[tokio::test]
+    async fn slow_work_under_a_soon_guard_holds_until_the_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("api.sock");
+        let seen = fake(&socket);
+        let keeper = Keeper::start_at(&socket, "lg-runs", Duration::from_secs(3600));
+        // The guard comes from a plain thread, as the ship of a replica
+        // takes one.
+        let from_thread = keeper.clone();
+        let slow = std::thread::spawn(move || from_thread.soon(Duration::from_millis(20)))
+            .join()
+            .unwrap();
+        assert_eq!(
+            settle(&seen, 1).await,
+            vec!["PUT /v1/tasks/lg-runs HTTP/1.1 {\"expire\":300}"]
+        );
+        assert_eq!(*keeper.count.borrow(), 1);
+        drop(slow);
+        assert_eq!(
+            settle(&seen, 2).await.last().map(String::as_str),
+            Some("DELETE /v1/tasks/lg-runs HTTP/1.1")
+        );
+        assert_eq!(*keeper.count.borrow(), 0);
+    }
+
+    #[test]
+    fn a_keeper_that_holds_nothing_gives_an_empty_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = Keeper::start_at(&dir.path().join("none.sock"), "x", REFRESH);
+        let guard = keeper.soon(Duration::ZERO);
+        assert!(guard.timer.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_spawned_task_runs_its_work() {
+        assert_eq!(spawn(async { 4 }).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
     async fn the_process_keeper_runs_work() {
         assert_eq!(while_busy(async { 3 }).await, 3);
     }
@@ -529,5 +650,189 @@ mod tests {
         });
         let error = put(&socket, "x").await.unwrap_err();
         assert!(error.to_string().contains("409"), "{error}");
+    }
+
+    /// Each file of production code that starts a detached task or a
+    /// thread, with the count of its starts and why each one is safe. The
+    /// Sprite pauses under a detached task that holds nothing (issue #289).
+    /// So a new start fails `background_work_holds_the_sprite` until it is
+    /// classified here. Finite work starts through [`spawn`]. A loop holds
+    /// each pass with [`while_busy`] or `sprite_hold::busy_soon`.
+    const STARTS: &[(&str, usize, &str)] = &[
+        (
+            "littleguy/src/daemon.rs",
+            7,
+            "the fill and the samples hold each pass; the queue, the accept \
+             loop and the pumps forward jobs, and the loop holds each job; a \
+             socket request comes from a session on the Sprite",
+        ),
+        (
+            "littleguy/src/daemon/reload.rs",
+            1,
+            "the camel pump forwards jobs, and the loop holds each job",
+        ),
+        (
+            "littleguy/src/daemon/slack.rs",
+            2,
+            "the socket stays open while idle and must not hold; the loop \
+             holds each event",
+        ),
+        (
+            "littleguy/src/daemon/discord.rs",
+            2,
+            "the gateway stays open while idle and must not hold; the loop \
+             holds each event",
+        ),
+        (
+            "littleguy/src/durability.rs",
+            2,
+            "the epoch watch holds each pass; the runtime shipper holds each \
+             ship",
+        ),
+        (
+            "littleguy/src/jobs.rs",
+            1,
+            "each job holds its own task, `lg-job-<id>`",
+        ),
+        (
+            "littleguy/src/main.rs",
+            2,
+            "the start holds `lg-start`; the fence watch only waits",
+        ),
+        (
+            "littleguy/src/web.rs",
+            1,
+            "the daemon itself, which holds each job",
+        ),
+        (
+            "littleguy/src/skill_evals.rs",
+            1,
+            "the eval loop holds each pass",
+        ),
+        ("littleguy/src/runlog.rs", 1, "the fetch write holds itself"),
+        (
+            "littleguy/src/oauth.rs",
+            1,
+            "the San Mateo pages answer requests and stay open while idle",
+        ),
+        (
+            "littleguy/src/one_shot.rs",
+            1,
+            "a one-shot run is not `lg serve`, and its caller holds it",
+        ),
+        (
+            "littleguy/src/one_shot/stop.rs",
+            1,
+            "a one-shot run is not `lg serve`",
+        ),
+        (
+            "littleguy/src/telemetry/otel.rs",
+            1,
+            "builds a client on a thread, and the caller waits for it",
+        ),
+        ("littleguy/src/sprite_task.rs", 5, "the keeper itself"),
+        (
+            "littleguy-stores/src/sql_profile.rs",
+            1,
+            "the pause watch measures pauses and must not hold",
+        ),
+        (
+            "littleguy-stores/src/aletheia/mod.rs",
+            1,
+            "the resize makes store calls, and each store call holds",
+        ),
+    ];
+
+    /// The text of `file` before its test module.
+    fn production(text: &str) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut end = lines.len();
+        for (at, line) in lines.iter().enumerate() {
+            if line.trim() != "#[cfg(test)]" {
+                continue;
+            }
+            let item = lines[at + 1..]
+                .iter()
+                .find(|next| !next.trim_start().starts_with("#["));
+            let is_mod = item.is_some_and(|item| {
+                let item = item.trim_start();
+                item.starts_with("mod ")
+                    || item.starts_with("pub mod ")
+                    || item.starts_with("pub(crate) mod ")
+            });
+            if is_mod {
+                end = at;
+                break;
+            }
+        }
+        lines[..end].join("\n")
+    }
+
+    /// Counts the detached starts in each production file under `dir`.
+    fn count_starts(root: &Path, dir: &Path, found: &mut Vec<(String, usize)>) {
+        const STARTS_OF: [&str; 5] = [
+            "tokio::spawn(",
+            "runtime.spawn(",
+            "runtime.spawn_blocking(",
+            "thread::Builder::new()",
+            "thread::spawn(",
+        ];
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" && name != "testing" {
+                    count_starts(root, &path, found);
+                }
+                continue;
+            }
+            let test_file =
+                name == "tests.rs" || name == "testing.rs" || name.ends_with("_tests.rs");
+            let rust = path.extension().is_some_and(|ext| ext == "rs");
+            if !rust || test_file {
+                continue;
+            }
+            let text = production(&std::fs::read_to_string(&path).unwrap());
+            let count: usize = STARTS_OF
+                .iter()
+                .map(|start| text.matches(start).count())
+                .sum();
+            if count > 0 {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.push((relative, count));
+            }
+        }
+    }
+
+    #[test]
+    fn background_work_holds_the_sprite() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut found = Vec::new();
+        for member in std::fs::read_dir(crates).unwrap() {
+            let src = member.unwrap().path().join("src");
+            if src.is_dir() {
+                count_starts(crates, &src, &mut found);
+            }
+        }
+        found.sort();
+        let mut listed: Vec<(String, usize)> = STARTS
+            .iter()
+            .map(|(file, count, _)| ((*file).to_owned(), *count))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            found, listed,
+            "a detached task or thread changed. Start finite work with \
+             `sprite_task::spawn`, hold each pass of a loop, then list the \
+             file in STARTS with the reason"
+        );
     }
 }

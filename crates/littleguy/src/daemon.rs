@@ -3310,7 +3310,7 @@ impl Handle {
             live.watch(&message_id, pieces.clone());
         }
         let handle = self.clone();
-        tokio::spawn(
+        crate::sprite_task::spawn(
             async move {
                 let request = Request::Chat {
                     message_id: message_id.clone(),

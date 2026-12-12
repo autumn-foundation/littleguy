@@ -64,6 +64,8 @@ async fn discord_loop(
 ) {
     let service = Service::Discord;
     while let Some(event) = events.recv().await {
+        // Each event holds the Sprite until its reply goes out.
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         match event {
             GatewayEvent::Message(message) => deliver(&chats, &jobs, service, message).await,
             GatewayEvent::Press(press) => answer_discord_press(&rest, &jobs, press).await,

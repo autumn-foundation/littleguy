@@ -348,6 +348,7 @@ impl FetchLog for StoredFetches {
             thin: thin.map(str::to_owned),
         };
         let write = move || {
+            let _busy = littleguy_core::sprite_hold::busy_soon();
             if let Err(error) = stores.record_fetch(&fetch) {
                 tracing::warn!(%error, "the fetch log did not write");
             }

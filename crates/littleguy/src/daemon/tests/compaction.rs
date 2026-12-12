@@ -195,7 +195,7 @@ async fn without_compaction_the_same_op_stops_at_the_cap() {
     let worker = Arc::new(Worker::default());
     let mut daemon = Daemon::open(
         &dir.path().join("lg.db"),
-        &capped(""),
+        &capped("[compaction]\nenabled = false"),
         Arc::clone(&worker) as Arc<dyn AgentModel>,
         UID,
         false,

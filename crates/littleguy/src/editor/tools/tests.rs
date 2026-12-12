@@ -20,6 +20,7 @@ fn ctx() -> ToolContext {
 fn folder(write: bool) -> EditorFolder {
     EditorFolder {
         cwd: String::from("/w"),
+        read: true,
         write,
         terminal: true,
     }
@@ -456,4 +457,40 @@ async fn a_command_outside_an_editor_op_fails() {
 fn an_edit_waits_longer_than_its_permission_prompt() {
     assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
     assert!(ANSWER_WAIT < WRITE_WAIT);
+}
+
+/// The bridge bounds the permission prompt and the run of a command by
+/// less than the wait of the tool together, so an allowed command never
+/// runs after the tool gave up on it.
+#[test]
+fn a_command_waits_longer_than_its_prompt_and_its_run() {
+    let bridge = littleguy_acp::files::PERMISSION_LIMIT + littleguy_acp::files::RUN_LIMIT;
+    assert!(bridge < RUN_WAIT);
+}
+
+/// An editor that lends only its terminals reaches no files.
+#[tokio::test]
+async fn an_editor_that_reads_no_files_refuses_a_read_and_an_edit() {
+    let mut lent = folder(true);
+    lent.read = false;
+    let (live, _rx) = attached(Some(lent));
+    let error = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("read files"), "{error}");
+    let error = tool(&live, "editor_edit")
+        .execute(json!({"edits": [{"path": "a.rs", "create": "x"}]}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("write files"), "{error}");
+    live.forget("m-1");
+}
+
+/// A bridge from before the `read` field lends a folder only when it reads.
+#[test]
+fn a_folder_without_read_reads() {
+    let folder: EditorFolder =
+        serde_json::from_value(json!({"cwd": "/w", "write": false})).unwrap();
+    assert!(folder.read);
 }

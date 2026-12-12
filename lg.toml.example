@@ -268,15 +268,22 @@ bind = "127.0.0.1:3004"
 ## model = "typesafe/jev-latest" and key_env = "OPENROUTER_API_KEY".
 # kinds = ["skills", "tools"]       ## the default
 # threshold = 0.5                   ## the default
-# max = 4                           ## the most of each kind, the default
-# at_least = 0                      ## name the best ones even when none fits
-# timeout_ms = 2000                 ## a late gate names nothing
+# max = 4                           ## the most skills, and tools, per message
+# at_least = 0                      ## always suggest this many of the best, even below the threshold
+# timeout_ms = 2000                 ## a late gate suggests nothing
 
 ## Profile overlays that the model proposes and you activate with
 ## `lg refine`.
 # [refine]
 # messages = 40
 # dimension = "inv"                 ## "inv" (how it works) or "dom" (what it knows)
+## The prompt optimizer: `lg refine optimize` judges prompt edits on
+## held-out cases (ADR a-prompt-edit-proves-itself). On with [refine].
+# [refine.optimize]
+# trials = 5                        ## per arm per case, 5 to 20
+# k = 3                             ## edits per run, one per cause
+# margin_percent = 10               ## how far a case mean must move
+# max_trials = 400                  ## no bound by default
 
 ## A council of model calls that decides clean proposals for you
 ## (ADR 0027). A proposal from a run that read outside text still waits.

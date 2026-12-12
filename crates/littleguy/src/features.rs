@@ -10,7 +10,7 @@
 //! owner's choice from the default. So it only logs.
 
 use anyhow::{Result, bail};
-use littleguy_core::Config;
+use littleguy_core::{Config, RefineConfig};
 
 /// One cargo feature of `lg`, with whether this build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 52] = [
+pub const ALL: [Feature; 53] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -95,6 +95,10 @@ pub const ALL: [Feature; 52] = [
     Feature {
         name: "refine",
         on: cfg!(feature = "refine"),
+    },
+    Feature {
+        name: "prompt-optimizer",
+        on: cfg!(feature = "prompt-optimizer"),
     },
     Feature {
         name: "plans",
@@ -270,6 +274,10 @@ pub fn check(config: &Config) -> Result<()> {
 /// Each part of `config` that needs a feature: whether `config` uses it,
 /// its name in the config, and the feature.
 fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
     vec![
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
@@ -281,17 +289,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "a `san-mateo:` camel step",
             "camel-san-mateo",
         ),
-        (config.san_mateo.is_some(), "[san_mateo]", "oauth"),
-        (config.chat_relay.is_some(), "[chat_relay]", "chat-relay"),
-        (config.google.is_some(), "[google]", "google"),
-        (config.api.is_some(), "[api]", "api"),
-        (config.patches.is_some(), "[patches]", "patches"),
-        (config.projects.is_some(), "[projects]", "projects"),
-        (config.editor.is_some(), "[editor]", "acp"),
-        (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
-        (config.sandbox.is_some(), "[sandbox]", "sandbox"),
-        (config.scripts.is_some(), "[scripts]", "scripts"),
-        (config.jobs.is_some(), "[jobs]", "jobs"),
         (
             config
                 .sandbox
@@ -309,10 +306,15 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
+        (optimize, "[refine.optimize]", "prompt-optimizer"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
-        (config.compaction.is_some(), "[compaction]", "compaction"),
+        (
+            config.compaction.is_some_and(|section| section.enabled),
+            "[compaction]",
+            "compaction",
+        ),
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
         (
@@ -345,9 +347,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[skills] catalog_keep",
             "skill-catalog",
         ),
-        (config.gate.is_some(), "[gate]", "gate"),
-        (config.durability.is_some(), "[durability]", "durability"),
-        (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
             config.memory.backend == Some(littleguy_core::MemoryBackend::Aletheia),
             "memory.backend = \"aletheia\"",
@@ -363,6 +362,29 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[memory.embeddings]",
             "openai",
         ),
+    ]
+    .into_iter()
+    .chain(sections(config))
+    .collect()
+}
+
+/// Each section of `config` that needs a feature, as [`needs`] lists it.
+fn sections(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
+        (config.san_mateo.is_some(), "[san_mateo]", "oauth"),
+        (config.chat_relay.is_some(), "[chat_relay]", "chat-relay"),
+        (config.google.is_some(), "[google]", "google"),
+        (config.api.is_some(), "[api]", "api"),
+        (config.patches.is_some(), "[patches]", "patches"),
+        (config.projects.is_some(), "[projects]", "projects"),
+        (config.editor.is_some(), "[editor]", "acp"),
+        (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
+        (config.sandbox.is_some(), "[sandbox]", "sandbox"),
+        (config.scripts.is_some(), "[scripts]", "scripts"),
+        (config.jobs.is_some(), "[jobs]", "jobs"),
+        (config.gate.is_some(), "[gate]", "gate"),
+        (config.durability.is_some(), "[durability]", "durability"),
+        (config.telemetry.is_some(), "[telemetry]", "otel"),
     ]
 }
 

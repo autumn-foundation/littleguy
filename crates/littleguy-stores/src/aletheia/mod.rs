@@ -608,15 +608,26 @@ impl AletheiaStores {
             false,
         );
         let _writer = self.writer.lock().await;
-        self.db
+        let unread = self
+            .db
             .write(move |tx| {
                 let at = now()?;
+                let mut unread = Vec::new();
                 for node in find_all(tx, SCOPE, "kind", SCOPE)? {
                     let Some(stored) = text(&node, "blocks") else {
                         continue;
                     };
-                    let mut blocks: Vec<MemoryBlock> =
-                        serde_json::from_str(&stored).map_err(decode_in_tx)?;
+                    // One scope that does not decode does not stop the
+                    // resize of the others (AletheiaDB#4021 could swap a
+                    // stored string for another one).
+                    let mut blocks: Vec<MemoryBlock> = match serde_json::from_str(&stored) {
+                        Ok(blocks) => blocks,
+                        Err(error) => {
+                            let scope = text(&node, "scope").unwrap_or_default();
+                            unread.push((scope, node.id, error.to_string()));
+                            continue;
+                        }
+                    };
                     let before = blocks.clone();
                     resize(&mut blocks, true);
                     if blocks == before {
@@ -633,10 +644,25 @@ impl AletheiaStores {
                         at,
                     )?;
                 }
-                Ok(())
+                Ok(unread)
             })
             .await
-            .map_err(|e| agent(&e))
+            .map_err(|e| agent(&e))?;
+        let Some((scope, node, error)) = unread.first() else {
+            return Ok(());
+        };
+        for (scope, node, error) in &unread {
+            tracing::warn!(
+                scope,
+                node,
+                error,
+                "the stored blocks of a scope do not decode"
+            );
+        }
+        Err(undecodable(format!(
+            "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
+            unread.len()
+        )))
     }
 
     /// [`set_limits`](Self::set_limits) from code that cannot wait: a new

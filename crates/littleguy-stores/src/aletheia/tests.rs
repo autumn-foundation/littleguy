@@ -258,6 +258,38 @@ async fn set_limits_sizes_new_and_stored_blocks_and_never_drops_an_entry() {
     assert_eq!(limit(&other, "memory"), 100);
 }
 
+/// A scope whose stored blocks do not decode (AletheiaDB#4021 could swap a
+/// stored string) does not stop the resize of the others. The error names it.
+#[tokio::test]
+async fn set_limits_resizes_the_other_scopes_past_one_that_does_not_decode() {
+    let store = store().await;
+    let broken = MemoryScope::new("broken");
+    for scope in [&scope(), &broken] {
+        store
+            .apply(scope, add("a"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+    }
+    store
+        .db
+        .write(|tx| {
+            let node = find_one(tx, SCOPE, "scope", "broken")?.expect("the scope node");
+            tx.update_node(
+                node.id,
+                &patch(vec![("blocks", Value::from("MemoryScope"))]),
+            )
+        })
+        .await
+        .unwrap();
+
+    let error = store.set_limits(&[("memory", 9_000)]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Decode);
+    assert!(error.to_string().contains("\"broken\""), "{error}");
+    let kept = MemoryStore::load(&store, &scope()).await.unwrap();
+    let memory = kept.iter().find(|block| block.label == "memory").unwrap();
+    assert_eq!(memory.limit_chars, 9_000);
+}
+
 #[tokio::test]
 async fn the_oldest_edit_keys_are_forgotten() {
     let store = store().await;

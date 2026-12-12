@@ -249,15 +249,20 @@ pub fn mcnemar(only_a: u64, only_b: u64) -> f64 {
         return 1.0;
     }
     let k = only_a.min(only_b);
-    // The sum of C(n, i) / 2^n for i in 0..=k, built term by term in
-    // floating point, so a large n does not overflow.
-    let mut term = 0.5_f64.powi(i32::try_from(n).unwrap_or(i32::MAX));
-    let mut tail = term;
+    // The sum of C(n, i) / 2^n for i in 0..=k. Each term is built in log
+    // space: 2^-n underflows to zero for n over 1074, and C(n, i)
+    // overflows. The terms rise up to i = n / 2, so the last term is the
+    // largest, and the sum factors it out before it leaves log space.
+    let mut logs = Vec::with_capacity(usize::try_from(k).unwrap_or(0) + 1);
+    let mut log = float(n) * 0.5_f64.ln();
+    logs.push(log);
     for i in 0..k {
-        term = term * float(n - i) / float(i + 1);
-        tail += term;
+        log += (float(n - i) / float(i + 1)).ln();
+        logs.push(log);
     }
-    (2.0 * tail).min(1.0)
+    let top = log;
+    let sum: f64 = logs.iter().map(|term| (term - top).exp()).sum();
+    (2.0_f64.ln() + top + sum.ln()).exp().min(1.0)
 }
 
 /// The Benjamini-Hochberg adjusted values of `p`, in the order of `p`.
@@ -610,6 +615,14 @@ mod tests {
         assert_eq!(mcnemar(3, 7), mcnemar(7, 3));
         // A large count stays finite.
         assert!(mcnemar(400, 600).is_finite());
+        // A balanced split past the range of 2^-n is still 1, not 0.
+        assert!((mcnemar(600, 600) - 1.0).abs() < 1e-12);
+        assert!((mcnemar(5_000, 5_000) - 1.0).abs() < 1e-12);
+        // A split one step off balance stays near 1.
+        assert!(mcnemar(600, 601) > 0.9);
+        // A lopsided large split is tiny but not zero by underflow alone.
+        let lopsided = mcnemar(700, 500);
+        assert!(lopsided > 0.0 && lopsided < 1e-6);
     }
 
     #[test]

@@ -131,8 +131,13 @@ Built 2026-12-12, after the design merged.
   builds each one again from the messages before it. So each request
   starts with the exact bytes of the one before: the cache holds, and a
   signed Claude turn replays after the bytes it was signed after. Each
-  block stays in the window of the op. A plan is at most 4 KiB, and most
-  are a few hundred bytes.
+  block stays in the window of the op.
+- The engine does not count the blocks, because they are not in its
+  history. So with the plan on, the engine gets a cap 5% smaller than the
+  cap of the model, and the blocks and save hints of one request stop at
+  that 5%. A plan that a block showed in full shows again in one short
+  line, until it changes. A long op then spends a few dozen bytes a
+  round, and a request with its blocks stays under the cap of the model.
 - The wrapper keeps no state. It reads the newest valid `update_plan`
   call (also one sent through `execute_tool` of the catalog), or the plan
   section of the restored notes.

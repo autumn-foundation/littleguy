@@ -375,3 +375,24 @@ async fn a_tick_without_the_flag_stops_at_the_cap_and_a_person_still_resets() {
         "the person gets save_progress"
     );
 }
+
+#[cfg(feature = "op-plan")]
+#[test]
+fn the_plan_takes_its_room_from_the_cap_of_the_engine() {
+    let budget = littleguy_core::op_plan::budget(200_000);
+    assert_eq!(budget, 10_000);
+    let config = capped("");
+    assert_eq!(
+        plan_room(&config, Some(200_000)),
+        (Some(200_000 - budget), budget)
+    );
+    // With no cap, the room comes out of the cap of the engine.
+    let full = littleguy_core::compaction::DEFAULT_REQUEST_CAP;
+    let (cap, room) = plan_room(&config, None);
+    assert_eq!(cap, Some(full - room));
+    assert_eq!(room, littleguy_core::op_plan::budget(full));
+    // With the plan off, the cap stays and no room goes to blocks.
+    let off = capped("[plan]\nenabled = false\n");
+    assert_eq!(plan_room(&off, Some(200_000)), (Some(200_000), 0));
+    assert_eq!(plan_room(&off, None), (None, 0));
+}

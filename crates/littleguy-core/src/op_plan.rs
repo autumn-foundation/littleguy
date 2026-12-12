@@ -27,6 +27,22 @@ pub const UPDATE_PLAN_TOOL: &str = "update_plan";
 /// bytes.
 pub const MAX_PLAN_BYTES: usize = 4096;
 
+/// The share of the request cap that the plan blocks of one request may
+/// take, in percent.
+///
+/// The blocks never enter the history, so the engine does not count them
+/// against its cap. The daemon gives the engine a cap smaller by this
+/// share, and the blocks of one request stop at it. So a request with its
+/// blocks stays under the cap of the model.
+pub const BUDGET_PERCENT: u64 = 5;
+
+/// The bytes that the plan blocks of one request may take under the
+/// request cap `cap`.
+#[must_use]
+pub const fn budget(cap: u64) -> u64 {
+    cap / 100 * BUDGET_PERCENT + cap % 100 * BUDGET_PERCENT / 100
+}
+
 /// The state of one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -229,6 +245,21 @@ pub fn block(plan: Option<&Plan>) -> String {
                 plan.lines()
             )
         },
+    )
+}
+
+/// The short block for a plan that has not changed since the last block
+/// that showed it.
+#[must_use]
+pub fn unchanged(plan: &Plan) -> String {
+    let done = plan
+        .steps()
+        .iter()
+        .filter(|step| step.status == Status::Done)
+        .count();
+    format!(
+        "{PLAN_MARK} Your plan has not changed since it last showed: {done} of {} steps done.",
+        plan.steps().len()
     )
 }
 

@@ -136,3 +136,27 @@ fn without_blocks_drops_every_block() {
     let both = [tail.clone(), user.clone(), tail];
     assert_eq!(without_blocks(&both), vec![user]);
 }
+
+#[test]
+fn the_budget_is_a_share_of_the_cap() {
+    assert_eq!(budget(0), 0);
+    assert_eq!(budget(100), BUDGET_PERCENT);
+    assert_eq!(budget(600_000), 30_000);
+    assert_eq!(
+        budget(u64::MAX),
+        u64::MAX / 100 * BUDGET_PERCENT + 15 * BUDGET_PERCENT / 100
+    );
+}
+
+#[test]
+fn an_unchanged_block_is_short_and_counts_the_done_steps() {
+    let plan = Plan::new(vec![
+        step("a", Status::Done),
+        step(&"b".repeat(200), Status::Doing),
+    ])
+    .unwrap();
+    let line = unchanged(&plan);
+    assert!(is_block(&line));
+    assert!(line.contains("1 of 2 steps done"));
+    assert!(line.len() < 120);
+}

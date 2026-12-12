@@ -1987,7 +1987,10 @@ request starts with the bytes of the one before, the cache holds, and a
 signed Claude turn replays. The save turn of a reset asks the assistant to end its notes
 with the plan, and the plan comes back from the notes. `[plan] ops =
 "project"` keeps it for ticks and for ops that touch a project, and
-`enabled = false` turns it off. The `op-plan` feature builds it.
+`enabled = false` turns it off. The blocks take at most 5% of the request
+cap, and the engine counts its cap without that share. A plan that has not
+changed since it last showed takes one short line. The `op-plan` feature
+builds it.
 [ADR: the harness fits the model](docs/adr/the-harness-fits-the-model.md)
 explains why: a plan kept a weak model working and saved cost on a strong
 one in arXiv 2609.20804.

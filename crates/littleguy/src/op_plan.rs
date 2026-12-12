@@ -140,15 +140,69 @@ impl Op {
         }
     }
 
-    /// The block that goes before the next answer, when `ops` covers the
-    /// op and the op called a tool.
-    fn block(&self, ops: PlanOps) -> Option<ChatMessage> {
+    /// Whether the next answer gets a block: `ops` covers the op, and the
+    /// op called a tool.
+    const fn shows(&self, ops: PlanOps) -> bool {
         let covered = match ops {
             PlanOps::All => true,
             PlanOps::Project => self.tick || self.project,
         };
-        (self.called && covered)
-            .then(|| ChatMessage::text(ChatRole::User, op_plan::block(self.plan.as_ref())))
+        self.called && covered
+    }
+}
+
+/// The bytes that the blocks of one request spend.
+///
+/// The engine does not count the blocks against its cap. So the blocks of
+/// one request stop at `budget`, and the daemon gives the engine a cap
+/// smaller by that budget. A plan that a block showed in full shows again
+/// in one short line until it changes.
+#[derive(Debug)]
+struct Spend {
+    /// The bytes that the blocks of one request may take.
+    budget: u64,
+    /// The bytes that the blocks took so far.
+    spent: u64,
+    /// The plan that the last full block showed.
+    shown: Option<Plan>,
+}
+
+impl Spend {
+    /// A request with `budget` bytes for its blocks.
+    const fn new(budget: u64) -> Self {
+        Self {
+            budget,
+            spent: 0,
+            shown: None,
+        }
+    }
+
+    /// Takes `text` when it fits in the budget.
+    fn take(&mut self, text: String) -> Option<String> {
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let spent = self.spent.saturating_add(len);
+        (spent <= self.budget).then(|| {
+            self.spent = spent;
+            text
+        })
+    }
+
+    /// The block that goes before the next answer of `op`, or `None` when
+    /// `ops` does not cover the op or the budget has no room.
+    fn block(&mut self, op: &Op, ops: PlanOps) -> Option<ChatMessage> {
+        if !op.shows(ops) {
+            return None;
+        }
+        let full = op.plan.is_none() || self.shown != op.plan;
+        let text = match &op.plan {
+            Some(plan) if !full => op_plan::unchanged(plan),
+            plan => op_plan::block(plan.as_ref()),
+        };
+        let text = self.take(text)?;
+        if full {
+            self.shown.clone_from(&op.plan);
+        }
+        Some(ChatMessage::text(ChatRole::User, text))
     }
 }
 
@@ -206,9 +260,10 @@ fn is_restored(message: &ChatMessage) -> bool {
 /// each answer after the first tool call gets the block that its request
 /// ended with, built from the messages before it. Each save turn notice
 /// gets the hint to keep the plan in the notes. The request then ends with
-/// the block of the next answer, unless it ends with a notice.
+/// the block of the next answer, unless it ends with a notice. The blocks
+/// and hints of one request take at most `budget` bytes.
 #[must_use]
-pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
+pub fn planned(request: &ChatRequest, ops: PlanOps, budget: u64) -> Option<ChatRequest> {
     if !request
         .tools
         .iter()
@@ -218,6 +273,7 @@ pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
     }
     let start = opening(&request.messages)?;
     let mut op = Op::opened_by(&request.messages[start]);
+    let mut spend = Spend::new(budget);
     let mut messages = Vec::with_capacity(request.messages.len() + 8);
     messages.extend_from_slice(&request.messages[..start]);
     let mut changed = false;
@@ -225,24 +281,25 @@ pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
         let mut message = message.clone();
         if message.role == ChatRole::Assistant
             && !is_restored(&message)
-            && let Some(block) = op.block(ops)
+            && let Some(block) = spend.block(&op, ops)
         {
             messages.push(block);
             changed = true;
         }
         if is_notice(&message)
-            && let Some(plan) = &op.plan
+            && let Some(hint) = op
+                .plan
+                .as_ref()
+                .and_then(|plan| spend.take(op_plan::save_hint(plan)))
         {
-            message
-                .content
-                .push(ContentPart::Text(op_plan::save_hint(plan)));
+            message.content.push(ContentPart::Text(hint));
             changed = true;
         }
         op.see(&message);
         messages.push(message);
     }
     if !request.messages.last().is_some_and(is_notice)
-        && let Some(block) = op.block(ops)
+        && let Some(block) = spend.block(&op, ops)
     {
         messages.push(block);
         changed = true;
@@ -255,8 +312,12 @@ pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
 
 /// `model` with the plan of each op at the tail of its requests.
 #[must_use]
-pub fn wrap(model: Arc<dyn AgentModel>, ops: PlanOps) -> Arc<dyn AgentModel> {
-    Arc::new(Planned { inner: model, ops })
+pub fn wrap(model: Arc<dyn AgentModel>, ops: PlanOps, budget: u64) -> Arc<dyn AgentModel> {
+    Arc::new(Planned {
+        inner: model,
+        ops,
+        budget,
+    })
 }
 
 /// A model that shows the plan of the op.
@@ -266,6 +327,8 @@ struct Planned {
     inner: Arc<dyn AgentModel>,
     /// Which ops show the plan.
     ops: PlanOps,
+    /// The bytes that the blocks of one request may take.
+    budget: u64,
 }
 
 impl AgentModel for Planned {
@@ -274,7 +337,7 @@ impl AgentModel for Planned {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            match planned(request, self.ops) {
+            match planned(request, self.ops, self.budget) {
                 Some(request) => self.inner.chat(&request).await,
                 None => self.inner.chat(request).await,
             }
@@ -295,7 +358,7 @@ impl AgentModel for Planned {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            match planned(request, self.ops) {
+            match planned(request, self.ops, self.budget) {
                 Some(request) => self.inner.chat_stream(&request, on_delta).await,
                 None => self.inner.chat_stream(request, on_delta).await,
             }

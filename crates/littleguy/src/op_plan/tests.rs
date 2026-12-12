@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 
 use super::*;
 
+/// A budget that never runs out.
+const BIG: u64 = u64::MAX;
+
 fn offered() -> Vec<ToolDefinition> {
     [UPDATE_PLAN_TOOL, "read_file", "project_read"]
         .into_iter()
@@ -59,7 +62,7 @@ fn an_op_with_no_tool_call_sees_no_block() {
         ChatMessage::text(ChatRole::System, "sys"),
         ChatMessage::text(ChatRole::User, "hi"),
     ]);
-    assert_eq!(planned(&asked, PlanOps::All), None);
+    assert_eq!(planned(&asked, PlanOps::All, BIG), None);
 }
 
 #[test]
@@ -69,7 +72,7 @@ fn after_a_tool_call_the_tail_asks_for_a_plan() {
         call("c1", "read_file", json!({})),
         result("c1"),
     ]);
-    let out = planned(&asked, PlanOps::All).unwrap();
+    let out = planned(&asked, PlanOps::All, BIG).unwrap();
     assert_eq!(out.messages.len(), asked.messages.len() + 1);
     assert_eq!(tail(&out), op_plan::block(None));
     assert_eq!(out.messages[..asked.messages.len()], asked.messages[..]);
@@ -87,8 +90,13 @@ fn the_newest_valid_plan_of_the_op_shows() {
         call("c3", UPDATE_PLAN_TOOL, json!({"steps": []})),
         result("c3"),
     ]);
-    let out = planned(&asked, PlanOps::All).unwrap();
-    assert!(tail(&out).ends_with("- [doing] second"));
+    let out = planned(&asked, PlanOps::All, BIG).unwrap();
+    // The block before the refused call shows the second plan in full.
+    let before = &out.messages[out.messages.len() - 4];
+    assert!(first_text(before).unwrap().ends_with("- [doing] second"));
+    // The refused call left it, so the tail says it stands.
+    let second = Plan::from_input(&steps("second", "doing")).unwrap();
+    assert_eq!(tail(&out), op_plan::unchanged(&second));
 }
 
 #[test]
@@ -102,7 +110,7 @@ fn a_plan_of_an_earlier_op_does_not_show() {
         call("c2", "read_file", json!({})),
         result("c2"),
     ]);
-    let out = planned(&asked, PlanOps::All).unwrap();
+    let out = planned(&asked, PlanOps::All, BIG).unwrap();
     assert_eq!(tail(&out), op_plan::block(None));
 }
 
@@ -114,7 +122,7 @@ fn the_save_turn_keeps_the_plan_and_the_reset_reads_it_back() {
         result("c1"),
         ChatMessage::text(ChatRole::User, RESET_NOTICE),
     ];
-    let save = planned(&request(messages.clone()), PlanOps::All).unwrap();
+    let save = planned(&request(messages.clone()), PlanOps::All, BIG).unwrap();
     let hint = &save.messages.last().unwrap().content[1];
     let ContentPart::Text(hint) = hint else {
         panic!("the hint is text");
@@ -132,10 +140,10 @@ fn the_save_turn_keeps_the_plan_and_the_reset_reads_it_back() {
     ];
     let restored = request(messages.clone());
     // Restored notes alone are not a tool call of the op.
-    assert_eq!(planned(&restored, PlanOps::All), None);
+    assert_eq!(planned(&restored, PlanOps::All, BIG), None);
     messages.push(call("c2", "read_file", json!({})));
     messages.push(result("c2"));
-    let out = planned(&request(messages), PlanOps::All).unwrap();
+    let out = planned(&request(messages), PlanOps::All, BIG).unwrap();
     assert!(tail(&out).ends_with("- [doing] keep me"));
 }
 
@@ -147,7 +155,7 @@ fn a_save_turn_with_no_plan_stays() {
         result("c1"),
         ChatMessage::text(ChatRole::User, RESET_NOTICE),
     ]);
-    assert_eq!(planned(&asked, PlanOps::All), None);
+    assert_eq!(planned(&asked, PlanOps::All, BIG), None);
 }
 
 #[test]
@@ -157,14 +165,14 @@ fn project_ops_cover_ticks_and_project_calls_only() {
         call("c1", "read_file", json!({})),
         result("c1"),
     ]);
-    assert_eq!(planned(&chat, PlanOps::Project), None);
-    assert!(planned(&chat, PlanOps::All).is_some());
+    assert_eq!(planned(&chat, PlanOps::Project, BIG), None);
+    assert!(planned(&chat, PlanOps::All, BIG).is_some());
     let coding = request(vec![
         ChatMessage::text(ChatRole::User, "fix it"),
         call("c1", "project_read", json!({})),
         result("c1"),
     ]);
-    assert!(planned(&coding, PlanOps::Project).is_some());
+    assert!(planned(&coding, PlanOps::Project, BIG).is_some());
     let tick = request(vec![
         ChatMessage::text(
             ChatRole::User,
@@ -173,7 +181,7 @@ fn project_ops_cover_ticks_and_project_calls_only() {
         call("c1", "read_file", json!({})),
         result("c1"),
     ]);
-    assert!(planned(&tick, PlanOps::Project).is_some());
+    assert!(planned(&tick, PlanOps::Project, BIG).is_some());
 }
 
 #[test]
@@ -184,7 +192,7 @@ fn a_request_without_the_tool_stays() {
         result("c1"),
     ]);
     asked.tools.retain(|tool| tool.name != UPDATE_PLAN_TOOL);
-    assert_eq!(planned(&asked, PlanOps::All), None);
+    assert_eq!(planned(&asked, PlanOps::All, BIG), None);
 }
 
 #[tokio::test]
@@ -212,18 +220,18 @@ fn each_earlier_block_stands_before_its_answer() {
         call("c1", "read_file", json!({})),
         result("c1"),
     ];
-    let first = planned(&request(history.clone()), PlanOps::All).unwrap();
+    let first = planned(&request(history.clone()), PlanOps::All, BIG).unwrap();
     // The model answers with a plan; the engine keeps only the call.
     history.push(call("c2", UPDATE_PLAN_TOOL, steps("fix", "doing")));
     history.push(result("c2"));
-    let second = planned(&request(history.clone()), PlanOps::All).unwrap();
+    let second = planned(&request(history.clone()), PlanOps::All, BIG).unwrap();
     // The second request starts with the exact messages of the first.
     assert_eq!(second.messages[..first.messages.len()], first.messages[..]);
     assert!(tail(&second).ends_with("- [doing] fix"));
     // A third round keeps both earlier blocks in place.
     history.push(call("c3", "read_file", json!({})));
     history.push(result("c3"));
-    let third = planned(&request(history), PlanOps::All).unwrap();
+    let third = planned(&request(history), PlanOps::All, BIG).unwrap();
     assert_eq!(third.messages[..second.messages.len()], second.messages[..]);
     let blocks = third
         .messages
@@ -244,7 +252,7 @@ fn a_catalog_call_counts_by_the_name_of_its_tool() {
         ),
         result("c1"),
     ]);
-    assert!(planned(&coding, PlanOps::Project).is_some());
+    assert!(planned(&coding, PlanOps::Project, BIG).is_some());
     let planning = request(vec![
         ChatMessage::text(ChatRole::User, "fix it"),
         call(
@@ -254,6 +262,66 @@ fn a_catalog_call_counts_by_the_name_of_its_tool() {
         ),
         result("c1"),
     ]);
-    let out = planned(&planning, PlanOps::All).unwrap();
+    let out = planned(&planning, PlanOps::All, BIG).unwrap();
     assert!(tail(&out).ends_with("- [doing] via catalog"));
+}
+
+#[test]
+fn a_plan_that_did_not_change_shows_in_one_line() {
+    let history = vec![
+        ChatMessage::text(ChatRole::User, "fix the bug"),
+        call("c1", UPDATE_PLAN_TOOL, steps("fix", "doing")),
+        result("c1"),
+        call("c2", "read_file", json!({})),
+        result("c2"),
+    ];
+    let out = planned(&request(history), PlanOps::All, BIG).unwrap();
+    let plan = Plan::from_input(&steps("fix", "doing")).unwrap();
+    // The block before the second call shows the plan in full.
+    assert!(out.messages.iter().any(|message| {
+        first_text(message).is_some_and(|text| text == op_plan::block(Some(&plan)))
+    }));
+    // The tail block says only that the plan stands.
+    assert_eq!(tail(&out), op_plan::unchanged(&plan));
+}
+
+#[test]
+fn the_blocks_stop_at_the_budget() {
+    let mut history = vec![ChatMessage::text(ChatRole::User, "fix the bug")];
+    for round in 0..200 {
+        let id = format!("c{round}");
+        let status = if round % 2 == 0 { "todo" } else { "doing" };
+        history.push(call(&id, UPDATE_PLAN_TOOL, steps("fix", status)));
+        history.push(result(&id));
+    }
+    let budget = 2_000;
+    let out = planned(&request(history.clone()), PlanOps::All, budget).unwrap();
+    let spent: usize = out
+        .messages
+        .iter()
+        .filter(|message| op_plan::is_block_message(message))
+        .filter_map(first_text)
+        .map(str::len)
+        .sum();
+    assert!(spent > 0);
+    assert!(u64::try_from(spent).unwrap() <= budget);
+    // With no room at all, the request stays as it is.
+    assert_eq!(planned(&request(history), PlanOps::All, 0), None);
+}
+
+#[test]
+fn a_save_hint_counts_against_the_budget() {
+    let messages = vec![
+        ChatMessage::text(ChatRole::User, "fix the bug"),
+        call("c1", UPDATE_PLAN_TOOL, steps("fix", "doing")),
+        result("c1"),
+        ChatMessage::text(ChatRole::User, RESET_NOTICE),
+    ];
+    let plan = Plan::from_input(&steps("fix", "doing")).unwrap();
+    let hint = op_plan::save_hint(&plan).len();
+    // Room for the hint alone: the notice gets it and no block shows.
+    let tight = u64::try_from(hint).unwrap();
+    let out = planned(&request(messages), PlanOps::All, tight).unwrap();
+    assert_eq!(out.messages.last().unwrap().content.len(), 2);
+    assert!(!out.messages.iter().any(op_plan::is_block_message));
 }

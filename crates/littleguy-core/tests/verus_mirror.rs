@@ -287,3 +287,19 @@ fn the_gate_proof_covers_the_shipped_kernels() -> TestResult {
         "formal/verus/src/gate.rs",
     )
 }
+
+#[test]
+fn the_hold_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/held.rs",
+        "formal/verus/src/held.rs",
+    )
+}
+
+#[test]
+fn the_conflict_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/conflict.rs",
+        "formal/verus/src/conflict_gate.rs",
+    )
+}

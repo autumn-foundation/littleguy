@@ -417,6 +417,7 @@ impl AletheiaStores {
             last_error: self.db.calls().last_error(),
             samples: Vec::new(),
             embedding: self.filler.progress(),
+            held: crate::held::HeldStats::default(),
         })
     }
 

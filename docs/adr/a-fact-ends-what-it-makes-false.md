@@ -2,11 +2,30 @@
 
 ## Status
 
-Proposed, 2026-12-12. It follows the research of Pillar 15 (long-term
+Accepted, 2026-12-12. It follows the research of Pillar 15 (long-term
 agent memory), checked in the project file
 `skills-research/verify-pillar-15-memory.md`. It extends ADR
 `a-newer-fact-replaces-the-older`. Roadmap entry
 [a-fact-ends-what-it-makes-false](../roadmap/a-fact-ends-what-it-makes-false.md).
+
+Built, 2026-12-12. The build changes these points of the decision below:
+
+- The backlog (`fact_checks`) and the record of each end (`fact_ends`)
+  live in `memory.db` on both backends, beside the held list. No `Fact`
+  node carries `unchecked`.
+- On AletheiaDB the `ENDS` edge and `ended_by` come in a second write,
+  right after the remove. The ended node keeps its id, so the link always
+  finds it. A failed link only logs: the end and its record stand.
+- SQLite ranks by shared words: the share of the words of the shorter
+  entry, three letters or more, that the other holds too. The same floor
+  applies, so SQLite finds fewer candidates than meaning does.
+- A batch runs beside the daemon loop, once for each pass: when the
+  newest fact of the backlog is newer than the last batch and has rested
+  30 seconds. It holds the Sprite while it runs.
+- The brief and `memory_ended` name each end. The reflection record does
+  not list them yet: a follow-up.
+- The live check of 30 cases in the shape of STALE needs a real model
+  key, and this build ran none. It runs before the next release.
 
 ## Context
 

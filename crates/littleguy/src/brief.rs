@@ -70,9 +70,22 @@ impl BriefDelivery {
             chars = report.text.chars().count(),
             "a morning brief is ready"
         );
-        tracing::debug!(text = %report.text, "the morning brief");
+        // The count goes in with no text, so the brief never quotes
+        // outside text (ADR `outside-text-is-held-apart`).
+        let held = self.stores.held_count().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the brief counts no held memory");
+            0
+        });
+        let text = with_held(&report.text, held);
+        let since = jiff::Timestamp::now().as_millisecond() - DAY_MS;
+        let ended = self.stores.ends_since(since).unwrap_or_else(|error| {
+            tracing::warn!(%error, "the brief names no ended fact");
+            Vec::new()
+        });
+        let text = with_ended(&text, &ended);
+        tracing::debug!(%text, "the morning brief");
         if let Some(user) = &self.to {
-            match self.chats.dm(user, &report.text, &[]).await {
+            match self.chats.dm(user, &text, &[]).await {
                 Ok(()) => {}
                 Err(ChannelError::Off(service)) => {
                     tracing::warn!(%service, "the brief names a user of a service that is off");
@@ -96,10 +109,111 @@ impl Delivery for BriefDelivery {
     }
 }
 
+/// `text` with a line that counts the `held` memory writes that wait for
+/// the owner, when any wait.
+fn with_held(text: &str, held: u32) -> String {
+    match held {
+        0 => text.to_owned(),
+        1 => format!("{text}\n\n1 memory entry waits for you: `lg memory held`."),
+        n => format!("{text}\n\n{n} memory entries wait for you: `lg memory held`."),
+    }
+}
+
+/// A day in milliseconds: the brief names the ends of the last day.
+const DAY_MS: i64 = 86_400_000;
+
+/// `text` with a line that names each fact that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`), so a wrong end is seen within a
+/// day. An entry with the outside tag is counted, never quoted.
+fn with_ended(text: &str, ends: &[littleguy_stores::conflict::FactEnd]) -> String {
+    let ends: Vec<_> = ends
+        .iter()
+        .filter(|end| end.restored_ms.is_none())
+        .collect();
+    if ends.is_empty() {
+        return text.to_owned();
+    }
+    let named: Vec<String> = ends
+        .iter()
+        .map(|end| {
+            if littleguy_core::held::tagged(&end.entry) {
+                String::from("an entry from outside text")
+            } else {
+                let plain = littleguy_core::conflict::without_date(&end.entry);
+                plain
+                    .split(" [episodes: ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+        })
+        .collect();
+    let count = match ends.len() {
+        1 => String::from("1 fact ended"),
+        n => format!("{n} facts ended"),
+    };
+    format!(
+        "{text}\n\n{count}: {}. `lg memory ended` lists them, and `lg memory restore <id>` \
+         undoes one.",
+        named.join("; ")
+    )
+}
+
 /// A failed chat call can pass, so the engine retries it.
 fn transport(error: &ChannelError) -> AgentError {
     AgentError::new(
         ErrorKind::Transport,
         format!("the brief did not reach its chat: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use littleguy_stores::conflict::FactEnd;
+
+    use super::{with_ended, with_held};
+
+    fn end(entry: &str, restored: bool) -> FactEnd {
+        FactEnd {
+            id: 1,
+            scope: String::from("agent:assistant/mark"),
+            block: String::from("memory"),
+            entry: entry.to_owned(),
+            ended_by: String::from("mark | lives in | Rome"),
+            at_ms: 1,
+            restored_ms: restored.then_some(2),
+        }
+    }
+
+    #[test]
+    fn the_brief_names_each_end_and_quotes_no_outside_text() {
+        assert_eq!(with_ended("hi", &[]), "hi");
+        assert_eq!(
+            with_ended("hi", &[end("x", true)]),
+            "hi",
+            "a restored end is not news"
+        );
+        let text = with_ended(
+            "hi",
+            &[
+                end("mark | gym in | Paris (2026-12-01) [episodes: a]", false),
+                end("a page said so [outside]", false),
+            ],
+        );
+        assert!(
+            text.contains("2 facts ended: mark | gym in | Paris; an entry from outside text."),
+            "{text}"
+        );
+        assert!(!text.contains("page said"));
+    }
+
+    #[test]
+    fn the_brief_counts_the_held_writes_with_no_text() {
+        assert_eq!(with_held("good morning", 0), "good morning");
+        assert!(
+            with_held("good morning", 1)
+                .ends_with("1 memory entry waits for you: `lg memory held`.")
+        );
+        assert!(with_held("good morning", 3).contains("\n\n3 memory entries wait for you"));
+    }
 }

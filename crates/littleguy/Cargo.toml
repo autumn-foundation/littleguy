@@ -66,7 +66,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -223,6 +223,16 @@ council = ["plans", "skills", "littleguy-stores/council"]
 # relation. The AletheiaDB store keeps the older one as history (ADR
 # `a-newer-fact-replaces-the-older`). It adds no crate.
 fact-overwrite = []
+# A write to the `memory` or the `user` block from a conversation that read
+# outside text waits for the owner, who keeps or drops it (ADR
+# `outside-text-is-held-apart`). It needs the fact keys of `fact-overwrite`.
+held-memory = ["fact-overwrite"]
+# A fact ends what it makes false: each memory entry takes its date, and
+# a check after each consolidation pass ends an older entry that a new
+# fact makes false, with a model call only over a similarity floor (ADR
+# `a-fact-ends-what-it-makes-false`). It needs the fact keys of
+# `fact-overwrite` and the held list of `held-memory`.
+fact-conflicts = ["fact-overwrite", "held-memory"]
 # `[compaction]`: near the request cap, the assistant saves progress notes,
 # and the engine resets the window to the task and the notes (ADR 0043).
 # The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no

@@ -132,6 +132,10 @@ pub const fn growing(db: DbName) -> &'static [&'static str] {
             "wakes",
             "camel_replies",
             "camel_runs",
+            "held_entries",
+            "episode_marks",
+            "fact_checks",
+            "fact_ends",
         ],
         DbName::Runtime => &[
             "harvest_executions",

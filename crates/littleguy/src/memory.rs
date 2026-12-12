@@ -129,6 +129,54 @@ impl Stores {
     }
 }
 
+impl Stores {
+    /// The SQLite stores that keep the record beside the memory: the marks
+    /// of the episodes and the held entries (ADR
+    /// `outside-text-is-held-apart`).
+    #[cfg(feature = "held-memory")]
+    #[must_use]
+    pub fn record(&self) -> Arc<SqliteStores> {
+        match self {
+            Self::Sqlite(stores) => Arc::clone(stores),
+            #[cfg(feature = "aletheia")]
+            Self::Aletheia(_, log) => Arc::clone(log),
+        }
+    }
+}
+
+/// A hook that reads each consolidation pass before the model answers it.
+pub trait PassNote: Send + Sync + std::fmt::Debug {
+    /// Reads the request of a pass.
+    #[cfg_attr(
+        not(feature = "fact-overwrite"),
+        expect(dead_code, reason = "only the keyed model reads a pass")
+    )]
+    fn note(&self, request: &autumn_harvest_agent::ChatRequest);
+}
+
+/// The parts that hold a write from outside text apart (ADR
+/// `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+pub type HeldParts = crate::held::Parts;
+
+/// A build without the feature holds no write.
+#[cfg(not(feature = "held-memory"))]
+pub type HeldParts = std::convert::Infallible;
+
+/// The pass hook of `held`.
+#[cfg(feature = "held-memory")]
+#[must_use]
+pub fn pass_notes(held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
+    held.map(crate::held::Parts::notes)
+}
+
+/// A build without the feature reads no pass.
+#[cfg(not(feature = "held-memory"))]
+#[must_use]
+pub fn pass_notes(_held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
+    None
+}
+
 /// The memory scope of the assistant of `owner`, as the engine names it:
 /// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
 #[cfg(any(feature = "aletheia", feature = "fact-overwrite"))]
@@ -178,33 +226,109 @@ pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
 /// Gives the harness the stores, and the agents of `db` a directory, so the
 /// consolidation dispatcher finds the assistant.
 #[must_use]
-pub fn harness(harness: AgentHarness, stores: Stores, db: &Path) -> AgentHarness {
-    let harness = match stores {
-        Stores::Sqlite(stores) => harness
-            .memory(superseding(recorded(stores.clone(), &stores)))
-            .episodes(stores),
+pub fn harness(
+    harness: AgentHarness,
+    stores: Stores,
+    db: &Path,
+    held: Option<HeldParts>,
+    zone: &str,
+) -> AgentHarness {
+    let (memory, episodes): (
+        Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+        Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    ) = match stores {
+        Stores::Sqlite(stores) => (
+            superseding(recorded(stores.clone(), &stores), &stores, zone),
+            stores,
+        ),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => harness
-            .memory(superseding(recorded(stores.clone(), &log)))
-            .episodes(stores),
+        Stores::Aletheia(stores, log) => (
+            superseding(recorded(stores.clone(), &log), &log, zone),
+            stores,
+        ),
     };
-    harness.directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+    let (memory, episodes) = holding(memory, episodes, held);
+    harness
+        .memory(memory)
+        .episodes(episodes)
+        .directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+}
+
+/// The memory store below the hold: a write here is never held. An owner
+/// keep writes here (ADR `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+#[must_use]
+pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    match stores {
+        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
+    }
+}
+
+/// `memory` and `episodes` with each write from outside text held apart
+/// (ADR `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+fn holding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    held: Option<HeldParts>,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    match held {
+        Some(parts) => parts.wrap(memory, episodes),
+        None => (memory, episodes),
+    }
+}
+
+/// A build without the feature holds no write.
+#[cfg(not(feature = "held-memory"))]
+fn holding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    _held: Option<HeldParts>,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    (memory, episodes)
 }
 
 /// `memory`, in which a newer fact replaces the older one of its subject
 /// and relation (ADR `a-newer-fact-replaces-the-older`). It wraps the
 /// record, so the record keeps each fact that a newer one replaces.
+///
+/// With the `fact-conflicts` feature, it also dates each entry in the zone
+/// `zone` and keeps the backlog of the conflict check in `log` (ADR
+/// `a-fact-ends-what-it-makes-false`).
 #[cfg(feature = "fact-overwrite")]
 fn superseding(
     memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    log: &Arc<SqliteStores>,
+    zone: &str,
 ) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
-    crate::facts::wrap_store(memory)
+    if cfg!(feature = "fact-conflicts") {
+        let zone = jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC);
+        crate::facts::wrap_dated(
+            memory,
+            crate::facts::Dating {
+                zone,
+                record: Arc::clone(log),
+            },
+        )
+    } else {
+        crate::facts::wrap_store(memory)
+    }
 }
 
 /// A build without the feature adds each fact as it comes.
 #[cfg(not(feature = "fact-overwrite"))]
 fn superseding(
     memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    _log: &Arc<SqliteStores>,
+    _zone: &str,
 ) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
     memory
 }

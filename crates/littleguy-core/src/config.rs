@@ -58,6 +58,9 @@
 //! memory_chars = 16000
 //! user_chars = 4000
 //! pass_episodes = 8
+//! outside = "hold"
+//! conflict_floor = 0.55
+//! conflict_checks = 20
 //!
 //! [brief]
 //! schedule = "30 7 * * 1-5"
@@ -466,6 +469,12 @@ pub enum ConfigError {
     /// A consolidation pass may write no token.
     #[error("memory.pass_tokens must be at least 1")]
     PassTokens,
+    /// The conflict floor is no share.
+    #[error("memory.conflict_floor must be from 0 to 1")]
+    ConflictFloor,
+    /// A pass may check no fact.
+    #[error("memory.conflict_checks must be at least 1")]
+    ConflictChecks,
     /// The embeddings section does not work.
     #[error("memory.embeddings.{0}")]
     Embeddings(&'static str),
@@ -1419,6 +1428,33 @@ pub struct MemoryConfig {
     /// changes a vector takes one, and the oldest goes past this count.
     /// Zero turns the index off. The store reads it at a start.
     pub history: usize,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from outside text (ADR `outside-text-is-held-apart`). `None` holds
+    /// it, as [`OutsidePolicy::Hold`] does. A build without the
+    /// `held-memory` feature refuses a set value.
+    pub outside: Option<OutsidePolicy>,
+    /// The similarity floor of a candidate that a new fact may make false,
+    /// in thousandths (ADR `a-fact-ends-what-it-makes-false`). `None` takes
+    /// 550. A build without the `fact-conflicts` feature refuses a set
+    /// value.
+    pub conflict_floor: Option<u16>,
+    /// The most facts of the backlog that one pass checks. `None` takes 20.
+    pub conflict_checks: Option<u32>,
+}
+
+/// What a memory write from outside text does (ADR
+/// `outside-text-is-held-apart`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OutsidePolicy {
+    /// The write waits for the owner, who keeps or drops it.
+    #[default]
+    Hold,
+    /// The write goes into the block with an ` [outside]` tag. A replace or
+    /// a remove of an entry with no tag still waits for the owner.
+    Tag,
+    /// The write goes into the block, as before the ADR.
+    Off,
 }
 
 /// The store of the memory blocks and the episode log.
@@ -1485,6 +1521,9 @@ impl Default for MemoryConfig {
             backend: None,
             embeddings: None,
             history: DEFAULT_HISTORY,
+            outside: None,
+            conflict_floor: None,
+            conflict_checks: None,
         }
     }
 }
@@ -1531,6 +1570,18 @@ struct RawMemory {
     /// changes a vector takes one, and the oldest goes past this count.
     /// Zero turns the index off. The store reads it at a start.
     history: Option<usize>,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from a conversation that read outside text: `hold` waits for the
+    /// owner, `tag` writes it with an ` [outside]` tag, `off` writes it as
+    /// before (ADR `outside-text-is-held-apart`). When unset, it holds.
+    outside: Option<OutsidePolicy>,
+    /// The similarity floor, from 0 to 1, of an older entry that a new
+    /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
+    /// check asks a model only about an entry over it. When unset, 0.55.
+    conflict_floor: Option<f64>,
+    /// The most new facts that the check after one consolidation pass
+    /// reads. The rest wait for the next pass. When unset, 20.
+    conflict_checks: Option<u32>,
 }
 
 /// An endpoint that speaks the OpenAI `/v1/embeddings` API.
@@ -1619,7 +1670,27 @@ fn memory(raw: RawMemory) -> Result<MemoryConfig, ConfigError> {
         embeddings: raw.embeddings.map(embeddings).transpose()?,
         // Zero is a choice: it turns the temporal vector index off.
         history: raw.history.unwrap_or(defaults.history),
+        outside: raw.outside,
+        conflict_floor: raw.conflict_floor.map(floor).transpose()?,
+        conflict_checks: match raw.conflict_checks {
+            Some(0) => return Err(ConfigError::ConflictChecks),
+            checks => checks,
+        },
     })
+}
+
+/// The conflict floor in thousandths. Only a share from 0 to 1 works.
+fn floor(raw: f64) -> Result<u16, ConfigError> {
+    if !(0.0..=1.0).contains(&raw) {
+        return Err(ConfigError::ConflictFloor);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the share is from 0 to 1, so the thousandths fit"
+    )]
+    let permille = (raw * 1000.0).round() as u16;
+    Ok(permille)
 }
 
 /// A block size. The owner picks it and the model that pays for it, so
@@ -5369,8 +5440,23 @@ mod tests {
                 backend: None,
                 embeddings: None,
                 history: DEFAULT_HISTORY,
+                outside: None,
+                conflict_floor: None,
+                conflict_checks: None,
             }
         );
+        let tag = Config::parse("owner = \"mark\"\n[memory]\noutside = \"tag\"").unwrap();
+        assert_eq!(tag.memory.outside, Some(OutsidePolicy::Tag));
+        let none = Config::parse("owner = \"mark\"\n[memory]\noutside = \"off\"").unwrap();
+        assert_eq!(none.memory.outside, Some(OutsidePolicy::Off));
+        assert!(Config::parse("owner = \"mark\"\n[memory]\noutside = \"drop\"").is_err());
+        let gate =
+            Config::parse("owner = \"mark\"\n[memory]\nconflict_floor = 0.6\nconflict_checks = 5")
+                .unwrap();
+        assert_eq!(gate.memory.conflict_floor, Some(600));
+        assert_eq!(gate.memory.conflict_checks, Some(5));
+        assert!(Config::parse("owner = \"mark\"\n[memory]\nconflict_floor = 1.5").is_err());
+        assert!(Config::parse("owner = \"mark\"\n[memory]\nconflict_checks = 0").is_err());
         let off = Config::parse("owner = \"mark\"\n[memory]\nhistory = 0").unwrap();
         assert_eq!(off.memory.history, 0, "zero turns the index off");
         let long = Config::parse("owner = \"mark\"\n[memory]\nhistory = 20000").unwrap();

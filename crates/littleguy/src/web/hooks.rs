@@ -529,7 +529,7 @@ mod tests {
         assert_eq!(answer.headers()[NEXT_WAKE_HEADER], "20");
         assert_eq!(
             answer.headers()[WAITING_HEADER],
-            "approvals=1;goals=3;skills=3;scripts=0;patches=0"
+            "approvals=1;goals=3;skills=3;scripts=0;patches=0;memory=0"
         );
     }
 

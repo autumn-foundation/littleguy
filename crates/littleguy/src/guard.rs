@@ -114,6 +114,23 @@ impl Untrusted {
             .extend(clean.iter().map(|tool| tool.name().to_owned()));
     }
 
+    /// Marks the conversation before a call of `name` runs, when the call
+    /// brings outside text. A tool that the daemon does not know counts, as
+    /// in [`Self::reset`].
+    pub fn see_call(&self, name: &str, tool: Option<&dyn Tool>) {
+        let outside = tool.map_or_else(|| self.marks_name(name), brings_outside_text);
+        if outside {
+            self.see();
+        }
+    }
+
+    /// Whether a call of the tool `name` marks the conversation.
+    fn marks_name(&self, name: &str) -> bool {
+        let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
+        let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
+        names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
+    }
+
     /// Sets the mark from `transcript`, at the start of an op.
     pub fn reset(&self, transcript: &[ChatMessage]) {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
@@ -342,6 +359,9 @@ impl Guard {
 pub struct Holds {
     /// Who watches each run, and the runs that may only read.
     pub runs: crate::ticks::Presence,
+    /// The mark of outside text in the conversation (ADR 0036, ADR
+    /// `outside-text-is-held-apart`).
+    pub mark: Arc<Untrusted>,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
     /// The tools that a tick may call beyond its workspace.
@@ -453,6 +473,9 @@ pub struct ReadOnlyRuns {
     /// The colleague mark, when no approval gate can ask the owner. Then
     /// each call that does more than read does not run.
     colleague: Option<Arc<Colleague>>,
+    /// The mark of outside text, set before a call that brings it runs
+    /// (ADR `outside-text-is-held-apart`).
+    marking: Option<Arc<Untrusted>>,
 }
 
 impl ReadOnlyRuns {
@@ -464,7 +487,17 @@ impl ReadOnlyRuns {
             runs,
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
             colleague: None,
+            marking: None,
         }
+    }
+
+    /// Marks `mark` before each call that brings outside text, with or
+    /// without an approval gate. A memory write later in the same op then
+    /// sees the mark (ADR `outside-text-is-held-apart`).
+    #[must_use]
+    pub fn marking(mut self, mark: Arc<Untrusted>) -> Self {
+        self.marking = Some(mark);
+        self
     }
 
     /// Refuses each call that does more than read while `colleague` holds.
@@ -485,6 +518,9 @@ impl ToolPolicy for ReadOnlyRuns {
         info: &'a RunInfo,
     ) -> BoxFuture<'a, ToolDecision> {
         Box::pin(async move {
+            if let Some(mark) = &self.marking {
+                mark.see_call(call.name.as_str(), tool);
+            }
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {

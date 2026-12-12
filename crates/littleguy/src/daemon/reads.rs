@@ -315,6 +315,8 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
+            Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
+            Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
             Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
             Request::Spend { since_ms } => {

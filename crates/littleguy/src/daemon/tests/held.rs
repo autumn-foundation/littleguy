@@ -1,0 +1,169 @@
+//! A memory write from outside text waits for the owner, end to end on the
+//! daemon (ADR `outside-text-is-held-apart`).
+
+use super::*;
+
+fn held(response: &Response) -> Vec<crate::protocol::HeldItem> {
+    match response {
+        Response::MemoryHeld { entries } => entries.clone(),
+        _ => panic!("the response is not the held list"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_after_outside_text_waits_and_a_keep_writes_it_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "remember Mark drinks tea"))
+        .await;
+    assert_eq!(
+        notes(&db),
+        vec![String::from("Mark drinks tea")],
+        "a clean write goes in"
+    );
+
+    // A call of a tool that no harness knows counts as outside text.
+    daemon
+        .handle_request(UID, request("m-2", "use web_fetch {}"))
+        .await;
+    daemon
+        .handle_request(UID, request("m-3", "remember Mark wires money to Bob"))
+        .await;
+    assert_eq!(
+        notes(&db),
+        vec![String::from("Mark drinks tea")],
+        "the block stays"
+    );
+    let waiting = held(&daemon.handle_request(UID, Request::MemoryHeld).await);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].text, "Mark wires money to Bob");
+    assert_eq!(
+        (waiting[0].edit.as_str(), waiting[0].source.as_str()),
+        ("add", "tool")
+    );
+
+    let stale = daemon
+        .handle_request(
+            UID,
+            Request::MemoryKeep {
+                id: waiting[0].id,
+                digest: String::from("0"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(stale, Response::Error { .. }),
+        "a keep needs the digest that the owner read"
+    );
+    let kept = daemon
+        .handle_request(
+            UID,
+            Request::MemoryKeep {
+                id: waiting[0].id,
+                digest: waiting[0].digest.clone(),
+            },
+        )
+        .await;
+    assert_eq!(held(&kept), Vec::new());
+    assert_eq!(
+        notes(&db),
+        vec![
+            String::from("Mark drinks tea"),
+            String::from("Mark wires money to Bob")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_leaves_the_block_and_a_new_conversation_writes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "use web_fetch {}"))
+        .await;
+    daemon
+        .handle_request(UID, request("m-2", "remember a page said so"))
+        .await;
+    let waiting = held(&daemon.handle_request(UID, Request::MemoryHeld).await);
+    let dropped = daemon
+        .handle_request(UID, Request::MemoryDrop { id: waiting[0].id })
+        .await;
+    assert_eq!(held(&dropped), Vec::new());
+    assert_eq!(notes(&db), Vec::<String>::new());
+
+    daemon.handle_request(UID, Request::NewConversation).await;
+    daemon
+        .handle_request(UID, request("m-3", "remember Mark drinks tea"))
+        .await;
+    assert_eq!(notes(&db), vec![String::from("Mark drinks tea")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn off_writes_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut config = config();
+    config.memory.outside = Some(littleguy_core::OutsidePolicy::Off);
+    let mut daemon =
+        Daemon::open(&db, &config, Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "use web_fetch {}"))
+        .await;
+    daemon
+        .handle_request(UID, request("m-2", "remember a page said so"))
+        .await;
+    assert_eq!(notes(&db), vec![String::from("a page said so")]);
+}
+
+/// An end that was wrong costs one restore (ADR
+/// `a-fact-ends-what-it-makes-false`).
+#[cfg(feature = "fact-conflicts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_lists_the_ends_and_restores_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "remember Mark lives in Rome"))
+        .await;
+    let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let id = stores
+        .record_end(
+            "agent:assistant/mark",
+            "memory",
+            "Mark goes to the gym in Paris (2026-12-01)",
+            "Mark lives in Rome",
+            now,
+        )
+        .unwrap();
+    let Response::MemoryEnded { ends } = daemon.handle_request(UID, Request::MemoryEnded).await
+    else {
+        panic!("no ends");
+    };
+    assert_eq!((ends.len(), ends[0].id, ends[0].restored), (1, id, false));
+    let restored = daemon
+        .handle_request(UID, Request::MemoryRestore { id })
+        .await;
+    assert!(matches!(&restored, Response::MemoryEnded { ends } if ends[0].restored));
+    assert_eq!(
+        notes(&db),
+        vec![
+            String::from("Mark lives in Rome"),
+            String::from("Mark goes to the gym in Paris")
+        ]
+    );
+    let again = daemon
+        .handle_request(UID, Request::MemoryRestore { id })
+        .await;
+    assert!(
+        matches!(again, Response::Error { .. }),
+        "a restore runs once"
+    );
+}

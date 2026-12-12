@@ -47,6 +47,8 @@ mod client;
 mod clock;
 #[cfg(feature = "self-debug")]
 mod config_view;
+#[cfg(feature = "fact-conflicts")]
+mod conflicts;
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod daemon;
@@ -65,6 +67,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "held-memory")]
+mod held;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
@@ -299,6 +303,10 @@ enum Command {
         /// The most nodes of a list.
         #[arg(long)]
         limit: Option<u64>,
+        /// List, keep or drop the memory writes that wait for you, or list
+        /// and restore the entries that a newer fact ended.
+        #[command(subcommand)]
+        held: Option<HeldCommand>,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -511,6 +519,68 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
             ask(socket, &Request::DeclinePatch { id, reason }).await
         }
     }
+}
+
+/// The memory writes from outside text that wait for the owner (ADR
+/// `outside-text-is-held-apart`), and the entries that a newer fact ended
+/// (ADR `a-fact-ends-what-it-makes-false`).
+#[derive(Debug, Subcommand)]
+enum HeldCommand {
+    /// List the writes that wait, oldest first.
+    Held,
+    /// Print the write, ask, and keep it: it goes into the block, clean.
+    Keep {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// Drop the write. The block stays as it is.
+    Drop {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// List the entries that a newer fact ended in the last 30 days.
+    Ended,
+    /// Write an ended entry into its block again.
+    Restore {
+        /// The end id, from `lg memory ended`.
+        id: i64,
+    },
+}
+
+/// Runs one `lg memory held` command. A keep prints the write and keeps it
+/// only on a `y`, with the digest of the write that it printed.
+async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
+    let id = match command {
+        HeldCommand::Held => return ask(socket, &Request::MemoryHeld).await,
+        HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
+        HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
+        HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Keep { id } => id,
+    };
+    let listing = client::send(socket, &Request::MemoryHeld).await?;
+    let Response::MemoryHeld { entries } = &listing else {
+        let (text, _) = client::render(&listing);
+        println!("{text}");
+        return Ok(false);
+    };
+    let Some(found) = entries.iter().find(|entry| entry.id == id) else {
+        println!("error: no held write {id} waits. Run `lg memory held`");
+        return Ok(false);
+    };
+    println!("{}", client::render_held_item(found));
+    print!("Keep held write {id} in memory? [y/N] ");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") {
+        println!("held write {id} still waits");
+        return Ok(false);
+    }
+    let request = Request::MemoryKeep {
+        id,
+        digest: found.digest.clone(),
+    };
+    ask(socket, &request).await
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -2240,7 +2310,16 @@ async fn run(cli: Cli) -> Result<bool> {
             };
             ask(&socket, &request).await
         }
-        Command::Memory { label, node, limit } => {
+        Command::Memory {
+            held: Some(command),
+            ..
+        } => held(&socket, command).await,
+        Command::Memory {
+            label,
+            node,
+            limit,
+            held: None,
+        } => {
             let request = match (label, node) {
                 (_, Some(id)) => Request::MemoryNode { id },
                 (Some(label), None) => Request::MemoryNodes { label, limit },

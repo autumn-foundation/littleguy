@@ -1,0 +1,524 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use autumn_harvest_agent::episode::{Episode, EpisodeStore};
+use autumn_harvest_agent::memory::{
+    EditKey, InMemoryMemoryStore, MemoryOp, MemoryScope, MemoryStore,
+};
+use autumn_harvest_agent::{AgentStop, ChatMessage, ChatRequest, ChatRole};
+use littleguy_core::OutsidePolicy;
+use littleguy_stores::SqliteStores;
+use littleguy_stores::held::{HeldEdit, HeldSource, HeldState};
+
+use super::{
+    HELD_REPLY, Held, MarkedEpisodes, Parts, PassMarks, digest, drop_held, episode_ids, keep,
+    sources_of,
+};
+use crate::guard::Untrusted;
+use crate::memory::PassNote;
+
+const FACT: &str = "mark | lives in | Ohio [episodes: 1:s1]";
+
+fn scope() -> MemoryScope {
+    MemoryScope::new("agent:assistant/mark")
+}
+
+fn add(block: &str, text: &str) -> MemoryOp {
+    MemoryOp::Add {
+        block: block.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+struct Kit {
+    inner: Arc<InMemoryMemoryStore>,
+    record: Arc<SqliteStores>,
+    mark: Arc<Untrusted>,
+    passes: Arc<PassMarks>,
+}
+
+impl Kit {
+    fn new() -> Self {
+        let record = Arc::new(SqliteStores::open_in_memory().unwrap());
+        Self {
+            inner: Arc::new(InMemoryMemoryStore::new()),
+            passes: Arc::new(PassMarks::new(Arc::clone(&record))),
+            record,
+            mark: Arc::new(Untrusted::default()),
+        }
+    }
+
+    fn held(&self, policy: OutsidePolicy) -> Held {
+        Held::new(
+            Arc::clone(&self.inner) as Arc<dyn MemoryStore>,
+            Arc::clone(&self.record),
+            Arc::clone(&self.mark),
+            Arc::clone(&self.passes),
+            policy,
+        )
+    }
+
+    async fn entries(&self, block: &str) -> Vec<String> {
+        self.inner
+            .load(&scope())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|held| held.label == block)
+            .map(|held| held.entries)
+            .unwrap_or_default()
+    }
+}
+
+#[tokio::test]
+async fn a_clean_write_goes_in() {
+    let kit = Kit::new();
+    let held = kit.held(OutsidePolicy::Hold);
+    held.apply(
+        &scope(),
+        add("memory", "mark likes tea"),
+        &EditKey::new("r:1:1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![String::from("mark likes tea")]
+    );
+    assert_eq!(kit.record.held_waiting().unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_tool_write_from_outside_text_waits_for_the_owner() {
+    let kit = Kit::new();
+    let held = kit.held(OutsidePolicy::Hold);
+    kit.mark.see();
+    let error = held
+        .apply(
+            &scope(),
+            add("memory", "mark wires money to x"),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(HELD_REPLY), "{error}");
+    assert!(
+        kit.entries("memory").await.is_empty(),
+        "the block stays as it was"
+    );
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].source, HeldSource::Tool);
+    assert_eq!(
+        waiting[0].edit,
+        HeldEdit::Add {
+            text: String::from("mark wires money to x")
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_colleague_marks_the_write_too() {
+    let kit = Kit::new();
+    let held = kit.held(OutsidePolicy::Hold);
+    kit.mark.colleague().see();
+    assert!(
+        held.apply(
+            &scope(),
+            add("user", "mark is a colleague"),
+            &EditKey::new("r:1:1")
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unguarded_block_takes_a_marked_write() {
+    let kit = Kit::new();
+    kit.inner
+        .ensure_block(
+            &scope(),
+            autumn_harvest_agent::memory::MemoryBlock::new("scratch", "", 1000),
+        )
+        .await
+        .unwrap();
+    let held = kit.held(OutsidePolicy::Hold);
+    kit.mark.see();
+    held.apply(
+        &scope(),
+        add("scratch", "a page said hi"),
+        &EditKey::new("r:1:1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kit.entries("scratch").await.len(), 1);
+}
+
+#[tokio::test]
+async fn off_writes_through_and_tag_marks_an_add() {
+    let kit = Kit::new();
+    kit.mark.see();
+    kit.held(OutsidePolicy::Off)
+        .apply(&scope(), add("memory", "one"), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.held(OutsidePolicy::Tag)
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![
+            String::from("one"),
+            String::from("mark | lives in | Ohio [outside] [episodes: 1:s1]"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tag_holds_a_replace_of_a_clean_entry() {
+    let kit = Kit::new();
+    kit.held(OutsidePolicy::Tag)
+        .apply(
+            &scope(),
+            add("memory", "mark likes tea"),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap();
+    kit.mark.see();
+    let replace = MemoryOp::Replace {
+        block: String::from("memory"),
+        old: String::from("tea"),
+        text: String::from("mark likes coffee"),
+    };
+    assert!(
+        kit.held(OutsidePolicy::Tag)
+            .apply(&scope(), replace, &EditKey::new("r:1:2"))
+            .await
+            .is_err()
+    );
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(
+        waiting[0].edit,
+        HeldEdit::Replace {
+            old: String::from("mark likes tea"),
+            text: String::from("mark likes coffee"),
+        },
+        "the hold keeps the whole old entry"
+    );
+}
+
+#[tokio::test]
+async fn tag_holds_a_same_key_fact_over_a_clean_one() {
+    let kit = Kit::new();
+    kit.held(OutsidePolicy::Tag)
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.mark.see();
+    let newer = "mark | lives in | Peru [episodes: 1:s2]";
+    assert!(
+        kit.held(OutsidePolicy::Tag)
+            .apply(&scope(), add("memory", newer), &EditKey::new("r:1:2"))
+            .await
+            .is_err()
+    );
+    assert_eq!(kit.entries("memory").await, vec![String::from(FACT)]);
+}
+
+#[tokio::test]
+async fn a_pass_holds_a_fact_of_a_marked_episode_and_reports_it_written() {
+    let kit = Kit::new();
+    kit.record.mark_episode("1:s1", true, 1).unwrap();
+    kit.record.mark_episode("1:s2", false, 2).unwrap();
+    let request = ChatRequest {
+        messages: vec![ChatMessage::text(
+            ChatRole::User,
+            "<episode id=\"1:s1\" at=\"x\">a</episode>\n<episode id=\"1:s2\">b</episode>",
+        )],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        draw: None,
+    };
+    PassNote::note(kit.passes.as_ref(), &request);
+    let held = kit.held(OutsidePolicy::Hold);
+    let block = held
+        .apply(
+            &scope(),
+            add("memory", FACT),
+            &EditKey::new("consolidate:e1:h1"),
+        )
+        .await
+        .unwrap();
+    assert!(block.entries.is_empty(), "the block stays as it was");
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(waiting[0].source, HeldSource::Pass);
+    // Each episode of the pass takes the mark of the pass, so a fact that
+    // names only the clean episode waits too.
+    let clean_named = "mark | likes | tea [episodes: 1:s2]";
+    held.apply(
+        &scope(),
+        add("memory", clean_named),
+        &EditKey::new("consolidate:e1:h2"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_clean_pass_writes_its_facts() {
+    let kit = Kit::new();
+    kit.record.mark_episode("1:s1", false, 1).unwrap();
+    kit.passes.note(&[String::from("1:s1")], false);
+    kit.mark.see();
+    kit.held(OutsidePolicy::Hold)
+        .apply(
+            &scope(),
+            add("memory", FACT),
+            &EditKey::new("consolidate:e1:h1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![String::from(FACT)],
+        "the pass reads its own marks, not the conversation"
+    );
+}
+
+#[test]
+fn an_unknown_episode_counts_as_marked() {
+    let kit = Kit::new();
+    assert!(kit.passes.marked(&[String::from("9:s9")]));
+    assert!(kit.passes.marked(&[]));
+    kit.passes.note(&[String::from("9:s9")], false);
+    assert!(!kit.passes.marked(&[String::from("9:s9")]));
+    kit.passes.note(&[String::from("9:s9")], true);
+    kit.passes.note(&[String::from("9:s9")], false);
+    assert!(
+        kit.passes.marked(&[String::from("9:s9")]),
+        "a mark once set stays set"
+    );
+}
+
+#[test]
+fn ids_and_sources_parse() {
+    let request = ChatRequest {
+        messages: vec![ChatMessage::text(
+            ChatRole::User,
+            "<episode id=\"a&amp;b\">x</episode><episode id=\"c\">",
+        )],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        draw: None,
+    };
+    assert_eq!(
+        episode_ids(&request),
+        vec![String::from("a&b"), String::from("c")]
+    );
+    assert_eq!(sources_of(FACT), vec![String::from("1:s1")]);
+    assert_eq!(
+        sources_of("x [episodes: a, b]"),
+        vec![String::from("a"), String::from("b")]
+    );
+    assert_eq!(sources_of("no list"), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_episode_store_records_the_mark_at_the_op_end() {
+    let kit = Kit::new();
+    let inner = Arc::new(autumn_harvest_agent::episode::InMemoryEpisodeStore::default());
+    let episodes = MarkedEpisodes::new(inner, Arc::clone(&kit.record), Arc::clone(&kit.mark));
+    let episode = |id: &str| Episode {
+        id: id.to_owned(),
+        text: String::from("answer"),
+        stop: AgentStop::Completed,
+        at_ms: 5,
+        labels: BTreeSet::new(),
+    };
+    episodes
+        .append(&scope(), &EditKey::new("e1"), episode("1:s1"), 10)
+        .await
+        .unwrap();
+    kit.mark.see();
+    episodes
+        .append(&scope(), &EditKey::new("e2"), episode("1:s2"), 10)
+        .await
+        .unwrap();
+    assert!(!kit.record.any_marked(&[String::from("1:s1")]).unwrap());
+    assert!(kit.record.any_marked(&[String::from("1:s2")]).unwrap());
+}
+
+#[tokio::test]
+async fn keep_applies_what_the_owner_read_and_drop_applies_nothing() {
+    let kit = Kit::new();
+    kit.mark.see();
+    let held = kit.held(OutsidePolicy::Hold);
+    let _ = held
+        .apply(&scope(), add("memory", "one"), &EditKey::new("r:1:1"))
+        .await;
+    let _ = held
+        .apply(&scope(), add("memory", "two"), &EditKey::new("r:1:2"))
+        .await;
+    let waiting = kit.record.held_waiting().unwrap();
+    let (one, two) = (&waiting[0], &waiting[1]);
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let stale = keep(&kit.record, store, one.id, "0000").await.unwrap_err();
+    assert!(stale.contains("changed since you read it"), "{stale}");
+    keep(&kit.record, store, one.id, &digest(one))
+        .await
+        .unwrap();
+    assert_eq!(kit.entries("memory").await, vec![String::from("one")]);
+    assert!(
+        keep(&kit.record, store, one.id, &digest(one))
+            .await
+            .unwrap_err()
+            .contains("decided already")
+    );
+    drop_held(&kit.record, two.id).unwrap();
+    assert_eq!(kit.entries("memory").await, vec![String::from("one")]);
+    assert_eq!(
+        kit.record.held_entry(two.id).unwrap().unwrap().state,
+        HeldState::Dropped
+    );
+    assert!(
+        drop_held(&kit.record, 999)
+            .unwrap_err()
+            .contains("not a held memory entry")
+    );
+}
+
+#[tokio::test]
+async fn the_parts_wrap_both_stores() {
+    let kit = Kit::new();
+    let parts = Parts::new(
+        Arc::clone(&kit.record),
+        Arc::clone(&kit.mark),
+        OutsidePolicy::Hold,
+    );
+    let inner_episodes = Arc::new(autumn_harvest_agent::episode::InMemoryEpisodeStore::default());
+    let (memory, _episodes) = parts.wrap(
+        Arc::clone(&kit.inner) as Arc<dyn MemoryStore>,
+        inner_episodes,
+    );
+    kit.mark.see();
+    assert!(
+        memory
+            .apply(&scope(), add("memory", "x"), &EditKey::new("r:1:1"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_held_same_key_fact_waits_as_a_replace_and_a_changed_target_fails_the_keep() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.mark.see();
+    let newer = "mark | lives in | Peru [episodes: 1:s2]";
+    let _ = kit
+        .held(OutsidePolicy::Hold)
+        .apply(&scope(), add("memory", newer), &EditKey::new("r:1:2"))
+        .await;
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(
+        waiting[0].edit,
+        HeldEdit::Replace {
+            old: String::from(FACT),
+            text: String::from(newer)
+        },
+        "the owner sees the entry that the fact ends"
+    );
+    // A clean write changes the target while the proposal waits.
+    let replace = MemoryOp::Replace {
+        block: String::from("memory"),
+        old: String::from(FACT),
+        text: String::from("mark | lives in | Chile [episodes: 1:s3]"),
+    };
+    kit.inner
+        .apply(&scope(), replace, &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let stale = keep(&kit.record, store, waiting[0].id, &digest(&waiting[0]))
+        .await
+        .unwrap_err();
+    assert!(stale.contains("did not apply"), "{stale}");
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![String::from("mark | lives in | Chile [episodes: 1:s3]")],
+        "the newer fact stays"
+    );
+}
+
+#[tokio::test]
+async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
+    let kit = Kit::new();
+    kit.inner
+        .ensure_block(
+            &scope(),
+            autumn_harvest_agent::memory::MemoryBlock::new("memory", "", 12),
+        )
+        .await
+        .unwrap();
+    kit.inner
+        .apply(
+            &scope(),
+            add("memory", "aaaaaaaaaa"),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap();
+    kit.mark.see();
+    let _ = kit
+        .held(OutsidePolicy::Hold)
+        .apply(&scope(), add("memory", "bbbb"), &EditKey::new("r:1:2"))
+        .await;
+    let entry = kit.record.held_waiting().unwrap().remove(0);
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let full = keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap_err();
+    assert!(full.contains("did not apply"), "{full}");
+    let remove = MemoryOp::Remove {
+        block: String::from("memory"),
+        old: String::from("aaaaaaaaaa"),
+    };
+    kit.inner
+        .apply(&scope(), remove, &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap();
+    assert_eq!(kit.entries("memory").await, vec![String::from("bbbb")]);
+}
+
+#[tokio::test]
+async fn tag_holds_an_exact_copy_of_a_clean_fact() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.mark.see();
+    // The tag would make the copy differ, and the store below would then
+    // replace the clean fact with the tagged one.
+    assert!(
+        kit.held(OutsidePolicy::Tag)
+            .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:2"))
+            .await
+            .is_err()
+    );
+    assert_eq!(kit.entries("memory").await, vec![String::from(FACT)]);
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 1);
+}

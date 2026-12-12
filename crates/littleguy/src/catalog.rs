@@ -33,11 +33,7 @@ use littleguy_core::catalog::{
 };
 use serde_json::{Map, Value, json};
 
-/// The default number of matches of `discover_tools`.
-pub const DEFAULT_LIMIT: usize = 20;
-
-/// The most matches of one `discover_tools` call.
-pub const MAX_LIMIT: usize = 100;
+use crate::discover::{Ask, discover_schema, more_hint};
 
 /// The most characters of one summary.
 pub const MAX_SUMMARY_CHARS: usize = 160;
@@ -222,19 +218,13 @@ struct Discover {
 
 impl Discover {
     fn run(&self, input: &Value) -> Result<Value, AgentError> {
-        let query = text_field(input, "query")?.unwrap_or_default();
-        let limit = match input.get("limit") {
-            None | Some(Value::Null) => DEFAULT_LIMIT,
-            Some(value) => value
-                .as_u64()
-                .and_then(|limit| usize::try_from(limit).ok())
-                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
-                .ok_or_else(|| refuse(format!("`limit` must be from 1 to {MAX_LIMIT}")))?,
-        };
-        let found = self.catalog.find(query);
+        let ask = Ask::parse(input)?;
+        let found = self.catalog.find(ask.query);
+        let (start, end) = ask.page(found.len());
         let tools: Vec<Value> = found
+            .get(start..end)
+            .unwrap_or_default()
             .iter()
-            .take(limit)
             .map(|entry| {
                 json!({
                     "name": entry.name(),
@@ -248,14 +238,20 @@ impl Discover {
         } else if found.is_empty() {
             format!("No tool matches. Call {DISCOVER_TOOLS} with no query to list all.")
         } else {
-            format!(
+            let use_it = format!(
                 "Call {DESCRIBE_TOOL} with a name to read its input schema. \
                  Then call {EXECUTE_TOOL} with the name and the arguments."
-            )
+            );
+            match more_hint(DISCOVER_TOOLS, start, end, found.len()) {
+                Some(more) => format!("{more} {use_it}"),
+                None => use_it,
+            }
         };
         Ok(json!({
             "tools": tools,
             "matches": found.len(),
+            "offset": start,
+            "more": found.len() - end,
             "catalog": self.catalog.entries.len(),
             "next": next,
         }))
@@ -270,26 +266,14 @@ impl Tool for Discover {
     fn description(&self) -> &'static str {
         "Find a tool that is not in your tool list. Many tools are in a catalog. \
          A prompt can name a catalog tool. Give words to find in the name and \
-         the description. Give no query to list all tools. The result shows the \
-         name, a summary and the effect of each match."
+         the description. Give no query to list the whole catalog, up to 100 \
+         tools a call. The result shows the name, a summary and the effect of \
+         each match. When `more` is above 0, call again with the offset that \
+         `next` names."
     }
 
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Words to find. Give no query to list all tools.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_LIMIT,
-                    "description": "The most matches to return. The default is 20.",
-                },
-            },
-        })
+        discover_schema("tools")
     }
 
     fn execute<'a>(

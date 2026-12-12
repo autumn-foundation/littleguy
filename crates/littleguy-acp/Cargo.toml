@@ -1,0 +1,25 @@
+[package]
+name = "littleguy-acp"
+description = "The Agent Client Protocol bridge of littleguy: an editor such as Zed talks to a running assistant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The bridge runs where the editor runs: Linux, macOS or Windows. So it
+# holds no engine, store or model, and no Unix socket (ADR
+# `the-assistant-in-an-editor`).
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

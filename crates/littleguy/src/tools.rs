@@ -254,6 +254,19 @@ impl Tools {
         self
     }
 
+    /// Each tool, with each call sent to the live taps for an editor (ADR
+    /// `the-assistant-in-an-editor`).
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn watched(mut self, live: &Arc<crate::daemon::live::Live>) -> Self {
+        self.list = self
+            .list
+            .into_iter()
+            .map(|tool| crate::watched::Watched::wrap(tool, live))
+            .collect();
+        self
+    }
+
     /// Each tool, with a span and metrics for each call (ADR
     /// `opentelemetry`).
     #[must_use]

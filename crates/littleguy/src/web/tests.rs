@@ -2813,15 +2813,37 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
                 {"name": "mend-ci", "kept": false}
             ],
             "links": [{"a": "fix-ci", "b": "heal-ci", "score": 675}],
-            "mergeable": true
+            "mergeable": true,
+            "merge": "due",
+            "digest": "d1"
         }],
         "over_cap": [{"category": "ci", "kept": 6}],
-        "unrecorded": ["old-one"]
+        "unrecorded": ["old-one"],
+        "merges": [{
+            "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
+            "trigger": "CI is red", "boundary": "not for flaky tests",
+            "rows": [
+                {"name": "fix-ci", "trigger": "a build fails", "boundary": "b1",
+                 "kept_mean": 800, "cases": 2, "merged_mean": 500, "merged_low": 300,
+                 "regressed": true, "sections": ["Fix"]},
+                {"name": "heal-ci", "trigger": "a test fails", "boundary": "b2",
+                 "kept_mean": null, "cases": 0, "merged_mean": null, "merged_low": null,
+                 "regressed": false, "sections": ["Fix", "Check"]}
+            ]
+        }]
     }))
     .unwrap();
     let page = super::pages::consolidation_doc(&found).into_string();
     assert!(page.contains("mend-ci (draft)"), "{page}");
     assert!(page.contains("merge due"));
+    assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("Merges that wait"));
+    assert!(
+        page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
+        "{page}"
+    );
+    assert!(page.contains("<td>Fix, Check</td>"));
+    assert!(page.contains("not for flaky tests"));
     assert!(page.contains("675"));
     assert!(page.contains("ci: 6 kept skills"));
     assert!(page.contains("old-one"));

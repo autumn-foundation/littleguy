@@ -120,6 +120,8 @@ mod skill_consolidate;
 #[cfg(feature = "skills")]
 mod skill_evals;
 #[cfg(feature = "skills")]
+mod skill_merge;
+#[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
 mod stamp;

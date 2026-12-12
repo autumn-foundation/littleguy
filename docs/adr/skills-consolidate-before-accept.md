@@ -196,3 +196,37 @@ their matrices. zerg renders it (zerg ADR `skills-merge-with-evidence`).
 3. `usage` on scripts, the check in `run_script`, the generated
    sections.
 4. `validated_on`.
+
+## Build notes
+
+Step 2 shipped in two parts. Part 2a added the clusters, the category cap,
+the `skill_consolidation` request and `lg skills cluster`. Part 2b adds
+the merges:
+
+- **The model call of a merge is the assistant's own turn.** lg has no
+  one-shot model call outside an op, so a due merge is queued as work for
+  the assistant: `list_plans` lists it under `merges_due`. The assistant
+  writes the merged skill with `propose_skill` and its `merge`: every kept
+  skill of the cluster as `sources`, and for each heading path of the
+  body, the sources whose sections it replaces. A section that names no
+  source, a heading with no section, and a source that no section names
+  are refused.
+- **Only kept skills merge.** A waiting draft is revised, not merged. A
+  cluster is due when it holds `cluster_min` kept skills. A merge must
+  name exactly the kept skills of one cluster, so the cluster is gone
+  after the accept.
+- The merge draft skips the distinctness gate, since it does what its
+  sources do. Its name may be a source's name or a new one, never the name
+  of a kept skill that it does not absorb.
+- The `with` arm of its eval run is the folder without the sources and
+  with the merged skill. The `without` arm is the folder as it is.
+- A `gain` that breaks the per-source rule ends as `no_gain`, with a note
+  that names the source. The owner may still accept it anyway.
+- An accept retires each source into `.retired/` with a `MERGED_INTO`
+  line, and forgets its evals and its record. A decline, of the merge
+  draft or of the due cluster with Keep apart (`decline_skill_merge`),
+  records the digest of the cluster: each kept name and its record. A
+  changed record makes a new digest, and the merge is due again.
+- The council accepts and declines a merge draft the same way.
+- `propose_merge`, the owner request for a cluster across agents, comes
+  with the zerg side.

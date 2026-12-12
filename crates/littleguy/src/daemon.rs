@@ -1828,6 +1828,7 @@ impl Daemon {
             | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
             | Request::KeepSkillApart { .. }
+            | Request::DeclineSkillMerge { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
@@ -6494,11 +6495,10 @@ mod tests {
         drafts
     }
 
+    /// Keeps three skills that do the same thing and one that stands
+    /// alone.
     #[cfg(feature = "skills")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut daemon = consolidating_daemon(dir.path());
+    async fn keep_ci_cluster(daemon: &mut Daemon) {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         for (key, name, tools) in [
             ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
@@ -6527,6 +6527,7 @@ mod tests {
                         trace: "[]",
                         variant_of: "",
                         proposed_name: "",
+                        merge_of: "",
                     },
                     1,
                 )
@@ -6541,12 +6542,38 @@ mod tests {
                 )
                 .await;
         }
+    }
+
+    /// The consolidation of `daemon`.
+    #[cfg(feature = "skills")]
+    async fn consolidation_of(daemon: &mut Daemon) -> crate::protocol::SkillConsolidation {
         let Response::SkillConsolidation { consolidation } = daemon
             .handle_request(UID, Request::SkillConsolidation)
             .await
         else {
             panic!("no consolidation");
         };
+        *consolidation
+    }
+
+    /// A `propose_skill` call that merges the three kept CI skills.
+    #[cfg(feature = "skills")]
+    fn propose_merge(key: &str, name: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+            ),
+        )
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let consolidation = Box::new(consolidation_of(&mut daemon).await);
         assert_eq!(consolidation.clusters.len(), 1, "send-mail stands alone");
         let names: Vec<&str> = consolidation.clusters[0]
             .members
@@ -6555,6 +6582,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["fix-ci", "heal-ci", "mend-ci"]);
         assert!(consolidation.clusters[0].mergeable);
+        assert_eq!(
+            consolidation.clusters[0].merge,
+            crate::protocol::MergeState::Due
+        );
         assert_eq!(consolidation.unrecorded, Vec::<String>::new());
         // The listing of the tab carries the same consolidation.
         let Response::Skills {
@@ -6565,6 +6596,184 @@ mod tests {
             panic!("no listing");
         };
         assert_eq!(listed, consolidation);
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accepted_merge_retires_its_sources_and_keeps_its_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert_eq!(drafts.len(), 1, "the merge waits as a draft");
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(
+            found.clusters[0].merge,
+            crate::protocol::MergeState::Waiting
+        );
+        assert_eq!(found.merges.len(), 1);
+        let rows: Vec<(&str, Vec<String>)> = found.merges[0]
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.sections.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("fix-ci", vec![String::from("CI"), String::from("CI / Fix")]),
+                ("heal-ci", vec![String::from("CI / Fix")]),
+                ("mend-ci", vec![String::from("CI / Check")]),
+            ]
+        );
+        assert_eq!(found.merges[0].boundary, "no forks");
+        // A second merge of the same skills under another name is refused.
+        daemon
+            .handle_request(UID, propose_merge("m-2", "other-name"))
+            .await;
+        assert_eq!(waiting_drafts(&mut daemon).await.len(), 1);
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ci-repair", "send-mail"]);
+        let retired = dir.path().join("skills").join(crate::skills::RETIRED);
+        let notes = std::fs::read_dir(&retired)
+            .unwrap()
+            .filter_map(|entry| {
+                std::fs::read_to_string(entry.unwrap().path().join(crate::skills::MERGED_INTO)).ok()
+            })
+            .filter(|line| line.contains("merged into ci-repair"))
+            .count();
+        assert_eq!(notes, 3, "each source names the merge");
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let records: Vec<String> = stores
+            .skill_records()
+            .unwrap()
+            .into_iter()
+            .map(|kept| kept.name)
+            .collect();
+        assert_eq!(records, ["ci-repair", "send-mail"]);
+        assert_eq!(consolidation_of(&mut daemon).await.clusters, []);
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_whose_source_changed_is_refused_at_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        // The owner rewrites a source after the merge was drafted.
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("fix-ci"),
+                    description: String::from("Fix a red run, the new way."),
+                    body: String::from("1. Ask first."),
+                    replace: true,
+                },
+            )
+            .await;
+        let answer = daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+        assert!(matches!(answer, Response::Error { .. }), "a stale merge");
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let fix = shelf.skills.iter().find(|s| s.name == "fix-ci").unwrap();
+        assert_eq!(fix.body.trim(), "1. Ask first.", "the new text stays");
+        assert!(!shelf.skills.iter().any(|s| s.name == "ci-repair"));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_merge_keeps_its_cluster_apart_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkill {
+                    draft: drafts[0].id,
+                },
+            )
+            .await;
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(
+            found.clusters[0].merge,
+            crate::protocol::MergeState::Declined
+        );
+        assert_eq!(found.merges, []);
+        // The assistant may not merge them again while they stay as they are.
+        daemon
+            .handle_request(UID, propose_merge("m-2", "ci-repair"))
+            .await;
+        assert_eq!(waiting_drafts(&mut daemon).await, []);
+        let refused = daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkillMerge {
+                    digest: found.clusters[0].digest.clone(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Response::Error { .. }),
+            "a declined cluster is no longer due"
+        );
+        let unknown = daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkillMerge {
+                    digest: String::from("nope"),
+                },
+            )
+            .await;
+        assert!(matches!(unknown, Response::Error { .. }));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_keeps_a_due_cluster_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let digest = consolidation_of(&mut daemon).await.clusters[0]
+            .digest
+            .clone();
+        let answer = daemon
+            .handle_request(UID, Request::DeclineSkillMerge { digest })
+            .await;
+        assert!(matches!(answer, Response::Skills { .. }), "the tab again");
+        assert_eq!(
+            consolidation_of(&mut daemon).await.clusters[0].merge,
+            crate::protocol::MergeState::Declined
+        );
     }
 
     #[cfg(feature = "skills")]

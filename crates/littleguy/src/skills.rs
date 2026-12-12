@@ -348,12 +348,39 @@ pub fn retire(dir: &Path, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Moves `folder` to the retired folder of `dir`, as `<name>-<time>`.
+/// The file in a retired folder that names the skill that absorbed it.
+pub const MERGED_INTO: &str = "MERGED_INTO";
+
+/// Retires the skill `name` as [`retire`] does, and writes a line into its
+/// retired folder that names the merged skill `into` (ADR
+/// `skills-consolidate-before-accept`). Returns whether the skill was
+/// there.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be moved or the line written.
+pub fn retire_merged(dir: &Path, name: &str, into: &str) -> Result<bool> {
+    let shelf = load(dir)?;
+    let Some(skill) = shelf.skills.iter().find(|skill| skill.name == name) else {
+        return Ok(false);
+    };
+    let Some(folder) = skill.path.parent() else {
+        return Ok(false);
+    };
+    let target = shelve(dir, folder, name)?;
+    let line = format!("merged into {into}\n");
+    std::fs::write(target.join(MERGED_INTO), line)
+        .with_context(|| format!("writing {}", target.join(MERGED_INTO).display()))?;
+    Ok(true)
+}
+
+/// Moves `folder` to the retired folder of `dir`, as `<name>-<time>`, and
+/// returns where it went.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder cannot be moved.
-fn shelve(dir: &Path, folder: &Path, name: &str) -> Result<()> {
+fn shelve(dir: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
     let retired = dir.join(RETIRED);
     std::fs::create_dir_all(&retired).with_context(|| format!("creating {}", retired.display()))?;
     // Two retires in one millisecond get two names.
@@ -368,7 +395,7 @@ fn shelve(dir: &Path, folder: &Path, name: &str) -> Result<()> {
         .unwrap_or_else(|| retired.join(base));
     std::fs::rename(folder, &target)
         .with_context(|| format!("moving {} to {}", folder.display(), target.display()))?;
-    Ok(())
+    Ok(target)
 }
 
 /// The small words that say nothing about what a skill does.

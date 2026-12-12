@@ -28,6 +28,7 @@ pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
 pub mod prompt_gate;
+pub mod quote;
 pub mod recall_window;
 pub mod reembed;
 pub mod reload;

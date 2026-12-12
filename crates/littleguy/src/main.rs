@@ -123,6 +123,8 @@ mod sprite_task;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;
+#[cfg(all(feature = "research", feature = "aletheia"))]
+mod support;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
@@ -1019,7 +1021,11 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 
 /// The model `name`, when set: the provider of the assistant with another
 /// model name. `flag` names the setting in an error.
-#[cfg(any(feature = "auto-approve", feature = "council"))]
+#[cfg(any(
+    feature = "auto-approve",
+    feature = "council",
+    all(feature = "research", feature = "aletheia")
+))]
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
@@ -1990,7 +1996,11 @@ async fn shared_extras(
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
     let window = model_window(config, args, db).await;
-    #[cfg(not(any(feature = "auto-approve", feature = "council")))]
+    #[cfg(not(any(
+        feature = "auto-approve",
+        feature = "council",
+        all(feature = "research", feature = "aletheia")
+    )))]
     let _ = (args, db);
     Ok(daemon::Extras {
         window,
@@ -2004,6 +2014,17 @@ async fn shared_extras(
         reviewer: build_reviewer(args, db, secret)?,
         #[cfg(feature = "council")]
         council: build_council(args, db, secret)?,
+        #[cfg(all(feature = "research", feature = "aletheia"))]
+        judge: build_side_model(
+            args,
+            config
+                .research
+                .as_ref()
+                .and_then(|research| research.judge.as_ref()),
+            "[research] judge",
+            db,
+            secret,
+        )?,
         #[cfg(feature = "batch")]
         batch: build_batch(args, config, secret)?,
         keys: Arc::clone(keys),

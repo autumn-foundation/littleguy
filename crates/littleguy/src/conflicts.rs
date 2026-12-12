@@ -96,6 +96,19 @@ pub struct Checker {
     pub checks: u32,
 }
 
+/// Each entry of `entries` with the share of words that it shares with
+/// `fact`.
+fn by_words(fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
+    entries
+        .iter()
+        .map(|(block, text)| Candidate {
+            block: block.clone(),
+            text: text.clone(),
+            score: conflict::word_overlap(fact, text),
+        })
+        .collect()
+}
+
 impl Checker {
     /// Checks the oldest facts of the backlog, at most [`Self::checks`].
     /// A model error stops the batch and leaves the rest for the next
@@ -141,7 +154,8 @@ impl Checker {
             // A later edit ended the fact, so there is nothing to check.
             return Ok(());
         }
-        let candidates = self.candidates(&check.fact, &entries).await;
+        let scored = self.scored(&check.fact, &entries).await;
+        let candidates = self.candidates(&check.fact, scored);
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         if !conflict::needs_call(count) {
             return Ok(());
@@ -187,28 +201,38 @@ impl Checker {
             .collect())
     }
 
-    /// The candidates of `fact` among `entries`: another entry with
-    /// another key or no key, over the floor, closest first.
-    async fn candidates(&self, fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
-        let other = |text: &str| text != fact && !fact_key::same_fact(text, fact);
-        let mut found: Vec<Candidate> = match &self.ranker {
-            Ranker::Words => entries
-                .iter()
-                .filter(|(_, text)| other(text))
-                .map(|(block, text)| Candidate {
-                    block: block.clone(),
-                    text: text.clone(),
-                    score: conflict::word_overlap(fact, text),
-                })
-                .collect(),
-            #[cfg(feature = "aletheia")]
-            Ranker::Meaning(stores) => meaning(stores, &self.scope, fact, entries)
-                .await
-                .into_iter()
-                .filter(|candidate| other(&candidate.text))
-                .collect(),
-        };
-        found.retain(|candidate| candidate.score >= self.floor);
+    /// Each entry of `entries` with its score against `fact`, by meaning
+    /// when the store ranks so.
+    #[cfg(feature = "aletheia")]
+    async fn scored(&self, fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
+        match &self.ranker {
+            Ranker::Words => by_words(fact, entries),
+            Ranker::Meaning(stores) => meaning(stores, &self.scope, fact, entries).await,
+        }
+    }
+
+    /// Each entry of `entries` with its score against `fact`, by words. A
+    /// build without aletheia has nothing to await, so the future is ready.
+    #[cfg(not(feature = "aletheia"))]
+    fn scored(
+        &self,
+        fact: &str,
+        entries: &[(String, String)],
+    ) -> std::future::Ready<Vec<Candidate>> {
+        let Ranker::Words = &self.ranker;
+        std::future::ready(by_words(fact, entries))
+    }
+
+    /// The candidates of `fact` among `scored`: another entry with another
+    /// key or no key, over the floor, closest first.
+    fn candidates(&self, fact: &str, scored: Vec<Candidate>) -> Vec<Candidate> {
+        let mut found: Vec<Candidate> = scored
+            .into_iter()
+            .filter(|candidate| {
+                candidate.text != fact && !fact_key::same_fact(&candidate.text, fact)
+            })
+            .filter(|candidate| candidate.score >= self.floor)
+            .collect();
         found.sort_by(|a, b| b.score.total_cmp(&a.score));
         found.truncate(MAX_CANDIDATES);
         found

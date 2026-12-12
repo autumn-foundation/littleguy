@@ -414,6 +414,10 @@ pub enum Request {
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
+    /// The clusters of the skills that do the same thing, and the
+    /// categories over their cap. It reads only. Only the owner may (ADR
+    /// `skills-consolidate-before-accept`).
+    SkillConsolidation,
     /// Write the draft `draft` as a `SKILL.md`. Only the owner may.
     ///
     /// A draft whose evals did not find a gain needs `anyway`: one that
@@ -819,6 +823,70 @@ pub struct SectionChange {
     /// The text of the draft.
     #[serde(default)]
     pub new: String,
+}
+
+/// The consolidation of the skills (ADR
+/// `skills-consolidate-before-accept`): the clusters of skills that do the
+/// same thing, and the categories over their cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillConsolidation {
+    /// Whether the gates run.
+    pub on: bool,
+    /// The overlap, from 0 to 1000, that links two skills.
+    pub cluster_at: u32,
+    /// The members that a cluster needs before a merge.
+    pub cluster_min: u32,
+    /// The kept skills of one category before it is over its cap.
+    pub per_category: u32,
+    /// Each cluster of two or more, the largest first.
+    #[serde(default)]
+    pub clusters: Vec<SkillCluster>,
+    /// Each category with more kept skills than `per_category`.
+    #[serde(default)]
+    pub over_cap: Vec<CategoryCount>,
+    /// The kept skills with no record, which no cluster can count yet.
+    #[serde(default)]
+    pub unrecorded: Vec<String>,
+}
+
+/// Skills that link through an overlap at or above `cluster_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillCluster {
+    /// The members, in name order.
+    pub members: Vec<ClusterMember>,
+    /// Each pair of members that links, with its overlap.
+    pub links: Vec<ClusterLink>,
+    /// Whether the cluster has `cluster_min` members, so a merge is due.
+    pub mergeable: bool,
+}
+
+/// One member of a cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMember {
+    /// The skill or draft name.
+    pub name: String,
+    /// Whether it is a kept skill, not a waiting draft.
+    pub kept: bool,
+}
+
+/// Two members of a cluster and their overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterLink {
+    /// One member.
+    pub a: String,
+    /// The other.
+    pub b: String,
+    /// The overlap, from 0 to 1000.
+    pub score: u32,
+}
+
+/// The kept skills of one category.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCount {
+    /// The category.
+    pub category: String,
+    /// How many kept skills it has.
+    pub kept: u32,
 }
 
 /// One patch of the assistant (ADR 0042).
@@ -1795,6 +1863,15 @@ pub enum Response {
         /// The skills that keep evals for a re-run.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kept_evals: Vec<String>,
+        /// The clusters and the categories over their cap. An older daemon
+        /// sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consolidation: Option<Box<SkillConsolidation>>,
+    },
+    /// The consolidation of the skills alone.
+    SkillConsolidation {
+        /// The clusters and the categories over their cap.
+        consolidation: Box<SkillConsolidation>,
     },
     /// The patches of the assistant: the waiting ones and the open PRs
     /// first, then the newest that ended.
@@ -2241,6 +2318,19 @@ mod tests {
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
         );
+    }
+
+    #[test]
+    fn the_consolidation_request_round_trips() {
+        let json = serde_json::to_value(&Request::SkillConsolidation).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "skill_consolidation"}));
+        let back: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(back, Request::SkillConsolidation);
+        let answer = Response::SkillConsolidation {
+            consolidation: Box::default(),
+        };
+        let text = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), answer);
     }
 
     #[test]

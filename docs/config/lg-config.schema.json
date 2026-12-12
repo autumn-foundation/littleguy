@@ -1935,6 +1935,24 @@
       "additionalProperties": false,
       "description": "The consolidation of the skills (ADR `skills-consolidate-before-accept`).",
       "properties": {
+        "cluster_at": {
+          "description": "The overlap, from 0 to 1000, at or above which two skills link\ninto one cluster. It is 450 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cluster_min": {
+          "description": "The members, from 2 to 10, that a cluster needs before a merge is\nproposed. It is 3 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "distinct_below": {
           "description": "The overlap of the tools of two skills, from 0 to 1000, at or above\nwhich a draft is a variant of a kept skill. It is 600 by default.",
           "format": "uint32",
@@ -1948,6 +1966,15 @@
           "description": "Whether the gates run. Off, a draft waits as it did before. It is on\nby default.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "per_category": {
+          "description": "The kept skills of one category, from 1 to 32, before the tab warns\nand the next merge of that category goes first. It is 5 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         }

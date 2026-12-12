@@ -445,6 +445,7 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
             text: String::from("read my notes"),
             editor: Some(crate::protocol::EditorFolder {
                 cwd: String::from("/w"),
+                read: true,
                 write: false,
                 terminal: false,
             }),

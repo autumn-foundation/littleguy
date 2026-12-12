@@ -97,6 +97,10 @@ pub const ALL: [Feature; 52] = [
         on: cfg!(feature = "refine"),
     },
     Feature {
+        name: "prompt-optimizer",
+        on: cfg!(feature = "prompt-optimizer"),
+    },
+    Feature {
         name: "plans",
         on: cfg!(feature = "plans"),
     },
@@ -308,6 +312,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
+        (
+            config
+                .refine
+                .as_ref()
+                .is_some_and(|refine| refine.optimize.is_some()),
+            "[refine.optimize]",
+            "prompt-optimizer",
+        ),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),

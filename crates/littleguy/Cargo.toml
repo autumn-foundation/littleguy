@@ -66,7 +66,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live (ADR
 # `the-assistant-in-an-editor`).
@@ -235,6 +235,11 @@ research = ["dep:sha2"]
 # `[refine]` and `lg refine`: profile overlays that the model proposes and
 # the owner activates. It adds no crate.
 refine = []
+# `[refine.optimize]` and `lg refine optimize`: prompt cases with a fixed
+# train or held-out side, and runs that diagnose failed trials, write one
+# overlay per cause and judge it on held-out cases (ADR
+# `a-prompt-edit-proves-itself`).
+prompt-optimizer = ["refine", "littleguy-stores/prompts", "dep:sha2"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).

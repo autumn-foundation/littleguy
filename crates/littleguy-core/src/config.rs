@@ -1108,6 +1108,9 @@ pub struct RefineConfig {
     pub messages: u32,
     /// The part of the setup that a proposal edits.
     pub dimension: RefineDimension,
+    /// `[refine.optimize]` as written, or `None` when the config has no such
+    /// table. [`Self::optimize`] gives the settings that apply.
+    pub optimize: Option<OptimizeConfig>,
 }
 
 impl Default for RefineConfig {
@@ -1115,8 +1118,116 @@ impl Default for RefineConfig {
         Self {
             messages: DEFAULT_REFINE_MESSAGES,
             dimension: RefineDimension::default(),
+            optimize: None,
         }
     }
+}
+
+impl RefineConfig {
+    /// The settings of the prompt optimizer: the table, or its defaults.
+    #[must_use]
+    pub fn optimize(&self) -> OptimizeConfig {
+        self.optimize.unwrap_or_default()
+    }
+}
+
+/// The prompt optimizer (ADR `a-prompt-edit-proves-itself`): runs that
+/// diagnose failed trials, write overlays and judge them on held-out
+/// cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptimizeConfig {
+    /// Whether runs may start.
+    pub on: bool,
+    /// Trials per arm per case, from 5 to 20.
+    pub trials: u32,
+    /// The candidates that one run writes, from 1 to 5.
+    pub k: u32,
+    /// How far a case mean must move to count as fixed or broken, in
+    /// percent of a full score.
+    pub margin_percent: u32,
+    /// The cap of one trial, in seconds.
+    pub timeout_secs: u64,
+    /// The tool rounds of one trial.
+    pub max_steps: u32,
+    /// The most trials of one run, or `None` for no bound (ADR 0034).
+    pub max_trials: Option<u32>,
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            trials: crate::skill_gate::MIN_TRIALS,
+            k: 3,
+            margin_percent: 10,
+            timeout_secs: 300,
+            max_steps: 20,
+            max_trials: None,
+        }
+    }
+}
+
+impl OptimizeConfig {
+    /// The margin in the units of a score, where a full score is 1000.
+    #[must_use]
+    pub const fn margin(&self) -> u32 {
+        self.margin_percent * 10
+    }
+}
+
+/// `[refine.optimize]`: the prompt optimizer (ADR
+/// `a-prompt-edit-proves-itself`).
+#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawOptimize {
+    /// Whether runs may start. On by default.
+    on: Option<bool>,
+    /// Trials per arm per case, from 5 to 20. 5 by default.
+    trials: Option<u32>,
+    /// The candidate overlays that one run writes, one per diagnosed cause,
+    /// from 1 to 5. 3 by default.
+    k: Option<u32>,
+    /// How far a case mean must move to count as fixed or broken, in
+    /// percent of a full score, from 0 to 100. 10 by default.
+    margin_percent: Option<u32>,
+    /// The cap of one trial, in seconds. 300 by default.
+    timeout_secs: Option<u64>,
+    /// The tool rounds of one trial. 20 by default.
+    max_steps: Option<u32>,
+    /// The most trials of one run. No bound by default.
+    max_trials: Option<u32>,
+}
+
+/// Checks `[refine.optimize]`.
+fn optimize(raw: RawOptimize) -> Result<OptimizeConfig, ConfigError> {
+    let base = OptimizeConfig::default();
+    let bad = |text: &str| Err(ConfigError::Refine(format!("[refine.optimize] {text}")));
+    let trials = raw.trials.unwrap_or(base.trials);
+    if !(crate::skill_gate::MIN_TRIALS..=crate::skill_gate::MAX_TRIALS).contains(&trials) {
+        return bad("trials must be from 5 to 20");
+    }
+    let k = raw.k.unwrap_or(base.k);
+    if !(1..=5).contains(&k) {
+        return bad("k must be from 1 to 5");
+    }
+    let margin_percent = raw.margin_percent.unwrap_or(base.margin_percent);
+    if margin_percent > 100 {
+        return bad("margin_percent must be from 0 to 100");
+    }
+    let timeout_secs = raw.timeout_secs.unwrap_or(base.timeout_secs);
+    let max_steps = raw.max_steps.unwrap_or(base.max_steps);
+    if timeout_secs == 0 || max_steps == 0 || raw.max_trials == Some(0) {
+        return bad("timeout_secs, max_steps and max_trials must be 1 or more");
+    }
+    Ok(OptimizeConfig {
+        on: raw.on.unwrap_or(base.on),
+        trials,
+        k,
+        margin_percent,
+        timeout_secs,
+        max_steps,
+        max_trials: raw.max_trials,
+    })
 }
 
 /// The refine loop: proposals for the assistant profile, from its own
@@ -1128,6 +1239,9 @@ struct RawRefine {
     messages: Option<u32>,
     /// The part of the setup that a proposal edits.
     dimension: Option<RefineDimension>,
+    /// The prompt optimizer: runs that diagnose failed trials, write one
+    /// overlay per cause and judge it on held-out cases.
+    optimize: Option<RawOptimize>,
 }
 
 /// Checks the refine section.
@@ -1141,6 +1255,7 @@ fn refine(raw: RawRefine) -> Result<RefineConfig, ConfigError> {
     Ok(RefineConfig {
         messages,
         dimension: raw.dimension.unwrap_or_default(),
+        optimize: raw.optimize.map(optimize).transpose()?,
     })
 }
 
@@ -4844,8 +4959,37 @@ mod tests {
             Some(RefineConfig {
                 messages: 12,
                 dimension: RefineDimension::Dom,
+                optimize: None,
             })
         );
+    }
+
+    #[test]
+    fn the_optimize_table_is_read_with_its_defaults_and_bounds() {
+        let bare = Config::parse("owner = \"mark\"\n[refine]").unwrap();
+        let refine = bare.refine.unwrap();
+        assert_eq!(refine.optimize, None);
+        assert_eq!(refine.optimize(), OptimizeConfig::default());
+        assert_eq!(refine.optimize().max_trials, None, "no bound by default");
+        let set = Config::parse(
+            "owner = \"mark\"\n[refine.optimize]\ntrials = 7\nk = 2\nmax_trials = 400",
+        )
+        .unwrap();
+        let optimize = set.refine.unwrap().optimize.unwrap();
+        assert_eq!((optimize.trials, optimize.k), (7, 2));
+        assert_eq!(optimize.max_trials, Some(400));
+        assert_eq!(optimize.margin(), 100);
+        for bad in [
+            "trials = 4",
+            "trials = 21",
+            "k = 0",
+            "k = 6",
+            "margin_percent = 101",
+            "max_trials = 0",
+        ] {
+            let result = Config::parse(&format!("owner = \"mark\"\n[refine.optimize]\n{bad}"));
+            assert!(matches!(result, Err(ConfigError::Refine(_))), "{bad}");
+        }
     }
 
     #[test]

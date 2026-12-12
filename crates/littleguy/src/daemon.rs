@@ -265,10 +265,17 @@ fn cursor_of(message_id: &MessageId) -> String {
 /// How often the daemon drives the assistant without a message.
 pub const TICK: Duration = Duration::from_secs(1);
 
-/// The most that the engine timer and the armed wake may differ while a
-/// hook answer still names the kind of the armed wake: one minute. The
-/// engine books its timer a moment after the arm, from its own clock.
-const KIND_SLACK_MS: u64 = 60_000;
+/// The most that the engine timer may trail the armed wake while a hook
+/// answer still names the kind of the armed wake: one minute. The engine
+/// books its timer a moment after the arm, from its own clock.
+const KIND_SLACK_MS: i64 = 60_000;
+
+/// Whether the engine timer at `next_ms` is the wake armed at `armed_ms`:
+/// at that time, or after it by at most [`KIND_SLACK_MS`].
+const fn trails(armed_ms: i64, next_ms: i64) -> bool {
+    let gap = next_ms.saturating_sub(armed_ms);
+    0 <= gap && gap <= KIND_SLACK_MS
+}
 
 /// The sender id of a local user.
 ///
@@ -2719,15 +2726,17 @@ impl Daemon {
     /// (ADR `the-next-wake-names-its-kind`). Another timer of the engine,
     /// such as a schedule slot, has no kind here.
     ///
-    /// The engine books its timer from its own clock, so its time can
-    /// differ from the armed time by a moment. A gap up to
-    /// [`KIND_SLACK_MS`] still names the armed wake.
+    /// The engine books its timer from its own clock, a moment after the
+    /// arm, so its time can trail the armed time. A trail up to
+    /// [`KIND_SLACK_MS`] still names the armed wake. A timer before the
+    /// armed time is another timer, such as the consolidation schedule,
+    /// so it has no kind.
     fn next_wake_kind(&self, next_ms: Option<i64>) -> Option<&'static str> {
         let next_ms = next_ms?;
         self.wake
             .as_ref()?
             .armed_at()
-            .filter(|(at, _)| at.as_millisecond().abs_diff(next_ms) <= KIND_SLACK_MS)
+            .filter(|(at, _)| trails(at.as_millisecond(), next_ms))
             .map(|(_, kind)| kind.label())
     }
 
@@ -6791,6 +6800,18 @@ mod tests {
         any(feature = "heartbeat", feature = "reflection"),
         any(feature = "discord", feature = "sandbox")
     ))]
+    #[test]
+    fn only_a_timer_at_or_just_after_the_arm_takes_its_kind() {
+        assert!(trails(1_000, 1_000));
+        assert!(trails(1_000, 1_000 + KIND_SLACK_MS));
+        // An earlier timer, such as the consolidation slot, is another
+        // timer.
+        assert!(!trails(1_000, 999));
+        assert!(!trails(31_000, 1_000));
+        assert!(!trails(1_000, 1_001 + KIND_SLACK_MS));
+        assert!(!trails(i64::MIN, i64::MAX));
+    }
+
     fn armed(daemon: &Daemon) -> Option<Timestamp> {
         daemon
             .wake
@@ -7499,7 +7520,7 @@ mod tests {
         // it (ADR `the-next-wake-names-its-kind`).
         let status = daemon.hook_status();
         let next = status.next_wake_ms.unwrap();
-        assert!(next.abs_diff(at.as_millisecond()) <= KIND_SLACK_MS);
+        assert!(trails(at.as_millisecond(), next));
         assert_eq!(status.next_wake_kind, Some("follow-up"));
 
         let before = model.calls.load(Ordering::SeqCst);

@@ -22,9 +22,11 @@ the slot of a schedule, has no kind in the daemon.
 - **One more header.** Each hook answer carries `x-lg-next-wake-kind`
   beside `x-lg-next-wake`. It holds the word of the tick log (ADR 0025):
   `heartbeat`, `brief`, `reflection` or `follow-up`.
-- **Only a sure kind.** The header is set only when the armed wake is due
-  at the same millisecond as the next wake of the runtime. Otherwise it is
-  absent, and zerg shows a timer with no kind.
+- **Only a sure kind.** The header is set only when the next wake of the
+  runtime is the armed wake: at its time, or at most one minute after it,
+  since the engine books its timer a moment after the arm. A timer before
+  the armed time, such as the consolidation slot, is another timer. Then
+  the header is absent, and zerg shows a timer with no kind.
 - **The stream too.** The status line of a streamed owner call carries
   the same word as `next_wake_kind`. It is left out when it is absent, so
   an older zerg reads the line as before.

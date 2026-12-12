@@ -109,6 +109,13 @@ fn by_words(fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
         .collect()
 }
 
+/// Whether `entries` still hold the fact of `check` in its block.
+fn holds(entries: &[(String, String)], check: &FactCheck) -> bool {
+    entries
+        .iter()
+        .any(|(block, text)| *block == check.block && *text == check.fact)
+}
+
 /// Whether `candidate` may be older than `fact`, so the fact may end it.
 /// A candidate that came into the backlog after the fact, or that bears a
 /// later date, is newer. An older fact never ends a newer one.
@@ -161,10 +168,7 @@ impl Checker {
     /// as it was.
     async fn check(&self, check: &FactCheck, report: &mut Report) -> Result<(), AgentError> {
         let entries = self.entries().await?;
-        if !entries
-            .iter()
-            .any(|(block, text)| *block == check.block && *text == check.fact)
-        {
+        if !holds(&entries, check) {
             // A later edit ended the fact, so there is nothing to check.
             return Ok(());
         }
@@ -186,8 +190,16 @@ impl Checker {
         })?;
         let new_tagged = held::tagged(&check.fact);
         for place in named {
+            // The check runs beside the loop, so a write may end the fact
+            // during the call. A fact that is gone ends nothing.
+            if !holds(&self.entries().await?, check) {
+                return Ok(());
+            }
             let candidate = &candidates[place];
-            let key = EditKey::new(format!("{CHECK_KEY}{}:{place}", check.id));
+            // The key names the candidate, not its rank. A check that runs
+            // again after a restart may rank another entry in that place.
+            let identity = crate::fnv::fnv1a(&format!("{}\n{}", candidate.block, candidate.text));
+            let key = EditKey::new(format!("{CHECK_KEY}{}:{identity:016x}", check.id));
             if conflict::may_end(new_tagged, held::tagged(&candidate.text)) {
                 if self.end(candidate, check, &key).await {
                     report

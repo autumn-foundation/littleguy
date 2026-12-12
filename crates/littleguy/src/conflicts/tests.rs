@@ -305,3 +305,53 @@ fn a_later_date_is_newer() {
     let queued = [(String::from("memory"), String::from(GYM))];
     assert!(!older(ROME, &candidate(GYM), &queued));
 }
+
+/// A model that removes the fact under check while it answers, as an
+/// owner edit beside the loop does.
+#[derive(Debug)]
+struct Editing {
+    store: Arc<InMemoryMemoryStore>,
+    fact: String,
+}
+
+impl AgentModel for Editing {
+    fn chat<'a>(
+        &'a self,
+        _request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            let remove = MemoryOp::Remove {
+                block: String::from("memory"),
+                old: self.fact.clone(),
+            };
+            self.store
+                .apply(&MemoryScope::new(SCOPE), remove, &EditKey::new("owner:1"))
+                .await?;
+            Ok(ChatResponse {
+                content: vec![ContentPart::Text(String::from("[\"c1\"]"))],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_fact_that_ends_during_the_call_ends_nothing() {
+    let kit = Kit::with(&[GYM, ROME]).await;
+    kit.enqueue(ROME);
+    let mut checker = kit.checker(&Scripted::answering("[]"));
+    checker.model = Arc::new(Editing {
+        store: Arc::clone(&kit.store),
+        fact: String::from(ROME),
+    });
+    checker.floor = 0.1;
+    let report = checker.run().await.unwrap();
+    assert_eq!(report.ended, Vec::new());
+    assert_eq!(
+        kit.entries().await,
+        vec![String::from(GYM)],
+        "the gym entry stays"
+    );
+    assert_eq!(kit.backlog(), 0);
+}

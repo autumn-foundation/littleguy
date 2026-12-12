@@ -155,3 +155,20 @@ op plus that read.
 | One message, 65 messages | 65,347,029 | 63,251,761 (-3.2%) | The same. |
 | One message, 200 messages | 88,647,329 | 82,088,181 (-7.4%) | The same. The saving grows with the log. |
 | Memory work of one message, 200 messages | 7,654,306 | 1,111,656 (-85%) | The same. What is left encodes the parts to find what changed. |
+
+### The allocator
+
+The sixth pass, 2026-12-12, read the self cost of a run of 200 messages
+by function, not by caller. The glibc allocator took 36% of all
+instructions: `_int_malloc` 13.8%, `_int_free` 7.2%, `malloc` 5.2%,
+`malloc_consolidate` 3.5%, `free` 2.6%, `unlink_chunk` 2.0% and
+`_int_free_merge_chunk` 1.5%. DHAT counted 17 million blocks, about
+85,000 for each message. Most are the `serde_json` maps of the engine's
+replay and state decode. Its tcache holds 7 chunks of each size, so most
+calls fall through to the bins of an arena.
+
+| Path | Before |
+|---|---|
+| Start and 200 messages | 17,835,433,191 |
+| One message (`handle_op`), 200 messages | 84,046,580 |
+| One idle tick, after 200 messages | 5,062,499 |

@@ -1681,15 +1681,19 @@ async fn a_stopped_op_that_waits_for_a_decision_ends_at_once() {
         .handle_request(UID, request("s-1", "run echo hi"))
         .await;
     assert!(model.stopped.load(Ordering::SeqCst));
+    // The messages name no response: a response can carry secrets.
     assert!(
         !matches!(stopped, Response::Waiting { .. }),
-        "the op still waits: {stopped:?}"
+        "the op still waits"
     );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
     let approvals = daemon.handle_request(UID, Request::Approvals).await;
-    assert!(approval_entries(&approvals).is_empty(), "{approvals:?}");
+    assert!(approval_entries(&approvals).is_empty(), "an approval waits");
 
     // The next op runs, and no stale interrupt stops it.
     let next = daemon.handle_request(UID, request("s-2", "hello")).await;
-    assert!(matches!(next, Response::Reply { .. }), "{next:?}");
+    assert!(
+        matches!(next, Response::Reply { .. }),
+        "the next op did not reply"
+    );
 }

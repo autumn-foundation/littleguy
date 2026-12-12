@@ -265,6 +265,18 @@ fn cursor_of(message_id: &MessageId) -> String {
 /// How often the daemon drives the assistant without a message.
 pub const TICK: Duration = Duration::from_secs(1);
 
+/// The most that the engine timer may trail the armed wake while a hook
+/// answer still names the kind of the armed wake: one minute. The engine
+/// books its timer a moment after the arm, from its own clock.
+const KIND_SLACK_MS: i64 = 60_000;
+
+/// Whether the engine timer at `next_ms` is the wake armed at `armed_ms`:
+/// at that time, or after it by at most [`KIND_SLACK_MS`].
+const fn trails(armed_ms: i64, next_ms: i64) -> bool {
+    let gap = next_ms.saturating_sub(armed_ms);
+    0 <= gap && gap <= KIND_SLACK_MS
+}
+
 /// The sender id of a local user.
 ///
 /// # Errors
@@ -1324,9 +1336,11 @@ impl Daemon {
 
     /// What a read needs, as the daemon has it now.
     fn view(&self) -> reads::View {
+        let next_wake_ms = self.next_wake_ms();
         reads::View {
             owner_uid: self.owner_uid,
-            next_wake_ms: self.next_wake_ms(),
+            next_wake_kind: self.next_wake_kind(next_wake_ms),
+            next_wake_ms,
             #[cfg(feature = "ahead")]
             armed_beat_ms: self.armed_beat_ms(),
             waiting_kinds: self.waiting_kinds(),
@@ -2708,6 +2722,24 @@ impl Daemon {
         })
     }
 
+    /// The kind of the wake at `next_ms`, when the armed wake is due then
+    /// (ADR `the-next-wake-names-its-kind`). Another timer of the engine,
+    /// such as a schedule slot, has no kind here.
+    ///
+    /// The engine books its timer from its own clock, a moment after the
+    /// arm, so its time can trail the armed time. A trail up to
+    /// [`KIND_SLACK_MS`] still names the armed wake. A timer before the
+    /// armed time is another timer, such as the consolidation schedule,
+    /// so it has no kind.
+    fn next_wake_kind(&self, next_ms: Option<i64>) -> Option<&'static str> {
+        let next_ms = next_ms?;
+        self.wake
+            .as_ref()?
+            .armed_at()
+            .filter(|(at, _)| trails(at.as_millisecond(), next_ms))
+            .map(|(_, kind)| kind.label())
+    }
+
     /// The time of the armed heartbeat, in epoch milliseconds, when the
     /// engine timer aims at one (ADR `the-owner-looks-ahead`).
     #[cfg(all(feature = "ahead", feature = "heartbeat"))]
@@ -2756,8 +2788,10 @@ impl Daemon {
     /// What a hook answer says about this daemon.
     #[must_use]
     pub fn hook_status(&self) -> HookStatus {
+        let next_wake_ms = self.next_wake_ms();
         HookStatus {
-            next_wake_ms: self.next_wake_ms(),
+            next_wake_kind: self.next_wake_kind(next_wake_ms),
+            next_wake_ms,
             waiting: self.waiting(),
         }
     }
@@ -3116,6 +3150,10 @@ pub struct HookStatus {
     /// unfired timer or schedule slot (autumn-harvest #2650). A host that
     /// sleeps needs a tick from outside then.
     pub next_wake_ms: Option<i64>,
+    /// The kind of that wake, when the armed wake is due then: `heartbeat`,
+    /// `brief`, `reflection` or `follow-up` (ADR
+    /// `the-next-wake-names-its-kind`).
+    pub next_wake_kind: Option<&'static str>,
     /// What waits for the owner (ADR 0057), when the daemon has stores.
     pub waiting: Option<littleguy_stores::waiting::Waiting>,
 }
@@ -6758,6 +6796,18 @@ mod tests {
         config
     }
 
+    #[test]
+    fn only_a_timer_at_or_just_after_the_arm_takes_its_kind() {
+        assert!(trails(1_000, 1_000));
+        assert!(trails(1_000, 1_000 + KIND_SLACK_MS));
+        // An earlier timer, such as the consolidation slot, is another
+        // timer.
+        assert!(!trails(1_000, 999));
+        assert!(!trails(31_000, 1_000));
+        assert!(!trails(1_000, 1_001 + KIND_SLACK_MS));
+        assert!(!trails(i64::MIN, i64::MAX));
+    }
+
     #[cfg(all(
         any(feature = "heartbeat", feature = "reflection"),
         any(feature = "discord", feature = "sandbox")
@@ -6797,6 +6847,9 @@ mod tests {
         .with_clock(move || hand.now());
         daemon.tick().await.unwrap();
         assert_eq!(armed(&daemon), Some(utc("2026-11-14T13:00:00Z")));
+        // A hook answer names the heartbeat as the next wake (ADR
+        // `the-next-wake-names-its-kind`).
+        assert_eq!(daemon.hook_status().next_wake_kind, Some("heartbeat"));
 
         // No goal is due and no idea waits: the tick costs no model call.
         clock.set("2026-11-14T13:00:01Z");
@@ -7463,6 +7516,12 @@ mod tests {
         let (at, kind) = daemon.wake.as_ref().and_then(Wake::armed_at).unwrap();
         assert_eq!(kind, crate::wake::Kind::Followup);
         assert_eq!(at.as_millisecond(), pending[0].at_ms);
+        // A hook answer names the kind of the next wake, so zerg can show
+        // it (ADR `the-next-wake-names-its-kind`).
+        let status = daemon.hook_status();
+        let next = status.next_wake_ms.unwrap();
+        assert!(trails(at.as_millisecond(), next));
+        assert_eq!(status.next_wake_kind, Some("follow-up"));
 
         let before = model.calls.load(Ordering::SeqCst);
         clock.set(&crate::stamp::rfc3339(

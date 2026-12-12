@@ -32,6 +32,7 @@ pub mod price;
 mod recent;
 #[cfg(feature = "claude")]
 mod turn_store;
+pub mod windows;
 
 #[cfg(feature = "batch")]
 pub use batch::{BatchModel, Pace};

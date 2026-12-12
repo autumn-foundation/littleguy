@@ -173,6 +173,15 @@
             "string",
             "null"
           ]
+        },
+        "window": {
+          "description": "The context window of the main model, in tokens. With no\n`max_request_bytes`, the request cap is three bytes for each token\n(ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model\nlist of OpenRouter, then the table of lg. A model with no known\nwindow keeps the engine cap of 2 MiB.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -484,6 +493,14 @@
             "null"
           ]
         },
+        "enabled": {
+          "default": true,
+          "description": "Whether compaction runs. It is on by default. `false` turns it off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_resets": {
           "description": "The most resets of one op. When unset, it sets no bound (ADR 0034).",
           "format": "uint32",
@@ -497,6 +514,17 @@
           "default": 8192,
           "description": "The bound on the progress notes, in bytes.",
           "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "soft_percent": {
+          "default": 60,
+          "description": "A request that reaches this percent of the request cap moves the\nmask of old tool results inside the op. 60 by default. 0 turns it\noff. Under `at_percent`.",
+          "format": "uint8",
+          "maximum": 255,
           "minimum": 0,
           "type": [
             "integer",

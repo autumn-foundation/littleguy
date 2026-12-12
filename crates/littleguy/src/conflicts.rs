@@ -173,12 +173,15 @@ impl Checker {
             return Ok(());
         }
         let newer = self.record.checks_after(self.scope.as_str(), check.id)?;
-        let scored = self.scored(&check.fact, &entries).await;
-        let candidates = self
-            .candidates(&check.fact, scored)
+        // A newer entry leaves before the cut to the closest few, so it
+        // never crowds out an older one.
+        let scored = self
+            .scored(&check.fact, &entries)
+            .await
             .into_iter()
             .filter(|candidate| older(&check.fact, candidate, &newer))
-            .collect::<Vec<_>>();
+            .collect();
+        let candidates = self.candidates(&check.fact, scored);
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         if !conflict::needs_call(count) {
             return Ok(());

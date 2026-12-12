@@ -356,7 +356,9 @@ impl Held {
                     .then(|| {
                         entries
                             .iter()
-                            .find(|entry| fact_key::same_fact(entry, text))
+                            // An exact copy counts too: the tag makes it differ,
+                            // and the store below then replaces the entry.
+                            .find(|entry| *entry == text || fact_key::same_fact(entry, text))
                             .cloned()
                     })
                     .flatten();
@@ -569,21 +571,9 @@ pub async fn keep(
     // The store keeps the answer of each edit key, an error too. The key
     // names the state of the block, so a keep that failed on a full block
     // runs again once the block changed or its limit grew.
-    let blocks = store
-        .load(&scope)
+    let state = block_state(store, &scope, &entry.block)
         .await
         .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
-    let state = blocks
-        .iter()
-        .find(|block| block.label == entry.block)
-        .map_or(0, |block| {
-            let mut text = format!("{}\n", block.limit_chars);
-            for line in &block.entries {
-                text.push_str(line);
-                text.push('\n');
-            }
-            crate::fnv::fnv1a(&text)
-        });
     let key = EditKey::new(format!("held:{id}:{state:016x}"));
     store
         .apply(&scope, op, &key)
@@ -594,6 +584,31 @@ pub async fn keep(
         .decide_held(id, HeldState::Kept, now)
         .map_err(|error| error.to_string())?;
     Ok(entry)
+}
+
+/// A hash of the entries and the limit of `block`, for an edit key that
+/// must run again once the block changed. A missing block hashes to 0.
+///
+/// # Errors
+///
+/// Returns an error when the store does not load.
+pub async fn block_state(
+    store: &dyn MemoryStore,
+    scope: &MemoryScope,
+    block: &str,
+) -> Result<u64, AgentError> {
+    let blocks = store.load(scope).await?;
+    Ok(blocks
+        .iter()
+        .find(|each| each.label == block)
+        .map_or(0, |each| {
+            let mut text = format!("{}\n", each.limit_chars);
+            for line in &each.entries {
+                text.push_str(line);
+                text.push('\n');
+            }
+            crate::fnv::fnv1a(&text)
+        }))
 }
 
 /// Drops the held entry `id`.

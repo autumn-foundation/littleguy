@@ -502,3 +502,23 @@ async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
         .unwrap();
     assert_eq!(kit.entries("memory").await, vec![String::from("bbbb")]);
 }
+
+#[tokio::test]
+async fn tag_holds_an_exact_copy_of_a_clean_fact() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.mark.see();
+    // The tag would make the copy differ, and the store below would then
+    // replace the clean fact with the tagged one.
+    assert!(
+        kit.held(OutsidePolicy::Tag)
+            .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:2"))
+            .await
+            .is_err()
+    );
+    assert_eq!(kit.entries("memory").await, vec![String::from(FACT)]);
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 1);
+}

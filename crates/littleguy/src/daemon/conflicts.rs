@@ -88,7 +88,13 @@ impl Daemon {
             text: littleguy_core::conflict::without_date(&end.entry),
         };
         let scope = autumn_harvest_agent::memory::MemoryScope::new(end.scope.clone());
-        let key = autumn_harvest_agent::memory::EditKey::new(format!("restore:{id}"));
+        // The key names the state of the block, so a restore that failed on
+        // a full block runs again once there is room.
+        let state = match crate::held::block_state(store.as_ref(), &scope, &end.block).await {
+            Ok(state) => state,
+            Err(error) => return refused(format!("end {id} did not restore: {error}")),
+        };
+        let key = autumn_harvest_agent::memory::EditKey::new(format!("restore:{id}:{state:016x}"));
         if let Err(error) = store.apply(&scope, add, &key).await {
             return refused(format!("end {id} did not restore: {error}"));
         }

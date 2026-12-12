@@ -355,3 +355,29 @@ async fn a_fact_that_ends_during_the_call_ends_nothing() {
     );
     assert_eq!(kit.backlog(), 0);
 }
+
+#[tokio::test]
+async fn newer_entries_never_crowd_out_an_older_candidate() {
+    let newer: Vec<String> = (0..6)
+        .map(|n| format!("mark | home {n} is in | Rome (2026-12-12) [episodes: 1:s{n}]"))
+        .collect();
+    let older = "mark | resides in | Paris (2026-12-01) [episodes: 1:s9]";
+    let mut all: Vec<&str> = vec![older, ROME];
+    all.extend(newer.iter().map(String::as_str));
+    let kit = Kit::with(&all).await;
+    kit.enqueue(ROME);
+    for entry in &newer {
+        kit.enqueue(entry);
+    }
+    let model = Scripted::answering("[]");
+    let mut checker = kit.checker(&model);
+    checker.floor = 0.1;
+    checker.checks = 1;
+    checker.run().await.unwrap();
+    let sent = model.last.lock().unwrap().clone();
+    assert!(
+        sent.contains("Paris"),
+        "the older entry is a candidate: {sent}"
+    );
+    assert!(!sent.contains("home 0"), "a newer entry is none: {sent}");
+}

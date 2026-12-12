@@ -83,7 +83,8 @@ follows the window and clears with a new conversation.
   the zerg inbox (zerg ADR 0011) shows it. The council never decides one:
   each held entry is outside text by definition. Keep applies the edit
   as an owner request, with no labels, so the kept entry is clean. Drop
-  ends the held entry. A held entry that nobody answers ends after 30 days. Each end keeps the history in AletheiaDB.
+  ends the held entry. A held entry that nobody answers ends after 30
+  days. Each end keeps the history in AletheiaDB.
   Protocol requests: `memory_held`, `memory_keep`, `memory_drop`. CLI:
   `lg memory held`, `lg memory keep <id>`, `lg memory drop <id>`.
 - **The model is told.** The `memory` tool answers a held write with "held
@@ -97,7 +98,10 @@ follows the window and clears with a new conversation.
   quotes outside text.
 - **`[memory] outside` picks the policy.** `"hold"` is the default and
   holds as above. `"tag"` writes the entry into the block, and adds
-  ` [outside]` to its text, so the model sees the source. Under `"tag"`,
+  ` [outside]` to its text, so the model sees the source. In a fact, the
+  tag goes before ` [episodes: ...]`, beside the date of ADR
+  `a-fact-ends-what-it-makes-false`, so the fact keeps its shape. Under
+  `"tag"`,
   a marked replace or remove of a clean entry is still held, the
   same-key replace of `Superseding` too. So a tag never lets a page end
   a true entry (ADR `a-fact-ends-what-it-makes-false`). `"off"` writes

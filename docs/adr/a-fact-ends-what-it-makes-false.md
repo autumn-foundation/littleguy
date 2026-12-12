@@ -43,10 +43,15 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
 
 - **Each entry has its date.** `Superseding` adds ` (YYYY-MM-DD)` to the
   text of each add and replace of the `memory` and the `user` block: the
-  day of the write, in the zone of `[memory] timezone` (ADR 0065). The
-  key of a fact ends at its second `|`, so the date never changes a key.
-  The model reads the date in each entry and copies it with the entry
-  when it edits one.
+  day of the write, in the zone of `[memory] timezone` (ADR 0065). In a
+  fact, the date goes before ` [episodes: ...]`, after the object:
+  `Mark | lives in | Rome (2026-12-11) [episodes: ...]`. So the entry
+  still ends with `]`, and `fact_key::is_fact` still knows it. An entry
+  with no episode list takes the date at its end. The key of a fact ends
+  at its second `|`, so the date never changes a key. A test checks that
+  a dated fact is a fact, keeps its key, and shows in the known facts of
+  the next pass. The model reads the date in each entry and copies it
+  with the entry when it edits one.
 - **The pass ends what a new fact makes false.** After the engine writes
   the facts of a pass, a check runs for each fact that the pass added or
   replaced:

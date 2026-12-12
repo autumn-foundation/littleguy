@@ -144,7 +144,11 @@ impl Daemon {
     /// Sends the eval task the settings of the config that runs now.
     pub(super) fn send_eval_settings(&self) {
         if let Some(link) = &self.skill_evals {
-            link.update(&self.kit.config, self.skills_dir());
+            link.update(
+                &self.kit.config,
+                self.config_text.as_deref(),
+                self.skills_dir(),
+            );
         }
     }
 

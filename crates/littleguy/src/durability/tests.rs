@@ -1163,6 +1163,26 @@ async fn a_lapse_holds_the_sprite_until_its_cap() {
 }
 
 #[tokio::test]
+async fn a_pass_of_the_watch_holds_only_under_the_lapse_cap() {
+    assert!(pass_holds(None), "a serving host holds each pass");
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    assert!(pass_holds(Some(&hold)), "a lapse under its cap holds");
+    let mut now = start;
+    for _ in 0..30 {
+        now += FENCE_POLL;
+        hold.poll(now);
+    }
+    assert!(
+        !pass_holds(Some(&hold)),
+        "a lapse past its cap holds no pass, so zerg down lets the Sprite pause"
+    );
+    now += Duration::from_secs(600);
+    hold.poll(now);
+    assert!(pass_holds(Some(&hold)), "the next wake holds again");
+}
+
+#[tokio::test]
 async fn a_pause_gives_the_next_wake_a_hold_of_its_own() {
     let start = Instant::now();
     let mut hold = LapseHold::start(start);

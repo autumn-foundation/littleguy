@@ -1558,7 +1558,6 @@
               "type": "null"
             }
           ],
-          "default": "typed",
           "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `shell` waits for `run_code` in a\nproject (autumn-harvest issue #2952), so the config refuses it now."
         }
       },

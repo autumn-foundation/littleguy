@@ -66,7 +66,6 @@ fn defaults() -> Vec<KeyValue> {
         ),
         (&["plan", "enabled"], json!(true)),
         (&["plan", "ops"], json!("all")),
-        (&["projects", "tools"], json!("typed")),
         (&["research", "concurrency"], json!(1)),
         (&["discord", "pairing"], json!(true)),
         (&["slack", "pairing"], json!(true)),

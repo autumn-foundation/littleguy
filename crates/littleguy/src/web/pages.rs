@@ -127,7 +127,13 @@ pub fn routes() -> Vec<autumn_web::Route> {
 /// The route of the Ahead page (ADR `the-owner-looks-ahead`).
 #[cfg(feature = "ahead")]
 fn ahead_routes() -> Vec<autumn_web::Route> {
-    routes![ahead::ahead_page]
+    let page = routes![ahead::ahead_page];
+    #[cfg(feature = "ahead-ics")]
+    let page = page
+        .into_iter()
+        .chain(routes![ahead::ahead_calendar])
+        .collect();
+    page
 }
 
 /// No Ahead page in a build without the look-ahead list.

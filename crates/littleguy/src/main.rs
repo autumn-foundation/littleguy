@@ -28,6 +28,8 @@
 //! Each integration is a cargo feature ([`features`]). A config that needs
 //! a feature that this build leaves out fails at start.
 
+#[cfg(feature = "ahead-ics")]
+mod ahead_ics;
 mod approvals;
 #[cfg(feature = "trajectory")]
 mod atif;
@@ -219,6 +221,11 @@ enum Command {
         /// The window in hours, up to 168.
         #[arg(long, default_value_t = littleguy_core::ahead::DEFAULT_HOURS)]
         hours: u32,
+        /// Print the list as an iCalendar file, one event for each wake,
+        /// for a calendar to import (ADR `the-owner-adds-ahead-to-a-calendar`).
+        #[cfg(feature = "ahead-ics")]
+        #[arg(long)]
+        ics: bool,
     },
     /// Show what the assistant did on its own lately: a tally of each kind
     /// of tick, how many ended with no model call, and the newest ticks
@@ -2171,6 +2178,25 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     Ok(ok)
 }
 
+/// Prints the Ahead list of the next `hours` as an iCalendar file. A
+/// refusal of the daemon goes to the error stream, so the output stays a
+/// file or nothing.
+#[cfg(feature = "ahead-ics")]
+async fn ahead_calendar(socket: &Path, hours: u32) -> Result<bool> {
+    let response = client::send(socket, &Request::Ahead { hours: Some(hours) }).await?;
+    if let Response::Ahead {
+        now_ms, entries, ..
+    } = &response
+    {
+        print!("{}", ahead_ics::calendar(*now_ms, entries));
+        Ok(true)
+    } else {
+        let (text, _) = client::render(&response);
+        eprintln!("{text}");
+        Ok(false)
+    }
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
@@ -2214,7 +2240,9 @@ async fn run(cli: Cli) -> Result<bool> {
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
-        Command::Ahead { hours } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
+        #[cfg(feature = "ahead-ics")]
+        Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
+        Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
@@ -2459,11 +2487,27 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Ahead { hours } => assert_eq!(hours, 6),
+            Command::Ahead { hours, .. } => assert_eq!(hours, 6),
             _ => panic!("not ahead"),
         }
         match Cli::try_parse_from(["lg", "ahead"]).unwrap().command {
-            Command::Ahead { hours } => assert_eq!(hours, 48),
+            Command::Ahead { hours, .. } => assert_eq!(hours, 48),
+            _ => panic!("not ahead"),
+        }
+    }
+
+    #[cfg(feature = "ahead-ics")]
+    #[test]
+    fn ahead_prints_a_calendar_on_ask() {
+        match Cli::try_parse_from(["lg", "ahead", "--ics", "--hours", "168"])
+            .unwrap()
+            .command
+        {
+            Command::Ahead { hours, ics } => assert_eq!((hours, ics), (168, true)),
+            _ => panic!("not ahead"),
+        }
+        match Cli::try_parse_from(["lg", "ahead"]).unwrap().command {
+            Command::Ahead { ics, .. } => assert!(!ics, "the table is the default"),
             _ => panic!("not ahead"),
         }
     }

@@ -1123,6 +1123,32 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
 }
 
+#[cfg(feature = "ahead-ics")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ahead_list_leaves_as_a_calendar_file() {
+    let mut config = config(false);
+    config.tools.plans = true;
+    config.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 8 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from(littleguy_core::config::DEFAULT_BRIEF_PROMPT),
+        to: None,
+    });
+    let rig = rig(&config).await;
+    rig.client.get("/ahead.ics").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let page = rig.client.get("/ahead?hours=24").send().await;
+    page.assert_selector_count("a#calendar[href=\"/ahead.ics?hours=24\"][download]", 1);
+    let file = rig.client.get("/ahead.ics?hours=168").send().await;
+    file.assert_status(200);
+    file.assert_header_contains("content-type", "text/calendar");
+    file.assert_header_contains("content-disposition", "littleguy-ahead.ics");
+    let text = file.text();
+    assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
+    assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
+    assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+}
+
 #[cfg(feature = "lately")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {

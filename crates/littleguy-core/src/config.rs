@@ -2081,17 +2081,22 @@ impl CompactionConfig {
     ///
     /// A derived cap of a small window can leave less room than the notes
     /// ask for. The engine then resets with no save turn, and the op loses
-    /// its notes. So the notes shrink to the room that is left, down to
-    /// [`MIN_FITTED_NOTES_BYTES`]. With less room, compaction is off.
+    /// its notes. So the notes shrink, down to [`MIN_FITTED_NOTES_BYTES`].
+    /// With less room, compaction is off.
+    ///
+    /// A request grows by whole tool rounds, so it passes the mark by more
+    /// than one byte. The notes take at most half of the room above the
+    /// mark. The other half takes the overshoot of the last round.
     #[must_use]
     pub fn fitted(self, cap: u64) -> Option<Self> {
         let notice = crate::compaction::notice_bytes();
-        if crate::compaction::save_turn_fits(cap, self.at_percent, self.notes_bytes, notice) {
-            return Some(self);
-        }
         let due = crate::compaction::due_bytes(cap, self.at_percent);
         let room = cap.saturating_sub(due).saturating_sub(u64::from(notice));
-        let notes_bytes = u32::try_from(room).unwrap_or(u32::MAX);
+        let half = u32::try_from(room / 2).unwrap_or(u32::MAX);
+        if self.notes_bytes <= half {
+            return Some(self);
+        }
+        let notes_bytes = half;
         (notes_bytes >= MIN_FITTED_NOTES_BYTES).then_some(Self {
             notes_bytes,
             ..self
@@ -6246,6 +6251,21 @@ mod tests {
         ));
         // A cap with no room for the least notes turns compaction off.
         assert_eq!(defaults.fitted(2_000), None);
+    }
+
+    #[test]
+    fn fitted_notes_leave_headroom_past_the_mark() {
+        // A tool round overshoots the mark. The save turn must still fit.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = CompactionConfig::default().fitted(small).unwrap();
+        let due = crate::compaction::due_bytes(small, fitted.at_percent);
+        let notice = u64::from(crate::compaction::notice_bytes());
+        let notes = u64::from(fitted.notes_bytes);
+        let overshoot = small - due - notice - notes;
+        assert!(
+            overshoot >= notes,
+            "a request past the mark by {notes} bytes still saves: {overshoot}"
+        );
     }
 
     #[test]

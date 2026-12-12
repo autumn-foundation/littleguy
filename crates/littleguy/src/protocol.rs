@@ -267,6 +267,14 @@ pub enum Request {
         /// The held entry.
         id: i64,
     },
+    /// The entries that a newer fact ended in the last 30 days, newest
+    /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
+    MemoryEnded,
+    /// Write the ended entry `id` into its block again. Only the owner may.
+    MemoryRestore {
+        /// The end, from `memory_ended`.
+        id: i64,
+    },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
@@ -847,6 +855,24 @@ pub struct HeldItem {
     pub digest: String,
 }
 
+/// One entry that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndItem {
+    /// The id, for `memory_restore`.
+    pub id: i64,
+    /// The label of the block.
+    pub block: String,
+    /// The entry that ended.
+    pub entry: String,
+    /// The fact that ended it.
+    pub ended_by: String,
+    /// When it ended, in epoch milliseconds.
+    pub at_ms: i64,
+    /// Whether the owner restored it.
+    pub restored: bool,
+}
+
 /// One hit of a `recall` (ADR 0061). It is the row of the `recall` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallHit {
@@ -1351,6 +1377,11 @@ pub enum Response {
     MemoryHeld {
         /// Each entry. Its text is outside text.
         entries: Vec<HeldItem>,
+    },
+    /// The entries that a newer fact ended, newest first.
+    MemoryEnded {
+        /// Each end.
+        ends: Vec<EndItem>,
     },
     /// The SQL profile of this process (ADR sql-profiling).
     SqlProfile {
@@ -1884,6 +1915,8 @@ mod tests {
                 digest: String::from("ef56"),
             },
             Request::MemoryDrop { id: 6 },
+            Request::MemoryEnded,
+            Request::MemoryRestore { id: 7 },
         ] {
             let line = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);

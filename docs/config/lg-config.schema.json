@@ -1196,6 +1196,23 @@
             "null"
           ]
         },
+        "conflict_checks": {
+          "description": "The most new facts that the check after one consolidation pass\nreads. The rest wait for the next pass. When unset, 20.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "conflict_floor": {
+          "description": "The similarity floor, from 0 to 1, of an older entry that a new\nfact may make false (ADR `a-fact-ends-what-it-makes-false`). The\ncheck asks a model only about an entry over it. When unset, 0.55.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "consolidate": {
           "default": "0 3 * * *",
           "description": "The cron expression of the consolidation pass, five fields.",

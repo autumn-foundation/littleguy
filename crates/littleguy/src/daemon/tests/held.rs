@@ -6,7 +6,7 @@ use super::*;
 fn held(response: &Response) -> Vec<crate::protocol::HeldItem> {
     match response {
         Response::MemoryHeld { entries } => entries.clone(),
-        other => panic!("the response is not the held list: {other:?}"),
+        _ => panic!("the response is not the held list"),
     }
 }
 
@@ -118,4 +118,52 @@ async fn off_writes_as_before() {
         .handle_request(UID, request("m-2", "remember a page said so"))
         .await;
     assert_eq!(notes(&db), vec![String::from("a page said so")]);
+}
+
+/// An end that was wrong costs one restore (ADR
+/// `a-fact-ends-what-it-makes-false`).
+#[cfg(feature = "fact-conflicts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_lists_the_ends_and_restores_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "remember Mark lives in Rome"))
+        .await;
+    let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let id = stores
+        .record_end(
+            "agent:assistant/mark",
+            "memory",
+            "Mark goes to the gym in Paris (2026-12-01)",
+            "Mark lives in Rome",
+            now,
+        )
+        .unwrap();
+    let Response::MemoryEnded { ends } = daemon.handle_request(UID, Request::MemoryEnded).await
+    else {
+        panic!("no ends");
+    };
+    assert_eq!((ends.len(), ends[0].id, ends[0].restored), (1, id, false));
+    let restored = daemon
+        .handle_request(UID, Request::MemoryRestore { id })
+        .await;
+    assert!(matches!(&restored, Response::MemoryEnded { ends } if ends[0].restored));
+    assert_eq!(
+        notes(&db),
+        vec![
+            String::from("Mark lives in Rome"),
+            String::from("Mark goes to the gym in Paris")
+        ]
+    );
+    let again = daemon
+        .handle_request(UID, Request::MemoryRestore { id })
+        .await;
+    assert!(
+        matches!(again, Response::Error { .. }),
+        "a restore runs once"
+    );
 }

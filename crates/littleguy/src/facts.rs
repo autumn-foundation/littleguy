@@ -44,7 +44,9 @@ pub const RULE: &str = "littleguy keeps one current fact for each subject and re
 fact with the subject and the relation of a known fact replaces it, and the old fact stays in \
 the history. So when a known fact changed, reuse its exact subject and relation. When a \
 subject has more than one object for one relation, as with likes, write one fact whose object \
-holds them all, the known ones too. Do not repeat a known fact that did not change.";
+holds them all, the known ones too. Do not repeat a known fact that did not change. When a \
+known fact means the same as the new one with other words, reuse the words of the known fact. \
+A date in parentheses is the day an entry was written: never write one yourself.";
 
 /// The text of a message: its text parts, joined.
 fn text_of(message: &ChatMessage) -> String {
@@ -284,13 +286,45 @@ impl AgentModel for PassModel {
 #[derive(Debug)]
 pub struct Superseding {
     inner: Arc<dyn MemoryStore>,
+    /// The date of each entry and the backlog of the conflict check (ADR
+    /// `a-fact-ends-what-it-makes-false`).
+    dating: Option<Dating>,
+}
+
+/// What dates each entry and keeps the backlog of the conflict check.
+#[derive(Debug, Clone)]
+pub struct Dating {
+    /// The zone of the date: `[memory] timezone`.
+    pub zone: jiff::tz::TimeZone,
+    /// The store of the backlog.
+    pub record: Arc<littleguy_stores::SqliteStores>,
 }
 
 /// `store` with each newer fact replacing the older one.
 #[must_use]
 pub fn wrap_store(store: Arc<dyn MemoryStore>) -> Arc<dyn MemoryStore> {
-    Arc::new(Superseding { inner: store })
+    Arc::new(Superseding {
+        inner: store,
+        dating: None,
+    })
 }
+
+/// `store` with each newer fact replacing the older one, each entry of the
+/// `memory` and the `user` block dated, and each fact of a pass in the
+/// backlog of the conflict check.
+#[must_use]
+pub fn wrap_dated(store: Arc<dyn MemoryStore>, dating: Dating) -> Arc<dyn MemoryStore> {
+    Arc::new(Superseding {
+        inner: store,
+        dating: Some(dating),
+    })
+}
+
+/// The blocks whose entries take a date.
+const DATED_BLOCKS: [&str; 2] = ["memory", "user"];
+
+/// The prefix of the edit keys of a consolidation pass in the engine.
+const PASS_KEY: &str = "consolidate:";
 
 impl Superseding {
     /// The edit that `op` becomes: a replace of the current fact of its
@@ -344,7 +378,53 @@ impl Superseding {
         labels: &BTreeSet<String>,
     ) -> Result<MemoryBlock, AgentError> {
         let op = self.edit(scope, &op).await?.unwrap_or(op);
-        self.inner.apply_labelled(scope, op, key, labels).await
+        let Some(dating) = &self.dating else {
+            return self.inner.apply_labelled(scope, op, key, labels).await;
+        };
+        let now = jiff::Timestamp::now();
+        let op = dated(
+            op,
+            &now.to_zoned_datetime(dating.zone.clone())
+                .date()
+                .to_string(),
+        );
+        let fact = match &op {
+            MemoryOp::Add { block, text } | MemoryOp::Replace { block, text, .. }
+                if key.as_str().starts_with(PASS_KEY) && fact_key::is_fact(text) =>
+            {
+                Some((block.clone(), text.clone()))
+            }
+            _ => None,
+        };
+        let block = self.inner.apply_labelled(scope, op, key, labels).await?;
+        if let Some((label, text)) = fact
+            && block.entries.contains(&text)
+            && let Err(error) =
+                dating
+                    .record
+                    .enqueue_check(scope.as_str(), &label, &text, now.as_millisecond())
+        {
+            tracing::warn!(%error, "a new fact skips its conflict check");
+        }
+        Ok(block)
+    }
+}
+
+/// `op` with the date `date` on its new text, in a dated block.
+fn dated(op: MemoryOp, date: &str) -> MemoryOp {
+    match op {
+        MemoryOp::Add { block, text } if DATED_BLOCKS.contains(&block.as_str()) => MemoryOp::Add {
+            text: littleguy_core::conflict::with_date(&text, date),
+            block,
+        },
+        MemoryOp::Replace { block, old, text } if DATED_BLOCKS.contains(&block.as_str()) => {
+            MemoryOp::Replace {
+                text: littleguy_core::conflict::with_date(&text, date),
+                block,
+                old,
+            }
+        }
+        op => op,
     }
 }
 

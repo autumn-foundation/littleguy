@@ -49,6 +49,7 @@ pub mod approvals;
 pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
+pub mod conflict;
 #[cfg(feature = "history")]
 pub mod conversations;
 #[cfg(feature = "council")]
@@ -91,7 +92,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -406,6 +407,24 @@ CREATE TABLE IF NOT EXISTS held_entries (
     decided_ms INTEGER,
     UNIQUE (scope, edit_key)
 );
+CREATE TABLE IF NOT EXISTS fact_checks (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope  TEXT NOT NULL,
+    block  TEXT NOT NULL,
+    fact   TEXT NOT NULL,
+    at_ms  INTEGER NOT NULL,
+    errors INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (scope, block, fact)
+);
+CREATE TABLE IF NOT EXISTS fact_ends (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       TEXT NOT NULL,
+    block       TEXT NOT NULL,
+    entry       TEXT NOT NULL,
+    ended_by    TEXT NOT NULL,
+    at_ms       INTEGER NOT NULL,
+    restored_ms INTEGER
+);
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
@@ -430,6 +449,7 @@ CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
 CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
 CREATE INDEX IF NOT EXISTS held_entries_at ON held_entries (at_ms);
 CREATE INDEX IF NOT EXISTS episode_marks_at ON episode_marks (at_ms);
+CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 ";
 
 /// An error that opens no store.
@@ -459,7 +479,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 29] = [
+const TABLES: [&str; 31] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -489,6 +509,8 @@ const TABLES: [&str; 29] = [
     "memory_left",
     "episode_marks",
     "held_entries",
+    "fact_checks",
+    "fact_ends",
 ];
 
 /// Where the stores get a connection.

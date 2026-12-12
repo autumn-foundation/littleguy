@@ -47,6 +47,8 @@ mod client;
 mod clock;
 #[cfg(feature = "self-debug")]
 mod config_view;
+#[cfg(feature = "fact-conflicts")]
+mod conflicts;
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod daemon;
@@ -301,7 +303,8 @@ enum Command {
         /// The most nodes of a list.
         #[arg(long)]
         limit: Option<u64>,
-        /// List, keep or drop the memory writes that wait for you.
+        /// List, keep or drop the memory writes that wait for you, or list
+        /// and restore the entries that a newer fact ended.
         #[command(subcommand)]
         held: Option<HeldCommand>,
     },
@@ -519,7 +522,8 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
 }
 
 /// The memory writes from outside text that wait for the owner (ADR
-/// `outside-text-is-held-apart`).
+/// `outside-text-is-held-apart`), and the entries that a newer fact ended
+/// (ADR `a-fact-ends-what-it-makes-false`).
 #[derive(Debug, Subcommand)]
 enum HeldCommand {
     /// List the writes that wait, oldest first.
@@ -534,6 +538,13 @@ enum HeldCommand {
         /// The held id, from `lg memory held`.
         id: i64,
     },
+    /// List the entries that a newer fact ended in the last 30 days.
+    Ended,
+    /// Write an ended entry into its block again.
+    Restore {
+        /// The end id, from `lg memory ended`.
+        id: i64,
+    },
 }
 
 /// Runs one `lg memory held` command. A keep prints the write and keeps it
@@ -542,6 +553,8 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
     let id = match command {
         HeldCommand::Held => return ask(socket, &Request::MemoryHeld).await,
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
+        HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
+        HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
         HeldCommand::Keep { id } => id,
     };
     let listing = client::send(socket, &Request::MemoryHeld).await?;

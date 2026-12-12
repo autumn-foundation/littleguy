@@ -14,6 +14,7 @@ pub mod code_text;
 pub mod colleague;
 pub mod compaction;
 pub mod config;
+pub mod conflict;
 pub mod embed;
 pub mod fact_key;
 pub mod find;

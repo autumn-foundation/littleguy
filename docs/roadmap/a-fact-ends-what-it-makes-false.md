@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 Each memory entry shows its date, and the nightly pass ends an older entry

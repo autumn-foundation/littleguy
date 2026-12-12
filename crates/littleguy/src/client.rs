@@ -198,6 +198,26 @@ pub fn render_held_item(item: &crate::protocol::HeldItem) -> String {
     line
 }
 
+/// What `lg memory ended` prints: each end, newest first.
+fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
+    if ends.is_empty() {
+        return String::from("no fact ended in the last 30 days");
+    }
+    ends.iter()
+        .map(|end| {
+            let at = jiff::Timestamp::from_millisecond(end.at_ms)
+                .map(|at| at.strftime("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let restored = if end.restored { ", restored" } else { "" };
+            format!(
+                "end {} ({}, {at}{restored}): {} -- ended by: {}",
+                end.id, end.block, end.entry, end.ended_by
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// What `lg recall` prints: one line per hit, best first.
 fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     if hits.is_empty() {
@@ -382,6 +402,7 @@ pub fn render(response: &Response) -> (String, bool) {
         ),
         Response::MemoryLeft { entries } => (render_left(entries), true),
         Response::MemoryHeld { entries } => (render_held(entries), true),
+        Response::MemoryEnded { ends } => (render_ended(ends), true),
         Response::Recalled { hits } => (render_recalled(hits), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {

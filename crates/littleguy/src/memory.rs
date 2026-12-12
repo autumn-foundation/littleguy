@@ -133,6 +133,7 @@ impl Stores {
     /// The SQLite stores that keep the record beside the memory: the marks
     /// of the episodes and the held entries (ADR
     /// `outside-text-is-held-apart`).
+    #[cfg(feature = "held-memory")]
     #[must_use]
     pub fn record(&self) -> Arc<SqliteStores> {
         match self {
@@ -146,6 +147,10 @@ impl Stores {
 /// A hook that reads each consolidation pass before the model answers it.
 pub trait PassNote: Send + Sync + std::fmt::Debug {
     /// Reads the request of a pass.
+    #[cfg_attr(
+        not(feature = "fact-overwrite"),
+        expect(dead_code, reason = "only the keyed model reads a pass")
+    )]
     fn note(&self, request: &autumn_harvest_agent::ChatRequest);
 }
 
@@ -226,14 +231,21 @@ pub fn harness(
     stores: Stores,
     db: &Path,
     held: Option<HeldParts>,
+    zone: &str,
 ) -> AgentHarness {
     let (memory, episodes): (
         Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
         Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
     ) = match stores {
-        Stores::Sqlite(stores) => (superseding(recorded(stores.clone(), &stores)), stores),
+        Stores::Sqlite(stores) => (
+            superseding(recorded(stores.clone(), &stores), &stores, zone),
+            stores,
+        ),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => (superseding(recorded(stores.clone(), &log)), stores),
+        Stores::Aletheia(stores, log) => (
+            superseding(recorded(stores.clone(), &log), &log, zone),
+            stores,
+        ),
     };
     let (memory, episodes) = holding(memory, episodes, held);
     harness
@@ -246,11 +258,11 @@ pub fn harness(
 /// keep writes here (ADR `outside-text-is-held-apart`).
 #[cfg(feature = "held-memory")]
 #[must_use]
-pub fn written(stores: &Stores) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
     match stores {
-        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores)),
+        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log)),
+        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
     }
 }
 
@@ -287,17 +299,36 @@ fn holding(
 /// `memory`, in which a newer fact replaces the older one of its subject
 /// and relation (ADR `a-newer-fact-replaces-the-older`). It wraps the
 /// record, so the record keeps each fact that a newer one replaces.
+///
+/// With the `fact-conflicts` feature, it also dates each entry in the zone
+/// `zone` and keeps the backlog of the conflict check in `log` (ADR
+/// `a-fact-ends-what-it-makes-false`).
 #[cfg(feature = "fact-overwrite")]
 fn superseding(
     memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    log: &Arc<SqliteStores>,
+    zone: &str,
 ) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
-    crate::facts::wrap_store(memory)
+    if cfg!(feature = "fact-conflicts") {
+        let zone = jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC);
+        crate::facts::wrap_dated(
+            memory,
+            crate::facts::Dating {
+                zone,
+                record: Arc::clone(log),
+            },
+        )
+    } else {
+        crate::facts::wrap_store(memory)
+    }
 }
 
 /// A build without the feature adds each fact as it comes.
 #[cfg(not(feature = "fact-overwrite"))]
 fn superseding(
     memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    _log: &Arc<SqliteStores>,
+    _zone: &str,
 ) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
     memory
 }

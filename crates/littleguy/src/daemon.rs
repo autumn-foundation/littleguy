@@ -504,7 +504,7 @@ pub fn harness(
     }
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
-        harness = crate::memory::harness(harness, stores, db, held);
+        harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
     if let Some(delivery) = brief {
@@ -1118,6 +1118,14 @@ pub struct Daemon {
     /// When the held memory writes last expired (ADR
     /// `outside-text-is-held-apart`).
     held_expired_at: Option<Timestamp>,
+    /// The conflict check that runs beside the loop, and the time of the
+    /// newest fact of the backlog that it started for (ADR
+    /// `a-fact-ends-what-it-makes-false`).
+    #[cfg(feature = "fact-conflicts")]
+    conflict_check: Option<(tokio::task::JoinHandle<()>, i64)>,
+    /// When the tick last looked at the backlog of the conflict check.
+    #[cfg(feature = "fact-conflicts")]
+    conflicts_seen: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
     /// The reader of the committed state of the assistant. It keeps what
@@ -1320,6 +1328,10 @@ impl Daemon {
             rolls: 0,
             purged_at: None,
             held_expired_at: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflict_check: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflicts_seen: None,
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
@@ -1567,6 +1579,7 @@ impl Daemon {
             | Request::Notes
             | Request::MemoryLeft
             | Request::MemoryHeld
+            | Request::MemoryEnded
             | Request::SqlProfile
             | Request::Ahead { .. }
             | Request::Lately { .. }
@@ -1586,7 +1599,18 @@ impl Daemon {
                 })
             }
             request @ (Request::MemoryKeep { .. } | Request::MemoryDrop { .. }) => {
-                self.held_request(request).await
+                #[cfg(feature = "held-memory")]
+                let response = self.held_request(request).await;
+                #[cfg(not(feature = "held-memory"))]
+                let response = held::refused(&request);
+                response
+            }
+            Request::MemoryRestore { id } => {
+                #[cfg(feature = "fact-conflicts")]
+                let response = self.restore_end(id).await;
+                #[cfg(not(feature = "fact-conflicts"))]
+                let response = conflicts::refused(id);
+                response
             }
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
@@ -2944,6 +2968,8 @@ impl Daemon {
             tracing::warn!(error = %format!("{error:#}"), "the purge of the ended runs failed");
         }
         self.expire_held((self.clock)());
+        #[cfg(feature = "fact-conflicts")]
+        self.check_conflicts((self.clock)());
         Ok(())
     }
 }
@@ -4197,6 +4223,7 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
 #[cfg(feature = "council")]
@@ -6520,10 +6547,17 @@ mod tests {
         let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(db)).unwrap();
         let scope = MemoryScope::new("agent:assistant/mark");
         let blocks = futures_ready(stores.load(&scope)).unwrap();
+        // Each entry takes its date (ADR `a-fact-ends-what-it-makes-false`).
         blocks
             .into_iter()
             .find(|block| block.label == "memory")
-            .map(|block| block.entries)
+            .map(|block| {
+                block
+                    .entries
+                    .iter()
+                    .map(|entry| littleguy_core::conflict::without_date(entry))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -6557,7 +6591,10 @@ mod tests {
         let mut daemon =
             Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
         let recall = daemon.handle_request(UID, request("m-2", "recall")).await;
-        assert_eq!(reply_text(&recall), "I know: Mark drinks tea");
+        assert_eq!(
+            littleguy_core::conflict::without_date(reply_text(&recall)),
+            "I know: Mark drinks tea"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6722,7 +6759,9 @@ mod tests {
         let passes = model.passes.lock().unwrap().clone();
         assert_eq!(passes.len(), 2);
         assert!(passes[0].contains("(none)"));
-        assert!(passes[1].contains(&format!("<fact>{}</fact>", first[0])));
+        // The known fact shows with its date (ADR
+        // `a-fact-ends-what-it-makes-false`).
+        assert!(passes[1].contains("<fact>Mark | lives in | Paris ("));
         assert!(passes[1].contains(crate::facts::RULE));
 
         #[cfg(feature = "memory-cleanup")]
@@ -6731,8 +6770,12 @@ mod tests {
                 littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
             let left = stores.memory_left(10).unwrap();
             assert_eq!(left.len(), 1, "{left:?}");
-            assert_eq!(left[0].entry, first[0]);
-            assert_eq!(left[0].replaced_by.as_deref(), Some(second[0].as_str()));
+            let plain = |text: &str| littleguy_core::conflict::without_date(text);
+            assert_eq!(plain(&left[0].entry), first[0]);
+            assert_eq!(
+                left[0].replaced_by.as_deref().map(plain),
+                Some(second[0].clone())
+            );
         }
     }
 
@@ -7211,7 +7254,8 @@ mod tests {
         // The next op reads the block again, so it already holds the fact.
         let recall = daemon.handle_request(UID, request("r-2", "recall")).await;
         // The assertion prints no reply, so a failure logs no conversation.
-        assert!(reply_text(&recall).contains(&pass.facts[0]));
+        let said = littleguy_core::conflict::without_date(reply_text(&recall));
+        assert!(said.contains(&pass.facts[0]));
     }
 
     #[cfg(feature = "reflection")]

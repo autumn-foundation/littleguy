@@ -104,7 +104,7 @@ impl Daemon {
         let decided = match request {
             Request::MemoryKeep { id, digest } => {
                 // The keep writes below the hold, so it is not held again.
-                let store = crate::memory::written(&stores);
+                let store = crate::memory::written(&stores, &self.kit.config.memory.timezone);
                 crate::held::keep(&record, store.as_ref(), id, &digest)
                     .await
                     .map(|_| ())
@@ -118,20 +118,9 @@ impl Daemon {
         }
     }
 
-    /// A build without held memory refuses each decision.
-    #[cfg(not(feature = "held-memory"))]
-    #[expect(
-        clippy::unused_async,
-        clippy::unnecessary_wraps,
-        reason = "the build with held memory writes the store"
-    )]
-    pub(super) async fn held_request(&mut self, _request: Request) -> Result<Response> {
-        Ok(Response::Error { message: off() })
-    }
-
     /// The memory stores of the assistant, when the memory is on and open.
     #[cfg(feature = "held-memory")]
-    fn memory_stores(&mut self) -> Result<Option<crate::memory::Stores>> {
+    pub(super) fn memory_stores(&mut self) -> Result<Option<crate::memory::Stores>> {
         if !self.kit.config.memory.enabled {
             return Ok(None);
         }
@@ -146,4 +135,14 @@ impl Daemon {
         }
         Ok(Some(crate::memory::Stores::Sqlite(stores)))
     }
+}
+
+/// A build without held memory refuses each decision.
+#[cfg(not(feature = "held-memory"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with held memory can fail on the store"
+)]
+pub(super) fn refused(_request: &Request) -> Result<Response> {
+    Ok(Response::Error { message: off() })
 }

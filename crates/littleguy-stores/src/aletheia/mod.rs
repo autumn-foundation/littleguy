@@ -41,6 +41,7 @@
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod edges;
+mod ends;
 mod fill;
 mod graph;
 pub mod health;
@@ -78,7 +79,7 @@ use self::graph::{
     Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
-pub use self::graph::{FROM, NEXT, REPLACES};
+pub use self::graph::{ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
@@ -1601,6 +1602,8 @@ impl AletheiaStores {
 
 #[cfg(test)]
 mod edges_tests;
+#[cfg(test)]
+mod ends_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

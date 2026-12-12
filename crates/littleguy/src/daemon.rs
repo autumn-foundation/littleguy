@@ -3459,6 +3459,7 @@ impl Handle {
 
     /// The status that the reads keep beside the loop. A hook that answers
     /// beside the loop, such as an editor answer, sends it.
+    #[cfg(feature = "acp")]
     #[must_use]
     pub fn side_status(&self) -> HookStatus {
         self.reads

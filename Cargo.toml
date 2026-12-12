@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/littleguy",
+    "crates/littleguy-acp",
     "crates/littleguy-channels",
     "crates/littleguy-core",
     "crates/littleguy-models",
@@ -18,6 +19,7 @@ license = "Apache-2.0"
 repository = "https://github.com/autumn-foundation/littleguy"
 
 [workspace.dependencies]
+littleguy-acp = { version = "0.1.0", path = "crates/littleguy-acp" }
 littleguy-channels = { version = "0.1.0", path = "crates/littleguy-channels", default-features = false }
 littleguy-core = { version = "0.1.0", path = "crates/littleguy-core" }
 littleguy-models = { version = "0.1.0", path = "crates/littleguy-models", default-features = false }

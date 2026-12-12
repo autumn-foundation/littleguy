@@ -1,0 +1,197 @@
+//! The daemon side of an editor (ADR `the-assistant-in-an-editor`): the
+//! slash commands, and the bridge of `lg acp` on the socket of `lg serve`.
+//!
+//! An editor shows the commands of `littleguy_acp::commands`. The bridge
+//! sends a line that starts with one as an `editor_command`. [`parse`]
+//! turns the line into the owner request that it names, and [`answer`]
+//! turns the response into the text that `lg` prints for it.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use littleguy_acp::commands::{self, COMMANDS};
+use littleguy_acp::wire::{Line, Request as WireRequest, Response as WireResponse};
+use littleguy_acp::{Daemon, DaemonError};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::client::DAEMON_START_WAIT;
+use crate::protocol::{Request, Response};
+
+/// The most hours of `/ahead` and `/lately`.
+pub const MAX_HOURS: u32 = 168;
+
+/// The default days of `/spend`.
+pub const SPEND_DAYS: u32 = 7;
+
+/// The text that lists each command.
+#[must_use]
+pub fn help() -> String {
+    let mut text = String::from("The commands:");
+    for command in COMMANDS {
+        let hint = command
+            .hint
+            .map_or_else(String::new, |hint| format!(" <{hint}>"));
+        let _ = write!(text, "\n/{}{hint}: {}", command.name, command.description);
+    }
+    text
+}
+
+/// A number argument of `name`, up to `max`. An empty argument is `None`.
+fn number(name: &str, argument: &str, max: u32) -> Result<Option<u32>, String> {
+    if argument.is_empty() {
+        return Ok(None);
+    }
+    match argument.parse::<u32>() {
+        Ok(n) if (1..=max).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("/{name} takes a whole number from 1 to {max}")),
+    }
+}
+
+/// The owner request of the command `line`, at `now_ms`.
+///
+/// # Errors
+///
+/// Returns the text to show when the line is no command, or its argument
+/// does not read.
+pub fn parse(line: &str, now_ms: i64) -> Result<Request, String> {
+    let Some((command, argument)) = commands::split(line) else {
+        return Err(help());
+    };
+    let none = |request: Request| {
+        if argument.is_empty() {
+            Ok(request)
+        } else {
+            Err(format!("/{} takes no argument", command.name))
+        }
+    };
+    match command.name {
+        "new" => none(Request::NewConversation),
+        "approvals" => none(Request::Approvals),
+        "ahead" => Ok(Request::Ahead {
+            hours: number("ahead", argument, MAX_HOURS)?,
+        }),
+        "lately" => Ok(Request::Lately {
+            hours: number("lately", argument, MAX_HOURS)?,
+        }),
+        "spend" => {
+            let days = number("spend", argument, u32::MAX)?.unwrap_or(SPEND_DAYS);
+            Ok(Request::Spend {
+                since_ms: crate::spend_since(now_ms, days),
+            })
+        }
+        "recall" if argument.is_empty() => Err(String::from("/recall takes what to look for")),
+        "recall" => Ok(Request::Recall {
+            query: argument.to_owned(),
+            what: None,
+            limit: None,
+            as_of: None,
+        }),
+        _ => Err(help()),
+    }
+}
+
+/// The reply that shows `response` of a command as `lg` prints it.
+#[must_use]
+pub fn answer(response: &Response) -> Response {
+    match response {
+        Response::Error { .. } => response.clone(),
+        other => Response::Reply {
+            text: crate::client::render(other).0,
+            usage: None,
+        },
+    }
+}
+
+/// The assistant of `lg serve`, on its socket.
+#[derive(Debug, Clone)]
+pub struct Socket {
+    path: PathBuf,
+}
+
+impl Socket {
+    /// The daemon on the socket at `path`.
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// Connects, and sends the line of `request`. The write side closes,
+    /// so the daemon reads the end of the line.
+    async fn send(
+        &self,
+        request: &WireRequest,
+    ) -> Result<BufReader<tokio::net::unix::OwnedReadHalf>, DaemonError> {
+        let mut line =
+            serde_json::to_vec(request).map_err(|e| DaemonError::Invalid(e.to_string()))?;
+        line.push(b'\n');
+        let stream = crate::client::connect(&self.path, DAEMON_START_WAIT)
+            .await
+            .map_err(|e| DaemonError::Unreachable(format!("{e:#}")))?;
+        let (read, mut write) = stream.into_split();
+        write
+            .write_all(&line)
+            .await
+            .map_err(|e| DaemonError::Unreachable(e.to_string()))?;
+        drop(write);
+        Ok(BufReader::new(read))
+    }
+}
+
+impl Daemon for Socket {
+    async fn call(&self, request: WireRequest) -> Result<WireResponse, DaemonError> {
+        let mut read = self.send(&request).await?;
+        let mut line = String::new();
+        read.read_line(&mut line)
+            .await
+            .map_err(|e| DaemonError::Unreachable(e.to_string()))?;
+        if line.is_empty() {
+            return Err(DaemonError::Closed);
+        }
+        WireResponse::parse(&line).map_err(|e| DaemonError::Invalid(e.to_string()))
+    }
+
+    async fn stream(
+        &self,
+        request: WireRequest,
+    ) -> Result<mpsc::Receiver<Result<Line, DaemonError>>, DaemonError> {
+        let read = self.send(&request).await?;
+        let (tx, rx) = mpsc::channel(littleguy_acp::bridge::STREAM_LINES);
+        tokio::spawn(async move {
+            let mut lines = read.lines();
+            loop {
+                let line = match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        Line::parse(&line).map_err(|e| DaemonError::Invalid(e.to_string()))
+                    }
+                    Ok(None) => return,
+                    Err(error) => Err(DaemonError::Unreachable(error.to_string())),
+                };
+                let last = !matches!(line, Ok(Line::Piece(_)));
+                if tx.send(line).await.is_err() || last {
+                    return;
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+/// Serves an editor on stdin and stdout, as a bridge to the daemon on
+/// `socket`.
+///
+/// # Errors
+///
+/// Returns an error when stdin fails.
+pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
+    let bridge = littleguy_acp::Bridge::new(Socket::new(socket));
+    littleguy_acp::rpc::serve(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        std::sync::Arc::new(bridge),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests;

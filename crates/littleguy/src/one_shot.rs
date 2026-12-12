@@ -144,7 +144,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         text: task,
     };
     let started = Instant::now();
-    let done = finish(daemon, uid, request, args.timeout, &mut alarm).await;
+    let done = Box::pin(finish(daemon, uid, request, args.timeout, &mut alarm)).await;
     if done.outcome.is_err() {
         // The call that the cut caught dies at the cut, not at its limit.
         stop::kill_children(&inherited);

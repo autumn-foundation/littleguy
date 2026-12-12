@@ -675,6 +675,10 @@ impl Kit {
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
         let tools = tools.traced(self.live.traces());
+        // An editor shows each tool call as it starts and ends (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.watched(&self.live);
         tools
     }
 

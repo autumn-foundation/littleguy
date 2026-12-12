@@ -54,6 +54,8 @@ mod daemon;
 mod discover;
 #[cfg(feature = "durability")]
 mod durability;
+#[cfg(feature = "acp")]
+mod editor;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -123,6 +125,8 @@ mod unread;
 mod wake;
 #[cfg(feature = "research")]
 mod warm;
+#[cfg(feature = "acp")]
+mod watched;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -163,6 +167,12 @@ enum Command {
     Serve(ServeArgs),
     /// Send one message and print the answer.
     Chat(ChatArgs),
+    /// Serve an editor such as Zed over the Agent Client Protocol on stdin
+    /// and stdout, as a bridge to the running `lg serve`. Add it to Zed as
+    /// a custom agent with the command `lg` and the argument `acp` (ADR
+    /// `the-assistant-in-an-editor`).
+    #[cfg(feature = "acp")]
+    Acp,
     /// Run one task in this process and exit: no daemon, no socket.
     ///
     /// The answer goes to stdout and the log to stderr. The exit status is
@@ -2160,6 +2170,11 @@ async fn run(cli: Cli) -> Result<bool> {
         // The task ran above, before the socket.
         Command::Run(_) => anyhow::bail!("lg run takes no socket"),
         Command::Serve(args) => Box::pin(serve(socket, args, &env)).await.map(|()| true),
+        #[cfg(feature = "acp")]
+        Command::Acp => editor::serve(socket)
+            .await
+            .map(|()| true)
+            .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
                 message_id: args.message_id.unwrap_or_else(client::fresh_message_id),

@@ -150,6 +150,10 @@ pub fn answer_events(
             Feed::Open(mut pieces, mut steps) => match pieces.recv().await {
                 Some(Piece::Restart) => (steps.restart(), Feed::Open(pieces, steps)),
                 Some(Piece::Text(text)) => (steps.text(text), Feed::Open(pieces, steps)),
+                #[cfg(feature = "acp")]
+                // A page watches the text only, so no tool piece comes.
+                // One would add no text.
+                Some(Piece::Tool(_)) => (steps.text(String::new()), Feed::Open(pieces, steps)),
                 Some(Piece::Answer(answer)) => {
                     let mut left = VecDeque::from(steps.answer(&answer));
                     let first = left.pop_front()?;

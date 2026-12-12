@@ -315,6 +315,8 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
+            Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
+            Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
             Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
             Request::Spend { since_ms } => {
@@ -552,7 +554,8 @@ async fn spend(
 }
 
 /// The model calls of the eval trials of skills since `since_ms`, one row
-/// per model with ` (skill evals)` after its name. The trials run on the
+/// per model with ` (skill evals)` after its name, then those of the
+/// prompt optimizer with ` (prompt evals)`. The trials run on the
 /// model of this agent, so their cost is its own (ADR
 /// `a-skill-proves-its-gain`).
 #[cfg(all(feature = "self-debug", feature = "skills"))]
@@ -563,18 +566,36 @@ fn trial_spend(
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    Ok(stores
-        .skill_trial_spend(since_ms)?
+    let rows =
+        stores
+            .skill_trial_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (skill evals)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    // The trials of the prompt optimizer run on the same model (ADR
+    // `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    let prompts: Vec<crate::protocol::ModelSpend> = stores
+        .prompt_trial_spend(since_ms)?
         .into_iter()
         .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (skill evals)", row.model),
+            model: format!("{} (prompt evals)", row.model),
             calls: row.calls,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         })
-        .collect())
+        .collect();
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let prompts = Vec::new();
+    Ok(rows.chain(prompts).collect())
 }
 
 /// A build without skills runs no eval trials.

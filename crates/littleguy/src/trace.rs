@@ -96,6 +96,17 @@ impl Traces {
         self.with(run_id, |run| run.tools.push(name.to_owned()));
     }
 
+    /// The tool calls of `run_id` so far, in order. A run that the traces
+    /// no longer keep has none.
+    #[cfg(feature = "skills")]
+    pub fn tools_of(&self, run_id: &str) -> Vec<String> {
+        self.runs()
+            .iter()
+            .find(|run| run.run_id == run_id)
+            .map(|run| run.tools.clone())
+            .unwrap_or_default()
+    }
+
     /// What the newest run that no person started did, if one ran since the
     /// last call. Every such run leaves the traces, so a tick is told once.
     pub fn take_unprompted(&self) -> Option<TickTrace> {

@@ -44,9 +44,12 @@ mod chats;
 #[cfg(feature = "memory-cleanup")]
 mod cleanup;
 mod client;
+mod client_prompts;
 mod clock;
 #[cfg(feature = "self-debug")]
 mod config_view;
+#[cfg(feature = "fact-conflicts")]
+mod conflicts;
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod daemon;
@@ -65,6 +68,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "held-memory")]
+mod held;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
@@ -87,6 +92,8 @@ mod paths;
 mod plans;
 #[cfg(feature = "projects")]
 mod projects;
+#[cfg(feature = "prompt-optimizer")]
+mod prompt_evals;
 mod protocol;
 #[cfg(feature = "aletheia")]
 mod recall;
@@ -106,6 +113,8 @@ mod sandbox;
 mod scripts;
 #[cfg(feature = "skill-catalog")]
 mod skill_catalog;
+#[cfg(feature = "skills")]
+mod skill_consolidate;
 #[cfg(feature = "skills")]
 mod skill_evals;
 #[cfg(feature = "skills")]
@@ -128,6 +137,7 @@ mod warm;
 #[cfg(feature = "acp")]
 mod watched;
 mod web;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -299,6 +309,10 @@ enum Command {
         /// The most nodes of a list.
         #[arg(long)]
         limit: Option<u64>,
+        /// List, keep or drop the memory writes that wait for you, or list
+        /// and restore the entries that a newer fact ended.
+        #[command(subcommand)]
+        held: Option<HeldCommand>,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -419,6 +433,52 @@ enum RefineCommand {
     /// Activate the version that was active before the current one. A
     /// second rollback undoes the first.
     Rollback,
+    /// The prompt cases that the optimizer measures (ADR
+    /// `a-prompt-edit-proves-itself`).
+    Case {
+        /// What to do with the cases.
+        #[command(subcommand)]
+        command: CaseCommand,
+    },
+    /// Start a run of the prompt optimizer: it diagnoses the failed train
+    /// trials, writes one edit per cause and judges the best on held-out
+    /// cases. A winner waits until you activate it.
+    Optimize,
+    /// List the prompt runs, newest first, and the size of the next run.
+    Runs,
+    /// Print one prompt run: its causes, edits, verdicts and trials.
+    Run {
+        /// The run, from `lg refine runs`.
+        id: i64,
+    },
+}
+
+/// The `lg refine case` commands.
+#[derive(Debug, Subcommand)]
+enum CaseCommand {
+    /// Save a case: a task and the checks of its answer. A case has a
+    /// fixed train or held-out side.
+    Add {
+        /// One message to the assistant.
+        task: String,
+        /// Text that the answer must hold. Give it once per check.
+        #[arg(long)]
+        contains: Vec<String>,
+        /// Text that the answer must not hold. Give it once per check.
+        #[arg(long)]
+        absent: Vec<String>,
+        /// The case to change, from `lg refine case list`. A new case
+        /// without it.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// List the cases, with their sides.
+    List,
+    /// Delete a case.
+    Rm {
+        /// The case, from `lg refine case list`.
+        id: String,
+    },
 }
 
 impl RefineCommand {
@@ -441,6 +501,27 @@ impl RefineCommand {
                 expected: None,
             },
             Self::Rollback => Request::OverlayRollback,
+            Self::Case { command } => match command {
+                CaseCommand::Add {
+                    task,
+                    contains,
+                    absent,
+                    id,
+                } => {
+                    use littleguy_core::skill_gate::Check;
+                    let checks = contains
+                        .into_iter()
+                        .map(Check::Contains)
+                        .chain(absent.into_iter().map(Check::Absent))
+                        .collect();
+                    Request::PromptCasePut { id, task, checks }
+                }
+                CaseCommand::List => Request::PromptCases,
+                CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
+            },
+            Self::Optimize => Request::PromptOptimize,
+            Self::Runs => Request::PromptCases,
+            Self::Run { id } => Request::PromptRun { id },
         })
     }
 }
@@ -511,6 +592,68 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
             ask(socket, &Request::DeclinePatch { id, reason }).await
         }
     }
+}
+
+/// The memory writes from outside text that wait for the owner (ADR
+/// `outside-text-is-held-apart`), and the entries that a newer fact ended
+/// (ADR `a-fact-ends-what-it-makes-false`).
+#[derive(Debug, Subcommand)]
+enum HeldCommand {
+    /// List the writes that wait, oldest first.
+    Held,
+    /// Print the write, ask, and keep it: it goes into the block, clean.
+    Keep {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// Drop the write. The block stays as it is.
+    Drop {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// List the entries that a newer fact ended in the last 30 days.
+    Ended,
+    /// Write an ended entry into its block again.
+    Restore {
+        /// The end id, from `lg memory ended`.
+        id: i64,
+    },
+}
+
+/// Runs one `lg memory held` command. A keep prints the write and keeps it
+/// only on a `y`, with the digest of the write that it printed.
+async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
+    let id = match command {
+        HeldCommand::Held => return ask(socket, &Request::MemoryHeld).await,
+        HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
+        HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
+        HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Keep { id } => id,
+    };
+    let listing = client::send(socket, &Request::MemoryHeld).await?;
+    let Response::MemoryHeld { entries } = &listing else {
+        let (text, _) = client::render(&listing);
+        println!("{text}");
+        return Ok(false);
+    };
+    let Some(found) = entries.iter().find(|entry| entry.id == id) else {
+        println!("error: no held write {id} waits. Run `lg memory held`");
+        return Ok(false);
+    };
+    println!("{}", client::render_held_item(found));
+    print!("Keep held write {id} in memory? [y/N] ");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") {
+        println!("held write {id} still waits");
+        return Ok(false);
+    }
+    let request = Request::MemoryKeep {
+        id,
+        digest: found.digest.clone(),
+    };
+    ask(socket, &request).await
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -1846,9 +1989,11 @@ async fn shared_extras(
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
+    let window = model_window(config, args, db).await;
     #[cfg(not(any(feature = "auto-approve", feature = "council")))]
     let _ = (args, db);
     Ok(daemon::Extras {
+        window,
         sandbox,
         #[cfg(feature = "scripts")]
         scripts: scripts::runtime(config)?,
@@ -1868,6 +2013,54 @@ async fn shared_extras(
         memory_down,
         ..daemon::Extras::default()
     })
+}
+
+/// The window of the main model of `args` (ADR
+/// `the-window-of-the-model-bounds-the-op`): `[model] window`, the model
+/// list of OpenRouter, kept beside `db`, or the table of lg.
+#[cfg_attr(
+    not(feature = "openai"),
+    expect(
+        clippy::unused_async,
+        reason = "the build with openai reads the model list of OpenRouter"
+    )
+)]
+async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<window::Window> {
+    let name = match args.model {
+        ModelChoice::Offline => None,
+        #[cfg(feature = "claude")]
+        ModelChoice::Claude => Some(
+            args.model_name
+                .as_deref()
+                .unwrap_or(littleguy_models::claude::DEFAULT_MODEL),
+        ),
+        _ => args.model_name.as_deref(),
+    };
+    #[cfg(feature = "openai")]
+    let listed = if config.model.window.is_none() && args.model == ModelChoice::OpenRouter {
+        window::openrouter_list(db.parent()).await
+    } else {
+        None
+    };
+    #[cfg(not(feature = "openai"))]
+    let listed: Option<std::collections::HashMap<String, u64>> = None;
+    #[cfg(not(feature = "openai"))]
+    let _ = db;
+    let found = window::resolve(config.model.window, name, listed.as_ref());
+    if let Some(found) = found {
+        tracing::info!(
+            tokens = found.tokens,
+            source = found.source.name(),
+            "the window of the model"
+        );
+    } else {
+        tracing::warn!(
+            model = name.unwrap_or("none"),
+            "the window of the model is not known, so the engine cap of 2 MiB stays. \
+             Set [model] window"
+        );
+    }
+    found
 }
 
 /// Opens the daemon of `owner`, its socket, its camel routes, its chat
@@ -2240,7 +2433,16 @@ async fn run(cli: Cli) -> Result<bool> {
             };
             ask(&socket, &request).await
         }
-        Command::Memory { label, node, limit } => {
+        Command::Memory {
+            held: Some(command),
+            ..
+        } => held(&socket, command).await,
+        Command::Memory {
+            label,
+            node,
+            limit,
+            held: None,
+        } => {
             let request = match (label, node) {
                 (_, Some(id)) => Request::MemoryNode { id },
                 (Some(label), None) => Request::MemoryNodes { label, limit },
@@ -2536,6 +2738,40 @@ mod tests {
                 },
             ),
             (vec!["lg", "refine", "rollback"], Request::OverlayRollback),
+            (
+                vec![
+                    "lg",
+                    "refine",
+                    "case",
+                    "add",
+                    "Say hi.",
+                    "--contains",
+                    "hi",
+                    "--absent",
+                    "bye",
+                ],
+                Request::PromptCasePut {
+                    id: None,
+                    task: String::from("Say hi."),
+                    checks: vec![
+                        littleguy_core::skill_gate::Check::Contains(String::from("hi")),
+                        littleguy_core::skill_gate::Check::Absent(String::from("bye")),
+                    ],
+                },
+            ),
+            (vec!["lg", "refine", "case", "list"], Request::PromptCases),
+            (
+                vec!["lg", "refine", "case", "rm", "case-1"],
+                Request::PromptCaseDelete {
+                    id: String::from("case-1"),
+                },
+            ),
+            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (vec!["lg", "refine", "runs"], Request::PromptCases),
+            (
+                vec!["lg", "refine", "run", "4"],
+                Request::PromptRun { id: 4 },
+            ),
         ];
         for (words, request) in cases {
             assert_eq!(refine_request(&words).unwrap(), request, "{words:?}");

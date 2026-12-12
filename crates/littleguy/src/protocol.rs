@@ -226,6 +226,46 @@ pub enum Request {
     },
     /// Activate the version that was active before. Only the owner may.
     OverlayRollback,
+    /// The prompt cases, the newest prompt runs and the size of a run
+    /// (ADR `a-prompt-edit-proves-itself`). Only the owner may.
+    PromptCases,
+    /// Save a prompt case: a new one with no `id`, or a new text of one.
+    /// A case keeps its side. It answers with the cases. Only the owner
+    /// may.
+    PromptCasePut {
+        /// The case, or `None` for a new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// One message to the assistant.
+        task: String,
+        /// One to five checks of the answer.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// Delete the prompt case `id`. It answers with the cases. Only the
+    /// owner may.
+    PromptCaseDelete {
+        /// The case.
+        id: String,
+    },
+    /// Draft a case from a reply that the owner marks as wrong. One model
+    /// call writes checks for what went wrong. Nothing is saved. Only the
+    /// owner may.
+    PromptCaseDraft {
+        /// The message of the owner. It becomes the task.
+        task: String,
+        /// The reply that was wrong.
+        reply: String,
+        /// What was wrong, in the owner's words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    /// Start a run of the prompt optimizer. Only the owner may.
+    PromptOptimize,
+    /// One prompt run, with its report and its trials. Only the owner may.
+    PromptRun {
+        /// The run.
+        id: i64,
+    },
     /// A one-time link that signs a browser in to the web pages. Only the
     /// owner may.
     UiLink,
@@ -277,6 +317,32 @@ pub enum Request {
     /// The entries that left a memory block, newest first (ADR
     /// `memory-makes-room`). Only the owner may.
     MemoryLeft,
+    /// The memory writes from outside text that wait for the owner, oldest
+    /// first (ADR `outside-text-is-held-apart`). Only the owner may.
+    MemoryHeld,
+    /// Keep the held entry `id`: apply its edit, with no labels, when
+    /// `digest` is the digest of the entry that the owner read. Only the
+    /// owner may.
+    MemoryKeep {
+        /// The held entry.
+        id: i64,
+        /// The digest of the entry that the owner read.
+        digest: String,
+    },
+    /// Drop the held entry `id`. The block stays as it is. Only the owner
+    /// may.
+    MemoryDrop {
+        /// The held entry.
+        id: i64,
+    },
+    /// The entries that a newer fact ended in the last 30 days, newest
+    /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
+    MemoryEnded,
+    /// Write the ended entry `id` into its block again. Only the owner may.
+    MemoryRestore {
+        /// The end, from `memory_ended`.
+        id: i64,
+    },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
@@ -380,6 +446,14 @@ pub enum Request {
         draft: i64,
         /// Why, for the log.
         reason: String,
+    },
+    /// Keep the waiting variant `draft` as a new skill under the name that
+    /// the assistant gave it, not as a revision of the skill that it
+    /// overlaps (ADR `skills-consolidate-before-accept`). Its evals run
+    /// again. Only the owner may.
+    KeepSkillApart {
+        /// The draft.
+        draft: i64,
     },
     /// Decline the draft `draft`. Only the owner may.
     DeclineSkill {
@@ -532,6 +606,95 @@ pub struct CaseTrials {
     pub without: Vec<TrialEntry>,
 }
 
+/// One prompt case (ADR `a-prompt-edit-proves-itself`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCaseEntry {
+    /// The case.
+    pub id: String,
+    /// The task.
+    pub task: String,
+    /// The checks of the answer.
+    pub checks: Vec<littleguy_core::skill_gate::Check>,
+    /// `train` or `held_out`. It never changes.
+    pub side: String,
+    /// `owner`, `reply` or `skill <name>`.
+    pub source: String,
+    /// A case of a skill is read-only here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// One run of the prompt optimizer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// `optimize` or `check`.
+    pub kind: String,
+    /// Why it ran, such as `owner` or `model changed`.
+    pub reason: String,
+    /// `queued`, `running`, `gain`, `trim`, `no_gain` or `unmeasured`.
+    pub state: String,
+    /// The trials per arm per case.
+    pub trials: u32,
+    /// How far a case mean must move to count, where a full score is
+    /// 1000.
+    pub margin: u32,
+    /// The most edits of the run.
+    pub k: u32,
+    /// Why it ended as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The overlay version that it stored for the owner, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// When it was queued, in ms.
+    pub created_ms: i64,
+    /// When it ended, in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
+
+/// One trial of a prompt run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTrialEntry {
+    /// The case in the run, `k<n>`.
+    pub case_id: String,
+    /// `base`, `active` or `c<n>`.
+    pub arm: String,
+    /// `train` or `held_out`.
+    pub side: String,
+    /// The round.
+    pub round: u32,
+    /// The score, from 0 to 1000.
+    pub score: u32,
+    /// The exit status of `lg run`.
+    pub status: i32,
+    /// How long it took, in ms.
+    pub ms: u64,
+}
+
+/// The size of the next prompt run, shown before a start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptEstimate {
+    /// The train cases.
+    pub train: u32,
+    /// The held-out cases.
+    pub held_out: u32,
+    /// The most trials of the run: the train trials of the base and each
+    /// edit, and the held-out trials of the base and two edits.
+    pub trials: u64,
+    /// The mean cost of a recent trial, in millionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_trial_usd_micros: Option<u64>,
+    /// `[refine.optimize] max_trials`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trials: Option<u32>,
+    /// Why a run cannot start yet, if it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
 /// One eval run of a skill or a draft (ADR `a-skill-proves-its-gain`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalRunEntry {
@@ -574,6 +737,10 @@ pub struct EvalRunEntry {
     /// `accepted`, `declined` or `no_gain`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_status: Option<String>,
+    /// For a run of a variant, the name that it takes when the owner keeps
+    /// it apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_apart_as: Option<String>,
     /// The trials of each case, in the order of `evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,
@@ -619,6 +786,39 @@ pub struct SkillDraftEntry {
     /// The newest eval run of the draft, with its trials.
     #[serde(default)]
     pub evals: Option<EvalRunEntry>,
+    /// What the skill does, as JSON: trigger, steps, check and boundary
+    /// (ADR `skills-consolidate-before-accept`). Empty for a draft from
+    /// before it.
+    #[serde(default)]
+    pub record: String,
+    /// The kept skill that this draft overlaps, and so revises. Empty for
+    /// a skill of its own.
+    #[serde(default)]
+    pub variant_of: String,
+    /// The name that the assistant gave a variant. "Keep as a new skill"
+    /// gives it back.
+    #[serde(default)]
+    pub proposed_name: String,
+    /// The changes of a variant against the skill that it revises, by
+    /// section.
+    #[serde(default)]
+    pub variant_diff: Vec<SectionChange>,
+}
+
+/// One section of a skill, compared with the same section of another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionChange {
+    /// The heading of the section, or empty for the text before the first
+    /// heading.
+    pub heading: String,
+    /// `same`, `changed`, `added` or `removed`.
+    pub change: String,
+    /// The text of the kept skill.
+    #[serde(default)]
+    pub old: String,
+    /// The text of the draft.
+    #[serde(default)]
+    pub new: String,
 }
 
 /// One patch of the assistant (ADR 0042).
@@ -829,6 +1029,50 @@ pub struct LeftEntry {
     pub replaced_by: Option<String>,
     /// When it left, in epoch milliseconds.
     pub at_ms: i64,
+}
+
+/// One memory write that waits for the owner (ADR
+/// `outside-text-is-held-apart`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    /// The id, for `memory_keep` and `memory_drop`.
+    pub id: i64,
+    /// The label of the block, `memory` or `user`.
+    pub block: String,
+    /// `add`, `replace` or `remove`.
+    pub edit: String,
+    /// The entry that a replace or a remove changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<String>,
+    /// The new text. Empty for a remove. It is outside text.
+    pub text: String,
+    /// The flow labels of the write.
+    pub labels: Vec<String>,
+    /// `tool` for a write of the `memory` tool, `pass` for a fact of the
+    /// nightly pass.
+    pub source: String,
+    /// When it was held, in epoch milliseconds.
+    pub at_ms: i64,
+    /// The digest that `memory_keep` sends back.
+    pub digest: String,
+}
+
+/// One entry that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndItem {
+    /// The id, for `memory_restore`.
+    pub id: i64,
+    /// The label of the block.
+    pub block: String,
+    /// The entry that ended.
+    pub entry: String,
+    /// The fact that ended it.
+    pub ended_by: String,
+    /// When it ended, in epoch milliseconds.
+    pub at_ms: i64,
+    /// Whether the owner restored it.
+    pub restored: bool,
 }
 
 /// One hit of a `recall` (ADR 0061). It is the row of the `recall` tool.
@@ -1299,6 +1543,37 @@ pub enum Response {
         /// The version.
         version: u64,
     },
+    /// The prompt cases and runs (ADR `a-prompt-edit-proves-itself`).
+    PromptCases {
+        /// The cases: the owner's, then the read-only cases of skills.
+        cases: Vec<PromptCaseEntry>,
+        /// The newest runs, newest first.
+        runs: Vec<PromptRunEntry>,
+        /// The size of the next run.
+        estimate: Box<PromptEstimate>,
+    },
+    /// A case drafted from a wrong reply. Nothing is saved.
+    PromptCaseDraft {
+        /// The task.
+        task: String,
+        /// The checks.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// A prompt run waits.
+    PromptRunQueued {
+        /// The run.
+        id: i64,
+    },
+    /// One prompt run.
+    PromptRun {
+        /// The run.
+        run: Box<PromptRunEntry>,
+        /// Its report, as JSON: the cases, the causes, the edits and the
+        /// held-out judgements.
+        report: String,
+        /// Its trials, in the order they ran.
+        trials: Vec<PromptTrialEntry>,
+    },
     /// The assistant runs on `version` from its next op. Both
     /// `overlay_activate` and `overlay_rollback` get it.
     OverlayActive {
@@ -1413,6 +1688,16 @@ pub enum Response {
     MemoryLeft {
         /// Each entry.
         entries: Vec<LeftEntry>,
+    },
+    /// The memory writes that wait for the owner, oldest first.
+    MemoryHeld {
+        /// Each entry. Its text is outside text.
+        entries: Vec<HeldItem>,
+    },
+    /// The entries that a newer fact ended, newest first.
+    MemoryEnded {
+        /// Each end.
+        ends: Vec<EndItem>,
     },
     /// The SQL profile of this process (ADR sql-profiling).
     SqlProfile {
@@ -1938,6 +2223,27 @@ mod tests {
     }
 
     #[test]
+    fn the_held_memory_requests_round_trip() {
+        for request in [
+            Request::MemoryHeld,
+            Request::MemoryKeep {
+                id: 6,
+                digest: String::from("ef56"),
+            },
+            Request::MemoryDrop { id: 6 },
+            Request::MemoryEnded,
+            Request::MemoryRestore { id: 7 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        assert_eq!(
+            serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
+            serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+    }
+
+    #[test]
     fn every_request_round_trips() {
         for request in [
             Request::Chat {
@@ -1986,6 +2292,7 @@ mod tests {
             Request::NewConversation,
             Request::Skills,
             Request::DeclineSkill { draft: 3 },
+            Request::KeepSkillApart { draft: 4 },
             Request::RetireSkill {
                 name: String::from("deploy"),
             },

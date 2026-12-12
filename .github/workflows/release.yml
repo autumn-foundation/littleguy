@@ -1,6 +1,8 @@
 # Publishes the Linux x86_64 `lg` that zerg installs on each Sprite (zerg
-# ADR 0008). Each push to main replaces the `edge` prerelease. Each `v*`
-# tag makes a release that does not change, for a fleet to pin.
+# ADR 0008), and the `lg-acp` editor bridge for Linux, macOS and Windows
+# (ADR `the-assistant-in-an-editor`). Each push to main replaces the
+# `edge` prerelease. Each `v*` tag makes a release that does not change,
+# for a fleet to pin.
 name: Release
 
 on:
@@ -21,8 +23,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The bridge runs where the editor runs, so each runner builds its own.
+  acp:
+    name: lg-acp on ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build lg-acp and its SHA-256
+        run: cargo xtask dist-acp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lg-acp-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+
   linux:
     name: Linux x86_64 lg
+    needs: acp
+    # A failed bridge build never holds back the lg of the fleet.
+    if: ${{ !cancelled() }}
     # The oldest supported runner, so the binary needs an old glibc only.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -34,6 +61,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the release binary and its SHA-256
         run: cargo xtask dist
+      - name: Gather the lg-acp builds
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lg-acp-*
+          path: dist/
+          merge-multiple: true
       # A push to main replaces the `edge` prerelease. A `v*` tag makes its
       # release.
       - name: Publish the release

@@ -141,8 +141,32 @@ impl Daemon {
         self.skill_evals.as_mut()?.start(stores)
     }
 
+    /// Starts the prompt optimizer beside the loop (ADR
+    /// `a-prompt-edit-proves-itself`). It runs its trials through the link
+    /// of the skill evals.
+    #[cfg(feature = "prompt-optimizer")]
+    pub(super) fn start_prompt_evals(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.send_eval_settings();
+        let stores = match self.kit.stores() {
+            Ok(stores) => stores,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the prompt optimizer does not run");
+                return None;
+            }
+        };
+        self.skill_evals.as_mut()?.start_prompts(stores)
+    }
+
     /// Sends the eval task the settings of the config that runs now.
     pub(super) fn send_eval_settings(&self) {
+        #[cfg(feature = "prompt-optimizer")]
+        if let Some(link) = &self.skill_evals {
+            link.set_brain(
+                self.refine
+                    .clone()
+                    .map(|refine| refine as std::sync::Arc<dyn crate::prompt_evals::Brain>),
+            );
+        }
         if let Some(link) = &self.skill_evals {
             link.update(
                 &self.kit.config,
@@ -168,6 +192,9 @@ impl Daemon {
     pub(super) async fn sync_skills(&mut self) {
         // The skill tools read the folder of the config that runs now.
         self.kit.skills_dir.set(self.skills_dir());
+        self.kit
+            .skills_dir
+            .set_consolidate(self.kit.config.skills.consolidate);
         {
             let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
                 return;
@@ -275,6 +302,11 @@ impl Daemon {
                     return refused(reason);
                 }
             }
+            Request::KeepSkillApart { draft } => {
+                if let Some(reason) = keep_apart(self.kit.stores.as_deref(), &dir, draft)? {
+                    return refused(reason);
+                }
+            }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
                     Some(stores) => stores.close_skill_draft(draft, false)?,
@@ -290,31 +322,22 @@ impl Daemon {
                 body,
                 replace,
             } => {
-                let candidate = skills::Skill {
-                    name: name.clone(),
-                    description: description.clone(),
-                    body: body.clone(),
-                    author: Some(String::from(OWNER_AUTHOR)),
-                    category: None,
-                    path: dir.join(&name).join(skills::SKILL_FILE),
-                };
-                if let Err(reason) = skills::check(&candidate) {
+                let stores = self.kit.stores.as_deref();
+                if let Some(reason) =
+                    add_owner_skill(stores, &dir, &name, &description, &body, replace)?
+                {
                     return refused(reason);
                 }
-                let taken = candidate.path.exists();
-                if let Some(reason) = add_refusal(&skills::load(&dir)?, &name, taken, replace) {
-                    return refused(reason);
-                }
-                skills::write(&dir, &name, &description, &body, OWNER_AUTHOR)?;
-                tracing::info!(skill = %name, replace, "the owner added a skill");
             }
             Request::RetireSkill { name } => {
                 if !skills::retire(&dir, &name)? {
                     return refused(format!("no skill is named {name}"));
                 }
-                // A retired skill is never measured again.
+                // A retired skill is never measured again, and a later
+                // draft is not its variant.
                 if let Some(stores) = self.kit.stores.as_ref() {
                     stores.forget_skill_evals(&name, jiff::Timestamp::now().as_millisecond())?;
+                    stores.forget_skill_record(&name)?;
                 }
                 tracing::info!(skill = %name, "the owner retired a skill");
             }
@@ -401,6 +424,99 @@ fn with_kept_runs(
     log
 }
 
+/// Writes the owner's skill `name` into `dir`. Returns the reason when it
+/// cannot.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the memory store fails.
+fn add_owner_skill(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    name: &str,
+    description: &str,
+    body: &str,
+    replace: bool,
+) -> Result<Option<String>> {
+    let candidate = skills::Skill {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        body: body.to_owned(),
+        author: Some(String::from(OWNER_AUTHOR)),
+        category: None,
+        path: dir.join(name).join(skills::SKILL_FILE),
+    };
+    if let Err(reason) = skills::check(&candidate) {
+        return Ok(Some(reason));
+    }
+    let taken = candidate.path.exists();
+    if let Some(reason) = add_refusal(&skills::load(dir)?, name, taken, replace) {
+        return Ok(Some(reason));
+    }
+    skills::write(dir, name, description, body, OWNER_AUTHOR)?;
+    // The record of the old text no longer says what the skill does.
+    if let Some(stores) = stores {
+        stores.forget_skill_record(name)?;
+    }
+    tracing::info!(skill = %name, replace, "the owner added a skill");
+    Ok(None)
+}
+
+/// Keeps the variant `draft` as a new skill under its proposed name.
+/// Returns the reason when it cannot.
+///
+/// # Errors
+///
+/// Returns an error when the memory store fails.
+fn keep_apart(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    draft: i64,
+) -> Result<Option<String>> {
+    use littleguy_stores::skill_drafts::KeepApart;
+    let Some(stores) = stores else {
+        return Ok(Some(format!("{draft} is not a variant that waits")));
+    };
+    let shelf = skills::load(dir)?;
+    let kept: Vec<&str> = shelf
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
+    Ok(
+        match stores.keep_skill_variant_apart(
+            draft,
+            &kept,
+            jiff::Timestamp::now().as_millisecond(),
+        )? {
+            KeepApart::Kept(name) => {
+                tracing::info!(skill = %name, "the owner kept a variant apart");
+                None
+            }
+            KeepApart::NotAVariant => Some(format!("{draft} is not a variant that waits")),
+            KeepApart::NameTaken(name) => Some(format!(
+                "the variant cannot take the name `{name}`: it is empty, it is the skill that \
+                 it revises, or a kept skill or a waiting draft has it"
+            )),
+        },
+    )
+}
+
+/// The section changes from the kept skill that `draft` revises to the
+/// draft. A draft that revises no kept skill has none.
+fn variant_diff(
+    kept: &[skills::Skill],
+    draft: &littleguy_stores::skill_drafts::SkillDraft,
+) -> Vec<crate::protocol::SectionChange> {
+    if draft.variant_of.is_empty() {
+        return Vec::new();
+    }
+    kept.iter()
+        .find(|skill| skill.name == draft.variant_of)
+        .map(|skill| crate::skill_consolidate::section_diff(&skill.body, &draft.body))
+        .unwrap_or_default()
+}
+
 /// The skills of `dir`, the drafts of `stores` with their evals, and the
 /// log of the gate.
 fn listing(
@@ -432,8 +548,13 @@ fn listing(
             Some(stores) => stores.draft_eval_run(draft.id)?,
             None => None,
         };
+        let variant_diff = variant_diff(&found.skills, &draft);
         entries.push(SkillDraftEntry {
             revises: found.skills.iter().any(|skill| skill.name == draft.name),
+            record: draft.record,
+            variant_of: draft.variant_of,
+            proposed_name: draft.proposed_name,
+            variant_diff,
             id: draft.id,
             name: draft.name,
             description: draft.description,
@@ -541,6 +662,7 @@ fn eval_run_entry(
         created_ms: run.created_ms,
         finished_ms: run.finished_ms,
         draft_status: run.draft_status,
+        keeps_apart_as: run.keeps_apart_as,
         evals,
         cases,
     }
@@ -595,6 +717,7 @@ mod tests {
             created_ms: 0,
             finished_ms: None,
             draft_status: Some(String::from("draft")),
+            keeps_apart_as: None,
         }
     }
 

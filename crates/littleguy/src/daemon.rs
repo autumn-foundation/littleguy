@@ -61,16 +61,36 @@ pub const CLI_CHANNEL: &str = "cli";
 
 /// `model` with the old tool results of each request masked, when the
 /// build has the `masking` feature and the config does not turn it off
-/// (ADR `old-tool-results-are-masked`).
+/// (ADR `old-tool-results-are-masked`). With compaction on, the mask also
+/// moves inside a long op at the soft mark of the request cap `cap` (ADR
+/// `the-window-of-the-model-bounds-the-op`).
 #[cfg(feature = "masking")]
-fn masked(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    crate::masking::wrap(model, config.mask_over())
+fn masked(model: Arc<dyn AgentModel>, config: &Config, cap: Option<u64>) -> Arc<dyn AgentModel> {
+    let cap = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let soft = compaction_of(config)
+        .and_then(|section| section.soft_percent)
+        .and_then(|percent| crate::masking::Soft::of(cap, percent));
+    crate::masking::wrap(model, config.mask_over(), soft)
 }
 
 /// A build without the `masking` feature sends each result in full.
 #[cfg(not(feature = "masking"))]
-fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+fn masked(model: Arc<dyn AgentModel>, _config: &Config, _cap: Option<u64>) -> Arc<dyn AgentModel> {
     model
+}
+
+/// The settings of compaction, when the build has the `compaction`
+/// feature: the section, or its defaults with no section (ADR
+/// `the-window-of-the-model-bounds-the-op`). `None` with `enabled = false`.
+#[cfg(feature = "compaction")]
+fn compaction_of(config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    config.compaction_settings()
+}
+
+/// A build without the `compaction` feature runs no compaction.
+#[cfg(not(feature = "compaction"))]
+const fn compaction_of(_config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    None
 }
 
 /// `model` with the head of the window moving in halves, when the build
@@ -157,6 +177,7 @@ fn stacked(
     shows_memory: bool,
     config: &Config,
     tools: &crate::tools::Tools,
+    cap: Option<u64>,
 ) -> Arc<dyn AgentModel> {
     let provider = if shows_memory {
         crate::same_tools::wrap(provider)
@@ -171,6 +192,7 @@ fn stacked(
                     config,
                 ),
                 config,
+                cap,
             ),
             config,
         ),
@@ -179,11 +201,11 @@ fn stacked(
 }
 
 /// `model` with the recap of a context reset, when the build has the
-/// `compaction` feature and the config has a `[compaction]` section. The
-/// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
+/// `compaction` feature and compaction is on. The notes of a reset then
+/// keep what failed (ADR `a-recap-keeps-what-failed`).
 #[cfg(feature = "compaction")]
 fn recapped(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.compaction.is_some() {
+    if compaction_of(config).is_some() {
         crate::recap::wrap(model)
     } else {
         model
@@ -204,6 +226,7 @@ fn keyed(
     model: Arc<dyn AgentModel>,
     config: &Config,
     stores: Option<&crate::memory::Stores>,
+    notes: Option<Arc<dyn crate::memory::PassNote>>,
 ) -> Arc<dyn AgentModel> {
     match stores {
         Some(stores) => crate::facts::wrap_model(
@@ -211,9 +234,25 @@ fn keyed(
             stores.store(),
             crate::memory::assistant_scope(config.owner.as_str()),
             autumn_harvest_agent::EpisodeSettings::default().facts_block,
+            notes,
         ),
         None => model,
     }
+}
+
+/// The parts that hold a write from outside text apart, when the daemon
+/// keeps memory (ADR `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+fn held_parts(
+    config: &Config,
+    stores: &crate::memory::Stores,
+    holds: &crate::guard::Holds,
+) -> crate::memory::HeldParts {
+    crate::held::Parts::new(
+        stores.record(),
+        Arc::clone(&holds.mark),
+        config.memory.outside.unwrap_or_default(),
+    )
 }
 
 /// A build without the feature adds each fact as it comes.
@@ -222,6 +261,7 @@ fn keyed(
     model: Arc<dyn AgentModel>,
     _config: &Config,
     _stores: Option<&crate::memory::Stores>,
+    _notes: Option<Arc<dyn crate::memory::PassNote>>,
 ) -> Arc<dyn AgentModel> {
     model
 }
@@ -354,6 +394,28 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
     }
 }
 
+/// The held parts and the hook that reads each consolidation pass. A
+/// write to memory from
+/// outside text waits for the owner (ADR `outside-text-is-held-apart`).
+fn notes_of(
+    config: &Config,
+    stores: Option<&crate::memory::Stores>,
+    holds: &crate::guard::Holds,
+) -> (
+    Option<crate::memory::HeldParts>,
+    Option<Arc<dyn crate::memory::PassNote>>,
+) {
+    #[cfg(feature = "held-memory")]
+    let held = stores.map(|stores| held_parts(config, stores, holds));
+    #[cfg(not(feature = "held-memory"))]
+    let held: Option<crate::memory::HeldParts> = {
+        let _ = (config, stores, holds);
+        None
+    };
+    let notes = crate::memory::pass_notes(held.as_ref());
+    (held, notes)
+}
+
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
 /// consolidation dispatcher reads. With `brief`, the delivery sends the
@@ -362,8 +424,10 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
 /// and a colleague gets only reads with no gate.
-/// With `[compaction]`, the assistant saves progress notes near the request
-/// cap, and the engine resets its window (ADR 0043). With `[user] about`,
+/// Unless `[compaction] enabled = false`, the assistant saves progress
+/// notes near the request cap, and the engine resets its window (ADR 0043).
+/// The cap follows the window of the model in `models` when the config
+/// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
 /// each run that `holds` does not name as attended gets the tick rule (ADR
@@ -388,17 +452,27 @@ pub fn harness(
         // Each op ends its run, so the next op reads the profile again
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
-    // With no cap in the config, the engine cap applies.
-    profile.max_request_bytes = config.max_request_bytes;
+    // With no cap in the config, the cap follows the window of the model.
+    // With no known window, the engine cap applies.
+    let cap = config.request_cap(models.window.map(|window| window.tokens));
+    profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
-    #[cfg(feature = "compaction")]
-    let notes = config
-        .compaction
-        .as_ref()
-        .map(littleguy_core::CompactionConfig::context_reset);
-    #[cfg(not(feature = "compaction"))]
-    let notes: Option<autumn_harvest_agent::ContextReset> = None;
+    // A small window leaves less room for the notes, so they shrink to fit
+    // the cap that runs.
+    let effective = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let notes = compaction_of(config).and_then(|section| {
+        let fitted = section.fitted(effective);
+        if fitted.is_none() {
+            tracing::warn!(
+                cap = effective,
+                "the request cap has no room for a save turn, so compaction is off"
+            );
+        }
+        fitted
+            .as_ref()
+            .map(littleguy_core::CompactionConfig::context_reset)
+    });
     let writes = config.tools.tick_writes.workspace();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {
@@ -418,15 +492,18 @@ pub fn harness(
     // A consolidation pass sees the current facts, and a newer fact
     // replaces the older (ADR `a-newer-fact-replaces-the-older`).
     let stores = memory.as_ref().map(|(stores, _)| stores);
+    let (held, notes) = notes_of(config, stores, &holds);
     let mut harness = AgentHarness::new(keyed(
         stacked(
             warmed(&models.main, config),
             memory.is_some(),
             config,
             &tools,
+            cap,
         ),
         config,
         stores,
+        notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
     // The unattended calls run on the batch model, when the owner turned
@@ -436,9 +513,10 @@ pub fn harness(
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
             keyed(
-                stacked(Arc::clone(batch), memory.is_some(), config, &tools),
+                stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
                 config,
                 stores,
+                notes,
             ),
         );
     }
@@ -482,9 +560,12 @@ pub fn harness(
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
+    // Each call that brings outside text marks the op before it runs, gate
+    // or no gate. A memory write later in the op then waits.
+    outer = outer.marking_if(held.is_some(), &holds.mark);
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
-        harness = crate::memory::harness(harness, stores, db);
+        harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
     if let Some(delivery) = brief {
@@ -846,10 +927,16 @@ struct Planned {
     room: Option<Room>,
 }
 
-/// Whether a tick keeps its progress notes: `[compaction]` is set (ADR
-/// 0043).
-const fn keeps_notes(config: &Config) -> bool {
-    cfg!(feature = "compaction") && config.compaction.is_some()
+/// Whether a tick keeps its progress notes: compaction is on (ADR 0043).
+#[cfg_attr(
+    not(feature = "compaction"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "the build with compaction reads the config at run time"
+    )
+)]
+fn keeps_notes(config: &Config) -> bool {
+    compaction_of(config).is_some()
 }
 
 /// Whether `config` turns the clean-up of a full block on.
@@ -971,6 +1058,10 @@ pub struct Extras {
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
+    /// The window of the main model, when it is known (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It sets the request cap
+    /// when the config sets none.
+    pub window: Option<crate::window::Window>,
     /// The AletheiaDB store of the memory, opened at start (ADR 0047).
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
@@ -1095,6 +1186,17 @@ pub struct Daemon {
     rolls: u64,
     /// When the last purge of the ended runs finished.
     purged_at: Option<Timestamp>,
+    /// When the held memory writes last expired (ADR
+    /// `outside-text-is-held-apart`).
+    held_expired_at: Option<Timestamp>,
+    /// The conflict check that runs beside the loop, and the time of the
+    /// newest fact of the backlog that it started for (ADR
+    /// `a-fact-ends-what-it-makes-false`).
+    #[cfg(feature = "fact-conflicts")]
+    conflict_check: Option<(tokio::task::JoinHandle<()>, i64)>,
+    /// When the tick last looked at the backlog of the conflict check.
+    #[cfg(feature = "fact-conflicts")]
+    conflicts_seen: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
     /// The reader of the committed state of the assistant. It keeps what
@@ -1212,6 +1314,7 @@ impl Daemon {
             jobs: None,
             tenant: extras.tenant,
             keys: extras.keys,
+            window: extras.window,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
             #[cfg(feature = "aletheia")]
@@ -1296,6 +1399,11 @@ impl Daemon {
             roll_due: true,
             rolls: 0,
             purged_at: None,
+            held_expired_at: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflict_check: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflicts_seen: None,
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
@@ -1584,6 +1692,8 @@ impl Daemon {
             request @ (Request::Approvals
             | Request::Notes
             | Request::MemoryLeft
+            | Request::MemoryHeld
+            | Request::MemoryEnded
             | Request::SqlProfile
             | Request::Ahead { .. }
             | Request::Lately { .. }
@@ -1602,6 +1712,20 @@ impl Daemon {
                     })
                 })
             }
+            request @ (Request::MemoryKeep { .. } | Request::MemoryDrop { .. }) => {
+                #[cfg(feature = "held-memory")]
+                let response = self.held_request(request).await;
+                #[cfg(not(feature = "held-memory"))]
+                let response = held::refused(&request);
+                response
+            }
+            Request::MemoryRestore { id } => {
+                #[cfg(feature = "fact-conflicts")]
+                let response = self.restore_end(id).await;
+                #[cfg(not(feature = "fact-conflicts"))]
+                let response = conflicts::refused(id);
+                response
+            }
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
@@ -1610,6 +1734,7 @@ impl Daemon {
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
+            | Request::KeepSkillApart { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
@@ -1650,6 +1775,25 @@ impl Daemon {
             | Request::OverlayPut { .. }
             | Request::OverlayActivate { .. }
             | Request::OverlayRollback) => Box::pin(self.refine_request(request)).await,
+            #[cfg(feature = "prompt-optimizer")]
+            request @ (Request::PromptCases
+            | Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCases => Ok(Response::Off {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. } => Ok(Response::Error {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
                 message: crate::features::missing("lg refine", "refine"),
@@ -2707,7 +2851,7 @@ impl Daemon {
             "agent:{ASSISTANT_KIND}/{}",
             config.owner.as_str()
         ));
-        let context = crate::cleanup::context_of(config);
+        let context = crate::cleanup::context_of(config, self.kit.window);
         let notes = cfg!(feature = "notes") && config.tools.files;
         let blocks = memory.load(&scope).await?;
         let mut refusals = Vec::new();
@@ -2985,6 +3129,9 @@ impl Daemon {
         if let Err(error) = self.purge((self.clock)()) {
             tracing::warn!(error = %format!("{error:#}"), "the purge of the ended runs failed");
         }
+        self.expire_held((self.clock)());
+        #[cfg(feature = "fact-conflicts")]
+        self.check_conflicts((self.clock)());
         Ok(())
     }
 }
@@ -3425,6 +3572,95 @@ impl Handle {
         receiver
     }
 
+    /// Sends an `editor_chat` or `editor_decide` as the owner, and returns
+    /// its pieces as the socket streams them: the text, the tool calls and
+    /// the editor calls, then the answer (ADR `the-assistant-in-an-editor`).
+    /// Another request answers as its one piece. The op runs to its end
+    /// even when the receiver goes.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_live(&self, request: Request) -> mpsc::Receiver<live::Piece> {
+        let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
+        let (request, watched) = match request {
+            Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor.clone());
+                let request = Request::EditorChat {
+                    message_id,
+                    text,
+                    editor,
+                };
+                (request, Some(watched))
+            }
+            // The editor of a decision goes to the reader only, as on the
+            // socket.
+            Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor);
+                let request = Request::EditorDecide {
+                    message_id,
+                    id,
+                    approve,
+                    reason,
+                    editor: None,
+                };
+                (request, Some(watched))
+            }
+            other => (other, None),
+        };
+        if let (Some(live), Some((message_id, editor))) = (&self.live, &watched) {
+            live.watch_tools(message_id, pieces.clone(), editor.clone());
+        }
+        let handle = self.clone();
+        crate::sprite_task::spawn(
+            async move {
+                let answer = handle
+                    .ask(request)
+                    .await
+                    .unwrap_or_else(|error| Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                if let (Some(live), Some((message_id, _))) = (&handle.live, &watched) {
+                    live.forget(message_id);
+                }
+                let _ = pieces.send(live::Piece::Answer(answer)).await;
+            }
+            .in_current_span(),
+        );
+        receiver
+    }
+
+    /// Gives `answer` to the editor call `call` at once, beside the loop:
+    /// the loop waits for it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_answer(&self, call: &str, answer: crate::protocol::EditorAnswer) -> Response {
+        let given = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.answer(call, answer));
+        crate::editor::answered(given, call)
+    }
+
+    /// The status that the reads keep beside the loop. A hook that answers
+    /// beside the loop, such as an editor answer, sends it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn side_status(&self) -> HookStatus {
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.status())
+            .unwrap_or_default()
+    }
+
     /// The next wake of the runtime and what waits for the owner.
     ///
     /// # Errors
@@ -3778,6 +4014,8 @@ async fn serve(
     start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "skills")]
     tasks.extend(daemon.start_skill_evals());
+    #[cfg(feature = "prompt-optimizer")]
+    tasks.extend(daemon.start_prompt_evals());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -4278,6 +4516,7 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
 #[cfg(feature = "council")]
@@ -4285,6 +4524,7 @@ mod council;
 #[cfg(feature = "discord")]
 mod discord;
 mod gate;
+mod held;
 #[cfg(feature = "history")]
 mod history;
 #[cfg(feature = "lately")]
@@ -4295,6 +4535,8 @@ pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
+#[cfg(feature = "prompt-optimizer")]
+mod prompts;
 mod reads;
 #[cfg(feature = "refine")]
 mod refine;
@@ -6102,6 +6344,160 @@ mod tests {
         Daemon::open(db, config, Arc::new(OfflineModel::new()), UID, false).unwrap()
     }
 
+    /// A daemon with a skills folder and the evals off, for the
+    /// consolidation tests.
+    #[cfg(feature = "skills")]
+    fn consolidating_daemon(dir: &std::path::Path) -> Daemon {
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.skills.catalog = Some(false);
+        Daemon::open(
+            &dir.join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.join("skills"))
+    }
+
+    /// A `propose_skill` call whose record fetches and greps.
+    #[cfg(feature = "skills")]
+    fn propose_ci(key: &str, name: &str, body: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+            ),
+        )
+    }
+
+    /// The waiting drafts of `daemon`.
+    #[cfg(feature = "skills")]
+    async fn waiting_drafts(daemon: &mut Daemon) -> Vec<crate::protocol::SkillDraftEntry> {
+        let Response::Skills { drafts, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no skills");
+        };
+        drafts
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let propose = propose_ci;
+        daemon
+            .handle_request(UID, propose("v-1", "fix-ci", "## Steps\\n1. Fetch."))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert!(
+            drafts[0].record.contains("grep_files"),
+            "the record is kept"
+        );
+        assert_eq!(drafts[0].variant_of, "");
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+
+        // The same steps under a new name wait as a revision of the kept
+        // skill, with a diff by section.
+        let variant = daemon
+            .handle_request(
+                UID,
+                propose("v-2", "repair-ci", "## Steps\\n1. Fetch.\\n2. Grep."),
+            )
+            .await;
+        let answer = reply_text(&variant);
+        assert!(answer.contains("\"variant_of\":\"fix-ci\""), "fix-ci");
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].name, "fix-ci", "it revises the kept skill");
+        assert_eq!(drafts[0].variant_of, "fix-ci");
+        assert_eq!(drafts[0].proposed_name, "repair-ci");
+        assert!(drafts[0].revises);
+        assert!(
+            drafts[0]
+                .variant_diff
+                .iter()
+                .any(|change| change.heading == "Steps" && change.change == "changed"),
+            "the Steps section changed"
+        );
+
+        // The owner keeps it apart: it takes its own name again.
+        let Response::Skills { drafts: kept, .. } = daemon
+            .handle_request(
+                UID,
+                Request::KeepSkillApart {
+                    draft: drafts[0].id,
+                },
+            )
+            .await
+        else {
+            panic!("the keep failed");
+        };
+        assert_eq!(kept[0].name, "repair-ci");
+        assert_eq!(kept[0].variant_of, "");
+        assert!(matches!(
+            daemon
+                .handle_request(UID, Request::KeepSkillApart { draft: kept[0].id })
+                .await,
+            Response::Error { message } if message.contains("not a variant")
+        ));
+
+        // A tie goes to the kept skill: the same steps again revise it.
+        let tie = daemon
+            .handle_request(UID, propose("v-3", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            reply_text(&tie).contains("variant_of"),
+            "a tie revises the kept skill"
+        );
+
+        // A retired skill is no rival any more, so the same steps now do
+        // what a waiting draft does: they are refused and named.
+        daemon
+            .handle_request(
+                UID,
+                Request::RetireSkill {
+                    name: String::from("fix-ci"),
+                },
+            )
+            .await;
+        let refused = daemon
+            .handle_request(UID, propose("v-4", "tend-ci", "1. Fetch."))
+            .await;
+        let refused = reply_text(&refused);
+        assert!(
+            refused.contains("does what the waiting draft"),
+            "the waiting draft is named"
+        );
+
+        // With no rival left, the steps make a new draft.
+        let waiting = waiting_drafts(&mut daemon).await;
+        for draft in waiting {
+            daemon
+                .handle_request(UID, Request::DeclineSkill { draft: draft.id })
+                .await;
+        }
+        let fresh = daemon
+            .handle_request(UID, propose("v-5", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            !reply_text(&fresh).contains("variant_of"),
+            "with no rival the draft is new"
+        );
+    }
+
     #[cfg(not(feature = "oauth"))]
     #[tokio::test]
     async fn oauth_requests_name_the_missing_feature() {
@@ -6600,10 +6996,17 @@ mod tests {
         let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(db)).unwrap();
         let scope = MemoryScope::new("agent:assistant/mark");
         let blocks = futures_ready(stores.load(&scope)).unwrap();
+        // Each entry takes its date (ADR `a-fact-ends-what-it-makes-false`).
         blocks
             .into_iter()
             .find(|block| block.label == "memory")
-            .map(|block| block.entries)
+            .map(|block| {
+                block
+                    .entries
+                    .iter()
+                    .map(|entry| littleguy_core::conflict::without_date(entry))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -6637,7 +7040,10 @@ mod tests {
         let mut daemon =
             Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
         let recall = daemon.handle_request(UID, request("m-2", "recall")).await;
-        assert_eq!(reply_text(&recall), "I know: Mark drinks tea");
+        assert_eq!(
+            littleguy_core::conflict::without_date(reply_text(&recall)),
+            "I know: Mark drinks tea"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6802,7 +7208,9 @@ mod tests {
         let passes = model.passes.lock().unwrap().clone();
         assert_eq!(passes.len(), 2);
         assert!(passes[0].contains("(none)"));
-        assert!(passes[1].contains(&format!("<fact>{}</fact>", first[0])));
+        // The known fact shows with its date (ADR
+        // `a-fact-ends-what-it-makes-false`).
+        assert!(passes[1].contains("<fact>Mark | lives in | Paris ("));
         assert!(passes[1].contains(crate::facts::RULE));
 
         #[cfg(feature = "memory-cleanup")]
@@ -6811,8 +7219,12 @@ mod tests {
                 littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
             let left = stores.memory_left(10).unwrap();
             assert_eq!(left.len(), 1, "{left:?}");
-            assert_eq!(left[0].entry, first[0]);
-            assert_eq!(left[0].replaced_by.as_deref(), Some(second[0].as_str()));
+            let plain = |text: &str| littleguy_core::conflict::without_date(text);
+            assert_eq!(plain(&left[0].entry), first[0]);
+            assert_eq!(
+                left[0].replaced_by.as_deref().map(plain),
+                Some(second[0].clone())
+            );
         }
     }
 
@@ -7306,7 +7718,8 @@ mod tests {
         // The next op reads the block again, so it already holds the fact.
         let recall = daemon.handle_request(UID, request("r-2", "recall")).await;
         // The assertion prints no reply, so a failure logs no conversation.
-        assert!(reply_text(&recall).contains(&pass.facts[0]));
+        let said = littleguy_core::conflict::without_date(reply_text(&recall));
+        assert!(said.contains(&pass.facts[0]));
     }
 
     #[cfg(feature = "reflection")]
@@ -8927,7 +9340,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9147,7 +9560,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
                 ),
             )
         };
@@ -9406,7 +9819,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9488,7 +9901,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9590,7 +10003,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9854,6 +10267,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(feature = "held-memory")]
+    mod held;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     mod idle;
     // The test backend lives with the scripts, and the wake with the

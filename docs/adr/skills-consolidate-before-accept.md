@@ -118,6 +118,13 @@ cluster of three or more queues a merge proposal on its own:
    sources and records the cluster so that it is not proposed again
    until it changes.
 
+A new owner request, `propose_merge`, takes source texts, records and
+kept cases from outside the agent, and runs the same steps 1 to 3. zerg
+sends it for a cluster across the owner's agents (zerg ADR
+`skills-merge-with-evidence`). `tests/fixtures/skill_overlap.json` holds
+record pairs and their scores, and a test asserts them. zerg copies the
+file, so its copy of the score cannot drift.
+
 `[skills.consolidate] per_category` (default 5) caps the kept skills of
 one `category:`. Over the cap, the tab says so, and the next merge
 proposal of that category is queued first.

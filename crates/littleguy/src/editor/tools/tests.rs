@@ -448,3 +448,12 @@ async fn a_command_outside_an_editor_op_fails() {
     );
     live.forget("m-1");
 }
+
+/// The bridge bounds the permission prompt of an edit by less than the
+/// wait of the tool, so an edit that the owner allows late never lands
+/// after the tool gave up on it.
+#[test]
+fn an_edit_waits_longer_than_its_permission_prompt() {
+    assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
+    assert!(ANSWER_WAIT < WRITE_WAIT);
+}

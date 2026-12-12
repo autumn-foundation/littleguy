@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 52] = [
+pub const ALL: [Feature; 53] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -151,6 +151,10 @@ pub const ALL: [Feature; 52] = [
     Feature {
         name: "fact-overwrite",
         on: cfg!(feature = "fact-overwrite"),
+    },
+    Feature {
+        name: "held-memory",
+        on: cfg!(feature = "held-memory"),
     },
     Feature {
         name: "steady-window",
@@ -361,6 +365,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             config.memory.embeddings.is_some(),
             "[memory.embeddings]",
             "openai",
+        ),
+        (
+            config.memory.outside.is_some(),
+            "[memory] outside",
+            "held-memory",
         ),
     ]
 }

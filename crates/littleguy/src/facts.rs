@@ -186,22 +186,27 @@ pub struct PassModel {
     scope: MemoryScope,
     /// The block that a pass writes its facts to.
     block: String,
+    /// The hook that reads each pass first (ADR
+    /// `outside-text-is-held-apart`).
+    notes: Option<Arc<dyn crate::memory::PassNote>>,
 }
 
 /// `model` with the facts of each pass keyed. The known facts come from the
-/// block `block` of `scope` in `store`.
+/// block `block` of `scope` in `store`. `notes` reads each pass first.
 #[must_use]
 pub fn wrap_model(
     model: Arc<dyn AgentModel>,
     store: Arc<dyn MemoryStore>,
     scope: MemoryScope,
     block: String,
+    notes: Option<Arc<dyn crate::memory::PassNote>>,
 ) -> Arc<dyn AgentModel> {
     Arc::new(PassModel {
         inner: model,
         store,
         scope,
         block,
+        notes,
     })
 }
 
@@ -209,6 +214,9 @@ impl PassModel {
     /// The request of a pass with the known facts. A store that does not
     /// load gives no known facts, so the pass still runs.
     async fn pass_request(&self, request: &ChatRequest) -> ChatRequest {
+        if let Some(notes) = &self.notes {
+            notes.note(request);
+        }
         let known = match self.store.load(&self.scope).await {
             Ok(blocks) => known_facts(&blocks, &self.block),
             Err(error) => {
@@ -643,6 +651,7 @@ mod tests {
             inner_store,
             scope(),
             "memory".into(),
+            None,
         );
         let pass = ChatRequest {
             messages: vec![
@@ -718,6 +727,7 @@ mod tests {
             Arc::new(Broken),
             scope(),
             "memory".into(),
+            None,
         );
         let pass = ChatRequest {
             messages: vec![

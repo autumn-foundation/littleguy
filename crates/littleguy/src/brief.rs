@@ -70,9 +70,16 @@ impl BriefDelivery {
             chars = report.text.chars().count(),
             "a morning brief is ready"
         );
-        tracing::debug!(text = %report.text, "the morning brief");
+        // The count goes in with no text, so the brief never quotes
+        // outside text (ADR `outside-text-is-held-apart`).
+        let held = self.stores.held_count().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the brief counts no held memory");
+            0
+        });
+        let text = with_held(&report.text, held);
+        tracing::debug!(%text, "the morning brief");
         if let Some(user) = &self.to {
-            match self.chats.dm(user, &report.text, &[]).await {
+            match self.chats.dm(user, &text, &[]).await {
                 Ok(()) => {}
                 Err(ChannelError::Off(service)) => {
                     tracing::warn!(%service, "the brief names a user of a service that is off");
@@ -96,10 +103,35 @@ impl Delivery for BriefDelivery {
     }
 }
 
+/// `text` with a line that counts the `held` memory writes that wait for
+/// the owner, when any wait.
+fn with_held(text: &str, held: u32) -> String {
+    match held {
+        0 => text.to_owned(),
+        1 => format!("{text}\n\n1 memory entry waits for you: `lg memory held`."),
+        n => format!("{text}\n\n{n} memory entries wait for you: `lg memory held`."),
+    }
+}
+
 /// A failed chat call can pass, so the engine retries it.
 fn transport(error: &ChannelError) -> AgentError {
     AgentError::new(
         ErrorKind::Transport,
         format!("the brief did not reach its chat: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_held;
+
+    #[test]
+    fn the_brief_counts_the_held_writes_with_no_text() {
+        assert_eq!(with_held("good morning", 0), "good morning");
+        assert!(
+            with_held("good morning", 1)
+                .ends_with("1 memory entry waits for you: `lg memory held`.")
+        );
+        assert!(with_held("good morning", 3).contains("\n\n3 memory entries wait for you"));
+    }
 }

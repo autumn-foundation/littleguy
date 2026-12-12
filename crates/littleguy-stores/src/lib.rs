@@ -56,6 +56,7 @@ pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
+pub mod held;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -90,7 +91,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -385,6 +386,26 @@ CREATE TABLE IF NOT EXISTS memory_left (
     at_ms       INTEGER NOT NULL,
     UNIQUE (scope, edit_key)
 );
+CREATE TABLE IF NOT EXISTS episode_marks (
+    episode TEXT PRIMARY KEY NOT NULL,
+    outside INTEGER NOT NULL,
+    at_ms   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS held_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT NOT NULL,
+    block      TEXT NOT NULL,
+    op         TEXT NOT NULL,
+    old        TEXT,
+    text       TEXT NOT NULL,
+    labels     TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    edit_key   TEXT NOT NULL,
+    at_ms      INTEGER NOT NULL,
+    state      TEXT NOT NULL,
+    decided_ms INTEGER,
+    UNIQUE (scope, edit_key)
+);
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
@@ -406,6 +427,9 @@ CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
 CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
 CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
+CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
+CREATE INDEX IF NOT EXISTS held_entries_at ON held_entries (at_ms);
+CREATE INDEX IF NOT EXISTS episode_marks_at ON episode_marks (at_ms);
 ";
 
 /// An error that opens no store.
@@ -435,7 +459,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 27] = [
+const TABLES: [&str; 29] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -463,6 +487,8 @@ const TABLES: [&str; 27] = [
     "camel_replies",
     "camel_runs",
     "memory_left",
+    "episode_marks",
+    "held_entries",
 ];
 
 /// Where the stores get a connection.

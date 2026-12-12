@@ -2,12 +2,31 @@
 
 ## Status
 
-Proposed, 2026-12-12. It follows the research of Pillar 15 (long-term
+Accepted, 2026-12-12. It follows the research of Pillar 15 (long-term
 agent memory), checked in the project file
 `skills-research/verify-pillar-15-memory.md`. It amends ADR 0005, ADR
 0029 and ADR `a-newer-fact-replaces-the-older`. Roadmap entry
 [outside-text-is-held-apart](../roadmap/outside-text-is-held-apart.md).
 The zerg side is zerg ADR `held-memory-on-the-memory-tab`.
+
+Built, 2026-12-12. The build changes three points of the decision below:
+
+- The held list and the episode marks live in `memory.db` on both
+  backends (`held_entries`, `episode_marks`), beside the record of ADR
+  `memory-makes-room`. AletheiaDB keeps no `Held` node. A kept entry goes
+  into the store of the blocks, so its history is in AletheiaDB as before.
+- A held entry keeps the edit key of its write (the run, or the pass), and
+  a fact keeps its episodes in its text. It does not keep the names of the
+  tools that brought the outside text. The listing shows the source: the
+  `memory` tool or the nightly pass.
+- `recall` does not find a held entry yet. The recall of a held entry
+  needs its embedding in the store, and the recall work of Pillar 14
+  changes the same code. It is a follow-up.
+
+Before each call that brings outside text, the
+outer policy sets the mark, gate or no gate. Each episode of a pass takes
+the mark of the whole pass, so a fact that names a clean episode of a
+marked pass is held too.
 
 ## Context
 

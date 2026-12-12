@@ -18,6 +18,7 @@ pub mod embed;
 pub mod fact_key;
 pub mod find;
 pub mod gate;
+pub mod held;
 pub mod house_keys;
 pub mod ids;
 pub mod lately;
@@ -48,12 +49,13 @@ pub use config::{
     CouncilSplit, DiscordConfig, DurabilityConfig, DurabilityOwnership, EmbeddingsConfig,
     FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig, HeartbeatDelivery,
     HooksConfig, Integration, JobsConfig, McpServer, McpTransport, MemoryBackend, MemoryConfig,
-    ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider, ModelReasoning, PatchesConfig, Project,
-    ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo, Replica,
-    ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError,
-    SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig,
-    SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig,
-    UserConfig, chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
+    ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider, ModelReasoning, OutsidePolicy,
+    PatchesConfig, Project, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
+    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
+    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
+    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
+    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
+    san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

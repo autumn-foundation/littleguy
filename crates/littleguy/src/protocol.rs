@@ -249,6 +249,24 @@ pub enum Request {
     /// The entries that left a memory block, newest first (ADR
     /// `memory-makes-room`). Only the owner may.
     MemoryLeft,
+    /// The memory writes from outside text that wait for the owner, oldest
+    /// first (ADR `outside-text-is-held-apart`). Only the owner may.
+    MemoryHeld,
+    /// Keep the held entry `id`: apply its edit, with no labels, when
+    /// `digest` is the digest of the entry that the owner read. Only the
+    /// owner may.
+    MemoryKeep {
+        /// The held entry.
+        id: i64,
+        /// The digest of the entry that the owner read.
+        digest: String,
+    },
+    /// Drop the held entry `id`. The block stays as it is. Only the owner
+    /// may.
+    MemoryDrop {
+        /// The held entry.
+        id: i64,
+    },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
@@ -803,6 +821,32 @@ pub struct LeftEntry {
     pub at_ms: i64,
 }
 
+/// One memory write that waits for the owner (ADR
+/// `outside-text-is-held-apart`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    /// The id, for `memory_keep` and `memory_drop`.
+    pub id: i64,
+    /// The label of the block, `memory` or `user`.
+    pub block: String,
+    /// `add`, `replace` or `remove`.
+    pub edit: String,
+    /// The entry that a replace or a remove changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<String>,
+    /// The new text. Empty for a remove. It is outside text.
+    pub text: String,
+    /// The flow labels of the write.
+    pub labels: Vec<String>,
+    /// `tool` for a write of the `memory` tool, `pass` for a fact of the
+    /// nightly pass.
+    pub source: String,
+    /// When it was held, in epoch milliseconds.
+    pub at_ms: i64,
+    /// The digest that `memory_keep` sends back.
+    pub digest: String,
+}
+
 /// One hit of a `recall` (ADR 0061). It is the row of the `recall` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallHit {
@@ -1302,6 +1346,11 @@ pub enum Response {
     MemoryLeft {
         /// Each entry.
         entries: Vec<LeftEntry>,
+    },
+    /// The memory writes that wait for the owner, oldest first.
+    MemoryHeld {
+        /// Each entry. Its text is outside text.
+        entries: Vec<HeldItem>,
     },
     /// The SQL profile of this process (ADR sql-profiling).
     SqlProfile {
@@ -1824,6 +1873,25 @@ mod tests {
             assert_eq!(serde_json::to_value(&request).unwrap(), shape);
             assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
         }
+    }
+
+    #[test]
+    fn the_held_memory_requests_round_trip() {
+        for request in [
+            Request::MemoryHeld,
+            Request::MemoryKeep {
+                id: 6,
+                digest: String::from("ef56"),
+            },
+            Request::MemoryDrop { id: 6 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+        assert_eq!(
+            serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
+            serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
     }
 
     #[test]

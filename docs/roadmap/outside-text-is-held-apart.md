@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 A memory write from a conversation that read outside text (a page, a

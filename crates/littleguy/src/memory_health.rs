@@ -116,6 +116,12 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
     );
     let _ = writeln!(out, "open: {} ms", health.open_millis);
     let _ = writeln!(out, "{}", fill_line(&health.embedding));
+    let held = &health.held;
+    let _ = writeln!(
+        out,
+        "held writes, last 30 days: {} wait, {} kept, {} dropped, {} expired",
+        held.waiting, held.kept, held.dropped, held.expired
+    );
     for calls in &health.calls {
         let _ = writeln!(
             out,
@@ -219,6 +225,12 @@ pub async fn answer(
                         Err(error) => {
                             tracing::warn!(%error, "the memory samples do not read");
                         }
+                    }
+                    let since = jiff::Timestamp::now().as_millisecond()
+                        - littleguy_stores::held::EXPIRE_DAYS * 86_400_000;
+                    match stores.held_stats(since) {
+                        Ok(held) => health.held = held,
+                        Err(error) => tracing::warn!(%error, "the held counts do not read"),
                     }
                 }
                 Response::MemoryHealth {

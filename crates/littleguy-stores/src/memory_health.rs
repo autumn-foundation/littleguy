@@ -58,6 +58,10 @@ pub struct Health {
     /// The fill of the vectors that wait, in the background.
     #[serde(default)]
     pub embedding: Fill,
+    /// How the held memory writes of the last 30 days went (ADR
+    /// `outside-text-is-held-apart`). zerg reads the share kept.
+    #[serde(default)]
+    pub held: crate::held::HeldStats,
 }
 
 /// The fill of the vectors that wait (ADR

@@ -66,7 +66,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live (ADR
 # `the-assistant-in-an-editor`).
@@ -222,6 +222,10 @@ council = ["plans", "skills", "littleguy-stores/council"]
 # relation. The AletheiaDB store keeps the older one as history (ADR
 # `a-newer-fact-replaces-the-older`). It adds no crate.
 fact-overwrite = []
+# A write to the `memory` or the `user` block from a conversation that read
+# outside text waits for the owner, who keeps or drops it (ADR
+# `outside-text-is-held-apart`). It needs the fact keys of `fact-overwrite`.
+held-memory = ["fact-overwrite"]
 # `[compaction]`: near the request cap, the assistant saves progress notes,
 # and the engine resets the window to the task and the notes (ADR 0043).
 # The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no

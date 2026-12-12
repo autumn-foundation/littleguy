@@ -769,6 +769,7 @@ impl Kit {
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
+                mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
                 tick_calls: calls,
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),

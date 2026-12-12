@@ -58,6 +58,7 @@
 //! memory_chars = 16000
 //! user_chars = 4000
 //! pass_episodes = 8
+//! outside = "hold"
 //!
 //! [brief]
 //! schedule = "30 7 * * 1-5"
@@ -1419,6 +1420,26 @@ pub struct MemoryConfig {
     /// changes a vector takes one, and the oldest goes past this count.
     /// Zero turns the index off. The store reads it at a start.
     pub history: usize,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from outside text (ADR `outside-text-is-held-apart`). `None` holds
+    /// it, as [`OutsidePolicy::Hold`] does. A build without the
+    /// `held-memory` feature refuses a set value.
+    pub outside: Option<OutsidePolicy>,
+}
+
+/// What a memory write from outside text does (ADR
+/// `outside-text-is-held-apart`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OutsidePolicy {
+    /// The write waits for the owner, who keeps or drops it.
+    #[default]
+    Hold,
+    /// The write goes into the block with an ` [outside]` tag. A replace or
+    /// a remove of an entry with no tag still waits for the owner.
+    Tag,
+    /// The write goes into the block, as before the ADR.
+    Off,
 }
 
 /// The store of the memory blocks and the episode log.
@@ -1485,6 +1506,7 @@ impl Default for MemoryConfig {
             backend: None,
             embeddings: None,
             history: DEFAULT_HISTORY,
+            outside: None,
         }
     }
 }
@@ -1531,6 +1553,11 @@ struct RawMemory {
     /// changes a vector takes one, and the oldest goes past this count.
     /// Zero turns the index off. The store reads it at a start.
     history: Option<usize>,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from a conversation that read outside text: `hold` waits for the
+    /// owner, `tag` writes it with an ` [outside]` tag, `off` writes it as
+    /// before (ADR `outside-text-is-held-apart`). When unset, it holds.
+    outside: Option<OutsidePolicy>,
 }
 
 /// An endpoint that speaks the OpenAI `/v1/embeddings` API.
@@ -1619,6 +1646,7 @@ fn memory(raw: RawMemory) -> Result<MemoryConfig, ConfigError> {
         embeddings: raw.embeddings.map(embeddings).transpose()?,
         // Zero is a choice: it turns the temporal vector index off.
         history: raw.history.unwrap_or(defaults.history),
+        outside: raw.outside,
     })
 }
 
@@ -5369,8 +5397,14 @@ mod tests {
                 backend: None,
                 embeddings: None,
                 history: DEFAULT_HISTORY,
+                outside: None,
             }
         );
+        let tag = Config::parse("owner = \"mark\"\n[memory]\noutside = \"tag\"").unwrap();
+        assert_eq!(tag.memory.outside, Some(OutsidePolicy::Tag));
+        let none = Config::parse("owner = \"mark\"\n[memory]\noutside = \"off\"").unwrap();
+        assert_eq!(none.memory.outside, Some(OutsidePolicy::Off));
+        assert!(Config::parse("owner = \"mark\"\n[memory]\noutside = \"drop\"").is_err());
         let off = Config::parse("owner = \"mark\"\n[memory]\nhistory = 0").unwrap();
         assert_eq!(off.memory.history, 0, "zero turns the index off");
         let long = Config::parse("owner = \"mark\"\n[memory]\nhistory = 20000").unwrap();

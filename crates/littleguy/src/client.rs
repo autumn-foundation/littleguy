@@ -162,6 +162,42 @@ fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
         .join("\n")
 }
 
+/// What `lg memory held` prints: each write that waits, oldest first.
+/// The text is outside text, so each line says so.
+fn render_held(entries: &[crate::protocol::HeldItem]) -> String {
+    if entries.is_empty() {
+        return String::from("no memory write waits for you");
+    }
+    entries
+        .iter()
+        .map(render_held_item)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One held entry: its id, block, edit and text.
+#[must_use]
+pub fn render_held_item(item: &crate::protocol::HeldItem) -> String {
+    let at = jiff::Timestamp::from_millisecond(item.at_ms)
+        .map(|at| at.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let mut line = format!(
+        "held {} ({}, {} from a {}, {at}): ",
+        item.id, item.block, item.edit, item.source
+    );
+    match (item.edit.as_str(), &item.old) {
+        ("remove", Some(old)) => line.push_str(old),
+        (_, Some(old)) => {
+            let _ = write!(line, "{old} -> {}", item.text);
+        }
+        _ => line.push_str(&item.text),
+    }
+    if !item.labels.is_empty() {
+        let _ = write!(line, " (labels: {})", item.labels.join(", "));
+    }
+    line
+}
+
 /// What `lg recall` prints: one line per hit, best first.
 fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
     if hits.is_empty() {
@@ -345,6 +381,7 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::MemoryLeft { entries } => (render_left(entries), true),
+        Response::MemoryHeld { entries } => (render_held(entries), true),
         Response::Recalled { hits } => (render_recalled(hits), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {

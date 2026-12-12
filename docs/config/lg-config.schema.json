@@ -232,6 +232,26 @@
         }
       ]
     },
+    "OutsidePolicy": {
+      "description": "What a memory write from outside text does (ADR\n`outside-text-is-held-apart`).",
+      "oneOf": [
+        {
+          "const": "hold",
+          "description": "The write waits for the owner, who keeps or drops it.",
+          "type": "string"
+        },
+        {
+          "const": "tag",
+          "description": "The write goes into the block with an ` [outside]` tag. A replace or\na remove of an entry with no tag still waits for the owner.",
+          "type": "string"
+        },
+        {
+          "const": "off",
+          "description": "The write goes into the block, as before the ADR.",
+          "type": "string"
+        }
+      ]
+    },
     "RawApi": {
       "additionalProperties": false,
       "description": "The `api_get` and `api_send` tools (ADR 0031).",
@@ -1222,6 +1242,17 @@
             "integer",
             "null"
           ]
+        },
+        "outside": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutsidePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What a write to the `memory` or the `user` block does when it comes\nfrom a conversation that read outside text: `hold` waits for the\nowner, `tag` writes it with an ` [outside]` tag, `off` writes it as\nbefore (ADR `outside-text-is-held-apart`). When unset, it holds."
         },
         "pass_episodes": {
           "default": 8,

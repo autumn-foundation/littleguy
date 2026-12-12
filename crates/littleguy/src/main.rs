@@ -107,6 +107,8 @@ mod scripts;
 #[cfg(feature = "skill-catalog")]
 mod skill_catalog;
 #[cfg(feature = "skills")]
+mod skill_consolidate;
+#[cfg(feature = "skills")]
 mod skill_evals;
 #[cfg(feature = "skills")]
 mod skills;

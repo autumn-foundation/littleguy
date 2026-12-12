@@ -307,6 +307,16 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "host-code",
         ),
         (config.model.batches(), "[model] batch", "batch"),
+    ]
+    .into_iter()
+    .chain(capability_needs(config))
+    .collect()
+}
+
+/// The parts of `config` that need a capability feature, as [`needs`]
+/// lists them. The list is split in two, so each half stays short.
+fn capability_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),

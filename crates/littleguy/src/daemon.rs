@@ -6055,11 +6055,7 @@ mod tests {
             )
             .await;
         let answer = reply_text(&variant);
-        assert!(
-            answer.contains("variant_of"),
-            "a revision of the kept skill"
-        );
-        assert!(answer.contains("fix-ci"), "the kept skill is named");
+        assert!(answer.contains("\"variant_of\":\"fix-ci\""), "fix-ci");
         let drafts = waiting_drafts(&mut daemon).await;
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].name, "fix-ci", "it revises the kept skill");

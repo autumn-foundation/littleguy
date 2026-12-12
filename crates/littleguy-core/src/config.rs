@@ -540,9 +540,16 @@ pub enum ConfigError {
     /// A name in `[skills] catalog_keep` cannot be a skill name.
     #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
     SkillKeepName(String),
-    /// `[skills.consolidate] distinct_below` is out of its bounds.
-    #[error("skills.consolidate.distinct_below must be from 0 to 1000")]
-    SkillDistinctBound,
+    /// A key of `[skills.consolidate]` is out of its bounds.
+    #[error("skills.consolidate.{key} must be from {low} to {high}")]
+    SkillConsolidateBound {
+        /// The key.
+        key: &'static str,
+        /// The lowest value.
+        low: u32,
+        /// The highest value.
+        high: u32,
+    },
     /// A key of `[skills.evals]` is out of its bounds.
     #[error("skills.evals.{key} must be from {low} to {high}")]
     SkillEvalsBound {
@@ -2535,6 +2542,13 @@ pub struct SkillConsolidateConfig {
     /// The overlap, from 0 to 1000, at or above which a draft is a
     /// variant of a skill that the agent has.
     pub distinct_below: u32,
+    /// The overlap at or above which two skills link into one cluster.
+    pub cluster_at: u32,
+    /// The members a cluster needs before a merge is proposed.
+    pub cluster_min: u32,
+    /// The kept skills of one category before the tab warns and the next
+    /// merge of that category goes first.
+    pub per_category: u32,
 }
 
 impl Default for SkillConsolidateConfig {
@@ -2542,6 +2556,9 @@ impl Default for SkillConsolidateConfig {
         Self {
             on: true,
             distinct_below: 600,
+            cluster_at: 450,
+            cluster_min: 3,
+            per_category: 5,
         }
     }
 }
@@ -2628,6 +2645,15 @@ struct RawSkillConsolidate {
     /// The overlap of the tools of two skills, from 0 to 1000, at or above
     /// which a draft is a variant of a kept skill. It is 600 by default.
     distinct_below: Option<u32>,
+    /// The overlap, from 0 to 1000, at or above which two skills link
+    /// into one cluster. It is 450 by default.
+    cluster_at: Option<u32>,
+    /// The members, from 2 to 10, that a cluster needs before a merge is
+    /// proposed. It is 3 by default.
+    cluster_min: Option<u32>,
+    /// The kept skills of one category, from 1 to 32, before the tab warns
+    /// and the next merge of that category goes first. It is 5 by default.
+    per_category: Option<u32>,
 }
 
 /// Checks `[skills]`.
@@ -2644,13 +2670,27 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
 /// Checks `[skills.consolidate]`.
 fn skill_consolidate(raw: &RawSkillConsolidate) -> Result<SkillConsolidateConfig, ConfigError> {
     let base = SkillConsolidateConfig::default();
-    let distinct_below = raw.distinct_below.unwrap_or(base.distinct_below);
-    if distinct_below > crate::skill_overlap::FULL {
-        return Err(ConfigError::SkillDistinctBound);
-    }
+    let bounded = |key: &'static str, value: Option<u32>, fallback: u32, low: u32, high: u32| {
+        let value = value.unwrap_or(fallback);
+        if (low..=high).contains(&value) {
+            Ok(value)
+        } else {
+            Err(ConfigError::SkillConsolidateBound { key, low, high })
+        }
+    };
+    let full = crate::skill_overlap::FULL;
     Ok(SkillConsolidateConfig {
         on: raw.on.unwrap_or(base.on),
-        distinct_below,
+        distinct_below: bounded(
+            "distinct_below",
+            raw.distinct_below,
+            base.distinct_below,
+            0,
+            full,
+        )?,
+        cluster_at: bounded("cluster_at", raw.cluster_at, base.cluster_at, 0, full)?,
+        cluster_min: bounded("cluster_min", raw.cluster_min, base.cluster_min, 2, 10)?,
+        per_category: bounded("per_category", raw.per_category, base.per_category, 1, 32)?,
     })
 }
 
@@ -4949,13 +4989,30 @@ mod tests {
             SkillConsolidateConfig {
                 on: false,
                 distinct_below: 1000,
+                ..SkillConsolidateConfig::default()
             }
         );
-        assert!(matches!(
-            Config::parse("owner = \"mark\"\n[skills.consolidate]\ndistinct_below = 1001"),
-            Err(ConfigError::SkillDistinctBound)
-        ));
-        assert!(Config::parse("owner = \"mark\"\n[skills.consolidate]\ncluster_at = 3").is_err());
+        assert_eq!(none.skills.consolidate.cluster_at, 450);
+        assert_eq!(none.skills.consolidate.cluster_min, 3);
+        assert_eq!(none.skills.consolidate.per_category, 5);
+        for (key, bad) in [
+            ("distinct_below", 1001),
+            ("cluster_at", 1001),
+            ("cluster_min", 1),
+            ("cluster_min", 11),
+            ("per_category", 0),
+            ("per_category", 33),
+        ] {
+            let text = format!("owner = \"mark\"\n[skills.consolidate]\n{key} = {bad}");
+            assert!(
+                matches!(
+                    Config::parse(&text),
+                    Err(ConfigError::SkillConsolidateBound { key: found, .. }) if found == key
+                ),
+                "{key} = {bad}"
+            );
+        }
+        assert!(Config::parse("owner = \"mark\"\n[skills.consolidate]\nlink = 3").is_err());
     }
 
     #[test]

@@ -183,10 +183,74 @@ pub fn overlap(a: Sided<'_>, b: Sided<'_>) -> u32 {
     }
 }
 
+/// The root of `at` in the union-find forest `root`, with path halving.
+const fn find(root: &mut [usize], mut at: usize) -> usize {
+    while root[at] != at {
+        root[at] = root[root[at]];
+        at = root[at];
+    }
+    at
+}
+
+/// The single-link clusters of `items` at `link`.
+///
+/// Two items whose overlap is at or above `link` share a cluster, and so
+/// does every item linked to them through others. Each cluster lists its
+/// indices in order, and the clusters come in the order of their first
+/// index. An item that links to none is a cluster of one.
+#[must_use]
+pub fn clusters(items: &[Sided<'_>], link: u32) -> Vec<Vec<usize>> {
+    let mut root: Vec<usize> = (0..items.len()).collect();
+    for i in 0..items.len() {
+        for j in i + 1..items.len() {
+            if overlap(items[i], items[j]) >= link {
+                let (a, b) = (find(&mut root, i), find(&mut root, j));
+                // The lower index is the root, so the order is stable.
+                root[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut found: Vec<Vec<usize>> = Vec::new();
+    let mut slot: Vec<Option<usize>> = vec![None; items.len()];
+    for at in 0..items.len() {
+        let top = find(&mut root, at);
+        if let Some(index) = slot[top] {
+            found[index].push(at);
+        } else {
+            slot[top] = Some(found.len());
+            found.push(vec![at]);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn clusters_link_through_a_chain_and_keep_order() {
+        let a = record(&[&["a"], &["b"], &["c"]]);
+        let b = record(&[&["a"], &["b"], &["c"], &["d"]]);
+        let c = record(&[&["b"], &["c"], &["d"], &["e"]]);
+        let far = record(&[&["mail"]]);
+        let items = [
+            sided(&far, &[]),
+            sided(&a, &[]),
+            sided(&b, &[]),
+            sided(&c, &[]),
+        ];
+        // a-b scores 750, b-c 675 and a-c 450: c joins through b.
+        assert_eq!(clusters(&items, 650), vec![vec![0], vec![1, 2, 3]]);
+        assert_eq!(clusters(&items, 700), vec![vec![0], vec![1, 2], vec![3]]);
+        assert_eq!(
+            clusters(&items, 1000),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
+        assert_eq!(clusters(&items, 0), vec![vec![0, 1, 2, 3]]);
+        assert_eq!(clusters(&[], 450), Vec::<Vec<usize>>::new());
+    }
 
     fn record(steps: &[&[&str]]) -> Record {
         Record {
@@ -336,6 +400,27 @@ mod tests {
             let back = overlap(sided(&two, &trace_b), sided(&one, &trace_a));
             prop_assert_eq!(forward, back);
             prop_assert!(forward <= FULL);
+        }
+
+        #[test]
+        fn clusters_partition_and_keep_every_link(
+            all in prop::collection::vec(tools(), 0..7),
+            link in 0u32..=FULL,
+        ) {
+            let records: Vec<Record> = all.into_iter().map(of).collect();
+            let items: Vec<Sided<'_>> = records.iter().map(|one| sided(one, &[])).collect();
+            let found = clusters(&items, link);
+            let mut seen: Vec<usize> = found.iter().flatten().copied().collect();
+            seen.sort_unstable();
+            prop_assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
+            let home = |at: usize| found.iter().position(|cluster| cluster.contains(&at));
+            for i in 0..items.len() {
+                for j in i + 1..items.len() {
+                    if overlap(items[i], items[j]) >= link {
+                        prop_assert_eq!(home(i), home(j));
+                    }
+                }
+            }
         }
 
         #[test]

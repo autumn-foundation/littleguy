@@ -258,12 +258,12 @@ async fn the_pass_grades_each_finding_and_marks_the_contradiction() {
         .await
         .unwrap();
     let judge = Judge::new(&[
+        "{\"pairs\": [[\"cove\", \"bay\"]]}",
         "{\"support\": \"full\"}",
         "{\"support\": \"none\"}",
-        "{\"pairs\": [[\"cove\", \"bay\"]]}",
     ]);
     pass(&stores, &scope(), &judge).await;
-    assert_eq!(judge.calls(), 3, "two grades and one conflict request");
+    assert_eq!(judge.calls(), 3, "one conflict request and two grades");
     assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
     let hits = stores
         .recall(&Recall {
@@ -294,4 +294,35 @@ async fn the_pass_grades_each_finding_and_marks_the_contradiction() {
     assert!(!grade_of("pier").disputed);
     pass(&stores, &scope(), &judge).await;
     assert_eq!(judge.calls(), 3, "a graded finding is not graded again");
+}
+
+/// A failed contradiction request leaves the findings of its call ungraded,
+/// so the next pass asks again and marks the pair.
+#[tokio::test]
+async fn a_failed_contradiction_request_is_tried_again() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    stores
+        .keep_research(
+            &scope(),
+            vec![
+                finding("cove", "Noon.\n> High tide at the cove is at noon."),
+                finding("bay", "Two.\n> High tide at the bay is at two."),
+            ],
+        )
+        .await
+        .unwrap();
+    let down = Judge::new(&[]);
+    pass(&stores, &scope(), &down).await;
+    assert_eq!(down.calls(), 1, "no grade after a failed conflict request");
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap().len(), 2);
+    let judge = Judge::new(&[
+        "{\"pairs\": [[\"cove\", \"bay\"]]}",
+        "{\"support\": \"full\"}",
+        "{\"support\": \"full\"}",
+    ]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 3);
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
 }

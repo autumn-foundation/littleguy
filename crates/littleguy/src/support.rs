@@ -13,7 +13,7 @@
 //! A finding is outside text, so its claim, its quote and its page go to
 //! the judge as data inside tags, and the judge answers JSON only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use autumn_harvest_agent::memory::MemoryScope;
@@ -237,9 +237,11 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
     out
 }
 
-/// Runs the support pass over the ungraded findings of `scope`: one grade
-/// per finding, then one contradiction request per sweep call with two or
-/// more quoted findings. A failure logs and the next op tries again.
+/// Runs the support pass over the ungraded findings of `scope`: one
+/// contradiction request per sweep call with two or more quoted findings,
+/// then one grade per finding. A failure logs and the next op tries again.
+/// A grade ends the wait of a finding, so a call whose contradiction
+/// request fails keeps its findings ungraded for the next pass.
 pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn AgentModel) {
     let waiting = match stores.unchecked_findings(scope).await {
         Ok(waiting) => waiting,
@@ -257,13 +259,8 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             calls.entry(item.call.as_str()).or_default().push(item);
         }
     }
-    for item in &waiting {
-        let grade = grade(model, item).await;
-        if let Err(error) = stores.grade_finding(item.id, grade).await {
-            tracing::warn!(%error, "the support grade was not kept");
-        }
-    }
-    for items in calls.values().filter(|items| items.len() >= 2) {
+    let mut failed: BTreeSet<&str> = BTreeSet::new();
+    for (call, items) in calls.iter().filter(|(_, items)| items.len() >= 2) {
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         let Some(answer) = ask(
             model,
@@ -272,6 +269,7 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
         )
         .await
         else {
+            failed.insert(call);
             continue;
         };
         let ids: BTreeMap<&str, u64> = items
@@ -285,6 +283,15 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             if let Err(error) = stores.mark_contradiction(a, b).await {
                 tracing::warn!(%error, "the contradiction was not kept");
             }
+        }
+    }
+    for item in &waiting {
+        if failed.contains(item.call.as_str()) {
+            continue;
+        }
+        let grade = grade(model, item).await;
+        if let Err(error) = stores.grade_finding(item.id, grade).await {
+            tracing::warn!(%error, "the support grade was not kept");
         }
     }
 }

@@ -117,15 +117,38 @@ impl Grounded {
         if input.answer.trim().is_empty() {
             return Verdict::reject("the answer is empty");
         }
-        let sources: Vec<&str> = input
-            .tools
-            .iter()
-            .map(|record| record.content.as_str())
-            .collect();
+        let mut texts = Vec::new();
+        for record in &input.tools {
+            texts.push(record.content.clone());
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&record.content) {
+                strings_in(&value, &mut texts);
+            }
+        }
+        let sources: Vec<&str> = texts.iter().map(String::as_str).collect();
         match littleguy_core::quote::check(&input.answer, &sources) {
             Ok(()) => Verdict::Score(FiniteF64::ONE),
             Err(refusal) => Verdict::reject(refusal.reason()),
         }
+    }
+}
+
+/// Adds each string in `value` to `out`. A tool result is often JSON, such
+/// as the `text` field of `web_fetch`. Its escapes hide quotes and line
+/// breaks, so the copy check reads the decoded strings too.
+fn strings_in(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strings_in(item, out);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for item in fields.values() {
+                strings_in(item, out);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -346,6 +369,30 @@ mod tests {
         assert!(matches!(stopped, Verdict::Reject(_)));
         let empty = Grounded::verdict(&input(" ", AgentStop::Completed, &[PAGE]));
         assert!(matches!(empty, Verdict::Reject(_)));
+    }
+
+    /// A quote with quote marks or a line break passes against a JSON
+    /// tool result, whose escapes hide both.
+    #[test]
+    fn the_grounded_scorer_reads_the_strings_of_a_json_result() {
+        let page = "He said \"the tide turns at noon\" and left.\nThe bay is calm today.";
+        let result = serde_json::json!({ "url": "https://example.com", "text": page }).to_string();
+        assert!(
+            !result.contains("calm today.\nThe"),
+            "the raw result keeps escapes"
+        );
+        let quoted = Grounded::verdict(&input(
+            "Noon.\n> He said \"the tide turns at noon\" and left.",
+            AgentStop::Completed,
+            &[result.as_str()],
+        ));
+        assert!(matches!(quoted, Verdict::Score(_)), "{quoted:?}");
+        let across = Grounded::verdict(&input(
+            "Calm.\n> and left. The bay is calm",
+            AgentStop::Completed,
+            &[result.as_str()],
+        ));
+        assert!(matches!(across, Verdict::Score(_)), "{across:?}");
     }
 
     #[test]

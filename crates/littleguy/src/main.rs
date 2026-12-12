@@ -170,9 +170,10 @@ enum Command {
     /// Serve an editor such as Zed over the Agent Client Protocol on stdin
     /// and stdout, as a bridge to the running `lg serve`. Add it to Zed as
     /// a custom agent with the command `lg` and the argument `acp` (ADR
-    /// `the-assistant-in-an-editor`).
+    /// `the-assistant-in-an-editor`). With `--run`, each session of the
+    /// editor talks to a fresh assistant in this process instead.
     #[cfg(feature = "acp")]
-    Acp,
+    Acp(AcpArgs),
     /// Run one task in this process and exit: no daemon, no socket.
     ///
     /// The answer goes to stdout and the log to stderr. The exit status is
@@ -674,6 +675,26 @@ const SLACK_SECRET_VAR: &str = "SLACK_SIGNING_SECRET";
 /// The directory of the raw Claude turns, next to the database.
 #[cfg(feature = "claude")]
 const TURN_DIR: &str = "claude-turns";
+
+/// The arguments of `lg acp`.
+#[cfg(feature = "acp")]
+#[derive(Debug, clap::Args)]
+// `LG_DB` names the database of `lg serve`. A fresh assistant never takes
+// it, so it never lands in the conversation of the owner by accident.
+#[command(mut_arg("db", |db| db.env(None::<&str>).help(
+    "Not with `--run`: each session gets a fresh database in a private temp folder"
+)))]
+struct AcpArgs {
+    /// Give each session of the editor a fresh assistant in this process,
+    /// on a database of its own, as `lg run` opens one. It needs no `lg
+    /// serve`. Without it, the bridge talks to the running `lg serve`.
+    #[arg(long)]
+    run: bool,
+    /// The model and the config of a fresh assistant, as `lg run` takes
+    /// them. Only `--run` reads them.
+    #[command(flatten)]
+    serve: ServeArgs,
+}
 
 #[derive(Debug, Clone, clap::Args)]
 struct ServeArgs {
@@ -2176,6 +2197,13 @@ async fn run(cli: Cli) -> Result<bool> {
     // A task needs no socket, so it needs no HOME for one.
     let command = match cli.command {
         Command::Run(args) => return Box::pin(one_shot::run(args, &env)).await,
+        // A fresh assistant needs no socket either.
+        #[cfg(feature = "acp")]
+        Command::Acp(args) if args.run => {
+            return Box::pin(editor::fresh::serve(&args.serve, &env))
+                .await
+                .map(|()| true);
+        }
         command => command,
     };
     let socket = match cli.socket {
@@ -2187,7 +2215,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Run(_) => anyhow::bail!("lg run takes no socket"),
         Command::Serve(args) => Box::pin(serve(socket, args, &env)).await.map(|()| true),
         #[cfg(feature = "acp")]
-        Command::Acp => editor::serve(socket)
+        Command::Acp(_) => editor::serve(socket)
             .await
             .map(|()| true)
             .map_err(Into::into),

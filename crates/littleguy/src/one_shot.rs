@@ -206,7 +206,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
 ///
 /// Returns an error when another daemon holds `db`, a key is missing, or a
 /// part of the daemon does not open.
-async fn open(
+pub async fn open(
     config: &Config,
     folder: Option<&Path>,
     serve: &ServeArgs,
@@ -389,7 +389,12 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 /// the file, of the default file even before it exists, or the data folder
 /// for the text of `LG_CONFIG_TOML`. With no `HOME`, the defaults and the
 /// text have no folder.
-fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
+///
+/// # Errors
+///
+/// Returns an error when the config does not read, or both `--config` and
+/// the text of `LG_CONFIG_TOML` are set.
+pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
     if let Some(text) = &env.config_text {
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
@@ -432,14 +437,14 @@ fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Resul
 /// The config of a task, and the folder of its skills, its scripts and
 /// its projects.
 #[derive(Debug)]
-struct RunConfig {
+pub struct RunConfig {
     /// The config.
-    config: Config,
+    pub config: Config,
     /// The folder of the config file, or the data folder for the text of
     /// `LG_CONFIG_TOML`. `None` with no `HOME`: then the skills and the
     /// scripts take no default folder, and a relative `[projects] dir`
     /// starts at the working folder.
-    folder: Option<PathBuf>,
+    pub folder: Option<PathBuf>,
 }
 
 /// The sections of `config` whose service `lg run` never starts. Each one
@@ -475,7 +480,11 @@ fn drop_unstarted(config: &mut Config) {
 }
 
 /// Fails when `config` has a section that `lg run` does not start.
-fn refuse_unstarted(config: &Config) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error that names each such section.
+pub fn refuse_unstarted(config: &Config) -> Result<()> {
     let sections = unstarted(config);
     if sections.is_empty() {
         return Ok(());
@@ -690,7 +699,11 @@ impl Drop for Place {
 
 /// Makes a new folder in `base` that only this user can open, named for
 /// this process and the clock. It never takes a folder that exists.
-fn fresh_dir(base: &Path) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be made.
+pub fn fresh_dir(base: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -17,6 +17,56 @@
 //! hold it, and deletes it only when it holds it. It also proves that the
 //! lapse hold ends at its cap. Each body between the mirror markers matches
 //! the proof. `verus_mirror` fails when they drift.
+//!
+//! [`busy_soon`] lets a crate below the daemon hold the Sprite, such as the
+//! store of the memory (issue #289). A store call that a pause freezes
+//! counts the pause toward its timeout, so it fails on the next wake. The
+//! daemon installs its keeper once with [`install`]. A process with no
+//! keeper, such as a one-shot run or a test, holds nothing.
+
+use std::sync::OnceLock;
+
+/// Makes the guard of [`busy_soon`]. The daemon installs it.
+pub type Holder = fn() -> Box<dyn Send + Sync>;
+
+/// The holder of the process, once the daemon installs it.
+static HOLDER: OnceLock<Holder> = OnceLock::new();
+
+/// Installs `holder` for the process. Returns false when a holder is
+/// installed already. The first one stays.
+pub fn install(holder: Holder) -> bool {
+    HOLDER.set(holder).is_ok()
+}
+
+/// Whether a holder is installed.
+#[must_use]
+pub fn installed() -> bool {
+    HOLDER.get().is_some()
+}
+
+/// Work that holds the Sprite until the guard drops, once it runs for
+/// longer than about a second. Quick work holds nothing, so a store read
+/// of a few milliseconds never calls the Sprite API.
+#[must_use = "the Sprite may pause as soon as the guard drops"]
+pub struct Busy {
+    held: Option<Box<dyn Send + Sync>>,
+}
+
+impl std::fmt::Debug for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Busy")
+            .field("held", &self.held.is_some())
+            .finish()
+    }
+}
+
+/// A guard for one piece of background work: see [`Busy`]. It holds
+/// nothing when no holder is installed.
+pub fn busy_soon() -> Busy {
+    Busy {
+        held: HOLDER.get().map(|holder| holder()),
+    }
+}
 
 /// The longest time that one lapse holds the Sprite, in milliseconds.
 pub const LAPSE_HOLD_MS: u64 = 120_000;
@@ -63,8 +113,40 @@ pub const fn lapse_holds(lapsed_ms: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use proptest::prelude::*;
+
+    /// The guards of the test holder that are alive.
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+
+    struct Counted;
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted() -> Box<dyn Send + Sync> {
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        Box::new(Counted)
+    }
+
+    #[test]
+    fn an_installed_holder_makes_each_guard_until_it_drops() {
+        assert!(install(counted));
+        assert!(installed());
+        assert!(!install(counted), "the first holder stays");
+        let first = busy_soon();
+        let second = busy_soon();
+        assert_eq!(LIVE.load(Ordering::SeqCst), 2);
+        assert!(format!("{first:?}").contains("held: true"));
+        drop(first);
+        drop(second);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn the_first_busy_guard_puts_the_task() {

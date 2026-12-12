@@ -109,7 +109,9 @@ async fn events(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
             // Each other event, such as a message of the bot itself, ends
             // here with a plain answer, so Slack does not send it again.
             if let Some(message) = parse_dm(&payload["event"]) {
-                tokio::spawn(async move { hook.inbox.message(message).await }.in_current_span());
+                crate::sprite_task::spawn(
+                    async move { hook.inbox.message(message).await }.in_current_span(),
+                );
             }
             StatusCode::OK.into_response()
         }
@@ -131,7 +133,7 @@ async fn interactions(State(state): State<AppState>, headers: HeaderMap, body: B
         return StatusCode::BAD_REQUEST.into_response();
     };
     if let Some(press) = parse_press(&payload) {
-        tokio::spawn(async move { hook.inbox.press(press).await }.in_current_span());
+        crate::sprite_task::spawn(async move { hook.inbox.press(press).await }.in_current_span());
     }
     StatusCode::OK.into_response()
 }

@@ -344,7 +344,16 @@ pub async fn run_forever(
         // owner who turns the evals off or lowers the cap stops it.
         let latest = settings.clone();
         let fresh = move || latest.borrow().clone();
-        let pass = pass(&stores, &current, &fresh, trials.as_ref(), now_ms).await;
+        // A trial waits on a model, and answers no request. The pass holds
+        // the Sprite until it ends.
+        let pass = crate::sprite_task::while_busy(pass(
+            &stores,
+            &current,
+            &fresh,
+            trials.as_ref(),
+            now_ms,
+        ))
+        .await;
         let wait = match pass {
             Ok(Pass::Ended | Pass::Superseded) => continue,
             Ok(Pass::Idle | Pass::AtCap) => POLL,

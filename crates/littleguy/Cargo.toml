@@ -66,7 +66,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -144,6 +144,11 @@ skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # heartbeat, and whether that heartbeat spends a model call (ADR
 # `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`.
 ahead = ["plans", "followups"]
+# `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list
+# as an iCalendar file, one event for each wake, so a calendar shows what
+# wakes the assistant beside the day of the owner (ADR
+# `the-owner-adds-ahead-to-a-calendar`). Needs `ahead`.
+ahead-ics = ["ahead"]
 # `lg lately` and the Lately page: what the assistant did on its own in a
 # window, from the tick log. A tally of each kind of tick, how many ended
 # with no model call, and the newest ticks with their outcomes (ADR

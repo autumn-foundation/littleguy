@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -57,6 +57,11 @@ pub const STREAM_LINES: usize = 256;
 
 /// The reason of a denial from the editor.
 pub const DENY_REASON: &str = "the owner denied this call in the editor";
+
+/// How long a cancel waits for the assistant to take its stop and its
+/// refusal. The cancel of the editor ends after it, also when the
+/// assistant stalls.
+pub const STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// One session of the editor.
 #[derive(Debug)]
@@ -364,8 +369,15 @@ impl<D: Daemon> Bridge<D> {
             .take();
         if let Some(call) = calling {
             let answer = EditorAnswer::Refused;
-            if let Err(error) = self.call(Request::EditorAnswer { call, answer }).await {
-                tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+            let refused =
+                tokio::time::timeout(STOP_WAIT, self.call(Request::EditorAnswer { call, answer }))
+                    .await;
+            match refused {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+                }
+                Err(_) => tracing::warn!("the assistant did not take the refusal in time"),
             }
         }
         Reply::of(PromptResponse { stop_reason: stop })
@@ -466,10 +478,18 @@ impl<D: Daemon> Bridge<D> {
     /// Stops the op of `message_id`. An assistant that cannot stop it
     /// leaves it running, as before, so a failure only logs.
     async fn stop(&self, message_id: String) {
-        match self.daemon.call(Request::EditorStop { message_id }).await {
-            Ok(Response::Stopped { stopped }) => tracing::debug!(stopped, "the op stops"),
-            Ok(other) => tracing::warn!(?other, "the assistant did not stop the op"),
-            Err(error) => tracing::warn!(%error, "the stop did not reach the assistant"),
+        // A stop is best effort. A stalled assistant must not hold the
+        // cancel of the editor.
+        let sent = tokio::time::timeout(
+            STOP_WAIT,
+            self.daemon.call(Request::EditorStop { message_id }),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Response::Stopped { stopped })) => tracing::debug!(stopped, "the op stops"),
+            Ok(Ok(other)) => tracing::warn!(?other, "the assistant did not stop the op"),
+            Ok(Err(error)) => tracing::warn!(%error, "the stop did not reach the assistant"),
+            Err(_) => tracing::warn!("the assistant did not answer the stop in time"),
         }
     }
 

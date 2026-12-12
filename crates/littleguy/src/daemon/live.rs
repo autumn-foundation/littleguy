@@ -188,7 +188,17 @@ impl Live {
         let n = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let call = format!("e-{n}");
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.calls().insert(call.clone(), tx);
+        // The stop sets its mark and drains the calls under the taps lock,
+        // so a call either sees the mark or is drained.
+        let taps = self.taps();
+        if taps.stopped {
+            let _ = tx.send(crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED),
+            });
+        } else {
+            self.calls().insert(call.clone(), tx);
+        }
+        drop(taps);
         (call, rx)
     }
 
@@ -221,15 +231,15 @@ impl Live {
     /// the editor of the op no longer listens. Returns whether the op ran.
     #[cfg(feature = "acp")]
     pub fn stop(&self, message_id: &str) -> bool {
-        {
-            let mut taps = self.taps();
-            if taps.current.as_deref() != Some(message_id) {
-                return false;
-            }
-            taps.stopped = true;
+        let mut taps = self.taps();
+        if taps.current.as_deref() != Some(message_id) {
+            return false;
         }
+        taps.stopped = true;
         // Only the op of the drive makes editor calls, so each one is its.
+        // The drain holds the taps lock, so no call slips in after it.
         let waiting: Vec<_> = self.calls().drain().collect();
+        drop(taps);
         for (_, call) in waiting {
             let _ = call.send(crate::protocol::EditorAnswer::Failed {
                 message: String::from(STOPPED),

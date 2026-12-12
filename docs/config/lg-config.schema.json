@@ -261,6 +261,36 @@
         }
       ]
     },
+    "PlanOps": {
+      "description": "Which ops show the plan.",
+      "oneOf": [
+        {
+          "const": "all",
+          "description": "Every op that calls a tool.",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "Only a tick, and an op that touches a project.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectTools": {
+      "description": "How the model works on the files of a checkout (ADR\n`the-harness-fits-the-model`).",
+      "oneOf": [
+        {
+          "const": "typed",
+          "description": "`project_read` and `project_edit`, with their checks.",
+          "type": "string"
+        },
+        {
+          "const": "shell",
+          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. The config refuses it until `run_code` runs in a project\n(autumn-harvest issue #2952).",
+          "type": "string"
+        }
+      ]
+    },
     "RawApi": {
       "additionalProperties": false,
       "description": "The `api_get` and `api_send` tools (ADR 0031).",
@@ -1506,6 +1536,33 @@
       ],
       "type": "object"
     },
+    "RawPlan": {
+      "additionalProperties": false,
+      "description": "The `[plan]` section as the file holds it.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "description": "Whether an op keeps a plan with `update_plan`. It is on by default.\n`false` takes the tool and the plan block away.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ops": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlanOps"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "all",
+          "description": "Which ops show the plan: `all` (the default), or `project` for only\na tick and an op that touches a project."
+        }
+      },
+      "type": "object"
+    },
     "RawProject": {
       "additionalProperties": false,
       "description": "One project as the file holds it.",
@@ -1566,6 +1623,17 @@
             "$ref": "#/$defs/RawProject"
           },
           "type": "array"
+        },
+        "tools": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectTools"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `shell` waits for `run_code` in a\nproject (autumn-harvest issue #2952), so the config refuses it now."
         }
       },
       "type": "object"
@@ -2694,6 +2762,17 @@
         }
       ],
       "description": "The patches of the assistant, when the config has the section."
+    },
+    "plan": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawPlan"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The plan of an op."
     },
     "projects": {
       "anyOf": [

@@ -316,6 +316,7 @@ mod chat_relay;
 mod editor;
 mod gate;
 mod jobs;
+mod plan;
 mod projects;
 mod run_env;
 mod schema;
@@ -329,8 +330,10 @@ pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
     DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
 };
+pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
-    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectsConfig, is_project_name,
+    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectTools, ProjectsConfig,
+    is_project_name,
 };
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
 pub use schema::{SCHEMA_FILE, config_schema};
@@ -3889,6 +3892,8 @@ struct Raw {
     skills: RawSkills,
     /// The context gate, when the config has the section.
     gate: Option<gate::RawGate>,
+    /// The plan of an op.
+    plan: Option<plan::RawPlan>,
     /// The tools of the assistant.
     #[serde(default)]
     tools: RawTools,
@@ -4609,6 +4614,10 @@ pub struct Config {
     /// The context gate, when the config has the section (ADR
     /// `a-gate-picks-the-context`).
     pub gate: Option<GateConfig>,
+    /// The `[plan]` section, when the config has it (ADR
+    /// `the-harness-fits-the-model`). [`Config::plan_settings`] gives the
+    /// settings that run.
+    pub plan: Option<PlanConfig>,
     /// The tools of the assistant.
     pub tools: ToolsConfig,
     /// The `run_code` tool, when the config has the section.
@@ -4675,6 +4684,15 @@ impl Config {
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
     }
 
+    /// The settings of the plan of an op: the section, or its defaults
+    /// with no section. `None` with `enabled = false` (ADR
+    /// `the-harness-fits-the-model`).
+    #[must_use]
+    pub fn plan_settings(&self) -> Option<PlanConfig> {
+        let plan = self.plan.unwrap_or_default();
+        plan.enabled.then_some(plan)
+    }
+
     /// The settings of compaction: the `[compaction]` section, or its
     /// defaults with no section, or `None` with `enabled = false` (ADR
     /// `the-window-of-the-model-bounds-the-op`). It does not read the
@@ -4738,6 +4756,7 @@ impl Config {
             heartbeat: None,
             skills: SkillsConfig::default(),
             gate: None,
+            plan: None,
             tools: ToolsConfig::default(),
             sandbox: None,
             scripts: None,
@@ -4839,6 +4858,7 @@ impl Config {
             heartbeat,
             skills: skills_section(raw.skills)?,
             gate: raw.gate.map(gate::gate).transpose()?,
+            plan: raw.plan.map(plan::plan),
             tools: tools_section,
             sandbox: sandbox_section,
             scripts: scripts_section,
@@ -6370,6 +6390,7 @@ mod tests {
         .unwrap();
         let section = config.projects.unwrap();
         assert_eq!(section.git_url, "https://zerg.fly.dev/git");
+        assert_eq!(section.tools, ProjectTools::Typed);
         assert_eq!(
             section.project("app"),
             Some(&Project {
@@ -6409,6 +6430,9 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
+        // The shell mode waits for run_code in a project (#2952).
+        assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
+        assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
     }
 
     #[test]
@@ -6731,6 +6755,22 @@ mod tests {
             overshoot >= notes,
             "a request past the mark by {notes} bytes still saves: {overshoot}"
         );
+    }
+
+    #[test]
+    fn the_plan_is_on_for_every_op_by_default() {
+        let set = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(set.plan, None);
+        assert_eq!(set.plan_settings(), Some(PlanConfig::default()));
+        assert_eq!(PlanConfig::default().ops, PlanOps::All);
+        let off = Config::parse("owner = \"mark\"\n[plan]\nenabled = false").unwrap();
+        assert_eq!(off.plan_settings(), None);
+        let project = Config::parse("owner = \"mark\"\n[plan]\nops = \"project\"").unwrap();
+        assert_eq!(
+            project.plan_settings().map(|plan| plan.ops),
+            Some(PlanOps::Project)
+        );
+        assert!(Config::parse("owner = \"mark\"\n[plan]\nops = \"some\"").is_err());
     }
 
     #[test]

@@ -1634,6 +1634,7 @@ provider = "github"
 [projects]
 # dir = "projects"                         # beside the config
 # git_url = "https://zerg.example/git"     # from the remote, by default
+# tools = "typed"                          # "shell" waits for run_code in a project
 
 [[projects.project]]
 name = "app"
@@ -1655,6 +1656,23 @@ A heartbeat works in a project only with `ticks = true`. On a tick,
 `open_pr` also needs a cap in `[tools.tick_calls]`, such as
 `open_pr = 3`. `run_code` in a checkout waits for the next engine
 release (ADR `coding-in-a-project`).
+
+`tools = "shell"` will hide `project_read` and `project_edit` and leave
+`run_code` in the checkout. A strong model can do better with fewer,
+larger calls, and a weak one much worse, so `typed` stays the default.
+The config refuses `shell` until `run_code` runs in a project
+(autumn-harvest issue #2952).
+
+`cargo xtask harness-ablation` measures such a choice on your model. It
+runs the base config and one variant per `--set`, such as
+`--set plan.enabled=false`, on the same Harbor tasks with `harbor run`,
+and writes a table per key to `docs/harness-ablations/`: the passes, the
+mean cost and turns, an exact McNemar test and the Benjamini-Hochberg q
+over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
+Harbor agent must pass that variable through. You pay for the runs: it
+needs a model key, prints the estimate from `--price-in` and
+`--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
+tables again from an earlier run. CI never runs it.
 
 ## Web pages
 
@@ -1916,6 +1934,10 @@ window = 80
 # at_percent = 80                     # the reset
 # soft_percent = 60                   # old results of a long op hide here; 0 turns it off
 
+# [plan]                              # on by default: an op keeps a plan with update_plan
+# enabled = true                      # false takes the tool and the plan block away
+# ops = "all"                         # "project": only ticks and ops that touch a project
+
 # [research]                          # the sweep tool: many sources, one row each (ADR 0044)
 # max_tokens_per_call = 1280000       # the token ceiling of one call; none by default
 
@@ -1965,6 +1987,23 @@ next crossing, so the provider cache misses once a crossing. A hidden
 result is one tool call away. `soft_percent = 0` turns it off.
 [ADR: the window of the model bounds the op](docs/adr/the-window-of-the-model-bounds-the-op.md)
 explains why.
+
+An op keeps a plan. The assistant has an `update_plan` tool that takes
+the whole plan: short steps, each `todo`, `doing` or `done`, at most
+4 KiB. Once an op has called a tool, each request ends with the plan, or
+with a one-line ask for one. The block is not in the history. lg puts
+each earlier block back before the answer that followed it, so each
+request starts with the bytes of the one before, the cache holds, and a
+signed Claude turn replays. The save turn of a reset asks the assistant to end its notes
+with the plan, and the plan comes back from the notes. `[plan] ops =
+"project"` keeps it for ticks and for ops that touch a project, and
+`enabled = false` turns it off. The blocks take at most 5% of the request
+cap, and the engine counts its cap without that share. A plan that has not
+changed since it last showed takes one short line. The `op-plan` feature
+builds it.
+[ADR: the harness fits the model](docs/adr/the-harness-fits-the-model.md)
+explains why: a plan kept a weak model working and saved cost on a strong
+one in arXiv 2609.20804.
 
 The notes are all that the assistant keeps of an op after a reset. So
 littleguy asks them to keep what failed, not only what was found. The

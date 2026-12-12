@@ -178,12 +178,14 @@ fn stacked(
     config: &Config,
     tools: &crate::tools::Tools,
     cap: Option<u64>,
+    plan_budget: u64,
 ) -> Arc<dyn AgentModel> {
     let provider = if shows_memory {
         crate::same_tools::wrap(provider)
     } else {
         provider
     };
+    let provider = planned(provider, config, plan_budget);
     skilled(
         recapped(
             masked(
@@ -198,6 +200,48 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `model` with the plan of each op at the tail of its requests, when the
+/// build has the `op-plan` feature and the plan is on (ADR
+/// `the-harness-fits-the-model`). It wraps the provider itself, so each
+/// other wrapper sees the history without the block. The blocks of one
+/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+#[cfg(feature = "op-plan")]
+fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
+    match config.plan_settings() {
+        Some(plan) => crate::op_plan::wrap(model, plan.ops, budget),
+        None => model,
+    }
+}
+
+/// A build without the `op-plan` feature shows no plan.
+#[cfg(not(feature = "op-plan"))]
+fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dyn AgentModel> {
+    model
+}
+
+/// The cap for the engine and the room for the plan blocks, from the cap
+/// `cap` of the model.
+///
+/// The blocks never enter the history, so the engine does not count them.
+/// With the plan on, the engine gets a cap smaller by the share of
+/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
+/// a request with its blocks stays under the cap of the model.
+#[cfg(feature = "op-plan")]
+fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
+    if config.plan_settings().is_none() {
+        return (cap, 0);
+    }
+    let full = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let budget = littleguy_core::op_plan::budget(full);
+    (Some(full - budget), budget)
+}
+
+/// A build without the `op-plan` feature keeps no room for a plan.
+#[cfg(not(feature = "op-plan"))]
+const fn plan_room(_config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
+    (cap, 0)
 }
 
 /// `model` with the recap of a context reset, when the build has the
@@ -455,6 +499,8 @@ pub fn harness(
     // With no cap in the config, the cap follows the window of the model.
     // With no known window, the engine cap applies.
     let cap = config.request_cap(models.window.map(|window| window.tokens));
+    // The plan blocks take a share of the cap that the engine does not see.
+    let (cap, plan_budget) = plan_room(config, cap);
     profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
@@ -493,14 +539,9 @@ pub fn harness(
     // replaces the older (ADR `a-newer-fact-replaces-the-older`).
     let stores = memory.as_ref().map(|(stores, _)| stores);
     let (held, notes) = notes_of(config, stores, &holds);
+    let stack = |model| stacked(model, memory.is_some(), config, &tools, cap, plan_budget);
     let mut harness = AgentHarness::new(keyed(
-        stacked(
-            warmed(&models.main, config),
-            memory.is_some(),
-            config,
-            &tools,
-            cap,
-        ),
+        stack(warmed(&models.main, config)),
         config,
         stores,
         notes.clone(),
@@ -512,12 +553,7 @@ pub fn harness(
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            keyed(
-                stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
-                config,
-                stores,
-                notes,
-            ),
+            keyed(stack(Arc::clone(batch)), config, stores, notes),
         );
     }
     let unattended = models.unattended();
@@ -6837,7 +6873,9 @@ mod tests {
                 .filter(|message| message.role == ChatRole::System)
                 .map(Self::text)
                 .unwrap_or_default();
-            let last = request.messages.last();
+            // A real model reads the plan block at the tail too. This
+            // script answers the message before it.
+            let last = littleguy_core::op_plan::before_tail(&request.messages).last();
             let user = last.map(Self::text).unwrap_or_default();
             let user = Self::past_heads(user);
             if system == autumn_harvest_agent::consolidate::PASS_SYSTEM {

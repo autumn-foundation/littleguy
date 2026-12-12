@@ -25,8 +25,7 @@ impl AgentModel for Scripted {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let answered = request
-            .messages
+        let answered = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let call = |id: &str, name: &str, arguments: Value| ContentPart::ToolCall {

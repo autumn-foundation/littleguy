@@ -955,7 +955,7 @@ struct Steered;
 impl Steered {
     fn reply(request: &autumn_harvest_agent::ChatRequest) -> autumn_harvest_agent::ContentPart {
         use autumn_harvest_agent::{ChatRole, ContentPart};
-        let messages = &request.messages;
+        let messages = &littleguy_core::op_plan::without_blocks(&request.messages);
         let has_text = |message: &autumn_harvest_agent::ChatMessage| {
             message
                 .content

@@ -522,6 +522,19 @@ impl Editor {
         self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
             .await;
     }
+
+    /// Answers `request` with an error, as an editor does for a file that
+    /// it does not have.
+    async fn refuse(&mut self, request: &Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": "not found"}}))
+            .await;
+    }
+
+    /// Answers the next read of the editor with an error.
+    async fn has_no_file(&mut self) {
+        let read = self.asked("fs/read_text_file").await;
+        self.refuse(&read).await;
+    }
 }
 
 fn editor_call(op: crate::wire::EditorOp) -> Line {
@@ -579,6 +592,8 @@ async fn an_editor_read_goes_through_the_editor_and_its_text_goes_back() {
     editor
         .answer(&read, json!({"content": "unsaved text"}))
         .await;
+    // The editor decides first, then the disk: no file anywhere.
+    editor.has_no_file().await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert_eq!(
@@ -653,6 +668,8 @@ async fn an_edit_shows_its_diff_and_waits_for_a_permission_in_ask_mode() {
             )
             .await;
         if then.is_some() {
+            // The file is still new after the question.
+            editor.has_no_file().await;
             let written = editor.asked("fs/write_text_file").await;
             assert_eq!(written["params"]["path"], full);
             assert_eq!(written["params"]["content"], "fn main() {}\n");
@@ -670,6 +687,7 @@ async fn an_edit_shows_its_diff_and_waits_for_a_permission_in_ask_mode() {
     let (set, _) = editor.until(id).await;
     assert!(set.get("error").is_none());
     let id = editor.prompt(&session, "add it again").await;
+    editor.has_no_file().await;
     let written = editor.asked("fs/write_text_file").await;
     editor.answer(&written, Value::Null).await;
     let (_, before) = editor.until(id).await;
@@ -738,4 +756,77 @@ async fn a_link_out_of_the_folder_is_refused_on_this_machine() {
             other => panic!("not refused: {other:?}"),
         }
     }
+}
+
+/// The owner may change a file while the question waits. The edit then
+/// writes nothing. A write that fails halfway puts back each file that it
+/// wrote, so an edit stays all or none.
+#[tokio::test]
+async fn an_edit_checks_each_file_again_and_undoes_a_half_write() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "a1").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "b1").unwrap();
+    let write = || {
+        editor_call(EditorOp::Write {
+            files: vec![
+                FileWrite {
+                    path: String::from("a.rs"),
+                    old: Some(String::from("a1")),
+                    new: String::from("a2"),
+                },
+                FileWrite {
+                    path: String::from("b.rs"),
+                    old: Some(String::from("b1")),
+                    new: String::from("b2"),
+                },
+            ],
+        })
+    };
+    let script = Script::default()
+        .stream(vec![write(), Line::Response(reply("Stale."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Half."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let allow = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+
+    let id = editor.prompt(&session, "edit both").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allow.clone()).await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor
+        .answer(&read, json!({"content": "a1 and the owner"}))
+        .await;
+    let (_, before) = editor.until(id).await;
+    assert!(before.iter().all(|m| m["method"] != "fs/write_text_file"));
+
+    let id = editor.prompt(&session, "edit both again").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allow).await;
+    for text in ["a1", "b1"] {
+        let read = editor.asked("fs/read_text_file").await;
+        editor.answer(&read, json!({"content": text})).await;
+    }
+    let first = editor.asked("fs/write_text_file").await;
+    assert_eq!(first["params"]["content"], "a2");
+    editor.answer(&first, Value::Null).await;
+    let second = editor.asked("fs/write_text_file").await;
+    assert_eq!(second["params"]["content"], "b2");
+    editor.refuse(&second).await;
+    let back = editor.asked("fs/write_text_file").await;
+    assert_eq!(back["params"]["content"], "a1", "a.rs goes back");
+    editor.answer(&back, Value::Null).await;
+    editor.until(id).await;
+
+    let answers = answers(&script);
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("changed in the editor")),
+        "{answers:?}"
+    );
+    assert!(
+        matches!(&answers[1], EditorAnswer::Failed { message } if message.contains("No file changed")),
+        "{answers:?}"
+    );
 }

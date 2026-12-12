@@ -9,6 +9,9 @@
 //! real path of the folder of the session.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
 
 use crate::rpc::{Peer, RpcError};
 use crate::schema::{
@@ -62,9 +65,12 @@ pub fn join(root: &Path, relative: &str) -> PathBuf {
         .fold(root.to_path_buf(), |path, segment| path.join(segment))
 }
 
-/// Whether `path` lies in the folder `root` on this machine, after each
-/// symbolic link resolves. A path that does not exist yet counts by its
-/// nearest folder that exists.
+/// Whether `path` lies in the folder `root` on this machine.
+///
+/// Each symbolic link resolves first. A path that does not exist yet counts
+/// by its nearest folder that exists. A symbolic link that does not resolve, such
+/// as one to a file that does not exist, counts as outside: a write would
+/// follow it.
 #[must_use]
 pub fn inside(root: &Path, path: &Path) -> bool {
     let Ok(root) = root.canonicalize() else {
@@ -75,10 +81,20 @@ pub fn inside(root: &Path, path: &Path) -> bool {
         if let Ok(real) = candidate.canonicalize() {
             return real.starts_with(&root);
         }
+        if candidate
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return false;
+        }
         probe = candidate.parent();
     }
     false
 }
+
+/// How long the owner may take to allow an edit. It is shorter than the
+/// wait of the tool, so an edit never lands after the tool gave up.
+pub const PERMISSION_LIMIT: Duration = Duration::from_mins(10);
 
 /// The update that shows `diffs` on the tool call `tool_call`.
 fn diffs(session: &str, tool_call: &str, files: &[(PathBuf, &FileWrite)]) -> serde_json::Value {
@@ -122,28 +138,62 @@ pub async fn run(
     match call.op {
         EditorOp::Read { path, line, limit } => {
             let full = join(cwd, &path);
-            if !full.exists() {
-                return EditorAnswer::Missing;
-            }
             if !inside(cwd, &full) {
                 return outside(&path);
             }
-            let request = ReadTextFileRequest {
-                session_id: session.to_owned(),
-                path: full.display().to_string(),
-                line,
-                limit,
-            };
-            match peer.request("fs/read_text_file", request).await {
-                Ok(value) => match serde_json::from_value::<ReadTextFileResponse>(value) {
-                    Ok(read) => EditorAnswer::Text { text: read.content },
-                    Err(error) => failed(format!("the editor read does not parse: {error}")),
-                },
-                Err(error) => failed(error.message),
-            }
+            read(peer, session, &full, line, limit).await
         }
         EditorOp::Write { files } => write(peer, session, cwd, mode, &call.tool_call, &files).await,
     }
+}
+
+/// Reads `full` through the editor, so a buffer that the owner has not
+/// saved counts, also one with no file on disk. A file that neither the
+/// editor nor the disk has is missing.
+async fn read(
+    peer: &Peer,
+    session: &str,
+    full: &Path,
+    line: Option<u32>,
+    limit: Option<u32>,
+) -> EditorAnswer {
+    let request = ReadTextFileRequest {
+        session_id: session.to_owned(),
+        path: full.display().to_string(),
+        line,
+        limit,
+    };
+    match peer.request("fs/read_text_file", request).await {
+        Ok(value) => match serde_json::from_value::<ReadTextFileResponse>(value) {
+            Ok(read) => EditorAnswer::Text { text: read.content },
+            Err(error) => failed(format!("the editor read does not parse: {error}")),
+        },
+        Err(_) if !full.exists() => EditorAnswer::Missing,
+        Err(error) => failed(error.message),
+    }
+}
+
+/// Whether each file still holds the text that its edit started from. The
+/// owner may change a file while the permission prompt waits.
+async fn unchanged(
+    peer: &Peer,
+    session: &str,
+    files: &[(PathBuf, &FileWrite)],
+) -> Result<(), EditorAnswer> {
+    for (path, file) in files {
+        let now = match read(peer, session, path, None, None).await {
+            EditorAnswer::Text { text } => Some(text),
+            EditorAnswer::Missing => None,
+            other => return Err(other),
+        };
+        if now != file.old {
+            return Err(failed(format!(
+                "`{}` changed in the editor since the edit read it: read it again and redo the edit",
+                file.path
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn write(
@@ -164,23 +214,63 @@ async fn write(
     }
     peer.notify("session/update", diffs(session, tool_call, &full));
     if mode == Mode::Ask {
-        match allowed(peer, session, tool_call, files.len()).await {
-            Ok(true) => {}
-            Ok(false) => return EditorAnswer::Refused,
-            Err(error) => return failed(error.message),
+        let asked = tokio::time::timeout(
+            PERMISSION_LIMIT,
+            allowed(peer, session, tool_call, files.len()),
+        )
+        .await;
+        match asked {
+            Ok(Ok(true)) => {}
+            // No answer in time counts as a refusal.
+            Ok(Ok(false)) | Err(_) => return EditorAnswer::Refused,
+            Ok(Err(error)) => return failed(error.message),
         }
     }
-    for (path, file) in &full {
-        let request = WriteTextFileRequest {
-            session_id: session.to_owned(),
-            path: path.display().to_string(),
-            content: file.new.clone(),
-        };
-        if let Err(error) = peer.request("fs/write_text_file", request).await {
-            return failed(format!("writing `{}`: {}", file.path, error.message));
+    if let Err(answer) = unchanged(peer, session, &full).await {
+        return answer;
+    }
+    for (done, (path, file)) in full.iter().enumerate() {
+        if let Err(error) = put(peer, session, path, &file.new).await {
+            let undone = undo(peer, session, &full[..done]).await;
+            return failed(format!(
+                "writing `{}`: {}. {undone}",
+                file.path, error.message
+            ));
         }
     }
     EditorAnswer::Done
+}
+
+/// Writes `content` to `path` through the editor.
+async fn put(peer: &Peer, session: &str, path: &Path, content: &str) -> Result<Value, RpcError> {
+    let request = WriteTextFileRequest {
+        session_id: session.to_owned(),
+        path: path.display().to_string(),
+        content: content.to_owned(),
+    };
+    peer.request("fs/write_text_file", request).await
+}
+
+/// Puts back the text before of each file of `written`, so an edit stays
+/// all or none. The editor has no delete, so a new file stays, empty.
+/// Returns what the owner should know.
+async fn undo(peer: &Peer, session: &str, written: &[(PathBuf, &FileWrite)]) -> String {
+    let mut left = Vec::new();
+    for (path, file) in written {
+        let before = file.old.as_deref().unwrap_or_default();
+        let back = put(peer, session, path, before).await.is_ok();
+        if !back || file.old.is_none() {
+            left.push(format!("`{}`", file.path));
+        }
+    }
+    if left.is_empty() {
+        String::from("No file changed.")
+    } else {
+        format!(
+            "These files differ from before: {}. Read them before the next edit.",
+            left.join(", ")
+        )
+    }
 }
 
 /// Asks the owner whether the edits of `tool_call` may go.

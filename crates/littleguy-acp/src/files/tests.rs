@@ -27,3 +27,18 @@ fn each_mode_reads_back_from_its_id() {
     }
     assert_eq!(Mode::of("plan"), None);
 }
+
+/// A link to a file that does not exist does not resolve, but a write
+/// follows it. So it counts as outside, also when the link sits inside.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_counts_as_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let link = dir.path().join("out.rs");
+    std::os::unix::fs::symlink(other.path().join("absent.rs"), &link).unwrap();
+    assert!(!inside(dir.path(), &link));
+    let inner = dir.path().join("inner.rs");
+    std::os::unix::fs::symlink(dir.path().join("absent.rs"), &inner).unwrap();
+    assert!(!inside(dir.path(), &inner), "it may point anywhere later");
+}

@@ -77,6 +77,22 @@ impl Host {
     }
 }
 
+/// Whether the process `pid` dies within 5 s. A kill sends its signal and
+/// returns. The target leaves the run queue a moment later, on another
+/// CPU, so one read of its state right after the kill races it.
+async fn dies(pid: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if is_dead(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Whether the process `pid` is gone, or a zombie that no longer runs.
 fn is_dead(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
@@ -85,19 +101,6 @@ fn is_dead(pid: &str) -> bool {
             .and_then(|rest| rest.split_whitespace().next())
             == Some("Z")
     })
-}
-
-/// Waits up to a second for `pid` to die. The kill is sent, but the child
-/// leaves the run queue a moment later, so one look can race it.
-async fn dies_soon(pid: &str) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    while !is_dead(pid) {
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    true
 }
 
 #[tokio::test]
@@ -329,10 +332,7 @@ async fn a_timeout_kills_the_whole_process_group() {
         "it did not wait"
     );
     let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
-    assert!(
-        dies_soon(&pid).await,
-        "the background child {pid} still runs"
-    );
+    assert!(dies(&pid).await, "the background child {pid} still runs");
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
         !host.work.path().join("late.txt").exists(),
@@ -349,10 +349,7 @@ async fn a_background_child_dies_when_the_main_process_exits() {
     assert!(out.success(), "{out:?}");
     assert_eq!(out.stdout, "done\n");
     let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
-    assert!(
-        dies_soon(&pid).await,
-        "the background child {pid} still runs"
-    );
+    assert!(dies(&pid).await, "the background child {pid} still runs");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!host.work.path().join("late.txt").exists());
 }
@@ -375,7 +372,7 @@ async fn a_cancel_kills_the_run_and_is_an_error() {
         .await;
     assert!(matches!(out, Err(SandboxError::Cancelled)), "{out:?}");
     let pid = std::fs::read_to_string(host.work.path().join("main.pid")).unwrap();
-    assert!(is_dead(&pid), "the code {pid} still runs");
+    assert!(dies(&pid).await, "the code {pid} still runs");
 }
 
 #[tokio::test]
@@ -624,7 +621,7 @@ async fn close_kills_each_call_that_runs_removes_its_scratch_and_refuses_the_nex
     assert!(!out.success(), "{out:?}");
     for pid in &pids {
         let pid = std::fs::read_to_string(pid).unwrap();
-        assert!(is_dead(&pid), "the process {pid} still runs");
+        assert!(dies(&pid).await, "the process {pid} still runs");
     }
     // No call starts after the close.
     let next = runtime

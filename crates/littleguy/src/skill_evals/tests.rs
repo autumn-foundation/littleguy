@@ -39,6 +39,7 @@ impl Trials for Fake {
                     cost_usd_micros: 100,
                     unpriced: 0,
                 }],
+                stale: false,
             }
         })
     }
@@ -49,13 +50,14 @@ fn settings(dir: &Path) -> Settings {
         evals: SkillEvalsConfig::default(),
         skills_dir: Some(dir.to_path_buf()),
         model: String::from("offline:littleguy-offline-1"),
+        config: String::new(),
     }
 }
 
 /// Eval settings that do not change during the pass.
-fn fixed(settings: &Settings) -> impl Fn() -> SkillEvalsConfig + Sync + use<> {
-    let evals = settings.evals;
-    move || evals
+fn fixed(settings: &Settings) -> impl Fn() -> Settings + Sync + use<> {
+    let settings = settings.clone();
+    move || settings.clone()
 }
 
 const fn clock() -> i64 {
@@ -222,11 +224,14 @@ async fn evals_turned_off_mid_run_stop_before_the_next_trial() {
     let (dir, stores, draft) = setup();
     let fake = Fake::default();
     // The owner turns the evals off once the first trial has run.
-    let turned_off = || SkillEvalsConfig {
-        on: fake.seen.lock().unwrap().is_empty(),
-        ..SkillEvalsConfig::default()
-    };
     let on = settings(dir.path());
+    let turned_off = || Settings {
+        evals: SkillEvalsConfig {
+            on: fake.seen.lock().unwrap().is_empty(),
+            ..SkillEvalsConfig::default()
+        },
+        ..on.clone()
+    };
     assert_eq!(
         pass(&stores, &on, &turned_off, &fake, clock).await.unwrap(),
         Pass::Superseded
@@ -273,6 +278,121 @@ async fn a_model_change_starts_a_paused_run_again() {
     assert_eq!(fresh.state, "gain");
 }
 
+#[tokio::test]
+async fn a_skills_folder_that_changes_while_a_run_waits_starts_it_again() {
+    let (dir, stores, draft) = setup();
+    let mut capped = settings(dir.path());
+    capped.evals.daily_trials = 2;
+    let fake = Fake::default();
+    assert_eq!(
+        pass(&stores, &capped, &fixed(&capped), &fake, clock)
+            .await
+            .unwrap(),
+        Pass::AtCap
+    );
+    let paused = stores.draft_eval_run(draft).unwrap().unwrap();
+    // The owner adds a skill while the run waits for the cap.
+    crate::skills::write(dir.path(), "triage", "Sort.", "1. Sort.", "mark").unwrap();
+    let later = || 1_000_000 + littleguy_core::tick_calls::DAY_MS + 1;
+    let open = settings(dir.path());
+    assert_eq!(
+        pass(&stores, &open, &fixed(&open), &fake, later)
+            .await
+            .unwrap(),
+        Pass::Superseded
+    );
+    assert_eq!(
+        stores.eval_run(paused.id).unwrap().unwrap().state,
+        "superseded"
+    );
+    let fresh = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(
+        (fresh.state.as_str(), fresh.reason.as_str()),
+        ("queued", BASIS_CHANGED)
+    );
+    // The fresh run measures the folder as it is, to its end.
+    pass(&stores, &open, &fixed(&open), &fake, later)
+        .await
+        .unwrap();
+    assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().state, "gain");
+}
+
+#[tokio::test]
+async fn a_reload_between_trials_pauses_the_run_and_starts_it_again() {
+    let (dir, stores, draft) = setup();
+    let fake = Fake::default();
+    let started = settings(dir.path());
+    // The config copy changes once the first trial has run.
+    let reloaded = || Settings {
+        config: if fake.seen.lock().unwrap().is_empty() {
+            String::new()
+        } else {
+            String::from("reloaded")
+        },
+        ..started.clone()
+    };
+    assert_eq!(
+        pass(&stores, &started, &reloaded, &fake, clock)
+            .await
+            .unwrap(),
+        Pass::Superseded
+    );
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "one trial ran");
+    let paused = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(
+        (paused.state.as_str(), paused.note.as_deref()),
+        ("queued", Some(CONFIG_CHANGED))
+    );
+    let now = Settings {
+        config: String::from("reloaded"),
+        ..started.clone()
+    };
+    pass(&stores, &now, &fixed(&now), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(
+        stores.eval_run(paused.id).unwrap().unwrap().state,
+        "superseded",
+        "its trial ran on the old config"
+    );
+    let fresh = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(fresh.reason, BASIS_CHANGED);
+}
+
+#[test]
+fn the_basis_follows_the_skills_and_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = settings(dir.path());
+    let first = basis(&one, &[dir.path()]).unwrap();
+    assert_eq!(basis(&one, &[dir.path()]).unwrap(), first);
+    crate::skills::write(dir.path(), "triage", "Sort.", "1. Sort.", "mark").unwrap();
+    let added = basis(&one, &[dir.path()]).unwrap();
+    assert_ne!(added, first);
+    let other = Settings {
+        config: String::from("other"),
+        ..one.clone()
+    };
+    assert_ne!(basis(&other, &[dir.path()]).unwrap(), added);
+    // A skill that moves to another group of the context gate changes it.
+    let file = dir.path().join("triage").join("SKILL.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("---\n", "---\ncategory: ops\n", 1)).unwrap();
+    assert_eq!(
+        crate::skills::load(dir.path()).unwrap().skills[0]
+            .category
+            .as_deref(),
+        Some("ops")
+    );
+    assert_ne!(basis(&one, &[dir.path()]).unwrap(), added);
+    // Each folder counts apart: a skill in the second arm is not one in
+    // the first.
+    let empty = tempfile::tempdir().unwrap();
+    assert_ne!(
+        basis(&one, &[dir.path(), empty.path()]).unwrap(),
+        basis(&one, &[empty.path(), dir.path()]).unwrap()
+    );
+}
+
 /// A runner whose trials all fail to start.
 struct Broken;
 
@@ -285,9 +405,62 @@ impl Trials for Broken {
                 rounds: None,
                 tokens: None,
                 usage: Vec::new(),
+                stale: false,
             }
         })
     }
+}
+
+/// A runner whose config copy never matches the run: a reload came after
+/// the check before each trial.
+struct Stale;
+
+impl Trials for Stale {
+    fn run<'a>(&'a self, _spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            TrialResult {
+                status: -1,
+                stale: true,
+                ..TrialResult::default()
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_trial_that_reads_another_config_pauses_the_run_and_counts_nothing() {
+    let (dir, stores, draft) = setup();
+    let on = settings(dir.path());
+    assert_eq!(
+        pass(&stores, &on, &fixed(&on), &Stale, clock)
+            .await
+            .unwrap(),
+        Pass::Superseded
+    );
+    let paused = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(
+        (paused.state.as_str(), paused.note.as_deref()),
+        ("queued", Some(CONFIG_CHANGED))
+    );
+    assert_eq!(stores.eval_run_trials(paused.id).unwrap(), Vec::new());
+}
+
+#[tokio::test]
+async fn a_skills_folder_that_does_not_read_leaves_the_draft_unmeasured() {
+    let (dir, stores, draft) = setup();
+    // A file where the folder should be: the arms copy nothing, and the
+    // basis does not read.
+    let file = dir.path().join("skills");
+    std::fs::write(&file, "not a folder").unwrap();
+    let on = settings(&file);
+    assert_eq!(
+        pass(&stores, &on, &fixed(&on), &Fake::default(), clock)
+            .await
+            .unwrap(),
+        Pass::Ended
+    );
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
 }
 
 #[tokio::test]
@@ -495,39 +668,64 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("lg");
     let args = dir.path().join("args");
+    let seen = dir.path().join("seen");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho \"$@\" > {}\nread task\necho \"done: $task\"\n\
+            "#!/bin/sh\necho \"$@\" > {}\nprev=\nfor a in \"$@\"; do\n\
+             [ \"$prev\" = --config ] && cat \"$a\" > {}\nprev=\"$a\"\ndone\n\
+             read task\necho \"done: $task\"\n\
              echo 'lg run: completed, 2 rounds, 50 tokens, 0.1 s' >&2\nexit 0\n",
-            args.display()
+            args.display(),
+            seen.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = dir.path().join("evals-config.toml");
+    std::fs::write(&copy, "system = \"old\"\n").unwrap();
+    let pinned = digest([b"system = \"old\"\n".as_slice()]);
     let runner = Process::new(Launch {
         exe: script,
         args: vec!["--model".into(), "offline".into()],
         db: dir.path().join("lg.db"),
+        config: Some(copy.clone()),
     });
     let skills = dir.path().join("skills");
-    let result = runner
-        .run(TrialSpec {
-            task: "ship it",
-            skills: &skills,
-            message_id: String::from("eval-1-0-with-0"),
-            timeout_secs: 30,
-            max_steps: 4,
-        })
-        .await;
+    let spec = |config| TrialSpec {
+        task: "ship it",
+        skills: &skills,
+        message_id: String::from("eval-1-0-with-0"),
+        timeout_secs: 30,
+        max_steps: 4,
+        config,
+    };
+    let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);
     assert_eq!(result.answer.trim(), "done: ship it");
     assert_eq!((result.rounds, result.tokens), (Some(2), Some(50)));
     let sent = std::fs::read_to_string(&args).unwrap();
     for flag in [
-        "run --model offline --trial --skills-dir",
+        "run --model offline --config ",
+        "--trial --skills-dir",
         "--timeout 30 --max-steps 4 --message-id eval-1-0-with-0 -",
+        "--config",
     ] {
         assert!(sent.contains(flag), "{sent}");
     }
+    assert!(
+        !sent.contains(&copy.display().to_string()),
+        "a trial reads its own copy: {sent}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        "system = \"old\"\n"
+    );
+    // A reload writes the shared copy: a trial of the old run starts no
+    // process, and says so.
+    std::fs::write(&copy, "system = \"new\"\n").unwrap();
+    std::fs::remove_file(&args).unwrap();
+    let stale = runner.run(spec(&pinned)).await;
+    assert!(stale.stale);
+    assert!(!args.exists(), "no process started");
 }

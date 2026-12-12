@@ -322,6 +322,9 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// Read the skills of the assistant.
+    #[command(subcommand)]
+    Skills(SkillsCommand),
     /// List the saved scripts, the drafts that wait and the recent runs.
     Scripts,
     /// Show, accept, decline or retire one saved script.
@@ -657,6 +660,14 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         digest: found.digest.clone(),
     };
     ask(socket, &request).await
+}
+
+/// The skills of the assistant (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// Print the clusters of skills that do the same thing, their
+    /// overlaps, and the categories over their cap. It writes nothing.
+    Cluster,
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -2509,6 +2520,7 @@ async fn run(cli: Cli) -> Result<bool> {
             held,
         } => memory(&socket, label, node, limit, held).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
+        Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,

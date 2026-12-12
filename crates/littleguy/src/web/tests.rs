@@ -2795,3 +2795,35 @@ fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
     assert!(!page.contains("keep-apart"));
     assert!(!page.contains("Applies when"));
 }
+
+#[cfg(feature = "skills")]
+#[test]
+fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
+    let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
+        "on": true,
+        "cluster_at": 450,
+        "cluster_min": 3,
+        "per_category": 5,
+        "clusters": [{
+            "members": [
+                {"name": "fix-ci", "kept": true},
+                {"name": "heal-ci", "kept": true},
+                {"name": "mend-ci", "kept": false}
+            ],
+            "links": [{"a": "fix-ci", "b": "heal-ci", "score": 675}],
+            "mergeable": true
+        }],
+        "over_cap": [{"category": "ci", "kept": 6}],
+        "unrecorded": ["old-one"]
+    }))
+    .unwrap();
+    let page = super::pages::consolidation_doc(&found).into_string();
+    assert!(page.contains("mend-ci (draft)"), "{page}");
+    assert!(page.contains("merge due"));
+    assert!(page.contains("675"));
+    assert!(page.contains("ci: 6 kept skills"));
+    assert!(page.contains("old-one"));
+    let empty = crate::protocol::SkillConsolidation::default();
+    let page = super::pages::consolidation_doc(&empty).into_string();
+    assert!(page.contains("No two skills overlap enough"));
+}

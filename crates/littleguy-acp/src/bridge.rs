@@ -311,13 +311,17 @@ impl<D: Daemon> Bridge<D> {
         Reply::of(serde_json::json!({}))
     }
 
-    /// The folder that the editor lends to an op of `session`, when it
-    /// reads files and the session has a folder.
+    /// The folder that the editor lends to an op of `session`, when the
+    /// session has a folder and the editor reads files or runs commands.
+    /// An edit reads each file first, so it needs both reads and writes.
     fn folder(&self, session: &Session) -> Option<EditorFolder> {
-        (self.reads.load(Ordering::Relaxed) && !session.cwd.is_empty()).then(|| EditorFolder {
+        let read = self.reads.load(Ordering::Relaxed);
+        let terminal = self.terminals.load(Ordering::Relaxed);
+        ((read || terminal) && !session.cwd.is_empty()).then(|| EditorFolder {
             cwd: session.cwd.clone(),
-            write: self.writes.load(Ordering::Relaxed),
-            terminal: self.terminals.load(Ordering::Relaxed),
+            read,
+            write: read && self.writes.load(Ordering::Relaxed),
+            terminal,
         })
     }
 

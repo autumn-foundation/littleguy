@@ -117,6 +117,7 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
                 text: String::from("t"),
                 editor: Some(littleguy_acp::wire::EditorFolder {
                     cwd: String::from("C:\\w"),
+                    read: true,
                     write: true,
                     terminal: true,
                 }),
@@ -126,6 +127,7 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
                 text: String::from("t"),
                 editor: Some(crate::protocol::EditorFolder {
                     cwd: String::from("C:\\w"),
+                    read: true,
                     write: true,
                     terminal: true,
                 }),
@@ -295,6 +297,7 @@ fn an_editor_message_says_which_files_the_tools_reach() {
     assert_eq!(framed("hi", None), "hi");
     let mut folder = EditorFolder {
         cwd: String::from("/w"),
+        read: true,
         write: true,
         terminal: false,
     };
@@ -303,6 +306,8 @@ fn an_editor_message_says_which_files_the_tools_reach() {
     assert!(text.ends_with("]\nfix it"));
     folder.write = false;
     assert!(framed("x", Some(&folder)).contains("lets you change none"));
+    folder.read = false;
+    assert!(framed("x", Some(&folder)).contains("only its terminals"));
 }
 
 /// Each editor answer of the bridge reads as the same answer here.

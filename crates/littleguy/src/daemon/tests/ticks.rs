@@ -427,7 +427,11 @@ async fn a_tick_that_calls_memory_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let outside = Outside::default();
         let mut config = tick_config(writes, "remember a tick wrote this");
-        config.compaction = None;
+        // Compaction would give the tick the memory flag (ADR 0043).
+        config.compaction = Some(littleguy_core::CompactionConfig {
+            enabled: false,
+            ..littleguy_core::CompactionConfig::default()
+        });
         let model = Arc::new(Kept::default());
         let (mut daemon, clock) = noon_on(
             dir.path(),

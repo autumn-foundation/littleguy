@@ -1433,6 +1433,9 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
                     @if state == "unmeasured" && draft.evals.is_some() {
                         (skill_button("rerun-draft", &id, "Run evals again"))
                     }
+                    @if !draft.variant_of.is_empty() && !draft.proposed_name.is_empty() {
+                        (skill_button("keep-apart", &id, &format!("Keep as a new skill, {}", draft.proposed_name)))
+                    }
                     (skill_button("decline", &id, "Decline"))
                 }
             }
@@ -1444,8 +1447,15 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
                 " · drafted by littleguy " (when(draft.created_ms))
                 @if draft.revises { " · " strong { "replaces the active skill" } }
             }
+            @if !draft.variant_of.is_empty() {
+                (variant_panel(draft))
+            }
             h3 { "Description" }
             p { (draft.description) }
+            @if let Ok(record) = serde_json::from_str::<littleguy_core::skill_overlap::Record>(&draft.record) {
+                h3 { "What it does" }
+                (record_panel(&record))
+            }
             h3 { "Before this skill" }
             @if draft.null_hypothesis.is_empty() { p.note { "No null hypothesis." } }
             @else { p { (draft.null_hypothesis) } }
@@ -1456,6 +1466,65 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
             }
             h3 { "SKILL.md" }
             (markdown(&draft.body))
+        }
+    }
+}
+
+/// A variant of a kept skill: which skill it revises, and how it differs
+/// by section (ADR `skills-consolidate-before-accept`).
+fn variant_panel(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    html! {
+        section.variant {
+            p {
+                "This draft does what the skill " strong { (draft.variant_of) } " does, so it waits as a revision of it."
+                @if !draft.proposed_name.is_empty() {
+                    " The assistant named it " code { (draft.proposed_name) } ". Keep it apart only when it is a different skill."
+                }
+            }
+            @if draft.variant_diff.is_empty() {
+                p.note { "The skill it revises is not in the folder now." }
+            } @else {
+                table.section-diff {
+                    thead { tr { th { "Section" } th { "Change" } th { "Now" } th { "Draft" } } }
+                    tbody {
+                        @for change in &draft.variant_diff {
+                            tr class={"change-" (change.change)} {
+                                td { @if change.heading.is_empty() { em { "(top)" } } @else { (change.heading) } }
+                                td { span.tag { (change.change) } }
+                                td { @if change.change != "same" { pre { (change.old) } } }
+                                td { @if change.change == "same" { "unchanged" } @else { pre { (change.new) } } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The record of a skill: when it applies, its steps and their tools, its
+/// check and its boundary.
+fn record_panel(record: &littleguy_core::skill_overlap::Record) -> Markup {
+    html! {
+        dl.record {
+            dt { "Applies when" } dd { (record.trigger) }
+            dt { "Steps" }
+            dd {
+                ol {
+                    @for step in &record.steps {
+                        li {
+                            (step.verb)
+                            @if !step.tools.is_empty() {
+                                " · " @for (at, tool) in step.tools.iter().enumerate() {
+                                    @if at > 0 { ", " } code { (tool) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dt { "Check" } dd { (record.check) }
+            dt { "Not for" } dd { (record.boundary) }
         }
     }
 }
@@ -1496,6 +1565,9 @@ fn eval_log_doc(
                                 td {
                                     @if let (Some(draft), "no_gain", Some("no_gain")) = (run.draft, run.state.as_str(), run.draft_status.as_deref()) {
                                         (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                                        @if let Some(name) = &run.keeps_apart_as {
+                                            " " (skill_button("keep-apart", &draft.to_string(), &format!("Keep as a new skill, {name}")))
+                                        }
                                     }
                                 }
                             }
@@ -1768,6 +1840,7 @@ async fn decide_skill(
             anyway: true,
         },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
+        ("keep-apart", Ok(draft)) => Request::KeepSkillApart { draft },
         ("rerun-draft", Ok(draft)) => Request::RerunDraftEvals {
             draft,
             reason: String::from("owner"),

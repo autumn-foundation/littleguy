@@ -85,6 +85,34 @@ proof fn lemma_due(cap: int, p: int)
     }
 }
 
+/// The bytes of JSON request for each token of the window.
+pub const BYTES_PER_TOKEN: u64 = 3;
+
+// mirror: crates/littleguy-core/src/compaction.rs window_cap
+pub fn window_cap(window_tokens: u64, payload_cap: u64) -> (r: u64)
+    ensures
+        // The cap never passes the payload cap of the engine.
+        r <= payload_cap,
+        // An unknown window keeps the payload cap.
+        window_tokens == 0 ==> r == payload_cap,
+        // A window that fits counts three bytes for each token.
+        window_tokens > 0 && window_tokens * 3 <= payload_cap ==> r == window_tokens * 3,
+        // A window that does not fit stops at the payload cap.
+        window_tokens * 3 > payload_cap ==> r == payload_cap,
+{
+    proof {
+        lemma_fundamental_div_mod(payload_cap as int, 3);
+        lemma_mod_pos_bound(payload_cap as int, 3);
+    }
+    // mirror-begin window_cap
+    if window_tokens == 0 || window_tokens > payload_cap / BYTES_PER_TOKEN {
+        payload_cap
+    } else {
+        window_tokens * BYTES_PER_TOKEN
+    }
+    // mirror-end window_cap
+}
+
 // mirror: crates/littleguy-core/src/compaction.rs engine_percent
 pub fn engine_percent(percent: u8) -> (r: u8)
     ensures

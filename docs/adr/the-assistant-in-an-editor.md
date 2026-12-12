@@ -2,11 +2,14 @@
 
 ## Status
 
-Proposed, 2026-12-11. Mark: "littleguy and zed interop". Nothing is built
-until Mark agrees to this design. zerg ADR `an-editor-reaches-an-agent` is
+Accepted, 2026-12-11. Mark: "littleguy and zed interop". Nothing was built
+until Mark agreed to this design. zerg ADR `an-editor-reaches-an-agent` is
 the other half, for an agent on a Sprite. Mark chose "both, existing
 first" (2026-12-11): the bridge reaches the existing assistant first, and
 a fresh local agent (`lg acp --run`) comes after.
+Mark merged the design and said to build it (2026-12-11). Built: step 1
+(#291), step 2 (#295), step 3 (the owner hook streams the editor kinds,
+`lg-acp` reaches zerg, and the release ships it; zerg#167).
 
 ## Context
 

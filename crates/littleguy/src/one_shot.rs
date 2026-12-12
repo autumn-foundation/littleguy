@@ -71,6 +71,12 @@ pub struct RunArgs {
     /// its daemon, and the paths keep the folder of the original.
     #[arg(long)]
     pub config_folder: Option<PathBuf>,
+    /// Run the task under this overlay JSON file, with the skills of the
+    /// skills folder. A trial of the prompt optimizer uses it (ADR
+    /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
+    #[cfg(feature = "prompt-optimizer")]
+    #[arg(long)]
+    pub overlay: Option<PathBuf>,
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -109,6 +115,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
+    let overlay = overlay_text(&args)?;
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
     // within a bound.
@@ -119,7 +126,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial, overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -197,6 +204,31 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     Ok(ending.failure.is_none() && written)
 }
 
+/// The text of the `--overlay` file, if `args` names one.
+///
+/// # Errors
+///
+/// Returns an error when the file does not read.
+#[cfg(feature = "prompt-optimizer")]
+fn overlay_text(args: &RunArgs) -> Result<Option<String>> {
+    args.overlay
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+        })
+        .transpose()
+}
+
+/// A build without the prompt optimizer takes no `--overlay`.
+#[cfg(not(feature = "prompt-optimizer"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with the optimizer reads a file, which can fail"
+)]
+const fn overlay_text(_args: &RunArgs) -> Result<Option<String>> {
+    Ok(None)
+}
+
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
 /// finished before its answer. The folders in the config `folder` work as
 /// under `lg serve`, but nothing watches or reloads a config file. Then the
@@ -213,6 +245,7 @@ async fn open(
     db: &Path,
     uid: u32,
     trial: bool,
+    overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
     let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
@@ -229,6 +262,16 @@ async fn open(
         daemon.hold_every_run();
     }
     daemon.ready_one_shot().await?;
+    // The overlay goes in after the skills sync, so it keeps the skills
+    // of the folder.
+    #[cfg(feature = "prompt-optimizer")]
+    if let Some(text) = overlay {
+        let overlay = serde_json::from_str(text)
+            .map_err(|error| anyhow::anyhow!("the --overlay file is not overlay JSON: {error}"))?;
+        daemon.trial_refine()?.use_overlay(overlay).await?;
+    }
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let _ = overlay;
     Ok(daemon)
 }
 

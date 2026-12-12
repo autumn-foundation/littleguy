@@ -1,0 +1,316 @@
+[
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "fetch_run"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "read_log",
+      "grep"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "write_file"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "run_tests"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "fetch_run"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "read_log"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "write_file"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "run_tests"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 755,
+  "a_trace": [
+   "fetch_run",
+   "read_log",
+   "grep",
+   "write_file",
+   "run_tests"
+  ],
+  "b_trace": [
+   "fetch_run",
+   "read_log",
+   "write_file",
+   "run_tests",
+   "propose_skill"
+  ]
+ },
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "fetch"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "grep"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "send_mail"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "wake"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 0
+ },
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "a"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "b"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "c"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "c"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "b"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "a"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 666
+ },
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "a",
+      "b"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "c"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "a"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "c"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "d"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 472,
+  "a_trace": [
+   "a",
+   "b",
+   "c"
+  ],
+  "b_trace": [
+   "a",
+   "x"
+  ]
+ },
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "search_notes"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "fetch"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "fetch"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "note"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": [
+      "fetch"
+     ]
+    },
+    {
+     "verb": "v",
+     "tools": [
+      "note"
+     ]
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 583,
+  "b_trace": [
+   "fetch",
+   "fetch",
+   "note"
+  ]
+ },
+ {
+  "a": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": []
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "b": {
+   "trigger": "t",
+   "steps": [
+    {
+     "verb": "v",
+     "tools": []
+    }
+   ],
+   "check": "c",
+   "boundary": "b"
+  },
+  "score": 0
+ }
+]

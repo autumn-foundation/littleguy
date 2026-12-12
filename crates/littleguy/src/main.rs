@@ -87,6 +87,8 @@ mod paths;
 mod plans;
 #[cfg(feature = "projects")]
 mod projects;
+#[cfg(feature = "prompt-optimizer")]
+mod prompt_evals;
 mod protocol;
 #[cfg(feature = "aletheia")]
 mod recall;

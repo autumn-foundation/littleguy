@@ -263,6 +263,16 @@ impl Side {
         }
     }
 
+    /// The side named `label`, if any.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "train" => Some(Self::Train),
+            "held_out" => Some(Self::HeldOut),
+            _ => None,
+        }
+    }
+
     /// The fixed side of the case `id`: a hash of the id, so a case never
     /// changes side. FNV-1a keeps it stable across builds and platforms.
     #[must_use]

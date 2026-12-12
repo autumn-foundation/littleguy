@@ -71,6 +71,12 @@ pub struct RunArgs {
     /// its daemon, and the paths keep the folder of the original.
     #[arg(long)]
     pub config_folder: Option<PathBuf>,
+    /// Run the task under this overlay JSON file, with the skills of the
+    /// skills folder. A trial of the prompt optimizer uses it (ADR
+    /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
+    #[cfg(feature = "prompt-optimizer")]
+    #[arg(long)]
+    pub overlay: Option<PathBuf>,
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -109,6 +115,15 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
+    #[cfg(feature = "prompt-optimizer")]
+    let overlay = match &args.overlay {
+        Some(path) => Some(
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
+        ),
+        None => None,
+    };
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let overlay: Option<String> = None;
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
     // within a bound.
@@ -119,7 +134,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial, overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -213,6 +228,7 @@ async fn open(
     db: &Path,
     uid: u32,
     trial: bool,
+    overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
     let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
@@ -229,6 +245,14 @@ async fn open(
         daemon.hold_every_run();
     }
     daemon.ready_one_shot().await?;
+    // The overlay goes in after the skills sync, so it keeps the skills
+    // of the folder.
+    #[cfg(feature = "prompt-optimizer")]
+    if let Some(text) = overlay {
+        daemon.use_overlay(text).await?;
+    }
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let _ = overlay;
     Ok(daemon)
 }
 

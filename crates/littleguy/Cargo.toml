@@ -239,7 +239,7 @@ refine = []
 # train or held-out side, and runs that diagnose failed trials, write one
 # overlay per cause and judge it on held-out cases (ADR
 # `a-prompt-edit-proves-itself`).
-prompt-optimizer = ["refine", "littleguy-stores/prompts", "dep:sha2"]
+prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).

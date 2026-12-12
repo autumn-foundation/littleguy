@@ -71,7 +71,9 @@ fn only_one_run_is_open_at_a_time() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stores.queue_prompt_run(CHECK, "model", 5, 100, 3, 11).unwrap(),
+        stores
+            .queue_prompt_run(CHECK, "model", 5, 100, 3, 11)
+            .unwrap(),
         None
     );
     let next = stores.next_prompt_run().unwrap().unwrap();
@@ -82,10 +84,12 @@ fn only_one_run_is_open_at_a_time() {
     assert!(stores.finish_prompt_run(first, end("no_gain"), 20).unwrap());
     assert!(!stores.finish_prompt_run(first, end("gain"), 21).unwrap());
     assert!(stores.next_prompt_run().unwrap().is_none());
-    assert!(stores
-        .queue_prompt_run(CHECK, "model", 5, 100, 3, 30)
-        .unwrap()
-        .is_some());
+    assert!(
+        stores
+            .queue_prompt_run(CHECK, "model", 5, 100, 3, 30)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -110,12 +114,16 @@ fn trials_keep_their_answers_until_the_run_ends() {
         .queue_prompt_run(OPTIMIZE, "owner", 5, 100, 3, 10)
         .unwrap()
         .unwrap();
-    assert!(stores
-        .record_prompt_trial(id, &trial("a", "base", 1000, 100), &[used(300)])
-        .unwrap());
-    assert!(stores
-        .record_prompt_trial(id, &trial("a", "c0", 0, 200), &[used(500)])
-        .unwrap());
+    assert!(
+        stores
+            .record_prompt_trial(id, &trial("a", "base", 1000, 100), &[used(300)])
+            .unwrap()
+    );
+    assert!(
+        stores
+            .record_prompt_trial(id, &trial("a", "c0", 0, 200), &[used(500)])
+            .unwrap()
+    );
     let trials = stores.prompt_trials(id).unwrap();
     assert_eq!(trials.len(), 2);
     assert_eq!(trials[0].arm, "base");
@@ -134,13 +142,19 @@ fn trials_keep_their_answers_until_the_run_ends() {
     };
     assert!(stores.finish_prompt_run(id, version, 300).unwrap());
     let trials = stores.prompt_trials(id).unwrap();
-    assert!(trials.iter().all(|t| t.answer.is_none() && t.trajectory.is_none()));
+    assert!(
+        trials
+            .iter()
+            .all(|t| t.answer.is_none() && t.trajectory.is_none())
+    );
     let run = stores.prompt_run(id).unwrap().unwrap();
     assert_eq!(run.version, Some(4));
     assert_eq!(run.note.as_deref(), Some("c0 fixed 2"));
-    assert!(!stores
-        .record_prompt_trial(id, &trial("a", "base", 1000, 400), &[])
-        .unwrap());
+    assert!(
+        !stores
+            .record_prompt_trial(id, &trial("a", "base", 1000, 400), &[])
+            .unwrap()
+    );
 }
 
 #[test]

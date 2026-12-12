@@ -198,6 +198,11 @@ pub struct TrialSpec<'a> {
     pub max_steps: u32,
     /// The digest of the config that the run pinned.
     pub config: &'a str,
+    /// The overlay JSON that the trial runs under, for a trial of the
+    /// prompt optimizer. `None` runs the config profile.
+    pub overlay: Option<&'a str>,
+    /// Whether the trial keeps its trajectory, in ATIF.
+    pub trajectory: bool,
 }
 
 /// What one trial left.
@@ -216,6 +221,9 @@ pub struct TrialResult {
     /// The config copy no longer matched the run, so the trial did not
     /// start.
     pub stale: bool,
+    /// The trajectory of the trial in ATIF JSON, when the spec asked for
+    /// it and `lg run` wrote it.
+    pub trajectory: Option<String>,
 }
 
 /// Runs a trial. The process runner starts `lg run`. A test gives its own.
@@ -525,6 +533,8 @@ async fn one_trial(
         timeout_secs: config.timeout_secs,
         max_steps: config.max_steps,
         config: &settings.config,
+        overlay: None,
+        trajectory: false,
     };
     let result = trials.run(spec).await;
     if result.stale {
@@ -835,6 +845,19 @@ impl Process {
             std::fs::write(&own, &text).with_context(|| format!("writing {}", own.display()))?;
             command.arg("--config").arg(own);
         }
+        let trajectory = place.0.join("trajectory.json");
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            if let Some(overlay) = spec.overlay {
+                let file = place.0.join("overlay.json");
+                std::fs::write(&file, overlay)
+                    .with_context(|| format!("writing {}", file.display()))?;
+                command.arg("--overlay").arg(file);
+            }
+            if spec.trajectory {
+                command.arg("--trajectory").arg(&trajectory);
+            }
+        }
         command
             .arg("--trial")
             .arg("--skills-dir")
@@ -883,6 +906,11 @@ impl Process {
             tokens,
             usage: usage(db).await,
             stale: false,
+            trajectory: if spec.trajectory {
+                std::fs::read_to_string(&trajectory).ok()
+            } else {
+                None
+            },
         })
     }
 }

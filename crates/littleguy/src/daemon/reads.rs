@@ -32,6 +32,8 @@ pub struct View {
     pub(super) owner_uid: u32,
     /// The next wake of the runtime when the view was published.
     pub(super) next_wake_ms: Option<i64>,
+    /// The kind of that wake, when the armed wake is due then.
+    pub(super) next_wake_kind: Option<&'static str>,
     /// The time of the armed heartbeat, when the engine timer aims at one
     /// (ADR `the-owner-looks-ahead`).
     #[cfg(feature = "ahead")]
@@ -102,6 +104,7 @@ impl Reads {
             .clone()?;
         Some(super::HookStatus {
             next_wake_ms: view.next_wake_ms,
+            next_wake_kind: view.next_wake_kind,
             waiting: view
                 .stores
                 .as_deref()

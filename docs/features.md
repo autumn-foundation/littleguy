@@ -100,6 +100,12 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
 
+### `littleguy-acp`
+
+| Feature | Default | What it builds | Crates it adds |
+|---|---|---|---|
+| `zerg` | no | The `lg-acp` binary: the bridge reaches an agent on a Sprite through zerg over HTTPS, so it runs on Linux, macOS or Windows (zerg ADR `an-editor-reaches-an-agent`). `lg acp` needs none of it. | `reqwest`, `rustls`, `tokio/rt-multi-thread` |
+
 ### `littleguy-channels`
 
 | Feature | Default | What it builds | Crates it adds |

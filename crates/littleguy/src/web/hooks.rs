@@ -166,12 +166,31 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    if let Request::ChatStream { message_id, text } = call.request {
-        return streamed(&owner.handle, message_id, text);
-    }
+    let request = match call.request {
+        Request::ChatStream { message_id, text } => {
+            let pieces = owner.handle.chat_live_as(message_id, text);
+            return streamed(pieces, owner.handle.clone());
+        }
+        // An editor chat or decision streams its tool and editor calls
+        // too, so a bridge behind a control plane works as on the socket
+        // (ADR `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        request @ (Request::EditorChat { .. } | Request::EditorDecide { .. }) => {
+            let pieces = owner.handle.editor_live(request);
+            return streamed(pieces, owner.handle.clone());
+        }
+        // The op waits for this answer and holds the loop, so it never
+        // goes through the loop.
+        #[cfg(feature = "acp")]
+        Request::EditorAnswer { call, answer } => {
+            let answer = owner.handle.editor_answer(&call, answer);
+            return with_status(json(&answer), owner.handle.side_status());
+        }
+        request => request,
+    };
     // A request can book or end a timer, or decide a proposal, so the
     // answer says the next wake and the waiting counts.
-    let Ok((answer, status)) = owner.handle.ask_with_status(call.request).await else {
+    let Ok((answer, status)) = owner.handle.ask_with_status(request).await else {
         return stopping();
     };
     with_status(json(&answer), status)
@@ -212,17 +231,20 @@ fn line(value: &impl Serialize) -> String {
     text
 }
 
-/// Streams the answer of a `chat_stream` owner call (ADR 0058).
+/// Streams the answer of a `chat_stream` owner call (ADR 0058), or of an
+/// `editor_chat` or `editor_decide`.
 ///
 /// The body has the lines of the socket protocol: a [`Piece`] line for
-/// each piece of text, then the response line. A [`StatusLine`] ends it.
-/// The call stays open until the answer, so the host stays awake. The
-/// message id of the caller keeps the op idempotent, as with `chat`.
+/// each piece, then the response line. A [`StatusLine`] ends it. The call
+/// stays open until the answer, so the host stays awake. The message id
+/// of the caller keeps the op idempotent, as with `chat`.
 ///
 /// [`Piece`]: crate::protocol::Piece
-fn streamed(handle: &Handle, message_id: String, text: String) -> Response {
-    let pieces = handle.chat_live_as(message_id, text);
-    let lines = stream::unfold(Some((pieces, handle.clone())), |state| async move {
+fn streamed(
+    pieces: tokio::sync::mpsc::Receiver<crate::daemon::live::Piece>,
+    handle: Handle,
+) -> Response {
+    let lines = stream::unfold(Some((pieces, handle)), |state| async move {
         let (mut pieces, handle) = state?;
         let text = match pieces.recv().await {
             Some(Piece::Answer(answer)) => {

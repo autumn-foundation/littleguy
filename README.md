@@ -1321,11 +1321,36 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
 - **MCP servers.** The MCP servers of the editor are not used: the tools
   of the assistant come from its own config.
 
+### An agent on a Sprite, through zerg
+
+`lg-acp` is the same bridge for an agent that zerg runs on a Sprite. It
+builds on Linux, macOS and Windows, and holds no store or model. Download
+`lg-acp` for your machine from the releases, and put it on your `PATH`.
+Then open the agent in zerg, then **Editor**, and click **Connect an
+editor**. The page shows the whole entry once, with its token:
+
+```json
+{
+  "agent_servers": {
+    "marta": {
+      "type": "custom",
+      "command": "lg-acp",
+      "args": ["--zerg", "https://zerg.example"],
+      "env": { "LG_EDITOR_TOKEN": "zed.marta.<token>" }
+    }
+  }
+}
+```
+
+The token reaches that one agent, and only the requests of an editor.
+`lg-acp` sends it only over HTTPS, or over HTTP to this machine. Revoke
+it on the same page. Build `lg-acp` yourself with
+`cargo build --release -p littleguy-acp --features zerg`.
+
 Build without the `acp` feature to leave `lg acp` out. The ADR
 [The assistant in an editor](docs/adr/the-assistant-in-an-editor.md)
-has the design and the later steps: an assistant on a Sprite through
-zerg, commands in a terminal of the editor, and a fresh agent per
-session.
+has the design and the later steps: commands in a terminal of the
+editor, and a fresh agent per session.
 
 ## MCP servers
 

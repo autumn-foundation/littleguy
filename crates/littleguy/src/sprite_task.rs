@@ -738,6 +738,12 @@ mod tests {
              the daemon holds each request that it sends",
         ),
         (
+            "littleguy-acp/src/zerg.rs",
+            1,
+            "the stream pump of `lg-acp`, a bridge on the machine of the \
+             editor, not `lg serve`; zerg holds each request that it relays",
+        ),
+        (
             "littleguy-acp/src/rpc.rs",
             1,
             "the line writer of the ACP bridge, not `lg serve`",

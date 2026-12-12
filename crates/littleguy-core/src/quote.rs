@@ -14,8 +14,9 @@ pub const NOT_IN_SOURCE: &str = "not in the source";
 /// so a claim and a quote of this size fit.
 pub const MAX_QUOTE_CHARS: usize = 240;
 
-/// The most bytes of a whole answer, claim and quote together. The engine
-/// keeps 512 bytes of a row. A longer answer reaches the store cut, so the
+/// The most bytes of a whole answer, claim and quote together.
+///
+/// The engine keeps 512 bytes of a row. A longer answer reaches the store cut, so the
 /// judge would grade other words than the ones that passed this check.
 pub const MAX_ANSWER_BYTES: usize = 512;
 

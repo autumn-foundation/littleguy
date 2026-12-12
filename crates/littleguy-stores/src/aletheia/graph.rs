@@ -57,6 +57,9 @@ pub const REPLACES: &str = "REPLACES";
 pub const FROM: &str = "FROM";
 /// The label of the edge from an episode to the next episode of its scope.
 pub const NEXT: &str = "NEXT";
+/// The label of the edge from a new fact to an older entry that the new
+/// fact made false (ADR `a-fact-ends-what-it-makes-false`).
+pub const ENDS: &str = "ENDS";
 
 /// The property of the `Meta` node that records the edge layout of the
 /// directory.

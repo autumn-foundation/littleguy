@@ -66,13 +66,23 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
      `ended_by` the new fact on each backend.
 - **A new fact with the outside mark ends nothing.** A fact that ADR
   `outside-text-is-held-apart` holds never reaches the check. With
-  `[memory] outside = "tag"`, a tagged fact can only propose an end: the
-  end waits for the owner as a held remove. So a page cannot end a true
-  fact.
-- **A check is bounded.** At most `[memory] conflict_checks` facts each
-  pass (20 by default), newest first. The rest wait for the next pass. A
-  model error leaves every entry as it is and logs once. The next pass
-  checks only its own new facts.
+  `[memory] outside = "tag"`, a tagged fact can only propose an end, by
+  either path: the cross-key end of this check, and the same-key replace
+  of `Superseding`. A tagged fact whose key matches a clean fact does not
+  replace it. The tagged fact goes into the block beside the clean one,
+  and the replace waits for the owner as a held replace. A tagged fact
+  may replace another tagged fact, since neither came from the owner. So
+  a page cannot end a true fact under any policy.
+- **A check is bounded, and nothing is skipped.** Each fact that a pass
+  adds or replaces goes into a backlog: the property `unchecked` on its
+  `Fact` node, or a row of `fact_checks` in `memory.db` on SQLite. Each
+  pass checks at most `[memory] conflict_checks` facts of the backlog (20
+  by default), oldest first, and clears the mark of each fact that it
+  checked. The rest wait for the next pass. A fact that a later edit
+  ended leaves the backlog unchecked. A model error leaves every entry
+  and the backlog as they are, and logs once, so the next pass tries the
+  same facts again. Three errors in a row on one fact clear its mark and
+  log the fact, so one bad fact never stops the backlog.
 - **It is background work.** The check runs inside the consolidation
   tick, which holds the Sprite (ADR `background-work-holds-the-sprite`).
   It takes the store write lock once for each remove, never across a
@@ -87,9 +97,10 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
   words, reuse the words of the known fact." The check also ends a fact
   whose key is a paraphrase, since it means the same and differs.
 - **The kernel is proved.** `formal/verus/src/conflict_gate.rs` proves the
-  gate: no model call without a candidate over the floor, no end of an
-  entry from a fact with the outside mark, and at most `conflict_checks`
-  checks each pass.
+  gate: no model call without a candidate over the floor, no end or
+  replace of a clean entry from a fact with the outside mark, at most
+  `conflict_checks` checks each pass, and each fact in the backlog is
+  checked or logged within a bounded number of passes.
 - **It is the cargo feature `fact-conflicts`**, on by default. It needs
   `fact-overwrite`. A build without it writes facts as ADR
   `a-newer-fact-replaces-the-older` does.
@@ -108,7 +119,9 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
 - The test plan:
   - A scripted model: a fact with no candidate over the floor makes no
     call; a named candidate ends; an unnamed candidate stays; a fact with
-    the outside mark ends nothing; the 21st fact waits for the next pass.
+    the outside mark ends nothing; a tagged fact with the key of a clean
+    fact goes in beside it and holds the replace; the 21st fact stays in
+    the backlog, and the next pass checks it.
   - The real engine: two passes. The second learns "Mark lives in Rome",
     and the gym in Paris ends. `recall` finds the gym as not current, and
     `as_of` before the pass finds it current.

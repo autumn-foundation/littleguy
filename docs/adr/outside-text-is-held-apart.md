@@ -97,7 +97,10 @@ follows the window and clears with a new conversation.
   quotes outside text.
 - **`[memory] outside` picks the policy.** `"hold"` is the default and
   holds as above. `"tag"` writes the entry into the block, and adds
-  ` [outside]` to its text, so the model sees the source. `"off"` writes
+  ` [outside]` to its text, so the model sees the source. Under `"tag"`,
+  a marked replace or remove of a clean entry is still held, the
+  same-key replace of `Superseding` too. So a tag never lets a page end
+  a true entry (ADR `a-fact-ends-what-it-makes-false`). `"off"` writes
   as before this change. Each owner can pick.
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and

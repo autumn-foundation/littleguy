@@ -1748,6 +1748,7 @@ impl Daemon {
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
+            | Request::SkillConsolidation
             | Request::AcceptSkill { .. }
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
@@ -2662,11 +2663,13 @@ impl Daemon {
     )]
     fn skills_request(&self, request: Request) -> std::future::Ready<Result<Response>> {
         let message = crate::features::missing("skills", "skills");
-        std::future::ready(Ok(if matches!(request, Request::Skills) {
-            Response::Off { message }
-        } else {
-            Response::Error { message }
-        }))
+        std::future::ready(Ok(
+            if matches!(request, Request::Skills | Request::SkillConsolidation) {
+                Response::Off { message }
+            } else {
+                Response::Error { message }
+            },
+        ))
     }
 
     /// Plans one reflection when a consolidation pass completed that no
@@ -6394,6 +6397,79 @@ mod tests {
             panic!("no skills");
         };
         drafts
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        for (key, name, tools) in [
+            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
+            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
+            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            ("k4", "send-mail", r#"["send_mail"]"#),
+        ] {
+            let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
+                .unwrap()
+                .into_iter()
+                .map(|tool| format!(r#"{{"verb": "v", "tools": ["{tool}"]}}"#))
+                .collect();
+            let record = format!(
+                r#"{{"trigger": "t", "steps": [{}], "check": "c", "boundary": "b"}}"#,
+                steps.join(", ")
+            );
+            let id = stores
+                .add_shaped_skill_draft(
+                    key,
+                    name,
+                    "Fix it.",
+                    "1. Do it.",
+                    littleguy_stores::skill_drafts::DraftEvals::NONE,
+                    littleguy_stores::skill_drafts::DraftShape {
+                        record: &record,
+                        trace: "[]",
+                        variant_of: "",
+                        proposed_name: "",
+                    },
+                    1,
+                )
+                .unwrap();
+            daemon
+                .handle_request(
+                    UID,
+                    Request::AcceptSkill {
+                        draft: id,
+                        anyway: true,
+                    },
+                )
+                .await;
+        }
+        let Response::SkillConsolidation { consolidation } = daemon
+            .handle_request(UID, Request::SkillConsolidation)
+            .await
+        else {
+            panic!("no consolidation");
+        };
+        assert_eq!(consolidation.clusters.len(), 1, "send-mail stands alone");
+        let names: Vec<&str> = consolidation.clusters[0]
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(names, ["fix-ci", "heal-ci", "mend-ci"]);
+        assert!(consolidation.clusters[0].mergeable);
+        assert_eq!(consolidation.unrecorded, Vec::<String>::new());
+        // The listing of the tab carries the same consolidation.
+        let Response::Skills {
+            consolidation: Some(listed),
+            ..
+        } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(listed, consolidation);
     }
 
     #[cfg(feature = "skills")]

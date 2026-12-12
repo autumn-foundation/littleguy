@@ -534,34 +534,7 @@ fn rivals(
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    let parse = |record: &str, trace: &str| {
-        let record = serde_json::from_str(record).ok()?;
-        let trace = serde_json::from_str(trace).unwrap_or_default();
-        Some((record, trace))
-    };
-    let kept = stores
-        .skill_records()?
-        .into_iter()
-        .filter(|kept| present.contains(&kept.name))
-        .filter_map(|kept| {
-            let (record, trace) = parse(&kept.record, &kept.trace)?;
-            Some(crate::skill_consolidate::Rival {
-                name: kept.name,
-                kept: true,
-                record,
-                trace,
-            })
-        });
-    let waiting = stores.skill_drafts()?.into_iter().filter_map(|draft| {
-        let (record, trace) = parse(&draft.record, &draft.trace)?;
-        Some(crate::skill_consolidate::Rival {
-            name: draft.name,
-            kept: false,
-            record,
-            trace,
-        })
-    });
-    Ok(kept.chain(waiting).collect())
+    crate::skill_consolidate::rivals(stores, &present)
 }
 
 /// The eval cases of `evals`, checked and encoded for the store. A case

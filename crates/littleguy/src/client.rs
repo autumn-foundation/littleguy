@@ -464,6 +464,9 @@ pub fn render(response: &Response) -> (String, bool) {
             drafts,
             ..
         } => (render_skills(skills, invalid, drafts), true),
+        Response::SkillConsolidation { consolidation } => {
+            (render_consolidation(consolidation), true)
+        }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
@@ -485,6 +488,51 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Off { message } => (message.clone(), true),
         Response::Error { message } => (format!("error: {message}"), false),
     }
+}
+
+/// Each cluster with its links, then the categories over their cap and the
+/// skills with no record (ADR `skills-consolidate-before-accept`).
+fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "consolidation {}: link at {}, merge at {} members, {} skills per category\n",
+        if found.on { "on" } else { "off" },
+        found.cluster_at,
+        found.cluster_min,
+        found.per_category
+    );
+    if found.clusters.is_empty() {
+        out.push_str("no clusters\n");
+    }
+    for cluster in &found.clusters {
+        let names: Vec<String> = cluster
+            .members
+            .iter()
+            .map(|member| {
+                if member.kept {
+                    member.name.clone()
+                } else {
+                    format!("{} (draft)", member.name)
+                }
+            })
+            .collect();
+        let due = if cluster.mergeable { "  merge due" } else { "" };
+        let _ = writeln!(out, "cluster: {}{due}", names.join(", "));
+        for link in &cluster.links {
+            let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
+        }
+    }
+    for count in &found.over_cap {
+        let _ = writeln!(
+            out,
+            "over the cap: {} has {} kept skills",
+            count.category, count.kept
+        );
+    }
+    if !found.unrecorded.is_empty() {
+        let _ = writeln!(out, "no record yet: {}", found.unrecorded.join(", "));
+    }
+    out.trim_end().to_owned()
 }
 
 /// One line per skill, per file that does not load, and per draft.

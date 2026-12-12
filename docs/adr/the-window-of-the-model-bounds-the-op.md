@@ -99,7 +99,7 @@ littleguy today:
   cuts the cost of each request, and stops a provider refusal, but the
   reset still comes at the same unmasked size. The paper's saving of
   summary calls needs the engine to measure the request after a model
-  wrapper, or to elide itself. That is an engine issue. Until it ships,
+  wrapper, or to elide itself. That is autumn-harvest issue #3101. Until it ships,
   the soft mark saves tokens only.
 - **No recall tool.** The paper finds that models seldom use one and that
   it adds nothing over elision. A hidden result stays one call away.

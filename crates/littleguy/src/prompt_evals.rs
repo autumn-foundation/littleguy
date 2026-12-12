@@ -327,12 +327,16 @@ pub enum Pass {
     Ended,
 }
 
+/// The refine state that the task reads at each pass. A reload may open
+/// a new one, or drop it.
+pub type SharedBrain = Arc<std::sync::RwLock<Option<Arc<dyn Brain>>>>;
+
 /// The pieces of the task that the daemon starts.
 pub struct Task {
     /// The store of the agent.
     pub stores: Arc<SqliteStores>,
     /// The refine state, with a `[refine]` section.
-    pub brain: Option<Arc<dyn Brain>>,
+    pub brain: SharedBrain,
     /// The trial runner.
     pub trials: Arc<dyn Trials>,
 }
@@ -347,12 +351,16 @@ pub async fn run_forever(task: Task, mut settings: watch::Receiver<Settings>) {
         let current = settings.borrow_and_update().clone();
         let latest = settings.clone();
         let fresh = move || latest.borrow().clone();
+        let brain = task
+            .brain
+            .read()
+            .map_or(None, |brain| brain.as_ref().map(Arc::clone));
         // A trial waits on a model. The pass holds the Sprite until it ends.
         let pass = crate::sprite_task::while_busy(pass(
             &task.stores,
             &current,
             &fresh,
-            task.brain.as_deref(),
+            brain.as_deref(),
             task.trials.as_ref(),
             now_ms,
         ))

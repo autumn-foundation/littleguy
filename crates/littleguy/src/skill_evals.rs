@@ -243,6 +243,16 @@ pub struct Link {
     copy: Option<ConfigCopy>,
     tx: watch::Sender<Settings>,
     rx: Option<watch::Receiver<Settings>>,
+    /// The settings of the prompt optimizer, which runs its trials the
+    /// same way (ADR `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    prompts: watch::Sender<crate::prompt_evals::Settings>,
+    /// The refine state of the prompt optimizer.
+    #[cfg(feature = "prompt-optimizer")]
+    brain: crate::prompt_evals::SharedBrain,
+    /// Whether the prompt optimizer started.
+    #[cfg(feature = "prompt-optimizer")]
+    prompts_started: bool,
 }
 
 impl std::fmt::Debug for Link {
@@ -270,6 +280,12 @@ impl Link {
             copy: None,
             tx,
             rx: Some(rx),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts: watch::channel(crate::prompt_evals::Settings::default()).0,
+            #[cfg(feature = "prompt-optimizer")]
+            brain: Arc::default(),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts_started: false,
         }
     }
 
@@ -305,6 +321,25 @@ impl Link {
             model: (self.label)(&config.model),
             config: self.config_digest(accepted),
         };
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            let prompts = crate::prompt_evals::Settings {
+                optimize: config
+                    .refine
+                    .as_ref()
+                    .map(littleguy_core::RefineConfig::optimize),
+                skills_dir: settings.skills_dir.clone(),
+                model: settings.model.clone(),
+                config: settings.config.clone(),
+            };
+            self.prompts.send_if_modified(|current| {
+                let changed = *current != prompts;
+                if changed {
+                    *current = prompts;
+                }
+                changed
+            });
+        }
         self.tx.send_if_modified(|current| {
             let changed = *current != settings;
             if changed {
@@ -312,6 +347,36 @@ impl Link {
             }
             changed
         });
+    }
+
+    /// Sets the refine state that the prompt optimizer reads, after each
+    /// open or reload of the `[refine]` section.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn set_brain(&self, brain: Option<Arc<dyn crate::prompt_evals::Brain>>) {
+        if let Ok(mut slot) = self.brain.write() {
+            *slot = brain;
+        }
+    }
+
+    /// Starts the prompt optimizer on `stores`, once.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn start_prompts(
+        &mut self,
+        stores: Arc<SqliteStores>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.prompts_started {
+            return None;
+        }
+        self.prompts_started = true;
+        let task = crate::prompt_evals::Task {
+            stores,
+            brain: Arc::clone(&self.brain),
+            trials: Arc::new(Process::new(self.launch.clone())),
+        };
+        Some(tokio::spawn(crate::prompt_evals::run_forever(
+            task,
+            self.prompts.subscribe(),
+        )))
     }
 
     /// Starts the eval task on `stores`, once.

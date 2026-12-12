@@ -141,8 +141,32 @@ impl Daemon {
         self.skill_evals.as_mut()?.start(stores)
     }
 
+    /// Starts the prompt optimizer beside the loop (ADR
+    /// `a-prompt-edit-proves-itself`). It runs its trials through the link
+    /// of the skill evals.
+    #[cfg(feature = "prompt-optimizer")]
+    pub(super) fn start_prompt_evals(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.send_eval_settings();
+        let stores = match self.kit.stores() {
+            Ok(stores) => stores,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the prompt optimizer does not run");
+                return None;
+            }
+        };
+        self.skill_evals.as_mut()?.start_prompts(stores)
+    }
+
     /// Sends the eval task the settings of the config that runs now.
     pub(super) fn send_eval_settings(&self) {
+        #[cfg(feature = "prompt-optimizer")]
+        if let Some(link) = &self.skill_evals {
+            link.set_brain(
+                self.refine
+                    .clone()
+                    .map(|refine| refine as std::sync::Arc<dyn crate::prompt_evals::Brain>),
+            );
+        }
         if let Some(link) = &self.skill_evals {
             link.update(
                 &self.kit.config,

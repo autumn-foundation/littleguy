@@ -251,6 +251,29 @@ pub fn render(response: &Response) -> (String, bool) {
             String::from("the proposer kept the active overlay. Nothing was stored"),
             true,
         ),
+        Response::PromptCases {
+            cases,
+            runs,
+            estimate,
+        } => (
+            crate::client_prompts::render_cases(cases, runs, estimate),
+            true,
+        ),
+        Response::PromptCaseDraft { task, checks } => {
+            (crate::client_prompts::render_draft(task, checks), true)
+        }
+        Response::PromptRunQueued { id } => (
+            format!(
+                "prompt run {id} waits. It runs beside the assistant. \
+                 Run `lg refine run {id}` to follow it"
+            ),
+            true,
+        ),
+        Response::PromptRun {
+            run,
+            report,
+            trials,
+        } => (crate::client_prompts::render_run(run, report, trials), true),
         Response::Overlays {
             active, entries, ..
         } => (render_overlays(*active, entries), true),

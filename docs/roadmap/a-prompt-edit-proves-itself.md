@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 A prompt edit proves itself: prompt cases with a fixed train or held-out

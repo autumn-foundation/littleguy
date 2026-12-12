@@ -1596,6 +1596,25 @@ impl Daemon {
             | Request::OverlayPut { .. }
             | Request::OverlayActivate { .. }
             | Request::OverlayRollback) => Box::pin(self.refine_request(request)).await,
+            #[cfg(feature = "prompt-optimizer")]
+            request @ (Request::PromptCases
+            | Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCases => Ok(Response::Off {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. } => Ok(Response::Error {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
                 message: crate::features::missing("lg refine", "refine"),
@@ -3692,6 +3711,8 @@ async fn serve(
     start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "skills")]
     tasks.extend(daemon.start_skill_evals());
+    #[cfg(feature = "prompt-optimizer")]
+    tasks.extend(daemon.start_prompt_evals());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -4173,6 +4194,8 @@ pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
+#[cfg(feature = "prompt-optimizer")]
+mod prompts;
 mod reads;
 #[cfg(feature = "refine")]
 mod refine;

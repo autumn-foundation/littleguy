@@ -1,0 +1,196 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason,
+    TokenUsage,
+};
+use littleguy_core::{Config, OwnerName};
+
+use super::*;
+
+const UID: u32 = 1000;
+
+/// A model that drafts one check for any request.
+#[derive(Debug)]
+struct Drafter;
+
+impl AgentModel for Drafter {
+    fn chat<'a>(
+        &'a self,
+        _request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content: vec![ContentPart::Text(String::from(
+                    r#"Checks: [{"contains": "tuesday"}, {"absent": "monday"}]"#,
+                ))],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+fn open(dir: &Path, refine: bool) -> Daemon {
+    let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
+    config.refine = refine.then(RefineConfig::default);
+    Daemon::open(&dir.join("lg.db"), &config, Arc::new(Drafter), UID, false).unwrap()
+}
+
+async fn put(daemon: &mut Daemon, task: &str) -> Response {
+    let request = Request::PromptCasePut {
+        id: None,
+        task: task.to_owned(),
+        checks: vec![Check::Contains(String::from("ok"))],
+    };
+    daemon.handle_request(UID, request).await
+}
+
+fn error(response: &Response) -> &str {
+    match response {
+        Response::Error { message } => message,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cases_are_saved_listed_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let Response::PromptCases {
+        cases, estimate, ..
+    } = put(&mut daemon, "Say ok.").await
+    else {
+        panic!("expected the cases");
+    };
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].side, Side::of(&cases[0].id).label());
+    assert_eq!(cases[0].source, "owner");
+    assert!(estimate.blocked.unwrap().contains("at least 3 train cases"));
+    let id = cases[0].id.clone();
+    // A second case made in the same millisecond gets another id.
+    let Response::PromptCases { cases, .. } = put(&mut daemon, "Say ok again.").await else {
+        panic!("expected the cases");
+    };
+    assert_eq!(cases.len(), 2);
+    assert_ne!(cases[0].id, cases[1].id);
+    let gone = daemon
+        .handle_request(UID, Request::PromptCaseDelete { id: id.clone() })
+        .await;
+    let Response::PromptCases { cases, .. } = gone else {
+        panic!("expected the cases");
+    };
+    assert_eq!(cases.len(), 1);
+    let again = daemon
+        .handle_request(UID, Request::PromptCaseDelete { id: id.clone() })
+        .await;
+    assert_eq!(error(&again), format!("no prompt case {id}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_with_no_check_or_of_a_skill_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let empty = Request::PromptCasePut {
+        id: None,
+        task: String::from("Say ok."),
+        checks: Vec::new(),
+    };
+    let refused = daemon.handle_request(UID, empty).await;
+    assert!(error(&refused).contains("checks"), "{refused:?}");
+    let skill = Request::PromptCasePut {
+        id: Some(String::from("skill:deploy:0")),
+        task: String::from("Ship."),
+        checks: vec![Check::Contains(String::from("done"))],
+    };
+    let refused = daemon.handle_request(UID, skill).await;
+    assert!(error(&refused).contains("belongs to a skill"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_starts_with_enough_cases_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let early = daemon.handle_request(UID, Request::PromptOptimize).await;
+    assert!(error(&early).contains("It has 0 train and 0 held out"));
+    let stores = daemon.kit.stores().unwrap();
+    for n in 0..12 {
+        let id = format!("c{n}");
+        stores
+            .put_prompt_case(&PromptCase {
+                side: Side::of(&id).label().to_owned(),
+                id,
+                task: format!("task {n}"),
+                checks: String::from(r#"[{"contains": "ok"}]"#),
+                source: String::from("owner"),
+                created_ms: 1,
+            })
+            .unwrap();
+    }
+    let started = daemon.handle_request(UID, Request::PromptOptimize).await;
+    let Response::PromptRunQueued { id } = started else {
+        panic!("expected a queued run, got {started:?}");
+    };
+    let twice = daemon.handle_request(UID, Request::PromptOptimize).await;
+    assert!(error(&twice).contains("open already"));
+    let shown = daemon.handle_request(UID, Request::PromptRun { id }).await;
+    let Response::PromptRun { run, trials, .. } = shown else {
+        panic!("expected the run");
+    };
+    assert_eq!(run.state, "queued");
+    assert_eq!(run.kind, "optimize");
+    assert!(trials.is_empty());
+    let missing = daemon
+        .handle_request(UID, Request::PromptRun { id: id + 1 })
+        .await;
+    assert_eq!(error(&missing), format!("no prompt run {}", id + 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_reply_drafts_a_case_that_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let request = Request::PromptCaseDraft {
+        task: String::from("What day is the review?"),
+        reply: String::from("Monday."),
+        why: Some(String::from("It is Tuesday.")),
+    };
+    let drafted = daemon.handle_request(UID, request).await;
+    assert_eq!(
+        drafted,
+        Response::PromptCaseDraft {
+            task: String::from("What day is the review?"),
+            checks: vec![
+                Check::Contains(String::from("tuesday")),
+                Check::Absent(String::from("monday")),
+            ],
+        }
+    );
+    let stores = daemon.kit.stores().unwrap();
+    assert!(stores.prompt_cases().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_refine_the_optimizer_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), false);
+    let refused = daemon.handle_request(UID, Request::PromptOptimize).await;
+    assert!(error(&refused).contains("[refine]"));
+    let draft = Request::PromptCaseDraft {
+        task: String::from("t"),
+        reply: String::from("r"),
+        why: None,
+    };
+    let refused = daemon.handle_request(UID, draft).await;
+    assert!(error(&refused).contains("[refine]"));
+}
+
+#[test]
+fn drafted_checks_come_from_the_first_array() {
+    assert_eq!(
+        drafted_checks(r#"[{"contains": "a"}, {"mood": "b"}]"#),
+        vec![Check::Contains(String::from("a"))]
+    );
+    assert!(drafted_checks("none").is_empty());
+}

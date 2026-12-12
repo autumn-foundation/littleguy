@@ -198,6 +198,46 @@ pub enum Request {
     },
     /// Activate the version that was active before. Only the owner may.
     OverlayRollback,
+    /// The prompt cases, the newest prompt runs and the size of a run
+    /// (ADR `a-prompt-edit-proves-itself`). Only the owner may.
+    PromptCases,
+    /// Save a prompt case: a new one with no `id`, or a new text of one.
+    /// A case keeps its side. It answers with the cases. Only the owner
+    /// may.
+    PromptCasePut {
+        /// The case, or `None` for a new one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// One message to the assistant.
+        task: String,
+        /// One to five checks of the answer.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// Delete the prompt case `id`. It answers with the cases. Only the
+    /// owner may.
+    PromptCaseDelete {
+        /// The case.
+        id: String,
+    },
+    /// Draft a case from a reply that the owner marks as wrong. One model
+    /// call writes checks for what went wrong. Nothing is saved. Only the
+    /// owner may.
+    PromptCaseDraft {
+        /// The message of the owner. It becomes the task.
+        task: String,
+        /// The reply that was wrong.
+        reply: String,
+        /// What was wrong, in the owner's words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    /// Start a run of the prompt optimizer. Only the owner may.
+    PromptOptimize,
+    /// One prompt run, with its report and its trials. Only the owner may.
+    PromptRun {
+        /// The run.
+        id: i64,
+    },
     /// A one-time link that signs a browser in to the web pages. Only the
     /// owner may.
     UiLink,
@@ -502,6 +542,95 @@ pub struct CaseTrials {
     pub with: Vec<TrialEntry>,
     /// The trials without it.
     pub without: Vec<TrialEntry>,
+}
+
+/// One prompt case (ADR `a-prompt-edit-proves-itself`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptCaseEntry {
+    /// The case.
+    pub id: String,
+    /// The task.
+    pub task: String,
+    /// The checks of the answer.
+    pub checks: Vec<littleguy_core::skill_gate::Check>,
+    /// `train` or `held_out`. It never changes.
+    pub side: String,
+    /// `owner`, `reply` or `skill <name>`.
+    pub source: String,
+    /// A case of a skill is read-only here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// One run of the prompt optimizer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// `optimize` or `check`.
+    pub kind: String,
+    /// Why it ran, such as `owner` or `model changed`.
+    pub reason: String,
+    /// `queued`, `running`, `gain`, `trim`, `no_gain` or `unmeasured`.
+    pub state: String,
+    /// The trials per arm per case.
+    pub trials: u32,
+    /// How far a case mean must move to count, where a full score is
+    /// 1000.
+    pub margin: u32,
+    /// The most edits of the run.
+    pub k: u32,
+    /// Why it ended as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The overlay version that it stored for the owner, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    /// When it was queued, in ms.
+    pub created_ms: i64,
+    /// When it ended, in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
+
+/// One trial of a prompt run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTrialEntry {
+    /// The case in the run, `k<n>`.
+    pub case_id: String,
+    /// `base`, `active` or `c<n>`.
+    pub arm: String,
+    /// `train` or `held_out`.
+    pub side: String,
+    /// The round.
+    pub round: u32,
+    /// The score, from 0 to 1000.
+    pub score: u32,
+    /// The exit status of `lg run`.
+    pub status: i32,
+    /// How long it took, in ms.
+    pub ms: u64,
+}
+
+/// The size of the next prompt run, shown before a start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptEstimate {
+    /// The train cases.
+    pub train: u32,
+    /// The held-out cases.
+    pub held_out: u32,
+    /// The most trials of the run: the train trials of the base and each
+    /// edit, and the held-out trials of the base and two edits.
+    pub trials: u64,
+    /// The mean cost of a recent trial, in millionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_trial_usd_micros: Option<u64>,
+    /// `[refine.optimize] max_trials`, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trials: Option<u32>,
+    /// Why a run cannot start yet, if it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 /// One eval run of a skill or a draft (ADR `a-skill-proves-its-gain`).
@@ -1189,6 +1318,37 @@ pub enum Response {
     OverlayStored {
         /// The version.
         version: u64,
+    },
+    /// The prompt cases and runs (ADR `a-prompt-edit-proves-itself`).
+    PromptCases {
+        /// The cases: the owner's, then the read-only cases of skills.
+        cases: Vec<PromptCaseEntry>,
+        /// The newest runs, newest first.
+        runs: Vec<PromptRunEntry>,
+        /// The size of the next run.
+        estimate: PromptEstimate,
+    },
+    /// A case drafted from a wrong reply. Nothing is saved.
+    PromptCaseDraft {
+        /// The task.
+        task: String,
+        /// The checks.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// A prompt run waits.
+    PromptRunQueued {
+        /// The run.
+        id: i64,
+    },
+    /// One prompt run.
+    PromptRun {
+        /// The run.
+        run: PromptRunEntry,
+        /// Its report, as JSON: the cases, the causes, the edits and the
+        /// held-out judgements.
+        report: String,
+        /// Its trials, in the order they ran.
+        trials: Vec<PromptTrialEntry>,
     },
     /// The assistant runs on `version` from its next op. Both
     /// `overlay_activate` and `overlay_rollback` get it.

@@ -1802,6 +1802,34 @@ versions live in `overlays.db` next to the database, or in the tenant
 database with [durability](#durability).
 [ADR 0013](docs/adr/0013-refine-loop.md) explains the design.
 
+### Prompt optimizer
+
+`lg refine propose` reads the transcript and guesses. `lg refine
+optimize` measures. It needs prompt cases: a task and checks on its
+answer, as for skill evals. Each case has a fixed side, two in three
+train and one in three held out, and a run needs three on each side.
+
+```sh
+lg refine case add "What day is the review?" --contains tuesday --absent monday
+lg refine case list     # every case with its side; skill cases are read-only
+lg refine optimize      # start a run beside the assistant
+lg refine runs          # the runs, newest first, and the size of the next one
+lg refine run 3         # its causes, edits, verdicts and trials
+```
+
+A run tries the active overlay on the train cases five times each, asks
+the model why the worst trials failed, and writes one edit per cause. A
+cause of the kind `knowledge` gets no edit: teach it as a memory fact.
+Each edit runs on the train cases, and the best two run on the held-out
+cases. A proved kernel decides from the held-out scores alone: `gain`
+when more than twice as many cases got better as got worse, `trim` when
+none got worse and the prompt is at least 10% shorter. A winner waits
+as an inactive overlay version, so you still activate it. A change of
+the model measures the active edit again against the config prompt. The
+trials show in `lg spend` as `(prompt evals)`.
+[ADR: A prompt edit proves itself](docs/adr/a-prompt-edit-proves-itself.md)
+explains the design.
+
 ## Config
 
 `lg serve` reads `<config home>/littleguy/lg.toml` when it exists. Start

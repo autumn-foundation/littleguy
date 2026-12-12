@@ -313,6 +313,7 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod editor;
 mod gate;
 mod jobs;
 mod projects;
@@ -323,6 +324,7 @@ mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use editor::EditorConfig;
 pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
     DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
@@ -3832,6 +3834,9 @@ struct Raw {
     /// The checkouts that the assistant codes in, when the config has the
     /// section (ADR `coding-in-a-project`).
     projects: Option<projects::RawProjects>,
+    /// What an editor may do for the assistant, when the config has the
+    /// section (ADR `the-assistant-in-an-editor`).
+    editor: Option<editor::RawEditor>,
     /// The memory settings.
     #[serde(default)]
     memory: RawMemory,
@@ -4550,6 +4555,9 @@ pub struct Config {
     /// The checkouts that the assistant codes in, when the config has the
     /// section (ADR `coding-in-a-project`).
     pub projects: Option<ProjectsConfig>,
+    /// What an editor may do for the assistant, when the config has the
+    /// section (ADR `the-assistant-in-an-editor`).
+    pub editor: Option<EditorConfig>,
     /// The memory settings.
     pub memory: MemoryConfig,
     /// The morning brief, when the config has the section.
@@ -4684,6 +4692,7 @@ impl Config {
             api: None,
             patches: None,
             projects: None,
+            editor: None,
             memory: MemoryConfig::default(),
             brief: None,
             heartbeat: None,
@@ -4720,7 +4729,6 @@ impl Config {
         let (window, max_steps) = loop_bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
         let compaction_section = request_cap(max_request_bytes, raw.compaction.as_ref())?;
-        let research_section = raw.research.as_ref().map(research).transpose()?;
         let allowed = raw.discord.allowed.iter().map(|id| discord_sender(id));
         let allowed = allowed.collect::<Result<_, _>>()?;
         let slack_allowed = raw.slack.allowed.iter().map(|id| slack_sender(id));
@@ -4769,7 +4777,7 @@ impl Config {
             mask_tool_results_over: raw.mask_tool_results_over,
             steady_window: raw.steady_window,
             compaction: compaction_section,
-            research: research_section,
+            research: raw.research.as_ref().map(research).transpose()?,
             discord: DiscordConfig {
                 pairing: raw.discord.pairing.unwrap_or(true),
                 allowed,
@@ -4785,6 +4793,7 @@ impl Config {
             api: api_section,
             patches: patches_section,
             projects: projects_section,
+            editor: raw.editor.map(EditorConfig::from),
             memory,
             brief,
             heartbeat,

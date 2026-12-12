@@ -20,7 +20,9 @@ fn ctx() -> ToolContext {
 fn folder(write: bool) -> EditorFolder {
     EditorFolder {
         cwd: String::from("/w"),
+        read: true,
         write,
+        terminal: true,
     }
 }
 
@@ -35,7 +37,7 @@ fn attached(folder: Option<EditorFolder>) -> (Arc<Live>, mpsc::Receiver<Piece>) 
 }
 
 fn tool(live: &Arc<Live>, name: &str) -> Arc<dyn Tool> {
-    tools(live)
+    tools(live, true)
         .into_iter()
         .find(|tool| tool.name() == name)
         .unwrap()
@@ -320,6 +322,134 @@ fn a_long_read_is_cut_with_a_note() {
     assert_eq!(cut("short", 10), "short");
 }
 
+#[test]
+fn editor_run_exists_only_when_the_owner_turns_it_on() {
+    let live = Arc::new(Live::default());
+    let names = |run| {
+        tools(&live, run)
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(false), ["editor_read", "editor_edit"]);
+    assert_eq!(names(true), ["editor_read", "editor_edit", "editor_run"]);
+    let run = tool(&live, "editor_run");
+    assert_eq!(run.effect(), ToolEffect::External);
+    assert_eq!(run.labels(), [labels::UNTRUSTED_INPUT]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_runs_in_the_terminal_of_the_editor() {
+    let (live, rx) = attached(Some(folder(false)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Ran {
+            output: String::from("test result: ok"),
+            truncated: false,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        }],
+    );
+    let out = tool(&live, "editor_run")
+        .execute(json!({"command": "cargo", "args": ["test", "-q"]}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out["exit_code"], 0);
+    assert_eq!(out["output"], "test result: ok");
+    assert_eq!(out["output_cut"], false);
+    assert_eq!(
+        seen.await.unwrap(),
+        [EditorOp::Run {
+            command: String::from("cargo"),
+            args: vec![String::from("test"), String::from("-q")],
+        }]
+    );
+    live.forget("m-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_output_keeps_its_end() {
+    let (live, rx) = attached(Some(folder(false)));
+    let output = format!("{}END", "x".repeat(MAX_OUTPUT_CHARS));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Ran {
+            output,
+            truncated: false,
+            exit_code: Some(1),
+            signal: None,
+            timed_out: false,
+        }],
+    );
+    let out = tool(&live, "editor_run")
+        .execute(json!({"command": "make"}), &ctx())
+        .await
+        .unwrap();
+    let text = out["output"].as_str().unwrap();
+    assert!(text.starts_with("[cut: the last"), "{}", &text[..40]);
+    assert!(text.ends_with("END"));
+    assert_eq!(out["output_cut"], true);
+    live.forget("m-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_fails_without_a_terminal_a_command_or_the_owner() {
+    let mut no_terminal = folder(true);
+    no_terminal.terminal = false;
+    let (live, _rx) = attached(Some(no_terminal));
+    let error = tool(&live, "editor_run")
+        .execute(json!({"command": "ls"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no terminal"), "{error}");
+    live.forget("m-1");
+
+    let (live, rx) = attached(Some(folder(false)));
+    for wrong in [
+        json!({}),
+        json!({"command": "  "}),
+        json!({"command": "ls", "args": "-l"}),
+    ] {
+        assert!(
+            tool(&live, "editor_run")
+                .execute(wrong.clone(), &ctx())
+                .await
+                .is_err(),
+            "{wrong}"
+        );
+    }
+    let long = json!({"command": "echo", "args": ["x".repeat(MAX_COMMAND_CHARS)]});
+    let error = tool(&live, "editor_run")
+        .execute(long, &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("characters"), "{error}");
+    let _seen = editor(&live, rx, vec![EditorAnswer::Refused]);
+    let error = tool(&live, "editor_run")
+        .execute(json!({"command": "rm", "args": ["-rf", "target"]}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+    live.forget("m-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_outside_an_editor_op_fails() {
+    let (live, _rx) = attached(None);
+    let error = tool(&live, "editor_run")
+        .execute(json!({"command": "ls"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no editor is attached"),
+        "{error}"
+    );
+    live.forget("m-1");
+}
+
 /// The bridge bounds the permission prompt of an edit by less than the
 /// wait of the tool, so an edit that the owner allows late never lands
 /// after the tool gave up on it.
@@ -327,4 +457,40 @@ fn a_long_read_is_cut_with_a_note() {
 fn an_edit_waits_longer_than_its_permission_prompt() {
     assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
     assert!(ANSWER_WAIT < WRITE_WAIT);
+}
+
+/// The bridge bounds the permission prompt and the run of a command by
+/// less than the wait of the tool together, so an allowed command never
+/// runs after the tool gave up on it.
+#[test]
+fn a_command_waits_longer_than_its_prompt_and_its_run() {
+    let bridge = littleguy_acp::files::PERMISSION_LIMIT + littleguy_acp::files::RUN_LIMIT;
+    assert!(bridge < RUN_WAIT);
+}
+
+/// An editor that lends only its terminals reaches no files.
+#[tokio::test]
+async fn an_editor_that_reads_no_files_refuses_a_read_and_an_edit() {
+    let mut lent = folder(true);
+    lent.read = false;
+    let (live, _rx) = attached(Some(lent));
+    let error = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("read files"), "{error}");
+    let error = tool(&live, "editor_edit")
+        .execute(json!({"edits": [{"path": "a.rs", "create": "x"}]}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("write files"), "{error}");
+    live.forget("m-1");
+}
+
+/// A bridge from before the `read` field lends a folder only when it reads.
+#[test]
+fn a_folder_without_read_reads() {
+    let folder: EditorFolder =
+        serde_json::from_value(json!({"cwd": "/w", "write": false})).unwrap();
+    assert!(folder.read);
 }

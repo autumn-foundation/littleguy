@@ -51,6 +51,10 @@ pub(super) struct Kit {
     /// The model of the council (ADR 0057).
     #[cfg(feature = "council")]
     pub(super) council_model: Arc<dyn AgentModel>,
+    /// The model of the support judge of research findings (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub(super) judge: Arc<dyn AgentModel>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.
@@ -199,11 +203,24 @@ impl Kit {
         });
         #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
         let refresh = None;
-        Some(crate::recall::Recaller::new(
-            aletheia,
-            self.config.owner.as_str(),
-            refresh,
-        ))
+        Some(
+            crate::recall::Recaller::new(aletheia, self.config.owner.as_str(), refresh)
+                .with_filter(self.recall_filter(&self.config)),
+        )
+    }
+
+    /// The filter of each recall (ADR `recall-drops-what-does-not-fit`):
+    /// the floor of `[memory]` and the gate of `[gate]` when it picks
+    /// `recall` hits. Each gated hit writes a `gate_log` row.
+    #[cfg(feature = "aletheia")]
+    pub(super) fn recall_filter(&self, config: &Config) -> crate::recall::Filter {
+        #[cfg(feature = "gate")]
+        let gate = config.gate.as_ref().and_then(|gate| {
+            crate::gate::build(gate, |name| self.keys.get(name)).map(|built| (built, gate.clone()))
+        });
+        #[cfg(not(feature = "gate"))]
+        let gate = None;
+        crate::recall::Filter::new(config.memory.recall_floor, gate).logged(self.stores.clone())
     }
 
     /// The memory store. It opens at the first call.
@@ -372,10 +389,12 @@ impl Kit {
             };
             #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
             let refresh = None;
+            self.stores()?;
             tools = tools.with(vec![crate::recall::tool(
                 aletheia,
                 config.owner.as_str(),
                 refresh.clone(),
+                self.recall_filter(config),
             )]);
 
             // `connect` reads the same store through Muse (ADR 0049).

@@ -101,6 +101,9 @@ pub(super) enum RawKind {
     Skills,
     /// The catalog tools, behind `execute_tool`.
     Tools,
+    /// The hits of `recall`: the gate drops each hit that does not fit
+    /// the query (ADR `recall-drops-what-does-not-fit`).
+    Recall,
 }
 
 /// The context gate: before each message op, a fast decision model picks
@@ -122,8 +125,9 @@ pub(super) struct RawGate {
     /// The house key that holds the `TypeSafe` API key. The default is
     /// `TYPESAFE_API_KEY`.
     key_env: Option<String>,
-    /// The kinds that the gate picks from: `skills` and `tools`. The
-    /// default is both.
+    /// The kinds that the gate picks from: `skills`, `tools` and `recall`.
+    /// The default is `skills` and `tools`. With `recall`, the `recall`
+    /// tool drops each hit that does not fit its query.
     kinds: Option<Vec<RawKind>>,
     /// The probability that a piece needs, from 0 to 1. The default is 0.5.
     threshold: Option<f64>,
@@ -187,7 +191,7 @@ pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
     let kinds = match raw.kinds {
         None => vec![Kind::Skill, Kind::Tool],
         Some(kinds) if kinds.is_empty() => {
-            return Err(bad("kinds must name skills, tools or both"));
+            return Err(bad("kinds must name skills, tools, recall or some of them"));
         }
         Some(kinds) => {
             let mut out: Vec<Kind> = kinds
@@ -195,6 +199,7 @@ pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
                 .map(|kind| match kind {
                     RawKind::Skills => Kind::Skill,
                     RawKind::Tools => Kind::Tool,
+                    RawKind::Recall => Kind::Recall,
                 })
                 .collect();
             out.sort_unstable();
@@ -280,6 +285,17 @@ mod tests {
             parse("backend = \"words\"").unwrap().backend,
             GateBackend::Words
         );
+    }
+
+    /// ADR `recall-drops-what-does-not-fit`: `recall` is a kind of its own,
+    /// off by default.
+    #[test]
+    fn recall_is_a_kind_that_the_owner_turns_on() {
+        assert!(!parse("").unwrap().picks(Kind::Recall));
+        let config = parse("kinds = [\"recall\", \"skills\"]").unwrap();
+        assert_eq!(config.kinds, [Kind::Skill, Kind::Recall]);
+        assert!(config.picks(Kind::Recall));
+        assert!(!config.picks(Kind::Tool));
     }
 
     #[test]

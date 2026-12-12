@@ -78,11 +78,11 @@ use self::graph::{
     Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
-pub use self::graph::{FROM, NEXT, REPLACES};
+pub use self::graph::{CONTRADICTS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
-pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
-pub use self::research::Learned;
+pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled};
+pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.

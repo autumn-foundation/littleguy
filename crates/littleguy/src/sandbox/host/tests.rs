@@ -87,6 +87,19 @@ fn is_dead(pid: &str) -> bool {
     })
 }
 
+/// Waits up to a second for `pid` to die. The kill is sent, but the child
+/// leaves the run queue a moment later, so one look can race it.
+async fn dies_soon(pid: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !is_dead(pid) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
 #[tokio::test]
 async fn the_code_runs_in_the_work_dir() {
     let host = Host::plain();
@@ -316,7 +329,10 @@ async fn a_timeout_kills_the_whole_process_group() {
         "it did not wait"
     );
     let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
-    assert!(is_dead(&pid), "the background child {pid} still runs");
+    assert!(
+        dies_soon(&pid).await,
+        "the background child {pid} still runs"
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
         !host.work.path().join("late.txt").exists(),
@@ -333,7 +349,10 @@ async fn a_background_child_dies_when_the_main_process_exits() {
     assert!(out.success(), "{out:?}");
     assert_eq!(out.stdout, "done\n");
     let pid = std::fs::read_to_string(host.work.path().join("child.pid")).unwrap();
-    assert!(is_dead(&pid), "the background child {pid} still runs");
+    assert!(
+        dies_soon(&pid).await,
+        "the background child {pid} still runs"
+    );
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(!host.work.path().join("late.txt").exists());
 }

@@ -730,6 +730,18 @@ mod tests {
             1,
             "builds a client on a thread, and the caller waits for it",
         ),
+        (
+            "littleguy/src/editor.rs",
+            1,
+            "`lg acp` is not `lg serve`; it copies the lines of one answer, \
+             and `lg serve` holds the request",
+        ),
+        (
+            "littleguy-acp/src/rpc.rs",
+            1,
+            "`lg-acp` is not `lg serve`; the writer of the editor pipe ends \
+             with the session",
+        ),
         ("littleguy/src/sprite_task.rs", 5, "the keeper itself"),
         (
             "littleguy-stores/src/sql_profile.rs",

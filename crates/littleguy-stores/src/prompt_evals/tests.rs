@@ -60,7 +60,7 @@ fn a_new_text_of_a_case_keeps_its_side() {
     assert_eq!(cases[0].side, "held_out");
     assert!(stores.delete_prompt_case("a").unwrap());
     assert!(!stores.delete_prompt_case("a").unwrap());
-    assert!(stores.prompt_cases().unwrap().is_empty());
+    assert_eq!(stores.prompt_cases().unwrap().len(), 0);
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn old_finished_runs_are_pruned_with_their_trials() {
     }
     let first = first.unwrap();
     assert!(stores.prompt_run(first).unwrap().is_none());
-    assert!(stores.prompt_trials(first).unwrap().is_empty());
+    assert_eq!(stores.prompt_trials(first).unwrap().len(), 0);
     let kept = stores.prompt_runs(500).unwrap();
     assert_eq!(i64::try_from(kept.len()).unwrap(), MAX_LOGGED_RUNS);
 }

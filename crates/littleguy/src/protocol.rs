@@ -1326,7 +1326,7 @@ pub enum Response {
         /// The newest runs, newest first.
         runs: Vec<PromptRunEntry>,
         /// The size of the next run.
-        estimate: PromptEstimate,
+        estimate: Box<PromptEstimate>,
     },
     /// A case drafted from a wrong reply. Nothing is saved.
     PromptCaseDraft {
@@ -1343,7 +1343,7 @@ pub enum Response {
     /// One prompt run.
     PromptRun {
         /// The run.
-        run: PromptRunEntry,
+        run: Box<PromptRunEntry>,
         /// Its report, as JSON: the cases, the causes, the edits and the
         /// held-out judgements.
         report: String,

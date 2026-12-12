@@ -104,14 +104,7 @@ impl Daemon {
                 }
             }
             Request::PromptOptimize => {
-                if let Some(blocked) = blocked(&stores, optimize, self.refine.is_some())? {
-                    bail!(blocked);
-                }
-                let config = optimize.unwrap_or_default();
-                match prompt_evals::queue(&stores, &config, OPTIMIZE, OWNER, now)? {
-                    Some(id) => Response::PromptRunQueued { id },
-                    None => bail!("a prompt run is open already: wait for it to end"),
-                }
+                queue_optimize(&stores, optimize, self.refine.is_some(), now)?
             }
             Request::PromptRun { id } => {
                 let Some(run) = stores.prompt_run(id)? else {
@@ -132,13 +125,36 @@ impl Daemon {
                     .collect();
                 Response::PromptRun {
                     report: run.report.clone(),
-                    run: entry(run),
+                    run: Box::new(entry(run)),
                     trials,
                 }
             }
             other => bail!("not a prompt request: {other:?}"),
         })
     }
+}
+
+/// Queues an optimize run of the owner. A new run answers the alert of a
+/// prompt edit that no longer helps.
+///
+/// # Errors
+///
+/// Returns an error when the run cannot start or the store fails.
+fn queue_optimize(
+    stores: &SqliteStores,
+    optimize: Option<OptimizeConfig>,
+    refine_on: bool,
+    now: i64,
+) -> Result<Response> {
+    if let Some(blocked) = blocked(stores, optimize, refine_on)? {
+        bail!(blocked);
+    }
+    let config = optimize.unwrap_or_default();
+    let Some(id) = prompt_evals::queue(stores, &config, OPTIMIZE, OWNER, now)? else {
+        bail!("a prompt run is open already: wait for it to end");
+    };
+    stores.clear_prompt_alert()?;
+    Ok(Response::PromptRunQueued { id })
 }
 
 /// The cases, the newest runs and the size of the next run.
@@ -182,7 +198,7 @@ fn listing(stores: &SqliteStores, optimize: Option<OptimizeConfig>) -> Result<Re
     Ok(Response::PromptCases {
         cases,
         runs,
-        estimate,
+        estimate: Box::new(estimate),
     })
 }
 
@@ -236,7 +252,7 @@ fn fresh_id(stores: &SqliteStores, now_ms: i64) -> Result<String> {
         .map(|case| case.id)
         .collect();
     let base = format!("case-{now_ms}");
-    let id = (0..)
+    let id = (0..u32::MAX)
         .map(|n| {
             if n == 0 {
                 base.clone()

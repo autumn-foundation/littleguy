@@ -1124,6 +1124,12 @@ impl Default for RefineConfig {
 }
 
 impl RefineConfig {
+    /// Whether the config has a `[refine.optimize]` table.
+    #[must_use]
+    pub const fn sets_optimize(&self) -> bool {
+        self.optimize.is_some()
+    }
+
     /// The settings of the prompt optimizer: the table, or its defaults.
     #[must_use]
     pub fn optimize(&self) -> OptimizeConfig {

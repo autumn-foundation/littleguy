@@ -140,7 +140,7 @@ async fn a_run_starts_with_enough_cases_and_only_once() {
     };
     assert_eq!(run.state, "queued");
     assert_eq!(run.kind, "optimize");
-    assert!(trials.is_empty());
+    assert_eq!(trials.len(), 0);
     let missing = daemon
         .handle_request(UID, Request::PromptRun { id: id + 1 })
         .await;
@@ -168,7 +168,7 @@ async fn a_wrong_reply_drafts_a_case_that_is_not_saved() {
         }
     );
     let stores = daemon.kit.stores().unwrap();
-    assert!(stores.prompt_cases().unwrap().is_empty());
+    assert_eq!(stores.prompt_cases().unwrap().len(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -192,5 +192,5 @@ fn drafted_checks_come_from_the_first_array() {
         drafted_checks(r#"[{"contains": "a"}, {"mood": "b"}]"#),
         vec![Check::Contains(String::from("a"))]
     );
-    assert!(drafted_checks("none").is_empty());
+    assert_eq!(drafted_checks("none").len(), 0);
 }

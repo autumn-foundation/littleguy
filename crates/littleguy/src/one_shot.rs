@@ -115,15 +115,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
     }
-    #[cfg(feature = "prompt-optimizer")]
-    let overlay = match &args.overlay {
-        Some(path) => Some(
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
-        ),
-        None => None,
-    };
-    #[cfg(not(feature = "prompt-optimizer"))]
-    let overlay: Option<String> = None;
+    let overlay = overlay_text(&args)?;
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
     // within a bound.
@@ -212,6 +204,31 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     Ok(ending.failure.is_none() && written)
 }
 
+/// The text of the `--overlay` file, if `args` names one.
+///
+/// # Errors
+///
+/// Returns an error when the file does not read.
+#[cfg(feature = "prompt-optimizer")]
+fn overlay_text(args: &RunArgs) -> Result<Option<String>> {
+    args.overlay
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+        })
+        .transpose()
+}
+
+/// A build without the prompt optimizer takes no `--overlay`.
+#[cfg(not(feature = "prompt-optimizer"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with the optimizer reads a file, which can fail"
+)]
+const fn overlay_text(_args: &RunArgs) -> Result<Option<String>> {
+    Ok(None)
+}
+
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
 /// finished before its answer. The folders in the config `folder` work as
 /// under `lg serve`, but nothing watches or reloads a config file. Then the
@@ -249,7 +266,9 @@ async fn open(
     // of the folder.
     #[cfg(feature = "prompt-optimizer")]
     if let Some(text) = overlay {
-        daemon.use_overlay(text).await?;
+        let overlay = serde_json::from_str(text)
+            .map_err(|error| anyhow::anyhow!("the --overlay file is not overlay JSON: {error}"))?;
+        daemon.trial_refine()?.use_overlay(overlay).await?;
     }
     #[cfg(not(feature = "prompt-optimizer"))]
     let _ = overlay;

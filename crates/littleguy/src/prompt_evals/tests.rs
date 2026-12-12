@@ -97,9 +97,11 @@ impl Brain for Mind {
         evidence: &'a str,
     ) -> BoxFuture<'a, Result<Option<ProfileOverlay>>> {
         Box::pin(async move {
-            let mut briefs = self.briefs.lock().unwrap();
-            briefs.push(evidence.to_owned());
-            let n = briefs.len() - 2;
+            let n = {
+                let mut briefs = self.briefs.lock().unwrap();
+                briefs.push(evidence.to_owned());
+                briefs.len() - 2
+            };
             Ok(self
                 .edits
                 .get(n)
@@ -208,8 +210,8 @@ async fn an_edit_that_fixes_the_cause_wins_and_waits_for_the_owner() {
     assert_eq!(report.candidates[0].train_mean, Some(FULL));
     assert_eq!(report.held_out[0].fixed, 3);
     assert_eq!(report.held_out[0].broken, 0);
-    let stored = mind.stored.lock().unwrap();
-    assert_eq!(stored[0].system.as_deref(), Some("Be kind. Say good."));
+    let kept = mind.stored.lock().unwrap()[0].clone();
+    assert_eq!(kept.system.as_deref(), Some("Be kind. Say good."));
     // 3 train cases x 5 for the base and the edit, then 3 held out x 5
     // for each.
     let trials_run = stores.prompt_trials(run.id).unwrap();
@@ -232,16 +234,16 @@ async fn the_diagnosis_never_reads_a_held_out_case() {
     let trials = Fake::new("good");
     optimize(&stores);
     drive(&stores, &settings(), Some(&mind), &trials).await;
-    let briefs = mind.briefs.lock().unwrap();
+    let briefs = mind.briefs.lock().unwrap().clone();
     for id in ids(Side::HeldOut, 3) {
-        for brief in briefs.iter() {
+        for brief in &briefs {
             assert!(!brief.contains(&format!("task of {id}")), "{brief}");
         }
     }
     assert!(briefs[0].contains("task of"), "{}", briefs[0]);
     assert!(briefs[0].contains("trajectory"), "{}", briefs[0]);
     // Only the base train trials keep a trajectory.
-    let seen = trials.seen.lock().unwrap();
+    let seen = trials.seen.lock().unwrap().clone();
     assert!(seen.iter().any(|(_, kept)| *kept));
     assert!(
         seen.iter()
@@ -268,7 +270,7 @@ async fn an_edit_that_does_not_beat_the_base_is_screened_out() {
         run.note.as_deref(),
         Some("no edit beat the base on the train cases")
     );
-    assert!(mind.stored.lock().unwrap().is_empty());
+    assert_eq!(mind.stored.lock().unwrap().len(), 0);
     // No held-out trial ran.
     let trials_run = stores.prompt_trials(run.id).unwrap();
     assert!(trials_run.iter().all(|trial| trial.side == "train"));
@@ -318,7 +320,7 @@ async fn a_base_that_passes_has_nothing_to_fix() {
         run.note.as_deref(),
         Some("every train trial passed: there is nothing to fix")
     );
-    assert!(mind.briefs.lock().unwrap().is_empty(), "no model call");
+    assert_eq!(mind.briefs.lock().unwrap().len(), 0, "no model call");
 }
 
 #[tokio::test]
@@ -484,8 +486,8 @@ fn hypotheses_come_from_the_first_array_and_stop_at_five() {
         .collect();
     let answer = format!("Sure.\n[{}]\nDone.", many.join(","));
     assert_eq!(hypotheses(&answer).len(), MAX_HYPOTHESES);
-    assert!(hypotheses("no json").is_empty());
-    assert!(hypotheses(r#"[{"label": "x", "kind": "mood"}]"#).is_empty());
+    assert_eq!(hypotheses("no json").len(), 0);
+    assert_eq!(hypotheses(r#"[{"label": "x", "kind": "mood"}]"#).len(), 0);
 }
 
 #[test]

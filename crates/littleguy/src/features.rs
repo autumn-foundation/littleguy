@@ -10,7 +10,7 @@
 //! owner's choice from the default. So it only logs.
 
 use anyhow::{Result, bail};
-use littleguy_core::Config;
+use littleguy_core::{Config, RefineConfig};
 
 /// One cargo feature of `lg`, with whether this build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +274,10 @@ pub fn check(config: &Config) -> Result<()> {
 /// Each part of `config` that needs a feature: whether `config` uses it,
 /// its name in the config, and the feature.
 fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
     vec![
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
@@ -312,14 +316,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
-        (
-            config
-                .refine
-                .as_ref()
-                .is_some_and(|refine| refine.optimize.is_some()),
-            "[refine.optimize]",
-            "prompt-optimizer",
-        ),
+        (optimize, "[refine.optimize]", "prompt-optimizer"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),

@@ -163,7 +163,7 @@ proptest! {
     ) {
         let cs = sum_from(&c, 0);
         let bs = sum_from(&b, 0);
-        let (cn, bn) = (c.len() as u32, b.len() as u32);
+        let (cn, bn) = (u32::try_from(c.len()).unwrap(), u32::try_from(b.len()).unwrap());
         prop_assert!(!(fixed(cs, cn, bs, bn, margin) && broken(cs, cn, bs, bn, margin)));
     }
 
@@ -175,7 +175,7 @@ proptest! {
     ) {
         let cs = sum_from(&c, 0);
         let bs = sum_from(&b, 0);
-        let (cn, bn) = (c.len() as u32, b.len() as u32);
+        let (cn, bn) = (u32::try_from(c.len()).unwrap(), u32::try_from(b.len()).unwrap());
         prop_assert_eq!(fixed(cs, cn, bs, bn, margin), broken(bs, bn, cs, cn, margin));
     }
 }

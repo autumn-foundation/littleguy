@@ -879,7 +879,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0")
     );
     let ticked = rig
         .client
@@ -2380,7 +2380,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0"),
             "the {kind} read says what waits"
         );
     }

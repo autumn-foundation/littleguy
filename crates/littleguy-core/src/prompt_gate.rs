@@ -282,7 +282,7 @@ impl Side {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        if hash % 3 == 0 {
+        if hash.is_multiple_of(3) {
             Self::HeldOut
         } else {
             Self::Train

@@ -97,20 +97,16 @@ impl Daemon {
         Ok(())
     }
 
-    /// Runs the overlay JSON `text` from the next op (`lg run --overlay`).
+    /// The refine state that `lg run --overlay` puts its overlay in.
     ///
     /// # Errors
     ///
-    /// Returns an error when the config has no `[refine]`, the text is not
-    /// overlay JSON, or the store refuses it.
+    /// Returns an error when the config has no `[refine]`.
     #[cfg(feature = "prompt-optimizer")]
-    pub async fn use_overlay(&self, text: &str) -> Result<u64> {
-        let Some(refine) = self.refine.as_deref() else {
-            anyhow::bail!("--overlay needs a [refine] section in the config");
-        };
-        let overlay = serde_json::from_str(text)
-            .map_err(|error| anyhow::anyhow!("the --overlay file is not overlay JSON: {error}"))?;
-        refine.use_overlay(overlay).await
+    pub fn trial_refine(&self) -> Result<std::sync::Arc<crate::refine::Refine>> {
+        self.refine
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--overlay needs a [refine] section in the config"))
     }
 
     /// Settles the op of the assistant `id` after its first drive, which

@@ -650,20 +650,20 @@ impl Step<'_> {
             if let Some(flow) = self.fill(&[(BASE, &base.overlay)], Side::Train).await? {
                 return Ok(flow);
             }
-            if !self.report.diagnosed {
-                if let Some(flow) = self.diagnose(brain).await? {
-                    return Ok(flow);
-                }
+            if !self.report.diagnosed
+                && let Some(flow) = self.diagnose(brain).await?
+            {
+                return Ok(flow);
             }
-            if !self.report.edited {
-                if let Some(flow) = self.edit(brain, &base).await? {
-                    return Ok(flow);
-                }
+            if !self.report.edited
+                && let Some(flow) = self.edit(brain, &base).await?
+            {
+                return Ok(flow);
             }
-            if !self.report.screened {
-                if let Some(flow) = self.screen(&base).await? {
-                    return Ok(flow);
-                }
+            if !self.report.screened
+                && let Some(flow) = self.screen(&base).await?
+            {
+                return Ok(flow);
             }
         }
         let survivors: Vec<Candidate> = self
@@ -688,7 +688,7 @@ impl Step<'_> {
         if let Some(flow) = self.fill(&arms, Side::HeldOut).await? {
             return Ok(flow);
         }
-        Ok(self.judge(brain, &base, &survivors).await?)
+        self.judge(brain, &base, &survivors).await
     }
 
     /// Runs the trials that `arms` lack on the cases of `side`, the arms in

@@ -923,6 +923,12 @@ impl Process {
                 command.arg("--trajectory").arg(&trajectory);
             }
         }
+        // A build without the optimizer has no `--overlay` flag, so it
+        // refuses an overlay trial rather than run the config profile.
+        #[cfg(not(feature = "prompt-optimizer"))]
+        if spec.overlay.is_some() {
+            anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
+        }
         command
             .arg("--trial")
             .arg("--skills-dir")

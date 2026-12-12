@@ -37,7 +37,7 @@ async fn an_edit_changes_only_the_prompt_parts() {
     assert!(sent.contains("Fix only the cause below"), "{sent}");
     assert!(sent.contains("answers run long"), "{sent}");
     // Nothing is stored until a run has a winner.
-    assert!(refine.list().await.unwrap().1.is_empty());
+    assert_eq!(refine.list().await.unwrap().1.len(), 0);
 }
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn ask_returns_the_text_of_the_answer() {
 fn the_control_keeps_all_but_the_prompt_parts() {
     let control = control_of(&guided());
     assert!(!has_prompt_edit(&control));
-    assert!(control.tool_guidance.is_empty());
+    assert_eq!(control.tool_guidance.len(), 0);
     assert_eq!(control.max_steps, Some(4));
     assert!(has_prompt_edit(&active()));
 }

@@ -63,6 +63,10 @@ count, and `daemon.memcheck.log` holds the memcheck report.
   instructions under valgrind than cycles on the host.
 - Callgrind counts instructions, not waits. A path that waits on disk or
   on a lock looks cheap.
+- DHAT and memcheck runs build `lg` without the `mimalloc` feature,
+  because those tools see only the allocator of the C library (ADR
+  `lg-allocates-with-mimalloc`). Their heap is not the heap that an owner
+  runs. Callgrind runs build `lg` as an owner runs it.
 - The daemon run includes the start. Compare two runs with the same
   number of messages.
 
@@ -167,8 +171,12 @@ instructions: `_int_malloc` 13.8%, `_int_free` 7.2%, `malloc` 5.2%,
 replay and state decode. Its tcache holds 7 chunks of each size, so most
 calls fall through to the bins of an arena.
 
-| Path | Before |
-|---|---|
-| Start and 200 messages | 17,835,433,191 |
-| One message (`handle_op`), 200 messages | 84,046,580 |
-| One idle tick, after 200 messages | 5,062,499 |
+| Path | Before | After | Fix |
+|---|---|---|---|
+| Start and 200 messages | 17,835,433,191 | 12,282,036,754 (-31.1%) | `lg` allocates with mimalloc (ADR `lg-allocates-with-mimalloc`). Each thread keeps its own free lists. |
+| One message (`handle_op`), 200 messages | 84,046,580 | 57,889,166 (-31.1%) | The same. |
+| One idle tick, after 200 messages | 5,062,499 | 3,218,576 (-36.4%) | The same. |
+
+The trade is memory. The peak resident set of the daemon after 200
+messages, without valgrind, grew from 72.7 MB to 110.1 MB. mimalloc keeps
+the freed pages of each thread for reuse.

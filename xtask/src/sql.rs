@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use smop::prelude::*;
 
-use crate::profile::{Daemon, build_lg, out_dir, path_env, wait_for};
+use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
@@ -459,7 +459,9 @@ fn finds(socket: &Path, report: &mut String) -> Result<()> {
 
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
-    let lg_bin = build_lg(root)?;
+    // The harness counts SQLite statements, not heap calls, so it runs the
+    // build that an owner runs.
+    let lg_bin = build_lg(root, Tool::Callgrind)?;
     let out = out_dir(root);
     let home = out.join("sql-home");
     let socket = home.join("lg.sock");

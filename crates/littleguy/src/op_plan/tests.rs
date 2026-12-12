@@ -325,3 +325,26 @@ fn a_save_hint_counts_against_the_budget() {
     assert_eq!(out.messages.last().unwrap().content.len(), 2);
     assert!(!out.messages.iter().any(op_plan::is_block_message));
 }
+
+#[test]
+fn a_project_tool_without_the_prefix_counts_as_project_work() {
+    for name in ["propose_branch", "open_pr"] {
+        let direct = request(vec![
+            ChatMessage::text(ChatRole::User, "publish it"),
+            call("c1", name, json!({"project": "app"})),
+            result("c1"),
+        ]);
+        assert!(planned(&direct, PlanOps::Project, BIG).is_some(), "{name}");
+        let behind = request(vec![
+            ChatMessage::text(ChatRole::User, "publish it"),
+            call(
+                "c1",
+                EXECUTE_TOOL,
+                json!({"name": name, "arguments": {"project": "app"}}),
+            ),
+            result("c1"),
+        ]);
+        assert!(planned(&behind, PlanOps::Project, BIG).is_some(), "{name}");
+    }
+    assert!(!is_project_tool("read_file"));
+}

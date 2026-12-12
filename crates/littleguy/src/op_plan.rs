@@ -32,8 +32,14 @@ use littleguy_core::catalog::EXECUTE_TOOL;
 use littleguy_core::op_plan::{self, MAX_PLAN_BYTES, Plan, UPDATE_PLAN_TOOL};
 use serde_json::{Value, json};
 
-/// The prefix of each project tool name (ADR `coding-in-a-project`).
+/// The prefix of most project tool names (ADR `coding-in-a-project`).
 const PROJECT_TOOL_PREFIX: &str = "project_";
+
+/// Whether `name` is a project tool: a name with the project prefix, or
+/// one of the project tools without it, such as `open_pr`.
+fn is_project_tool(name: &str) -> bool {
+    name.starts_with(PROJECT_TOOL_PREFIX) || crate::ticks::PROJECT_TOOLS.contains(&name)
+}
 
 /// The `update_plan` tool.
 #[must_use]
@@ -131,7 +137,7 @@ impl Op {
                 (name.as_str(), arguments)
             };
             self.called = true;
-            self.project |= name.starts_with(PROJECT_TOOL_PREFIX);
+            self.project |= is_project_tool(name);
             if name == UPDATE_PLAN_TOOL
                 && let Ok(plan) = Plan::from_input(arguments)
             {

@@ -65,9 +65,10 @@ pub fn plain_trace(trace: Vec<String>) -> Vec<String> {
 }
 
 /// Whether the draft `name` with `record` and `trace` is a skill of its
-/// own among `rivals`. A rival with the name of the draft is the skill
-/// that it already revises, so it never counts. The nearest rival at or
-/// above `config.distinct_below` decides, and a tie goes to a kept skill.
+/// own among `rivals`. A draft with the name of a rival revises that rival
+/// by name, so it keeps its target and the gate passes it. Otherwise the
+/// nearest rival at or above `config.distinct_below` decides, and a tie
+/// goes to a kept skill.
 #[must_use]
 pub fn check(
     name: &str,
@@ -76,13 +77,12 @@ pub fn check(
     rivals: &[Rival],
     config: SkillConsolidateConfig,
 ) -> Distinct {
-    if !config.on {
+    if !config.on || rivals.iter().any(|rival| rival.name == name) {
         return Distinct::New;
     }
     let draft = Sided { record, trace };
     let nearest = rivals
         .iter()
-        .filter(|rival| rival.name != name)
         .map(|rival| {
             let score = skill_overlap::overlap(
                 draft,
@@ -242,6 +242,19 @@ mod tests {
             check("x", &record(&["wake"]), &[], &rivals, ON),
             Distinct::New
         );
+    }
+
+    // Regression: two kept skills that overlap (one kept apart by the
+    // owner). A revision of either by its name keeps its own target.
+    #[test]
+    fn a_revision_by_name_keeps_its_target_beside_a_twin() {
+        let rivals = [
+            rival("fix-ci", true, &["fetch", "grep"]),
+            rival("repair-ci", true, &["fetch", "grep"]),
+        ];
+        let draft = record(&["fetch", "grep"]);
+        assert_eq!(check("repair-ci", &draft, &[], &rivals, ON), Distinct::New);
+        assert_eq!(check("fix-ci", &draft, &[], &rivals, ON), Distinct::New);
     }
 
     #[test]

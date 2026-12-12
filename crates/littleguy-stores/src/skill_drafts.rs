@@ -177,6 +177,15 @@ impl SqliteStores {
         let (name, description, body) = (name.trim(), description.trim(), body.trim());
         autumn_harvest_agent::skill::check(name, &SkillText::new(description, body))
             .map_err(|reason| refuse(format!("the skill is not valid: {reason}")))?;
+        // A variant may take its proposed name later, so that name must be
+        // valid too.
+        if !shape.proposed_name.is_empty() {
+            autumn_harvest_agent::skill::check(
+                shape.proposed_name.trim(),
+                &SkillText::new(description, body),
+            )
+            .map_err(|reason| refuse(format!("the name is not valid: {reason}")))?;
+        }
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -534,6 +543,26 @@ mod tests {
             stores.keep_skill_variant_apart(id, 3).unwrap(),
             KeepApart::NotAVariant
         );
+    }
+
+    // Regression: a variant keeps a name that it may take later, so an
+    // invalid one is refused before it is stored.
+    #[test]
+    fn a_variant_with_an_invalid_proposed_name_is_refused() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let error = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "Ship Site"),
+                1,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not valid"), "{error}");
+        assert_eq!(stores.skill_drafts().unwrap().len(), 0);
     }
 
     #[test]

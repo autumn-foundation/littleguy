@@ -268,9 +268,9 @@ bind = "127.0.0.1:3004"
 ## model = "typesafe/jev-latest" and key_env = "OPENROUTER_API_KEY".
 # kinds = ["skills", "tools"]       ## the default
 # threshold = 0.5                   ## the default
-# max = 4                           ## the most of each kind, the default
-# at_least = 0                      ## name the best ones even when none fits
-# timeout_ms = 2000                 ## a late gate names nothing
+# max = 4                           ## the most skills, and tools, per message
+# at_least = 0                      ## always suggest this many of the best, even below the threshold
+# timeout_ms = 2000                 ## a late gate suggests nothing
 
 ## Profile overlays that the model proposes and you activate with
 ## `lg refine`.

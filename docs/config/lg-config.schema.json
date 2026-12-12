@@ -173,6 +173,15 @@
             "string",
             "null"
           ]
+        },
+        "window": {
+          "description": "The context window of the main model, in tokens. With no\n`max_request_bytes`, the request cap is three bytes for each token\n(ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model\nlist of OpenRouter, then the table of lg. A model with no known\nwindow keeps the engine cap of 2 MiB.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -307,12 +316,12 @@
       "oneOf": [
         {
           "const": "jev",
-          "description": "The Jev decision model of `TypeSafe`.",
+          "description": "The Jev decision model of `TypeSafe`, over the network.",
           "type": "string"
         },
         {
           "const": "words",
-          "description": "Shared words, with no network.",
+          "description": "Shared words only. No key and no network.",
           "type": "string"
         }
       ]
@@ -504,6 +513,14 @@
             "null"
           ]
         },
+        "enabled": {
+          "default": true,
+          "description": "Whether compaction runs. It is on by default. `false` turns it off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_resets": {
           "description": "The most resets of one op. When unset, it sets no bound (ADR 0034).",
           "format": "uint32",
@@ -517,6 +534,17 @@
           "default": 8192,
           "description": "The bound on the progress notes, in bytes.",
           "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "soft_percent": {
+          "default": 60,
+          "description": "A request that reaches this percent of the request cap moves the\nmask of old tool results inside the op. 60 by default. 0 turns it\noff. Under `at_percent`.",
+          "format": "uint8",
+          "maximum": 255,
           "minimum": 0,
           "type": [
             "integer",
@@ -769,11 +797,11 @@
     },
     "RawGate": {
       "additionalProperties": false,
-      "description": "The context gate: before each message op, a fast decision model picks\nthe skills and catalog tools that fit the message, and one line at the\nhead of the message names them.",
+      "description": "The context gate. Before the agent answers a message, a fast decision\nmodel picks the few skills and tools that fit it, and a short note at\nthe top of the message suggests them to the agent.",
       "properties": {
         "at_least": {
           "default": 0,
-          "description": "The pieces of each kind that the line names even when none passes.\nThe default is 0.",
+          "description": "Always suggest at least this many of the best-scoring skills, and\nof tools, even when none clears the threshold. The default, 0,\nsuggests only the ones that clear it.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -791,11 +819,11 @@
             }
           ],
           "default": "jev",
-          "description": "Which gate answers: `jev` (the Jev model of `TypeSafe`) or `words`\n(shared words, with no network). The default is `jev`."
+          "description": "Which model decides what fits each message. `jev` asks the Jev\nmodel of `TypeSafe` over the network. `words` only matches shared\nwords, needs no key and works offline, but misses more. The default\nis `jev`."
         },
         "key_env": {
           "default": "TYPESAFE_API_KEY",
-          "description": "The house key that holds the `TypeSafe` API key. The default is\n`TYPESAFE_API_KEY`.",
+          "description": "The name of the saved key that pays for Jev. The default is\n`TYPESAFE_API_KEY`.",
           "type": [
             "string",
             "null"
@@ -806,7 +834,7 @@
             "skills",
             "tools"
           ],
-          "description": "The kinds that the gate picks from: `skills` and `tools`. The\ndefault is both.",
+          "description": "What the gate picks for each message: `skills`, `tools`, or both.\nThe default is both.",
           "items": {
             "$ref": "#/$defs/RawKind"
           },
@@ -817,7 +845,7 @@
         },
         "max": {
           "default": 4,
-          "description": "The most pieces of each kind in the line, from 1 to 16. The default\nis 4.",
+          "description": "The most skills, and the most tools, that one message can suggest,\nfrom 1 to 16. The default is 4.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -827,7 +855,7 @@
         },
         "model": {
           "default": "jev-latest",
-          "description": "The Jev model. The default is `jev-latest`.",
+          "description": "Which Jev model to ask. The default is `jev-latest`.",
           "type": [
             "string",
             "null"
@@ -835,7 +863,7 @@
         },
         "threshold": {
           "default": 0.5,
-          "description": "The probability that a piece needs, from 0 to 1. The default is 0.5.",
+          "description": "How sure the gate must be that a skill or tool fits the message\nbefore it suggests it, from 0 (always) to 1 (only when certain).\nThe default is 0.5.",
           "format": "double",
           "type": [
             "number",
@@ -844,7 +872,7 @@
         },
         "timeout_ms": {
           "default": 2000,
-          "description": "How long the message waits for the gate, in milliseconds, up to\n30000. The default is 2000. A gate that does not answer in time\nnames nothing.",
+          "description": "How long a message waits for the gate, in milliseconds, up to\n30000. The default is 2000. When the gate is late, the message\ngoes on with no suggestions.",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -854,7 +882,7 @@
         },
         "url": {
           "default": "https://api.typesafe.ai/v1/systemone",
-          "description": "The full URL of the Jev endpoint. The default is\n`https://api.typesafe.ai/v1/systemone`. Through `OpenRouter`, it is\n`https://openrouter.ai/api/alpha/decisions`, with the model\n`typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.",
+          "description": "Where to send the Jev request. The default is `TypeSafe`,\n`https://api.typesafe.ai/v1/systemone`. To go through `OpenRouter`\ninstead, use `https://openrouter.ai/api/alpha/decisions`, with the\nmodel `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.",
           "type": [
             "string",
             "null"
@@ -1055,12 +1083,12 @@
       "oneOf": [
         {
           "const": "skills",
-          "description": "The skills of the skills folder.",
+          "description": "The skills in the skills folder.",
           "type": "string"
         },
         {
           "const": "tools",
-          "description": "The catalog tools, behind `execute_tool`.",
+          "description": "The tools that are not always loaded (the tool catalog).",
           "type": "string"
         }
       ]
@@ -1319,6 +1347,74 @@
       },
       "type": "object"
     },
+    "RawOptimize": {
+      "additionalProperties": false,
+      "description": "`[refine.optimize]`: the prompt optimizer (ADR\n`a-prompt-edit-proves-itself`).",
+      "properties": {
+        "k": {
+          "description": "The candidate overlays that one run writes, one per diagnosed cause,\nfrom 1 to 5. 3 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "margin_percent": {
+          "description": "How far a case mean must move to count as fixed or broken, in\npercent of a full score, from 0 to 100. 10 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_steps": {
+          "description": "The tool rounds of one trial. 20 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_trials": {
+          "description": "The most trials of one run. No bound by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether runs may start. On by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The cap of one trial, in seconds. 300 by default.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trials": {
+          "description": "Trials per arm per case, from 5 to 20. 5 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawOwnership": {
       "additionalProperties": false,
       "description": "The slot ownership store in zerg (ADR 0053).",
@@ -1472,6 +1568,17 @@
             "integer",
             "null"
           ]
+        },
+        "optimize": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawOptimize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The prompt optimizer: runs that diagnose failed trials, write one\noverlay per cause and judge it on held-out cases."
         }
       },
       "type": "object"
@@ -1824,6 +1931,29 @@
       },
       "type": "object"
     },
+    "RawSkillConsolidate": {
+      "additionalProperties": false,
+      "description": "The consolidation of the skills (ADR `skills-consolidate-before-accept`).",
+      "properties": {
+        "distinct_below": {
+          "description": "The overlap of the tools of two skills, from 0 to 1000, at or above\nwhich a draft is a variant of a kept skill. It is 600 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether the gates run. Off, a draft waits as it did before. It is on\nby default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkillEvals": {
       "additionalProperties": false,
       "description": "The evals of a skill draft (ADR `a-skill-proves-its-gain`).",
@@ -1903,6 +2033,10 @@
             "array",
             "null"
           ]
+        },
+        "consolidate": {
+          "$ref": "#/$defs/RawSkillConsolidate",
+          "description": "The gates that keep the library of skills free of variants: a draft\nthat does what a kept skill does becomes a revision of it."
         },
         "dir": {
           "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file.",

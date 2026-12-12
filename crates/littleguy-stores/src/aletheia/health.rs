@@ -115,6 +115,23 @@ impl Calls {
         }
     }
 
+    /// Counts an error of `kind` that a call that committed found, such as
+    /// a value that did not decode. It records no latency: the call itself
+    /// was counted already.
+    fn fail(&self, kind: Kind, message: String) {
+        self.kinds[kind.index()]
+            .errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(LastError {
+            at_ms: now_ms(),
+            kind: kind.name().to_owned(),
+            message,
+        });
+    }
+
     /// The stats of each kind with at least one call.
     fn stats(&self) -> Vec<CallStats> {
         Kind::ALL
@@ -193,6 +210,12 @@ impl Db {
         T: Send + 'static,
     {
         self.timed(Kind::Write, self.inner.write(body)).await
+    }
+
+    /// Counts an error that a write found after it committed, so health
+    /// reports it as the last error of a write.
+    pub(crate) fn write_failed(&self, message: String) {
+        self.calls.fail(Kind::Write, message);
     }
 
     /// [`AletheiaDb::semantic_search`], counted.

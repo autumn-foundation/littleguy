@@ -500,6 +500,16 @@ impl ReadOnlyRuns {
         self
     }
 
+    /// [`Self::marking`] with `mark` when `on`, else `self` as it is.
+    #[must_use]
+    pub fn marking_if(self, on: bool, mark: &Arc<Untrusted>) -> Self {
+        if on {
+            self.marking(Arc::clone(mark))
+        } else {
+            self
+        }
+    }
+
     /// Refuses each call that does more than read while `colleague` holds.
     /// The daemon sets it when `inner` is no approval gate, so no person
     /// can approve such a call (ADR `a-colleague-is-not-the-owner`).

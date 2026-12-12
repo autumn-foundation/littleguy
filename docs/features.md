@@ -46,7 +46,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live (ADR `the-assistant-in-an-editor`). | `littleguy-acp` |
+| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live and the files of the editor through `editor_read` and `editor_edit` (ADR `the-assistant-in-an-editor`). | `async-trait`, `axum`, `chrono`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `ahead` | yes | `lg ahead` and the Ahead page: one list of what wakes the assistant next, the booked wakes, the goal checks, the brief slots and the armed heartbeat, and whether that heartbeat spends a model call (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`. | none |
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, at every time, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |
@@ -58,7 +58,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `chat-relay` | yes | `[chat_relay]`: Discord and Slack through the chat relay of zerg, which holds the one bot of a fleet and calls the relay hooks (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2`, `tracing` |
 | `clock` | yes | The current time: a clock line at the head of each message and wake, in the `[memory] timezone` of the owner, `clock = false` to turn it off, and the `now` tool (ADR 0065). | none |
-| `compaction` | yes | `[compaction]`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no crate. | none |
+| `compaction` | yes | Compaction, on with its defaults unless `[compaction] enabled = false`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). The notes keep what failed (ADR `a-recap-keeps-what-failed`). At a soft mark the mask of old results also moves inside a long op (ADR `the-window-of-the-model-bounds-the-op`). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide proposals of goals, skills and scripts for the owner (ADR 0027, ADR 0057). | `sha2` |
 | `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
 | `durability` | no | `[durability]`: the memory, the episodes, the approvals, the refine overlays and the OAuth connections live in a tenant database. It ships with the runtime to a directory or an S3-compatible store, and comes back on a new disk (ADR `durability`). With `[durability.ownership]`, the host claims its slots in zerg and ships under the epoch (ADR 0053). It needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. With `aletheia`, the memory directory ships as generations on the fleet of the AletheiaDB plugin (ADR `aletheiadb-memory-is-durable`). | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-plugin-aletheiadb/fleet`, `autumn-web/http-client`, `autumn-web/sqlite` |
@@ -86,6 +86,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `projects` | no | `[projects]`: checkouts that littleguy codes in. The daemon clones and pushes through the git proxy of zerg, the model reads and edits the files, pushes `lg/<agent>/` branches and opens draft PRs (ADR `coding-in-a-project`). Needs `patches` for its edit kernel. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
+| `prompt-optimizer` | yes | `[refine.optimize]` and `lg refine optimize`: prompt cases with a fixed train or held-out side, and runs that diagnose failed trials, write one overlay per cause and judge it on held-out cases (ADR `a-prompt-edit-proves-itself`). | `sha2` |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
 | `reflection` | yes | The reflection after a memory consolidation pass: the assistant files ideas and drafts skills from what the pass learned. | none |
 | `research` | yes | `[research]`: the `sweep` tool reads many sources in read-only `research` runs and returns one short row per source (ADR 0044). The first call of a wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It adds `sha2` for the key of the prefix. | `sha2` |
@@ -101,6 +102,12 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
+
+### `littleguy-acp`
+
+| Feature | Default | What it builds | Crates it adds |
+|---|---|---|---|
+| `zerg` | no | The `lg-acp` binary: the bridge reaches an agent on a Sprite through zerg over HTTPS, so it runs on Linux, macOS or Windows (zerg ADR `an-editor-reaches-an-agent`). `lg acp` needs none of it. | `reqwest`, `rustls`, `tokio/rt-multi-thread` |
 
 ### `littleguy-channels`
 
@@ -142,6 +149,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
+| `prompts` | no | The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR `a-prompt-edit-proves-itself`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |

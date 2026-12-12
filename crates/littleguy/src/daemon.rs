@@ -61,16 +61,36 @@ pub const CLI_CHANNEL: &str = "cli";
 
 /// `model` with the old tool results of each request masked, when the
 /// build has the `masking` feature and the config does not turn it off
-/// (ADR `old-tool-results-are-masked`).
+/// (ADR `old-tool-results-are-masked`). With compaction on, the mask also
+/// moves inside a long op at the soft mark of the request cap `cap` (ADR
+/// `the-window-of-the-model-bounds-the-op`).
 #[cfg(feature = "masking")]
-fn masked(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    crate::masking::wrap(model, config.mask_over())
+fn masked(model: Arc<dyn AgentModel>, config: &Config, cap: Option<u64>) -> Arc<dyn AgentModel> {
+    let cap = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let soft = compaction_of(config)
+        .and_then(|section| section.soft_percent)
+        .and_then(|percent| crate::masking::Soft::of(cap, percent));
+    crate::masking::wrap(model, config.mask_over(), soft)
 }
 
 /// A build without the `masking` feature sends each result in full.
 #[cfg(not(feature = "masking"))]
-fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+fn masked(model: Arc<dyn AgentModel>, _config: &Config, _cap: Option<u64>) -> Arc<dyn AgentModel> {
     model
+}
+
+/// The settings of compaction, when the build has the `compaction`
+/// feature: the section, or its defaults with no section (ADR
+/// `the-window-of-the-model-bounds-the-op`). `None` with `enabled = false`.
+#[cfg(feature = "compaction")]
+fn compaction_of(config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    config.compaction_settings()
+}
+
+/// A build without the `compaction` feature runs no compaction.
+#[cfg(not(feature = "compaction"))]
+const fn compaction_of(_config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    None
 }
 
 /// `model` with the head of the window moving in halves, when the build
@@ -157,6 +177,7 @@ fn stacked(
     shows_memory: bool,
     config: &Config,
     tools: &crate::tools::Tools,
+    cap: Option<u64>,
 ) -> Arc<dyn AgentModel> {
     let provider = if shows_memory {
         crate::same_tools::wrap(provider)
@@ -171,6 +192,7 @@ fn stacked(
                     config,
                 ),
                 config,
+                cap,
             ),
             config,
         ),
@@ -179,11 +201,11 @@ fn stacked(
 }
 
 /// `model` with the recap of a context reset, when the build has the
-/// `compaction` feature and the config has a `[compaction]` section. The
-/// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
+/// `compaction` feature and compaction is on. The notes of a reset then
+/// keep what failed (ADR `a-recap-keeps-what-failed`).
 #[cfg(feature = "compaction")]
 fn recapped(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.compaction.is_some() {
+    if compaction_of(config).is_some() {
         crate::recap::wrap(model)
     } else {
         model
@@ -283,6 +305,18 @@ fn cursor_of(message_id: &MessageId) -> String {
 /// How often the daemon drives the assistant without a message.
 pub const TICK: Duration = Duration::from_secs(1);
 
+/// The most that the engine timer may trail the armed wake while a hook
+/// answer still names the kind of the armed wake: one minute. The engine
+/// books its timer a moment after the arm, from its own clock.
+const KIND_SLACK_MS: i64 = 60_000;
+
+/// Whether the engine timer at `next_ms` is the wake armed at `armed_ms`:
+/// at that time, or after it by at most [`KIND_SLACK_MS`].
+const fn trails(armed_ms: i64, next_ms: i64) -> bool {
+    let gap = next_ms.saturating_sub(armed_ms);
+    0 <= gap && gap <= KIND_SLACK_MS
+}
+
 /// The sender id of a local user.
 ///
 /// # Errors
@@ -360,6 +394,28 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
     }
 }
 
+/// The held parts and the hook that reads each consolidation pass. A
+/// write to memory from
+/// outside text waits for the owner (ADR `outside-text-is-held-apart`).
+fn notes_of(
+    config: &Config,
+    stores: Option<&crate::memory::Stores>,
+    holds: &crate::guard::Holds,
+) -> (
+    Option<crate::memory::HeldParts>,
+    Option<Arc<dyn crate::memory::PassNote>>,
+) {
+    #[cfg(feature = "held-memory")]
+    let held = stores.map(|stores| held_parts(config, stores, holds));
+    #[cfg(not(feature = "held-memory"))]
+    let held: Option<crate::memory::HeldParts> = {
+        let _ = (config, stores, holds);
+        None
+    };
+    let notes = crate::memory::pass_notes(held.as_ref());
+    (held, notes)
+}
+
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
 /// consolidation dispatcher reads. With `brief`, the delivery sends the
@@ -368,8 +424,10 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
 /// and a colleague gets only reads with no gate.
-/// With `[compaction]`, the assistant saves progress notes near the request
-/// cap, and the engine resets its window (ADR 0043). With `[user] about`,
+/// Unless `[compaction] enabled = false`, the assistant saves progress
+/// notes near the request cap, and the engine resets its window (ADR 0043).
+/// The cap follows the window of the model in `models` when the config
+/// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
 /// each run that `holds` does not name as attended gets the tick rule (ADR
@@ -394,17 +452,27 @@ pub fn harness(
         // Each op ends its run, so the next op reads the profile again
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
-    // With no cap in the config, the engine cap applies.
-    profile.max_request_bytes = config.max_request_bytes;
+    // With no cap in the config, the cap follows the window of the model.
+    // With no known window, the engine cap applies.
+    let cap = config.request_cap(models.window.map(|window| window.tokens));
+    profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
-    #[cfg(feature = "compaction")]
-    let notes = config
-        .compaction
-        .as_ref()
-        .map(littleguy_core::CompactionConfig::context_reset);
-    #[cfg(not(feature = "compaction"))]
-    let notes: Option<autumn_harvest_agent::ContextReset> = None;
+    // A small window leaves less room for the notes, so they shrink to fit
+    // the cap that runs.
+    let effective = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let notes = compaction_of(config).and_then(|section| {
+        let fitted = section.fitted(effective);
+        if fitted.is_none() {
+            tracing::warn!(
+                cap = effective,
+                "the request cap has no room for a save turn, so compaction is off"
+            );
+        }
+        fitted
+            .as_ref()
+            .map(littleguy_core::CompactionConfig::context_reset)
+    });
     let writes = config.tools.tick_writes.workspace();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {
@@ -424,19 +492,14 @@ pub fn harness(
     // A consolidation pass sees the current facts, and a newer fact
     // replaces the older (ADR `a-newer-fact-replaces-the-older`).
     let stores = memory.as_ref().map(|(stores, _)| stores);
-    // A write to memory from outside text waits for the owner (ADR
-    // `outside-text-is-held-apart`).
-    #[cfg(feature = "held-memory")]
-    let held = stores.map(|stores| held_parts(config, stores, &holds));
-    #[cfg(not(feature = "held-memory"))]
-    let held: Option<crate::memory::HeldParts> = None;
-    let notes = crate::memory::pass_notes(held.as_ref());
+    let (held, notes) = notes_of(config, stores, &holds);
     let mut harness = AgentHarness::new(keyed(
         stacked(
             warmed(&models.main, config),
             memory.is_some(),
             config,
             &tools,
+            cap,
         ),
         config,
         stores,
@@ -450,7 +513,7 @@ pub fn harness(
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
             keyed(
-                stacked(Arc::clone(batch), memory.is_some(), config, &tools),
+                stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
                 config,
                 stores,
                 notes,
@@ -499,9 +562,7 @@ pub fn harness(
     }
     // Each call that brings outside text marks the op before it runs, gate
     // or no gate. A memory write later in the op then waits.
-    if held.is_some() {
-        outer = outer.marking(Arc::clone(&holds.mark));
-    }
+    outer = outer.marking_if(held.is_some(), &holds.mark);
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
@@ -866,10 +927,16 @@ struct Planned {
     room: Option<Room>,
 }
 
-/// Whether a tick keeps its progress notes: `[compaction]` is set (ADR
-/// 0043).
-const fn keeps_notes(config: &Config) -> bool {
-    cfg!(feature = "compaction") && config.compaction.is_some()
+/// Whether a tick keeps its progress notes: compaction is on (ADR 0043).
+#[cfg_attr(
+    not(feature = "compaction"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "the build with compaction reads the config at run time"
+    )
+)]
+fn keeps_notes(config: &Config) -> bool {
+    compaction_of(config).is_some()
 }
 
 /// Whether `config` turns the clean-up of a full block on.
@@ -991,6 +1058,10 @@ pub struct Extras {
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
+    /// The window of the main model, when it is known (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It sets the request cap
+    /// when the config sets none.
+    pub window: Option<crate::window::Window>,
     /// The AletheiaDB store of the memory, opened at start (ADR 0047).
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
@@ -1243,6 +1314,7 @@ impl Daemon {
             jobs: None,
             tenant: extras.tenant,
             keys: extras.keys,
+            window: extras.window,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
             #[cfg(feature = "aletheia")]
@@ -1372,9 +1444,11 @@ impl Daemon {
 
     /// What a read needs, as the daemon has it now.
     fn view(&self) -> reads::View {
+        let next_wake_ms = self.next_wake_ms();
         reads::View {
             owner_uid: self.owner_uid,
-            next_wake_ms: self.next_wake_ms(),
+            next_wake_kind: self.next_wake_kind(next_wake_ms),
+            next_wake_ms,
             #[cfg(feature = "ahead")]
             armed_beat_ms: self.armed_beat_ms(),
             waiting_kinds: self.waiting_kinds(),
@@ -1532,9 +1606,46 @@ impl Daemon {
             // The socket server streams `editor_chat`. Here it is a chat,
             // and only the owner may send one.
             #[cfg(feature = "acp")]
-            Request::EditorChat { message_id, text } => {
+            Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            } => {
+                let text = crate::editor::framed(&text, editor.as_ref());
                 self.chat_request(uid, message_id, text).await
             }
+            // The socket server streams `editor_decide`. The op that goes on
+            // is the first run that writes, so its editor calls reach the
+            // reader of this stream.
+            #[cfg(feature = "acp")]
+            Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                ..
+            } => {
+                let choice = if approve {
+                    crate::approvals::Choice::Approve
+                } else {
+                    crate::approvals::Choice::Deny(
+                        reason
+                            .unwrap_or_else(|| String::from(crate::approvals::DEFAULT_DENY_REASON)),
+                    )
+                };
+                self.live.begin(&message_id);
+                self.live.expect_first();
+                let answer = self.decide_and_resume(id, choice).await;
+                self.live.end();
+                answer
+            }
+            // The socket server answers an editor call at once, because the
+            // loop waits for it. This arm serves a caller of the loop.
+            #[cfg(feature = "acp")]
+            Request::EditorAnswer { call, answer } => Ok(crate::editor::answered(
+                self.live.answer(&call, answer),
+                &call,
+            )),
             #[cfg(feature = "acp")]
             Request::EditorCommand { line } => {
                 match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
@@ -1546,7 +1657,10 @@ impl Daemon {
                 }
             }
             #[cfg(not(feature = "acp"))]
-            Request::EditorChat { .. } | Request::EditorCommand { .. } => Ok(Response::Error {
+            Request::EditorChat { .. }
+            | Request::EditorCommand { .. }
+            | Request::EditorDecide { .. }
+            | Request::EditorAnswer { .. } => Ok(Response::Error {
                 message: String::from("this lg was built without editor support (feature acp)"),
             }),
             Request::Approve { id } => {
@@ -1620,6 +1734,7 @@ impl Daemon {
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
+            | Request::KeepSkillApart { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
@@ -1660,6 +1775,25 @@ impl Daemon {
             | Request::OverlayPut { .. }
             | Request::OverlayActivate { .. }
             | Request::OverlayRollback) => Box::pin(self.refine_request(request)).await,
+            #[cfg(feature = "prompt-optimizer")]
+            request @ (Request::PromptCases
+            | Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCases => Ok(Response::Off {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
+            #[cfg(not(feature = "prompt-optimizer"))]
+            Request::PromptCasePut { .. }
+            | Request::PromptCaseDelete { .. }
+            | Request::PromptCaseDraft { .. }
+            | Request::PromptOptimize
+            | Request::PromptRun { .. } => Ok(Response::Error {
+                message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
+            }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
                 message: crate::features::missing("lg refine", "refine"),
@@ -2709,7 +2843,7 @@ impl Daemon {
             "agent:{ASSISTANT_KIND}/{}",
             config.owner.as_str()
         ));
-        let context = crate::cleanup::context_of(config);
+        let context = crate::cleanup::context_of(config, self.kit.window);
         let notes = cfg!(feature = "notes") && config.tools.files;
         let blocks = memory.load(&scope).await?;
         let mut refusals = Vec::new();
@@ -2772,6 +2906,24 @@ impl Daemon {
         })
     }
 
+    /// The kind of the wake at `next_ms`, when the armed wake is due then
+    /// (ADR `the-next-wake-names-its-kind`). Another timer of the engine,
+    /// such as a schedule slot, has no kind here.
+    ///
+    /// The engine books its timer from its own clock, a moment after the
+    /// arm, so its time can trail the armed time. A trail up to
+    /// [`KIND_SLACK_MS`] still names the armed wake. A timer before the
+    /// armed time is another timer, such as the consolidation schedule,
+    /// so it has no kind.
+    fn next_wake_kind(&self, next_ms: Option<i64>) -> Option<&'static str> {
+        let next_ms = next_ms?;
+        self.wake
+            .as_ref()?
+            .armed_at()
+            .filter(|(at, _)| trails(at.as_millisecond(), next_ms))
+            .map(|(_, kind)| kind.label())
+    }
+
     /// The time of the armed heartbeat, in epoch milliseconds, when the
     /// engine timer aims at one (ADR `the-owner-looks-ahead`).
     #[cfg(all(feature = "ahead", feature = "heartbeat"))]
@@ -2820,8 +2972,10 @@ impl Daemon {
     /// What a hook answer says about this daemon.
     #[must_use]
     pub fn hook_status(&self) -> HookStatus {
+        let next_wake_ms = self.next_wake_ms();
         HookStatus {
-            next_wake_ms: self.next_wake_ms(),
+            next_wake_kind: self.next_wake_kind(next_wake_ms),
+            next_wake_ms,
             waiting: self.waiting(),
         }
     }
@@ -3183,6 +3337,10 @@ pub struct HookStatus {
     /// unfired timer or schedule slot (autumn-harvest #2650). A host that
     /// sleeps needs a tick from outside then.
     pub next_wake_ms: Option<i64>,
+    /// The kind of that wake, when the armed wake is due then: `heartbeat`,
+    /// `brief`, `reflection` or `follow-up` (ADR
+    /// `the-next-wake-names-its-kind`).
+    pub next_wake_kind: Option<&'static str>,
     /// What waits for the owner (ADR 0057), when the daemon has stores.
     pub waiting: Option<littleguy_stores::waiting::Waiting>,
 }
@@ -3404,6 +3562,95 @@ impl Handle {
             .in_current_span(),
         );
         receiver
+    }
+
+    /// Sends an `editor_chat` or `editor_decide` as the owner, and returns
+    /// its pieces as the socket streams them: the text, the tool calls and
+    /// the editor calls, then the answer (ADR `the-assistant-in-an-editor`).
+    /// Another request answers as its one piece. The op runs to its end
+    /// even when the receiver goes.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_live(&self, request: Request) -> mpsc::Receiver<live::Piece> {
+        let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
+        let (request, watched) = match request {
+            Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor.clone());
+                let request = Request::EditorChat {
+                    message_id,
+                    text,
+                    editor,
+                };
+                (request, Some(watched))
+            }
+            // The editor of a decision goes to the reader only, as on the
+            // socket.
+            Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor);
+                let request = Request::EditorDecide {
+                    message_id,
+                    id,
+                    approve,
+                    reason,
+                    editor: None,
+                };
+                (request, Some(watched))
+            }
+            other => (other, None),
+        };
+        if let (Some(live), Some((message_id, editor))) = (&self.live, &watched) {
+            live.watch_tools(message_id, pieces.clone(), editor.clone());
+        }
+        let handle = self.clone();
+        crate::sprite_task::spawn(
+            async move {
+                let answer = handle
+                    .ask(request)
+                    .await
+                    .unwrap_or_else(|error| Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                if let (Some(live), Some((message_id, _))) = (&handle.live, &watched) {
+                    live.forget(message_id);
+                }
+                let _ = pieces.send(live::Piece::Answer(answer)).await;
+            }
+            .in_current_span(),
+        );
+        receiver
+    }
+
+    /// Gives `answer` to the editor call `call` at once, beside the loop:
+    /// the loop waits for it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_answer(&self, call: &str, answer: crate::protocol::EditorAnswer) -> Response {
+        let given = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.answer(call, answer));
+        crate::editor::answered(given, call)
+    }
+
+    /// The status that the reads keep beside the loop. A hook that answers
+    /// beside the loop, such as an editor answer, sends it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn side_status(&self) -> HookStatus {
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.status())
+            .unwrap_or_default()
     }
 
     /// The next wake of the runtime and what waits for the owner.
@@ -3759,6 +4006,8 @@ async fn serve(
     start_memory_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "skills")]
     tasks.extend(daemon.start_skill_evals());
+    #[cfg(feature = "prompt-optimizer")]
+    tasks.extend(daemon.start_prompt_evals());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -4022,14 +4271,14 @@ async fn answer_socket(
 }
 
 /// What a stream of a chat shows of its message.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Watch<'a> {
     /// The text of the message with this id.
     Text(&'a str),
     /// The text and the tool calls of the message with this id (ADR
     /// `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
-    Tools(&'a str),
+    Tools(&'a str, Option<crate::protocol::EditorFolder>),
 }
 
 async fn stream_chat(
@@ -4047,8 +4296,8 @@ async fn stream_chat(
             message_id
         }
         #[cfg(feature = "acp")]
-        Watch::Tools(message_id) => {
-            taps.watch_tools(message_id, pieces);
+        Watch::Tools(message_id, editor) => {
+            taps.watch_tools(message_id, pieces, editor);
             message_id
         }
     };
@@ -4105,6 +4354,8 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
         #[cfg(feature = "acp")]
         live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
+        #[cfg(feature = "acp")]
+        live::Piece::EditorCall(call) => Some(crate::protocol::Piece::EditorCall(call)),
         live::Piece::Answer(_) => None,
     }
 }
@@ -4179,13 +4430,47 @@ async fn serve_connection(
                 stream_chat(uid, request, watch, &tx, taps, &mut write).await?
             }
             #[cfg(feature = "acp")]
-            Ok(Request::EditorChat { message_id, text }) => {
+            Ok(Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            }) => {
                 let request = Request::EditorChat {
                     message_id: message_id.clone(),
                     text,
+                    editor: editor.clone(),
                 };
-                let watch = Watch::Tools(&message_id);
+                let watch = Watch::Tools(&message_id, editor);
                 stream_chat(uid, request, watch, &tx, taps, &mut write).await?
+            }
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                editor,
+            }) => {
+                let request = Request::EditorDecide {
+                    message_id: message_id.clone(),
+                    id,
+                    approve,
+                    reason,
+                    editor: None,
+                };
+                let watch = Watch::Tools(&message_id, editor);
+                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
+            }
+            // The loop waits for this answer, so it never queues there.
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorAnswer { call, answer }) => {
+                if reads.owner_uid() == Some(uid) {
+                    crate::editor::answered(taps.answer(&call, answer), &call)
+                } else {
+                    Response::Error {
+                        message: String::from("only the owner of the daemon may do that"),
+                    }
+                }
             }
             // A command answers at once when its request is a read.
             #[cfg(feature = "acp")]
@@ -4242,6 +4527,8 @@ pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
+#[cfg(feature = "prompt-optimizer")]
+mod prompts;
 mod reads;
 #[cfg(feature = "refine")]
 mod refine;
@@ -6049,6 +6336,160 @@ mod tests {
         Daemon::open(db, config, Arc::new(OfflineModel::new()), UID, false).unwrap()
     }
 
+    /// A daemon with a skills folder and the evals off, for the
+    /// consolidation tests.
+    #[cfg(feature = "skills")]
+    fn consolidating_daemon(dir: &std::path::Path) -> Daemon {
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.skills.catalog = Some(false);
+        Daemon::open(
+            &dir.join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.join("skills"))
+    }
+
+    /// A `propose_skill` call whose record fetches and greps.
+    #[cfg(feature = "skills")]
+    fn propose_ci(key: &str, name: &str, body: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+            ),
+        )
+    }
+
+    /// The waiting drafts of `daemon`.
+    #[cfg(feature = "skills")]
+    async fn waiting_drafts(daemon: &mut Daemon) -> Vec<crate::protocol::SkillDraftEntry> {
+        let Response::Skills { drafts, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no skills");
+        };
+        drafts
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let propose = propose_ci;
+        daemon
+            .handle_request(UID, propose("v-1", "fix-ci", "## Steps\\n1. Fetch."))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert!(
+            drafts[0].record.contains("grep_files"),
+            "the record is kept"
+        );
+        assert_eq!(drafts[0].variant_of, "");
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+
+        // The same steps under a new name wait as a revision of the kept
+        // skill, with a diff by section.
+        let variant = daemon
+            .handle_request(
+                UID,
+                propose("v-2", "repair-ci", "## Steps\\n1. Fetch.\\n2. Grep."),
+            )
+            .await;
+        let answer = reply_text(&variant);
+        assert!(answer.contains("\"variant_of\":\"fix-ci\""), "fix-ci");
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].name, "fix-ci", "it revises the kept skill");
+        assert_eq!(drafts[0].variant_of, "fix-ci");
+        assert_eq!(drafts[0].proposed_name, "repair-ci");
+        assert!(drafts[0].revises);
+        assert!(
+            drafts[0]
+                .variant_diff
+                .iter()
+                .any(|change| change.heading == "Steps" && change.change == "changed"),
+            "the Steps section changed"
+        );
+
+        // The owner keeps it apart: it takes its own name again.
+        let Response::Skills { drafts: kept, .. } = daemon
+            .handle_request(
+                UID,
+                Request::KeepSkillApart {
+                    draft: drafts[0].id,
+                },
+            )
+            .await
+        else {
+            panic!("the keep failed");
+        };
+        assert_eq!(kept[0].name, "repair-ci");
+        assert_eq!(kept[0].variant_of, "");
+        assert!(matches!(
+            daemon
+                .handle_request(UID, Request::KeepSkillApart { draft: kept[0].id })
+                .await,
+            Response::Error { message } if message.contains("not a variant")
+        ));
+
+        // A tie goes to the kept skill: the same steps again revise it.
+        let tie = daemon
+            .handle_request(UID, propose("v-3", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            reply_text(&tie).contains("variant_of"),
+            "a tie revises the kept skill"
+        );
+
+        // A retired skill is no rival any more, so the same steps now do
+        // what a waiting draft does: they are refused and named.
+        daemon
+            .handle_request(
+                UID,
+                Request::RetireSkill {
+                    name: String::from("fix-ci"),
+                },
+            )
+            .await;
+        let refused = daemon
+            .handle_request(UID, propose("v-4", "tend-ci", "1. Fetch."))
+            .await;
+        let refused = reply_text(&refused);
+        assert!(
+            refused.contains("does what the waiting draft"),
+            "the waiting draft is named"
+        );
+
+        // With no rival left, the steps make a new draft.
+        let waiting = waiting_drafts(&mut daemon).await;
+        for draft in waiting {
+            daemon
+                .handle_request(UID, Request::DeclineSkill { draft: draft.id })
+                .await;
+        }
+        let fresh = daemon
+            .handle_request(UID, propose("v-5", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            !reply_text(&fresh).contains("variant_of"),
+            "with no rival the draft is new"
+        );
+    }
+
     #[cfg(not(feature = "oauth"))]
     #[tokio::test]
     async fn oauth_requests_name_the_missing_feature() {
@@ -6843,6 +7284,18 @@ mod tests {
         config
     }
 
+    #[test]
+    fn only_a_timer_at_or_just_after_the_arm_takes_its_kind() {
+        assert!(trails(1_000, 1_000));
+        assert!(trails(1_000, 1_000 + KIND_SLACK_MS));
+        // An earlier timer, such as the consolidation slot, is another
+        // timer.
+        assert!(!trails(1_000, 999));
+        assert!(!trails(31_000, 1_000));
+        assert!(!trails(1_000, 1_001 + KIND_SLACK_MS));
+        assert!(!trails(i64::MIN, i64::MAX));
+    }
+
     #[cfg(all(
         any(feature = "heartbeat", feature = "reflection"),
         any(feature = "discord", feature = "sandbox")
@@ -6882,6 +7335,9 @@ mod tests {
         .with_clock(move || hand.now());
         daemon.tick().await.unwrap();
         assert_eq!(armed(&daemon), Some(utc("2026-11-14T13:00:00Z")));
+        // A hook answer names the heartbeat as the next wake (ADR
+        // `the-next-wake-names-its-kind`).
+        assert_eq!(daemon.hook_status().next_wake_kind, Some("heartbeat"));
 
         // No goal is due and no idea waits: the tick costs no model call.
         clock.set("2026-11-14T13:00:01Z");
@@ -7549,6 +8005,12 @@ mod tests {
         let (at, kind) = daemon.wake.as_ref().and_then(Wake::armed_at).unwrap();
         assert_eq!(kind, crate::wake::Kind::Followup);
         assert_eq!(at.as_millisecond(), pending[0].at_ms);
+        // A hook answer names the kind of the next wake, so zerg can show
+        // it (ADR `the-next-wake-names-its-kind`).
+        let status = daemon.hook_status();
+        let next = status.next_wake_ms.unwrap();
+        assert!(trails(at.as_millisecond(), next));
+        assert_eq!(status.next_wake_kind, Some("follow-up"));
 
         let before = model.calls.load(Ordering::SeqCst);
         clock.set(&crate::stamp::rfc3339(
@@ -8870,7 +9332,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9090,7 +9552,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
                 ),
             )
         };
@@ -9349,7 +9811,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9431,7 +9893,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9533,7 +9995,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;

@@ -40,6 +40,7 @@ impl Trials for Fake {
                     unpriced: 0,
                 }],
                 stale: false,
+                trajectory: None,
             }
         })
     }
@@ -406,6 +407,7 @@ impl Trials for Broken {
                 tokens: None,
                 usage: Vec::new(),
                 stale: false,
+                trajectory: None,
             }
         })
     }
@@ -699,6 +701,8 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         timeout_secs: 30,
         max_steps: 4,
         config,
+        overlay: None,
+        trajectory: false,
     };
     let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);

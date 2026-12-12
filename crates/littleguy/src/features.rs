@@ -10,7 +10,7 @@
 //! owner's choice from the default. So it only logs.
 
 use anyhow::{Result, bail};
-use littleguy_core::Config;
+use littleguy_core::{Config, RefineConfig};
 
 /// One cargo feature of `lg`, with whether this build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 54] = [
+pub const ALL: [Feature; 55] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -95,6 +95,10 @@ pub const ALL: [Feature; 54] = [
     Feature {
         name: "refine",
         on: cfg!(feature = "refine"),
+    },
+    Feature {
+        name: "prompt-optimizer",
+        on: cfg!(feature = "prompt-optimizer"),
     },
     Feature {
         name: "plans",
@@ -319,7 +323,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
-        (config.compaction.is_some(), "[compaction]", "compaction"),
+        (
+            config.compaction.is_some_and(|section| section.enabled),
+            "[compaction]",
+            "compaction",
+        ),
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
         (
@@ -377,8 +385,13 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
 }
 
 /// The memory keys that need a feature of their own.
-const fn memory_needs(config: &Config) -> [(bool, &'static str, &'static str); 2] {
+fn memory_needs(config: &Config) -> [(bool, &'static str, &'static str); 3] {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
     [
+        (optimize, "[refine.optimize]", "prompt-optimizer"),
         (
             config.memory.outside.is_some(),
             "[memory] outside",

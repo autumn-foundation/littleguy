@@ -67,6 +67,8 @@ pub mod notes;
 pub mod patches;
 #[cfg(feature = "plans")]
 pub mod plans;
+#[cfg(feature = "prompts")]
+pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_state;
@@ -180,7 +182,11 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
     null_hypothesis TEXT NOT NULL DEFAULT '',
-    evals       TEXT NOT NULL DEFAULT '[]'
+    evals       TEXT NOT NULL DEFAULT '[]',
+    record      TEXT NOT NULL DEFAULT '',
+    trace       TEXT NOT NULL DEFAULT '[]',
+    variant_of  TEXT NOT NULL DEFAULT '',
+    proposed_name TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,7 +233,65 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     evals           TEXT NOT NULL,
     kept_ms         INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_records (
+    name    TEXT PRIMARY KEY,
+    record  TEXT NOT NULL,
+    trace   TEXT NOT NULL,
+    kept_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_cases (
+    id         TEXT PRIMARY KEY,
+    task       TEXT NOT NULL,
+    checks     TEXT NOT NULL,
+    side       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'queued',
+    trials      INTEGER NOT NULL,
+    margin      INTEGER NOT NULL,
+    k           INTEGER NOT NULL,
+    note        TEXT,
+    report      TEXT NOT NULL DEFAULT '{}',
+    version     INTEGER,
+    created_ms  INTEGER NOT NULL,
+    finished_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS prompt_trials (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run        INTEGER NOT NULL,
+    case_id    TEXT NOT NULL,
+    arm        TEXT NOT NULL,
+    side       TEXT NOT NULL,
+    round      INTEGER NOT NULL,
+    score      INTEGER NOT NULL,
+    status     INTEGER NOT NULL,
+    rounds     INTEGER,
+    tokens     INTEGER,
+    ms         INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL,
+    answer     TEXT,
+    trajectory TEXT
+);
+CREATE TABLE IF NOT EXISTS prompt_trial_usage (
+    trial           INTEGER NOT NULL,
+    model           TEXT NOT NULL,
+    calls           INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd_micros INTEGER NOT NULL,
+    unpriced        INTEGER NOT NULL,
+    at_ms           INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
@@ -437,6 +501,11 @@ CREATE INDEX IF NOT EXISTS skill_eval_runs_name ON skill_eval_runs (name, id);
 CREATE INDEX IF NOT EXISTS skill_trials_run ON skill_trials (run, case_no, arm);
 CREATE INDEX IF NOT EXISTS skill_trials_started ON skill_trials (started_ms);
 CREATE INDEX IF NOT EXISTS skill_trial_usage_at ON skill_trial_usage (at_ms);
+CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
+CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
+CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
+CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
@@ -479,7 +548,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 31] = [
+const TABLES: [&str; 32] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -495,6 +564,7 @@ const TABLES: [&str; 31] = [
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
+    "skill_records",
     "tick_log",
     "council_marks",
     "council_log",
@@ -1118,6 +1188,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_drafts", "evals", "TEXT NOT NULL DEFAULT '[]'"),
     // Version 19 (ADR `a-skill-proves-its-gain`): what a run measures.
     ("skill_eval_runs", "basis", "TEXT"),
+    // Version 20 (ADR `skills-consolidate-before-accept`): the structure of
+    // a draft, and the kept skill that it is a variant of.
+    ("skill_drafts", "record", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "trace", "TEXT NOT NULL DEFAULT '[]'"),
+    ("skill_drafts", "variant_of", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "proposed_name", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

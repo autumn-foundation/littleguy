@@ -32,6 +32,8 @@ pub struct View {
     pub(super) owner_uid: u32,
     /// The next wake of the runtime when the view was published.
     pub(super) next_wake_ms: Option<i64>,
+    /// The kind of that wake, when the armed wake is due then.
+    pub(super) next_wake_kind: Option<&'static str>,
     /// The time of the armed heartbeat, when the engine timer aims at one
     /// (ADR `the-owner-looks-ahead`).
     #[cfg(feature = "ahead")]
@@ -91,6 +93,17 @@ impl Reads {
         *self.now.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
     }
 
+    /// The uid of the owner, from the newest view. `None` before the first
+    /// view.
+    #[cfg(feature = "acp")]
+    pub fn owner_uid(&self) -> Option<u32> {
+        self.now
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|view| view.owner_uid)
+    }
+
     /// The status of a hook answer, from the newest view: the next wake as
     /// the loop last saw it, and the waiting counts read now. `None` before
     /// the first view.
@@ -102,6 +115,7 @@ impl Reads {
             .clone()?;
         Some(super::HookStatus {
             next_wake_ms: view.next_wake_ms,
+            next_wake_kind: view.next_wake_kind,
             waiting: view
                 .stores
                 .as_deref()
@@ -540,7 +554,8 @@ async fn spend(
 }
 
 /// The model calls of the eval trials of skills since `since_ms`, one row
-/// per model with ` (skill evals)` after its name. The trials run on the
+/// per model with ` (skill evals)` after its name, then those of the
+/// prompt optimizer with ` (prompt evals)`. The trials run on the
 /// model of this agent, so their cost is its own (ADR
 /// `a-skill-proves-its-gain`).
 #[cfg(all(feature = "self-debug", feature = "skills"))]
@@ -551,18 +566,36 @@ fn trial_spend(
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    Ok(stores
-        .skill_trial_spend(since_ms)?
+    let rows =
+        stores
+            .skill_trial_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (skill evals)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    // The trials of the prompt optimizer run on the same model (ADR
+    // `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    let prompts: Vec<crate::protocol::ModelSpend> = stores
+        .prompt_trial_spend(since_ms)?
         .into_iter()
         .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (skill evals)", row.model),
+            model: format!("{} (prompt evals)", row.model),
             calls: row.calls,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         })
-        .collect())
+        .collect();
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let prompts = Vec::new();
+    Ok(rows.chain(prompts).collect())
 }
 
 /// A build without skills runs no eval trials.

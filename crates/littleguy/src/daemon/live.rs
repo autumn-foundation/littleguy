@@ -32,6 +32,10 @@ pub enum Piece {
     /// gets one (ADR `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
     Tool(ToolPiece),
+    /// The op asks the editor to read or write its files. Only a reader
+    /// with an editor folder gets one.
+    #[cfg(feature = "acp")]
+    EditorCall(crate::protocol::EditorCall),
     /// The answer of the daemon. It is the last piece.
     Answer(Response),
 }
@@ -46,12 +50,21 @@ struct Reader {
     pieces: mpsc::Sender<Piece>,
     /// Whether the reader takes [`Piece::Tool`].
     tools: bool,
+    /// The folder that the editor of the reader lends to the op.
+    #[cfg(feature = "acp")]
+    editor: Option<crate::protocol::EditorFolder>,
 }
 
 /// The readers of live answers, keyed by message id.
 #[derive(Debug, Default)]
 pub struct Live {
     taps: Mutex<Taps>,
+    /// The editor calls that wait for their answer, by call id.
+    #[cfg(feature = "acp")]
+    calls: Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::protocol::EditorAnswer>>>,
+    /// The editor calls so far, for their ids.
+    #[cfg(feature = "acp")]
+    made: std::sync::atomic::AtomicU64,
     /// What each run did, for the tick log (ADR 0028).
     #[cfg(feature = "self-debug")]
     traces: std::sync::Arc<crate::trace::Traces>,
@@ -87,25 +100,45 @@ impl Live {
 
     /// Sends the live text of `message_id` to `reader`.
     pub fn watch(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
-        self.watch_as(message_id, reader, false);
+        let reader = Reader {
+            pieces: reader,
+            tools: false,
+            #[cfg(feature = "acp")]
+            editor: None,
+        };
+        self.taps().readers.insert(message_id.to_owned(), reader);
     }
 
     /// Sends the live text and the tool calls of `message_id` to `reader`.
+    /// With `editor`, the editor tools of the op reach that folder through
+    /// the reader.
     #[cfg(feature = "acp")]
-    pub fn watch_tools(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
-        self.watch_as(message_id, reader, true);
-    }
-
-    fn watch_as(&self, message_id: &str, pieces: mpsc::Sender<Piece>, tools: bool) {
-        self.taps()
-            .readers
-            .insert(message_id.to_owned(), Reader { pieces, tools });
+    pub fn watch_tools(
+        &self,
+        message_id: &str,
+        reader: mpsc::Sender<Piece>,
+        editor: Option<crate::protocol::EditorFolder>,
+    ) {
+        let reader = Reader {
+            pieces: reader,
+            tools: true,
+            editor,
+        };
+        self.taps().readers.insert(message_id.to_owned(), reader);
     }
 
     /// The reader of the current message, when `run_id` is the run of its
     /// op. The first run that writes becomes that run when it is not known
     /// yet.
     fn reader_of(&self, run_id: &str, tool: bool) -> Option<mpsc::Sender<Piece>> {
+        self.with_reader(run_id, |reader| {
+            (reader.tools || !tool).then(|| reader.pieces.clone())
+        })
+    }
+
+    /// `f` of the reader of the current message, when `run_id` is the run
+    /// of its op.
+    fn with_reader<T>(&self, run_id: &str, f: impl FnOnce(&Reader) -> Option<T>) -> Option<T> {
         let mut taps = self.taps();
         if taps.run == Run::First {
             taps.run = Run::Id(run_id.to_owned());
@@ -117,8 +150,61 @@ impl Live {
             .as_ref()
             .filter(|_| ours)
             .and_then(|current| taps.readers.get(current))
-            .filter(|reader| reader.tools || !tool)
-            .map(|reader| reader.pieces.clone())
+            .and_then(f)
+    }
+
+    /// The folder of the editor of the op of `run_id`, and its reader.
+    /// `None` outside the op of an editor message that lends a folder.
+    #[cfg(feature = "acp")]
+    pub fn editor(
+        &self,
+        run_id: &str,
+    ) -> Option<(crate::protocol::EditorFolder, mpsc::Sender<Piece>)> {
+        self.with_reader(run_id, |reader| {
+            reader
+                .editor
+                .clone()
+                .map(|folder| (folder, reader.pieces.clone()))
+        })
+    }
+
+    /// A new editor call id, and the receiver of its answer.
+    #[cfg(feature = "acp")]
+    pub fn ask(
+        &self,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<crate::protocol::EditorAnswer>,
+    ) {
+        let n = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call = format!("e-{n}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.calls().insert(call.clone(), tx);
+        (call, rx)
+    }
+
+    /// Gives `answer` to the editor call `call`. Returns whether a call
+    /// waited for it.
+    #[cfg(feature = "acp")]
+    pub fn answer(&self, call: &str, answer: crate::protocol::EditorAnswer) -> bool {
+        self.calls()
+            .remove(call)
+            .is_some_and(|waiting| waiting.send(answer).is_ok())
+    }
+
+    /// Stops waiting for the answer of `call`.
+    #[cfg(feature = "acp")]
+    pub fn drop_call(&self, call: &str) {
+        self.calls().remove(call);
+    }
+
+    #[cfg(feature = "acp")]
+    fn calls(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, tokio::sync::oneshot::Sender<crate::protocol::EditorAnswer>>>
+    {
+        // A panic while the lock is held leaves a map that is still whole.
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A tool call of `run_id` starts or ends. Only the reader of the op of

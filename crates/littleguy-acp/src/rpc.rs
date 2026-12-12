@@ -176,6 +176,21 @@ impl Peer {
         answer.unwrap_or_else(|_| Err(RpcError::internal("the editor went before it answered")))
     }
 
+    /// Sends a request and does not wait for its response. A drop guard
+    /// uses it, where nothing can wait.
+    pub fn request_and_forget(&self, method: &str, params: impl Serialize) {
+        match serde_json::to_value(params) {
+            Ok(params) => {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                // A waiter with no receiver takes the response quietly.
+                let (tx, _) = oneshot::channel();
+                self.waiting().insert(id, tx);
+                self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+            }
+            Err(error) => tracing::error!(%error, method, "a request did not serialize"),
+        }
+    }
+
     fn respond(&self, id: &Value, result: Result<Value, RpcError>) {
         let message = match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),

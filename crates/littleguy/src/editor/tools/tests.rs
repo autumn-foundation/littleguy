@@ -457,3 +457,12 @@ fn an_edit_waits_longer_than_its_permission_prompt() {
     assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
     assert!(ANSWER_WAIT < WRITE_WAIT);
 }
+
+/// The bridge bounds the permission prompt and the run of a command by
+/// less than the wait of the tool together, so an allowed command never
+/// runs after the tool gave up on it.
+#[test]
+fn a_command_waits_longer_than_its_prompt_and_its_run() {
+    let bridge = littleguy_acp::files::PERMISSION_LIMIT + littleguy_acp::files::RUN_LIMIT;
+    assert!(bridge < RUN_WAIT);
+}

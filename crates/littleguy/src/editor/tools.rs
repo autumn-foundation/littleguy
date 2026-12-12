@@ -33,8 +33,9 @@ use crate::protocol::{EditorAnswer, EditorCall, EditorFolder, EditorOp, FileWrit
 pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
 /// How long `editor_run` waits for the editor: the owner decides, then
-/// the command runs up to the limit of the bridge.
-pub const RUN_WAIT: Duration = Duration::from_mins(15);
+/// the command runs up to the limit of the bridge. The bridge bounds both
+/// parts by less, so a command never runs after the tool gave up on it.
+pub const RUN_WAIT: Duration = Duration::from_mins(25);
 
 /// The most characters of the output of a command that the model gets.
 pub const MAX_OUTPUT_CHARS: usize = 30_000;

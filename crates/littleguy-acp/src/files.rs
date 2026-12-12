@@ -205,10 +205,12 @@ pub async fn execute(
     let mut call = ToolCallUpdate::new(tool_call);
     call.title = Some(title(&line.command, &line.args));
     call.kind = Some(ToolKind::Execute);
-    match permitted(peer, session, call).await {
-        Ok(true) => {}
-        Ok(false) => return EditorAnswer::Refused,
-        Err(error) => return failed(error.message),
+    // The tool of the assistant waits for permission and the run together.
+    // A late answer must not start a command that no one waits for.
+    match tokio::time::timeout(PERMISSION_LIMIT, permitted(peer, session, call)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) | Err(_) => return EditorAnswer::Refused,
+        Ok(Err(error)) => return failed(error.message),
     }
     let create = CreateTerminalRequest {
         session_id: session.to_owned(),
@@ -236,10 +238,34 @@ pub async fn execute(
         session_id: session.to_owned(),
         terminal_id: terminal,
     };
+    let mut held = Held {
+        peer,
+        this: &this,
+        done: false,
+    };
     let answer = finish(peer, &this, limit).await;
+    held.done = true;
     // The terminal must be released, also after a failure.
     let _ = peer.request("terminal/release", &this).await;
     answer
+}
+
+/// A terminal that a run holds. A cancel drops the run before it ends,
+/// with its timeout. So the drop kills the command and releases the
+/// terminal, and no command outlives its prompt.
+struct Held<'a> {
+    peer: &'a Peer,
+    this: &'a TerminalRequest,
+    done: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.peer.request_and_forget("terminal/kill", self.this);
+            self.peer.request_and_forget("terminal/release", self.this);
+        }
+    }
 }
 
 /// Waits for the command of `this` up to `limit`, kills it then, and reads

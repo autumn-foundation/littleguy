@@ -43,8 +43,9 @@ pub const DISCOVER_SKILLS: &str = "discover_skills";
 /// Built-in prompts name `plan` and `list_plans`. Most messages use the
 /// files and the web. `now` gives the current time during a long run (ADR
 /// 0065). The skill listing names `discover_skills` (ADR
-/// `skills-behind-a-catalog`).
-pub const CORE_TOOLS: [&str; 10] = [
+/// `skills-behind-a-catalog`). The plan block names `update_plan` (ADR
+/// `the-harness-fits-the-model`).
+pub const CORE_TOOLS: [&str; 11] = [
     "read_file",
     "write_file",
     "web_search",
@@ -55,6 +56,7 @@ pub const CORE_TOOLS: [&str; 10] = [
     "propose_skill",
     "now",
     DISCOVER_SKILLS,
+    crate::op_plan::UPDATE_PLAN_TOOL,
 ];
 
 /// Whether `name` is one of [`META_TOOLS`].

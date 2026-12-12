@@ -1092,6 +1092,32 @@ pub fn message_marks(messages: &[Value], ttl: CacheTtl) -> Vec<(usize, Value)> {
     )
 }
 
+/// The index of the plan block at the tail of the wire `messages`: the last
+/// message, when it is a user message of one text block that starts with
+/// the plan mark.
+#[must_use]
+pub fn plan_tail(messages: &[Value]) -> Option<usize> {
+    let last = messages.last()?;
+    let blocks = last["content"].as_array()?;
+    let [block] = blocks.as_slice() else {
+        return None;
+    };
+    (last["role"] == "user"
+        && block["type"] == "text"
+        && block["text"]
+            .as_str()
+            .is_some_and(littleguy_core::op_plan::is_block))
+    .then(|| messages.len() - 1)
+}
+
+/// Whether the last content block of `message` carries a cache mark.
+fn last_block_marked(message: &Value) -> bool {
+    message["content"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .is_some_and(|block| block.get("cache_control").is_some())
+}
+
 /// Put `mark` on the last content block of `message`. A message with no
 /// block list keeps no mark.
 fn mark_last_block(message: &mut Value, mark: Value) {
@@ -1221,12 +1247,20 @@ pub fn request_body(
     // prompt and the message marks do. With an explicit mark on the last
     // block, the top-level mark adds nothing, and the API refuses the two
     // when their lifetimes differ.
-    let last_marked = messages
-        .last()
-        .and_then(|message| message["content"].as_array())
-        .and_then(|blocks| blocks.last())
-        .is_some_and(|block| block.get("cache_control").is_some());
-    let top = crate::prefix::extendable(request) && !last_marked;
+    // A plan block at the tail changes at each request (ADR
+    // `the-harness-fits-the-model`). A mark through it writes an entry
+    // that no later request reads. So the message before it takes the
+    // five-minute mark in place of the top-level mark, and the next
+    // request reads the whole conversation up to its own tail.
+    let tail = plan_tail(&messages);
+    if let Some(before) = tail.and_then(|at| at.checked_sub(1))
+        && crate::prefix::extendable(request)
+        && !last_block_marked(&messages[before])
+    {
+        mark_last_block(&mut messages[before], CacheTtl::FiveMinutes.mark());
+    }
+    let last_marked = messages.last().is_some_and(last_block_marked);
+    let top = crate::prefix::extendable(request) && !last_marked && tail.is_none();
     let tools = wire_tools(request);
     // No `temperature`: the current models refuse sampling settings. No
     // `thinking`: the model default is adaptive thinking.
@@ -1378,6 +1412,36 @@ mod tests {
     /// call.
     fn finish(model: &ClaudeModel, request: &ChatRequest, body: &Value) -> ChatResponse {
         model.finish(request, &model.body(request), body).unwrap()
+    }
+
+    #[test]
+    fn a_plan_tail_stays_out_of_the_cached_prefix() {
+        let mut asked = request();
+        let tail = littleguy_core::op_plan::block(None);
+        asked
+            .messages
+            .push(ChatMessage::text(ChatRole::User, tail.as_str()));
+        let body = request_body(&asked, DEFAULT_MODEL, CacheTtl::OneHour, |_, _| None);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(plan_tail(messages), Some(messages.len() - 1));
+        assert!(body.get("cache_control").is_none(), "no top-level mark");
+        let tail_block = &messages[messages.len() - 1]["content"][0];
+        assert!(
+            tail_block.get("cache_control").is_none(),
+            "the tail is unmarked"
+        );
+        let before = messages[messages.len() - 2]["content"].as_array().unwrap();
+        assert!(
+            before.last().unwrap().get("cache_control").is_some(),
+            "the message before the tail is marked"
+        );
+        let found = marks(&body);
+        assert!(found.len() <= 4, "the API takes four marks at most");
+        assert!(!found.iter().any(|(at, _)| *at == At::Top));
+        assert!(found.contains(&(At::Message(messages.len() - 2), five())));
+        // The same request with no tail caches through its last block.
+        let plain = request_body(&request(), DEFAULT_MODEL, CacheTtl::OneHour, |_, _| None);
+        assert_eq!(plan_tail(plain["messages"].as_array().unwrap()), None);
     }
 
     #[test]

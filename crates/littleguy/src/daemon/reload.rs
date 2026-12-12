@@ -253,6 +253,9 @@ impl Kit {
                 .clock_on()
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
+        // The plan of an op (ADR `the-harness-fits-the-model`).
+        #[cfg(feature = "op-plan")]
+        let tools = tools.with(config.plan_settings().is_some().then(crate::op_plan::tool));
         let tools = self.own_tools(config, tools)?;
         // The files of an editor, in the op of an editor message (ADR
         // `the-assistant-in-an-editor`).
@@ -891,7 +894,8 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "masking",
         feature = "steady-window",
         feature = "catalog",
-        feature = "skill-catalog"
+        feature = "skill-catalog",
+        feature = "op-plan"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -903,6 +907,10 @@ fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "compaction"))]
     if config.compaction.is_some_and(|section| section.enabled) {
         anyhow::bail!(crate::features::missing("[compaction]", "compaction"));
+    }
+    #[cfg(not(feature = "op-plan"))]
+    if config.plan.is_some_and(|section| section.enabled) {
+        anyhow::bail!(crate::features::missing("[plan]", "op-plan"));
     }
     #[cfg(not(feature = "research"))]
     if config.research.is_some() {

@@ -184,6 +184,7 @@ fn stacked(
     } else {
         provider
     };
+    let provider = planned(provider, config);
     skilled(
         recapped(
             masked(
@@ -198,6 +199,24 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `model` with the plan of each op at the tail of its requests, when the
+/// build has the `op-plan` feature and the plan is on (ADR
+/// `the-harness-fits-the-model`). It wraps the provider itself, so each
+/// other wrapper sees the history without the block.
+#[cfg(feature = "op-plan")]
+fn planned(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
+    match config.plan_settings() {
+        Some(plan) => crate::op_plan::wrap(model, plan.ops),
+        None => model,
+    }
+}
+
+/// A build without the `op-plan` feature shows no plan.
+#[cfg(not(feature = "op-plan"))]
+fn planned(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+    model
 }
 
 /// `model` with the recap of a context reset, when the build has the
@@ -6598,7 +6617,9 @@ mod tests {
                 .filter(|message| message.role == ChatRole::System)
                 .map(Self::text)
                 .unwrap_or_default();
-            let last = request.messages.last();
+            // A real model reads the plan block at the tail too. This
+            // script answers the message before it.
+            let last = littleguy_core::op_plan::before_tail(&request.messages).last();
             let user = last.map(Self::text).unwrap_or_default();
             let user = Self::past_heads(user);
             if system == autumn_harvest_agent::consolidate::PASS_SYSTEM {

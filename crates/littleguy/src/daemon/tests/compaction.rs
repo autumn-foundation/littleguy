@@ -68,7 +68,7 @@ impl Worker {
             .any(|tool| tool.name == SAVE_PROGRESS_TOOL);
         let notes = restored(&request.messages);
         self.seen.lock().unwrap().push((offered, notes.is_some()));
-        let last = request.messages.last();
+        let last = littleguy_core::op_plan::before_tail(&request.messages).last();
         if let Some(last) =
             last.filter(|m| m.role == ChatRole::User && text_of(m).starts_with(RESET_NOTICE))
         {

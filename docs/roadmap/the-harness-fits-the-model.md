@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 The harness fits the model: an op keeps a plan through `update_plan`,

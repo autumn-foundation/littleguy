@@ -19,8 +19,7 @@ impl AgentModel for Clocky {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let after_tool = request
-            .messages
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let content = if after_tool {
@@ -188,8 +187,7 @@ impl AgentModel for Reader {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let after_tool = request
-            .messages
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let (content, stop_reason) = if after_tool {

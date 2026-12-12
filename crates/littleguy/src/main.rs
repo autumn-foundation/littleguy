@@ -80,6 +80,8 @@ mod notes;
 #[cfg(feature = "oauth")]
 mod oauth;
 mod one_shot;
+#[cfg(feature = "op-plan")]
+mod op_plan;
 mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]

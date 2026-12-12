@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 53] = [
+pub const ALL: [Feature; 54] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -135,6 +135,10 @@ pub const ALL: [Feature; 53] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "op-plan",
+        on: cfg!(feature = "op-plan"),
     },
     Feature {
         name: "ahead",
@@ -278,7 +282,8 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         .refine
         .as_ref()
         .is_some_and(RefineConfig::sets_optimize);
-    vec![
+    let mut out = on_by_default(config);
+    out.extend([
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
             config
@@ -320,11 +325,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
-        (
-            config.compaction.is_some_and(|section| section.enabled),
-            "[compaction]",
-            "compaction",
-        ),
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
         (
@@ -374,6 +374,24 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             config.memory.embeddings.is_some(),
             "[memory.embeddings]",
             "openai",
+        ),
+    ]);
+    out
+}
+
+/// The sections that run by default with no section. Only a section that
+/// the config writes, and that is not turned off, needs its feature.
+fn on_by_default(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
+        (
+            config.compaction.is_some_and(|section| section.enabled),
+            "[compaction]",
+            "compaction",
+        ),
+        (
+            config.plan.is_some_and(|plan| plan.enabled),
+            "[plan]",
+            "op-plan",
         ),
     ]
 }
@@ -487,6 +505,7 @@ mod tests {
                 "[compaction]",
                 "compaction",
             ),
+            ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
             (
                 "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
                 "[research]",

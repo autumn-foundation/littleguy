@@ -1225,7 +1225,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
         Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
     > {
         use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
-        let last = request.messages.last().map(|message| &message.content);
+        let last = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .map(|message| &message.content);
         let answered = last
             .into_iter()
             .flatten()

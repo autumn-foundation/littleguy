@@ -56,7 +56,7 @@ littleguy today:
 
 ## Decision
 
-- **An op keeps a plan.** A cargo feature, `op_plan`, on by default (ADR
+- **An op keeps a plan.** A cargo feature, `op-plan`, on by default (ADR
   0026), adds one tool, `update_plan`. It takes the whole plan: a list
   of steps, each `todo`, `doing` or `done`, at most 4 KiB. The plan
   belongs to the op and ends with it.
@@ -118,3 +118,22 @@ littleguy today:
   list of the model before it starts, and asks for `--yes`.
 - An ablation on one model says nothing about another. Each table names
   its model, its task set and the version of `lg`.
+
+## Build notes
+
+Built 2026-12-12, after the design merged.
+
+- The feature is named `op-plan`, as the other features are.
+- The plan block is its own user message at the tail. A tool message
+  carries no text on the OpenAI wire, so the block cannot join it. The
+  Claude adapter marks the message before the block in place of the
+  top-level mark, so the block costs no cache write. The OpenRouter route
+  keeps its top-level mark, so it writes the last round again once per
+  request.
+- The wrapper keeps no state. It reads the newest valid `update_plan`
+  call of the op, or the plan section of the restored notes, from the
+  request itself.
+- `harness-ablation` runs the tasks with `harbor run`, because Harbor
+  owns the task containers and the verifiers. The owner gives the prices
+  with `--price-in` and `--price-out`. xtask has no HTTP client to read a
+  price list.

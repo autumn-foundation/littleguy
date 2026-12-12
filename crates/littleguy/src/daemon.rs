@@ -1046,6 +1046,10 @@ pub struct Daemon {
     /// `a-skill-proves-its-gain`). Only `lg serve` sets it.
     #[cfg(feature = "skills")]
     skill_evals: Option<crate::skill_evals::Link>,
+    /// The text of the config file that the last reload accepted. The
+    /// eval trials read it, with the restart sections of the start.
+    #[cfg(feature = "skills")]
+    config_text: Option<String>,
     chats: Arc<Chats>,
     clock: Clock,
     /// The store of the calls that wait, when a call can wait.
@@ -1258,6 +1262,8 @@ impl Daemon {
             skills_default: None,
             #[cfg(feature = "skills")]
             skill_evals: None,
+            #[cfg(feature = "skills")]
+            config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
             chats,
@@ -9724,6 +9730,8 @@ mod tests {
     mod sandboxed;
     #[cfg(feature = "scripts")]
     mod scripts;
+    #[cfg(feature = "skills")]
+    mod skill_evals;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

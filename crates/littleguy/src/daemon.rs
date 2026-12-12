@@ -6796,10 +6796,6 @@ mod tests {
         config
     }
 
-    #[cfg(all(
-        any(feature = "heartbeat", feature = "reflection"),
-        any(feature = "discord", feature = "sandbox")
-    ))]
     #[test]
     fn only_a_timer_at_or_just_after_the_arm_takes_its_kind() {
         assert!(trails(1_000, 1_000));
@@ -6812,6 +6808,10 @@ mod tests {
         assert!(!trails(i64::MIN, i64::MAX));
     }
 
+    #[cfg(all(
+        any(feature = "heartbeat", feature = "reflection"),
+        any(feature = "discord", feature = "sandbox")
+    ))]
     fn armed(daemon: &Daemon) -> Option<Timestamp> {
         daemon
             .wake

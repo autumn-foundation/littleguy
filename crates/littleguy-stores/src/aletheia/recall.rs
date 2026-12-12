@@ -168,6 +168,23 @@ pub struct Recalled {
     /// `memory.db` writes an undated fact: it was added at or before
     /// `at_ms`.
     pub undated: bool,
+    /// The quote and the support grade of a finding (ADR
+    /// `a-finding-quotes-its-source`). `None` for every other kind.
+    pub grounding: Option<Grounding>,
+}
+
+/// How a finding is grounded in its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grounding {
+    /// The verbatim quote of the source, when the row had one.
+    pub quote: Option<String>,
+    /// The grade of the judge: `full`, `partial`, `none`, `contradicted`
+    /// or `unchecked`. `None` before the support pass reads it.
+    pub support: Option<String>,
+    /// What the quote leaves out, for a `partial` grade.
+    pub missing: Option<String>,
+    /// Whether another finding of the same sweep contradicts it.
+    pub disputed: bool,
 }
 
 impl AletheiaStores {
@@ -424,6 +441,12 @@ pub(super) fn keep(
         at_ms,
         current: ended.is_none(),
         undated,
+        grounding: (kind == RecallKind::Finding).then(|| Grounding {
+            quote: text(node, "quote"),
+            support: text(node, "support"),
+            missing: text(node, "missing"),
+            disputed: flag(node, "disputed"),
+        }),
     })
 }
 
@@ -457,6 +480,7 @@ mod tests {
             at_ms: 0,
             current,
             undated: false,
+            grounding: None,
         }
     }
 

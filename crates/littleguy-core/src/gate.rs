@@ -36,6 +36,9 @@ pub enum Kind {
     Skill,
     /// A catalog tool that `execute_tool` calls.
     Tool,
+    /// A hit of `recall` (ADR `recall-drops-what-does-not-fit`). It never
+    /// goes into the gate line: the recall tool asks about its own hits.
+    Recall,
 }
 
 impl Kind {
@@ -45,6 +48,7 @@ impl Kind {
         match self {
             Self::Skill => "skill",
             Self::Tool => "tool",
+            Self::Recall => "memory",
         }
     }
 }

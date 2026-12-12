@@ -226,6 +226,7 @@ fn keyed(
     model: Arc<dyn AgentModel>,
     config: &Config,
     stores: Option<&crate::memory::Stores>,
+    notes: Option<Arc<dyn crate::memory::PassNote>>,
 ) -> Arc<dyn AgentModel> {
     match stores {
         Some(stores) => crate::facts::wrap_model(
@@ -233,9 +234,25 @@ fn keyed(
             stores.store(),
             crate::memory::assistant_scope(config.owner.as_str()),
             autumn_harvest_agent::EpisodeSettings::default().facts_block,
+            notes,
         ),
         None => model,
     }
+}
+
+/// The parts that hold a write from outside text apart, when the daemon
+/// keeps memory (ADR `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+fn held_parts(
+    config: &Config,
+    stores: &crate::memory::Stores,
+    holds: &crate::guard::Holds,
+) -> crate::memory::HeldParts {
+    crate::held::Parts::new(
+        stores.record(),
+        Arc::clone(&holds.mark),
+        config.memory.outside.unwrap_or_default(),
+    )
 }
 
 /// A build without the feature adds each fact as it comes.
@@ -244,6 +261,7 @@ fn keyed(
     model: Arc<dyn AgentModel>,
     _config: &Config,
     _stores: Option<&crate::memory::Stores>,
+    _notes: Option<Arc<dyn crate::memory::PassNote>>,
 ) -> Arc<dyn AgentModel> {
     model
 }
@@ -376,6 +394,28 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
     }
 }
 
+/// The held parts and the hook that reads each consolidation pass. A
+/// write to memory from
+/// outside text waits for the owner (ADR `outside-text-is-held-apart`).
+fn notes_of(
+    config: &Config,
+    stores: Option<&crate::memory::Stores>,
+    holds: &crate::guard::Holds,
+) -> (
+    Option<crate::memory::HeldParts>,
+    Option<Arc<dyn crate::memory::PassNote>>,
+) {
+    #[cfg(feature = "held-memory")]
+    let held = stores.map(|stores| held_parts(config, stores, holds));
+    #[cfg(not(feature = "held-memory"))]
+    let held: Option<crate::memory::HeldParts> = {
+        let _ = (config, stores, holds);
+        None
+    };
+    let notes = crate::memory::pass_notes(held.as_ref());
+    (held, notes)
+}
+
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
 /// consolidation dispatcher reads. With `brief`, the delivery sends the
@@ -452,6 +492,7 @@ pub fn harness(
     // A consolidation pass sees the current facts, and a newer fact
     // replaces the older (ADR `a-newer-fact-replaces-the-older`).
     let stores = memory.as_ref().map(|(stores, _)| stores);
+    let (held, notes) = notes_of(config, stores, &holds);
     let mut harness = AgentHarness::new(keyed(
         stacked(
             warmed(&models.main, config),
@@ -462,6 +503,7 @@ pub fn harness(
         ),
         config,
         stores,
+        notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
     // The unattended calls run on the batch model, when the owner turned
@@ -474,6 +516,7 @@ pub fn harness(
                 stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
                 config,
                 stores,
+                notes,
             ),
         );
     }
@@ -517,9 +560,12 @@ pub fn harness(
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
+    // Each call that brings outside text marks the op before it runs, gate
+    // or no gate. A memory write later in the op then waits.
+    outer = outer.marking_if(held.is_some(), &holds.mark);
     harness = harness.policy(Arc::new(outer));
     if let Some((stores, db)) = memory {
-        harness = crate::memory::harness(harness, stores, db);
+        harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
     if let Some(delivery) = brief {
@@ -756,7 +802,18 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     if kit.config.memory.enabled
         && let Some(aletheia) = &kit.aletheia
     {
-        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript);
+        // The support pass of the findings (ADR `a-finding-quotes-its-source`)
+        // runs with `[research] support`, on the judge model.
+        #[cfg(feature = "research")]
+        let judge = kit
+            .config
+            .research
+            .as_ref()
+            .filter(|research| research.support)
+            .map(|_| Arc::clone(&kit.judge));
+        #[cfg(not(feature = "research"))]
+        let judge = None;
+        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript, judge);
     }
 }
 
@@ -1002,6 +1059,11 @@ pub struct Extras {
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub reviewer: Option<Arc<dyn AgentModel>>,
+    /// The model of the support judge of research findings, from
+    /// `[research] judge`. `None` takes the model of the assistant (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub judge: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1140,6 +1202,17 @@ pub struct Daemon {
     rolls: u64,
     /// When the last purge of the ended runs finished.
     purged_at: Option<Timestamp>,
+    /// When the held memory writes last expired (ADR
+    /// `outside-text-is-held-apart`).
+    held_expired_at: Option<Timestamp>,
+    /// The conflict check that runs beside the loop, and the time of the
+    /// newest fact of the backlog that it started for (ADR
+    /// `a-fact-ends-what-it-makes-false`).
+    #[cfg(feature = "fact-conflicts")]
+    conflict_check: Option<(tokio::task::JoinHandle<()>, i64)>,
+    /// When the tick last looked at the backlog of the conflict check.
+    #[cfg(feature = "fact-conflicts")]
+    conflicts_seen: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
     /// The reader of the committed state of the assistant. It keeps what
@@ -1227,6 +1300,8 @@ impl Daemon {
             reviewer: extras.reviewer.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(all(feature = "research", feature = "aletheia"))]
+            judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1342,6 +1417,11 @@ impl Daemon {
             roll_due: true,
             rolls: 0,
             purged_at: None,
+            held_expired_at: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflict_check: None,
+            #[cfg(feature = "fact-conflicts")]
+            conflicts_seen: None,
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
@@ -1668,6 +1748,8 @@ impl Daemon {
             request @ (Request::Approvals
             | Request::Notes
             | Request::MemoryLeft
+            | Request::MemoryHeld
+            | Request::MemoryEnded
             | Request::SqlProfile
             | Request::Ahead { .. }
             | Request::Lately { .. }
@@ -1685,6 +1767,20 @@ impl Daemon {
                         message: String::from("this read cannot be answered"),
                     })
                 })
+            }
+            request @ (Request::MemoryKeep { .. } | Request::MemoryDrop { .. }) => {
+                #[cfg(feature = "held-memory")]
+                let response = self.held_request(request).await;
+                #[cfg(not(feature = "held-memory"))]
+                let response = held::refused(&request);
+                response
+            }
+            Request::MemoryRestore { id } => {
+                #[cfg(feature = "fact-conflicts")]
+                let response = self.restore_end(id).await;
+                #[cfg(not(feature = "fact-conflicts"))]
+                let response = conflicts::refused(id);
+                response
             }
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
@@ -3078,6 +3174,9 @@ impl Daemon {
         if let Err(error) = self.purge((self.clock)()) {
             tracing::warn!(error = %format!("{error:#}"), "the purge of the ended runs failed");
         }
+        self.expire_held((self.clock)());
+        #[cfg(feature = "fact-conflicts")]
+        self.check_conflicts((self.clock)());
         Ok(())
     }
 }
@@ -4486,6 +4585,7 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
 #[cfg(feature = "council")]
@@ -4493,6 +4593,7 @@ mod council;
 #[cfg(feature = "discord")]
 mod discord;
 mod gate;
+mod held;
 #[cfg(feature = "history")]
 mod history;
 #[cfg(feature = "lately")]
@@ -5114,7 +5215,7 @@ mod tests {
             limit: None,
             as_of: None,
         };
-        let Response::Recalled { hits } = daemon.handle_request(UID, ask.clone()).await else {
+        let Response::Recalled { hits, .. } = daemon.handle_request(UID, ask.clone()).await else {
             panic!("a recall");
         };
         assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
@@ -5123,7 +5224,10 @@ mod tests {
         daemon.publish();
         assert_eq!(
             daemon.reads().answer(UID, &ask).await,
-            Some(Response::Recalled { hits })
+            Some(Response::Recalled {
+                hits,
+                dropped: None
+            })
         );
         let stranger = daemon.handle_request(UID + 1, ask).await;
         assert!(
@@ -6964,10 +7068,17 @@ mod tests {
         let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(db)).unwrap();
         let scope = MemoryScope::new("agent:assistant/mark");
         let blocks = futures_ready(stores.load(&scope)).unwrap();
+        // Each entry takes its date (ADR `a-fact-ends-what-it-makes-false`).
         blocks
             .into_iter()
             .find(|block| block.label == "memory")
-            .map(|block| block.entries)
+            .map(|block| {
+                block
+                    .entries
+                    .iter()
+                    .map(|entry| littleguy_core::conflict::without_date(entry))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -7001,7 +7112,10 @@ mod tests {
         let mut daemon =
             Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
         let recall = daemon.handle_request(UID, request("m-2", "recall")).await;
-        assert_eq!(reply_text(&recall), "I know: Mark drinks tea");
+        assert_eq!(
+            littleguy_core::conflict::without_date(reply_text(&recall)),
+            "I know: Mark drinks tea"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7166,7 +7280,9 @@ mod tests {
         let passes = model.passes.lock().unwrap().clone();
         assert_eq!(passes.len(), 2);
         assert!(passes[0].contains("(none)"));
-        assert!(passes[1].contains(&format!("<fact>{}</fact>", first[0])));
+        // The known fact shows with its date (ADR
+        // `a-fact-ends-what-it-makes-false`).
+        assert!(passes[1].contains("<fact>Mark | lives in | Paris ("));
         assert!(passes[1].contains(crate::facts::RULE));
 
         #[cfg(feature = "memory-cleanup")]
@@ -7175,8 +7291,12 @@ mod tests {
                 littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
             let left = stores.memory_left(10).unwrap();
             assert_eq!(left.len(), 1, "{left:?}");
-            assert_eq!(left[0].entry, first[0]);
-            assert_eq!(left[0].replaced_by.as_deref(), Some(second[0].as_str()));
+            let plain = |text: &str| littleguy_core::conflict::without_date(text);
+            assert_eq!(plain(&left[0].entry), first[0]);
+            assert_eq!(
+                left[0].replaced_by.as_deref().map(plain),
+                Some(second[0].clone())
+            );
         }
     }
 
@@ -7670,7 +7790,8 @@ mod tests {
         // The next op reads the block again, so it already holds the fact.
         let recall = daemon.handle_request(UID, request("r-2", "recall")).await;
         // The assertion prints no reply, so a failure logs no conversation.
-        assert!(reply_text(&recall).contains(&pass.facts[0]));
+        let said = littleguy_core::conflict::without_date(reply_text(&recall));
+        assert!(said.contains(&pass.facts[0]));
     }
 
     #[cfg(feature = "reflection")]
@@ -10218,6 +10339,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(feature = "held-memory")]
+    mod held;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     mod idle;
     // The test backend lives with the scripts, and the wake with the

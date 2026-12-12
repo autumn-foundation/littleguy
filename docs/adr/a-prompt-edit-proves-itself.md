@@ -159,8 +159,11 @@ edit to the held-out cases.
 
 **A model change measures the active edit again.** The skill evals queue
 re-runs on a model change. The same hook queues a prompt check: the
-held-out cases under the active overlay against `{}` on the new model.
-When the active overlay no longer has `gain` or `trim`, the Prompt tab
+held-out cases under the active overlay against a control on the new
+model. The control is the active overlay with only the prompt,
+guardrails and tool guidance reset to the config. Its skills and every
+other part stay the same. A `{}` control would also drop the skills
+(ADR 0013), so a skill could hide a prompt that no longer helps. When the active overlay no longer has `gain` or `trim`, the Prompt tab
 and the inbox say "this prompt edit no longer helps on <model>". They
 offer Roll back and Optimize again. lg never rolls back by itself.
 

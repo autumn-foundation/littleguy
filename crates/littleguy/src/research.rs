@@ -16,16 +16,28 @@ use autumn_harvest_agent::sampling::{
     PolicyAudit, PolicyChange, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore,
     ScorerRef,
 };
-use autumn_harvest_agent::{AgentHarness, AgentProfile, Answered, BoxFuture, SweepTool};
+use autumn_harvest_agent::{
+    AgentError, AgentHarness, AgentProfile, AgentStop, BoxFuture, FiniteF64, ScoreContext,
+    ScoreInput, Scorer, SweepTool, Verdict,
+};
 use littleguy_core::ResearchConfig;
 
 /// The agent kind of each source run.
 pub const RESEARCH_KIND: &str = "research";
 
-/// The system prompt of a source run.
+/// The system prompt of a source run. Each answer holds one claim and one
+/// verbatim quote, so the `grounded` scorer can check the copy (ADR
+/// `a-finding-quotes-its-source`). The engine keeps 512 bytes of a row,
+/// so the claim stays short and the quote stays under 240 characters.
 pub const RESEARCH_SYSTEM: &str = "You read one source and answer the instruction about it. \
-     Read the source with your tools. Answer in a few plain sentences, with no preamble. \
-     When you cannot read the source, say why in one sentence.";
+     Read the source with your tools. Answer with one short claim in plain sentences, with no \
+     preamble. Then copy the words of the source that back the claim, exactly as the source \
+     writes them, on a new line that starts with `> `: at least 3 words and at most 240 \
+     characters. Keep the whole answer under 500 bytes, so quote fewer characters of a \
+     script that takes several bytes a character. Quote only words that the source holds; never reword them. Claim only what \
+     the quote says, and leave out any detail that it does not hold. When the source does not \
+     answer the instruction, answer `Not in the source.` with no quote. When you cannot read \
+     the source, say why in one sentence.";
 
 /// Gives the assistant `profile` the `sweep` tool, and gives `harness` the
 /// research kind, its sampling policy and its scorer. With `workspace`, a
@@ -44,7 +56,7 @@ pub fn apply(
     let workspace = profile.workspace;
     let harness = harness
         .agent(item_profile(section, workspace))
-        .scorer(Arc::new(Answered::new()))
+        .scorer(Arc::new(Grounded))
         .sampling_policies(Arc::new(ConfigPolicies::new(section)));
     (harness, profile.sweep(setting))
 }
@@ -72,7 +84,7 @@ fn item_profile(section: &ResearchConfig, workspace: bool) -> AgentProfile {
 /// `untrusted_input`, because a source run reads outside text. `None` only
 /// when the engine refuses its own scorer id.
 fn setting(section: &ResearchConfig) -> Option<SweepTool> {
-    let scorer = ScorerRef::deterministic(Answered::ID)?;
+    let scorer = ScorerRef::deterministic(Grounded::ID)?;
     let ceiling = section
         .max_tokens_per_call
         .unwrap_or(std::num::NonZeroU32::MAX);
@@ -83,6 +95,76 @@ fn setting(section: &ResearchConfig) -> Option<SweepTool> {
         setting = setting.max_items(max.get());
     }
     Some(setting)
+}
+
+/// The scorer of a source run (ADR `a-finding-quotes-its-source`). It
+/// accepts a completed run whose answer quotes, word for word, a text that
+/// the run read, or that says the source does not answer. It calls no
+/// model, as ADR 0044 requires of a research scorer. It checks the copy
+/// only: the daemon has a judge grade the support after the op.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Grounded;
+
+impl Grounded {
+    /// The scorer id.
+    pub const ID: &'static str = "grounded";
+
+    /// The verdict on `input`.
+    #[must_use]
+    pub fn verdict(input: &ScoreInput) -> Verdict {
+        if input.stop != AgentStop::Completed {
+            return Verdict::reject("the source run did not complete");
+        }
+        if input.answer.trim().is_empty() {
+            return Verdict::reject("the answer is empty");
+        }
+        let mut texts = Vec::new();
+        for record in &input.tools {
+            texts.push(record.content.clone());
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&record.content) {
+                strings_in(&value, &mut texts);
+            }
+        }
+        let sources: Vec<&str> = texts.iter().map(String::as_str).collect();
+        match littleguy_core::quote::check(&input.answer, &sources) {
+            Ok(()) => Verdict::Score(FiniteF64::ONE),
+            Err(refusal) => Verdict::reject(refusal.reason()),
+        }
+    }
+}
+
+/// Adds each string in `value` to `out`. A tool result is often JSON, such
+/// as the `text` field of `web_fetch`. Its escapes hide quotes and line
+/// breaks, so the copy check reads the decoded strings too.
+fn strings_in(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strings_in(item, out);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for item in fields.values() {
+                strings_in(item, out);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+impl Scorer for Grounded {
+    fn id(&self) -> &str {
+        Self::ID
+    }
+
+    fn score<'a>(
+        &'a self,
+        input: &'a ScoreInput,
+        _cx: &'a ScoreContext<'_>,
+    ) -> BoxFuture<'a, Result<Verdict, AgentError>> {
+        Box::pin(std::future::ready(Ok(Self::verdict(input))))
+    }
 }
 
 /// The sampling policies of the config. The research kind runs single
@@ -217,7 +299,7 @@ mod tests {
             Some(8)
         );
         assert_eq!(set.item_bound(), 40);
-        assert_eq!(set.scorer.id.as_str(), Answered::ID);
+        assert_eq!(set.scorer.id.as_str(), Grounded::ID);
         assert!(set.flow_labels.contains(labels::UNTRUSTED_INPUT));
         let bare = setting(&section("")).unwrap();
         assert_eq!(
@@ -249,5 +331,75 @@ mod tests {
         assert_eq!(open.max_steps, u32::MAX, "no invented step bound");
         assert_eq!(open.max_total_tokens, None, "no invented token cap");
         assert!(!open.workspace);
+    }
+
+    fn input(answer: &str, stop: AgentStop, read: &[&str]) -> ScoreInput {
+        read.iter().fold(
+            ScoreInput::new("Read https://example.org", answer, stop),
+            |input, text| input.tool("web_fetch", *text),
+        )
+    }
+
+    const PAGE: &str = "{\"text\": \"The Kestrel bridge opened in 1932. It carries two lanes.\"}";
+
+    /// ADR `a-finding-quotes-its-source`: a row passes only with a quote
+    /// that the run read, or with "not in the source".
+    #[test]
+    fn the_grounded_scorer_checks_the_copy() {
+        let ok = Grounded::verdict(&input(
+            "It opened in 1932.\n> The Kestrel bridge opened in 1932.",
+            AgentStop::Completed,
+            &[PAGE],
+        ));
+        assert!(matches!(ok, Verdict::Score(_)), "{ok:?}");
+        let made_up = Grounded::verdict(&input(
+            "It opened in 1931.\n> The Kestrel bridge opened in 1931.",
+            AgentStop::Completed,
+            &[PAGE],
+        ));
+        assert!(matches!(made_up, Verdict::Reject(ref why) if why.contains("does not occur")));
+        let bare = Grounded::verdict(&input("It opened in 1932.", AgentStop::Completed, &[PAGE]));
+        assert!(matches!(bare, Verdict::Reject(ref why) if why.contains("no `> ` quote")));
+        let none = Grounded::verdict(&input("Not in the source.", AgentStop::Completed, &[PAGE]));
+        assert!(matches!(none, Verdict::Score(_)));
+        let stopped = Grounded::verdict(&input(
+            "It opened in 1932.\n> The Kestrel bridge opened in 1932.",
+            AgentStop::StepsExhausted,
+            &[PAGE],
+        ));
+        assert!(matches!(stopped, Verdict::Reject(_)));
+        let empty = Grounded::verdict(&input(" ", AgentStop::Completed, &[PAGE]));
+        assert!(matches!(empty, Verdict::Reject(_)));
+    }
+
+    /// A quote with quote marks or a line break passes against a JSON
+    /// tool result, whose escapes hide both.
+    #[test]
+    fn the_grounded_scorer_reads_the_strings_of_a_json_result() {
+        let page = "He said \"the tide turns at noon\" and left.\nThe bay is calm today.";
+        let result = serde_json::json!({ "url": "https://example.com", "text": page }).to_string();
+        assert!(
+            !result.contains("calm today.\nThe"),
+            "the raw result keeps escapes"
+        );
+        let quoted = Grounded::verdict(&input(
+            "Noon.\n> He said \"the tide turns at noon\" and left.",
+            AgentStop::Completed,
+            &[result.as_str()],
+        ));
+        assert!(matches!(quoted, Verdict::Score(_)), "{quoted:?}");
+        let across = Grounded::verdict(&input(
+            "Calm.\n> and left. The bay is calm",
+            AgentStop::Completed,
+            &[result.as_str()],
+        ));
+        assert!(matches!(across, Verdict::Score(_)), "{across:?}");
+    }
+
+    #[test]
+    fn the_source_prompt_asks_for_one_claim_and_one_quote() {
+        assert!(RESEARCH_SYSTEM.contains("`> `"));
+        assert!(RESEARCH_SYSTEM.contains("Not in the source."));
+        assert!(RESEARCH_SYSTEM.contains("240"));
     }
 }

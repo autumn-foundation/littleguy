@@ -303,7 +303,7 @@ impl Daemon {
                 }
             }
             Request::KeepSkillApart { draft } => {
-                if let Some(reason) = keep_apart(self.kit.stores.as_deref(), draft)? {
+                if let Some(reason) = keep_apart(self.kit.stores.as_deref(), &dir, draft)? {
                     return refused(reason);
                 }
             }
@@ -470,14 +470,25 @@ fn add_owner_skill(
 /// Returns an error when the memory store fails.
 fn keep_apart(
     stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
     draft: i64,
 ) -> Result<Option<String>> {
     use littleguy_stores::skill_drafts::KeepApart;
     let Some(stores) = stores else {
         return Ok(Some(format!("{draft} is not a variant that waits")));
     };
+    let shelf = skills::load(dir)?;
+    let kept: Vec<&str> = shelf
+        .skills
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .collect();
     Ok(
-        match stores.keep_skill_variant_apart(draft, jiff::Timestamp::now().as_millisecond())? {
+        match stores.keep_skill_variant_apart(
+            draft,
+            &kept,
+            jiff::Timestamp::now().as_millisecond(),
+        )? {
             KeepApart::Kept(name) => {
                 tracing::info!(skill = %name, "the owner kept a variant apart");
                 None
@@ -485,7 +496,7 @@ fn keep_apart(
             KeepApart::NotAVariant => Some(format!("{draft} is not a variant that waits")),
             KeepApart::NameTaken(name) => Some(format!(
                 "the variant cannot take the name `{name}`: it is empty, it is the skill that \
-                 it revises, or a waiting draft has it"
+                 it revises, or a kept skill or a waiting draft has it"
             )),
         },
     )

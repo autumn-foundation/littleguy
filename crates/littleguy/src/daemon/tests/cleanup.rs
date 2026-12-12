@@ -14,6 +14,8 @@ use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, StopReason, TokenUsage,
 };
 
+use littleguy_core::conflict::without_date;
+
 use super::*;
 
 /// The size of the `memory` block in this test.
@@ -120,15 +122,27 @@ async fn block(stores: &SqliteStores) -> autumn_harvest_agent::memory::MemoryBlo
     named(stores, "memory").await
 }
 
-/// The block `label` of the assistant.
+/// The block `label` of the assistant, with the date of each entry left
+/// out (ADR `a-fact-ends-what-it-makes-false`).
 async fn named(stores: &SqliteStores, label: &str) -> autumn_harvest_agent::memory::MemoryBlock {
     let scope = MemoryScope::new("agent:assistant/mark");
-    MemoryStore::load(stores, &scope)
+    let mut block = MemoryStore::load(stores, &scope)
         .await
         .unwrap()
         .into_iter()
         .find(|block| block.label == label)
-        .unwrap()
+        .unwrap();
+    block.entries = block
+        .entries
+        .iter()
+        .map(|entry| without_date(entry))
+        .collect();
+    block.labels = block
+        .labels
+        .into_iter()
+        .map(|(entry, labels)| (without_date(&entry), labels))
+        .collect();
+    block
 }
 
 /// Adds [`CAT`] and [`DOG`] to the block `label`, with no flow labels.
@@ -263,7 +277,8 @@ async fn a_full_block_and_a_refused_pass_lead_to_a_clean_up_that_frees_room() {
     let left = stores.memory_left(10).unwrap();
     assert_eq!(left.len(), 2, "{left:?}");
     let cat = left.iter().find(|left| left.entry == CAT).unwrap();
-    assert_eq!(cat.replaced_by.as_deref(), Some(PETS));
+    let replaced_by = cat.replaced_by.as_deref().map(without_date);
+    assert_eq!(replaced_by.as_deref(), Some(PETS));
     assert_eq!(cat.labels, vec![String::from(MAIL)]);
     let dog = left.iter().find(|left| left.entry == DOG).unwrap();
     assert_eq!(dog.replaced_by, None);

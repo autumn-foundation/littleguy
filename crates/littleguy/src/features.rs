@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 53] = [
+pub const ALL: [Feature; 55] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -157,6 +157,14 @@ pub const ALL: [Feature; 53] = [
         on: cfg!(feature = "fact-overwrite"),
     },
     Feature {
+        name: "held-memory",
+        on: cfg!(feature = "held-memory"),
+    },
+    Feature {
+        name: "fact-conflicts",
+        on: cfg!(feature = "fact-conflicts"),
+    },
+    Feature {
         name: "steady-window",
         on: cfg!(feature = "steady-window"),
     },
@@ -274,7 +282,7 @@ pub fn check(config: &Config) -> Result<()> {
 /// Each part of `config` that needs a feature: whether `config` uses it,
 /// its name in the config, and the feature.
 fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
-    vec![
+    [
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
             config
@@ -311,22 +319,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "host-code",
         ),
         (config.model.batches(), "[model] batch", "batch"),
-    ]
-    .into_iter()
-    .chain(capability_needs(config))
-    .collect()
-}
-
-/// The parts of `config` that need a capability feature, as [`needs`]
-/// lists them. The list is split in two, so each half stays short.
-fn capability_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
-    let optimize = config
-        .refine
-        .as_ref()
-        .is_some_and(RefineConfig::sets_optimize);
-    vec![
         (config.refine.is_some(), "[refine]", "refine"),
-        (optimize, "[refine.optimize]", "prompt-optimizer"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
@@ -336,6 +329,16 @@ fn capability_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> 
             "compaction",
         ),
         (config.research.is_some(), "[research]", "research"),
+    ]
+    .into_iter()
+    .chain(context_needs(config))
+    .collect()
+}
+
+/// The parts of `config` that shape the context or the memory and need a
+/// feature, as [`needs`] lists them.
+fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (config.clock == Some(true), "clock = true", "clock"),
         (
             config.mask_tool_results_over.is_some_and(|over| over > 0),
@@ -384,6 +387,30 @@ fn capability_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> 
             config.memory.embeddings.is_some(),
             "[memory.embeddings]",
             "openai",
+        ),
+    ]
+    .into_iter()
+    .chain(memory_needs(config))
+    .collect()
+}
+
+/// The memory keys that need a feature of their own.
+fn memory_needs(config: &Config) -> [(bool, &'static str, &'static str); 3] {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
+    [
+        (optimize, "[refine.optimize]", "prompt-optimizer"),
+        (
+            config.memory.outside.is_some(),
+            "[memory] outside",
+            "held-memory",
+        ),
+        (
+            config.memory.conflict_floor.is_some() || config.memory.conflict_checks.is_some(),
+            "[memory] conflict_floor and conflict_checks",
+            "fact-conflicts",
         ),
     ]
 }

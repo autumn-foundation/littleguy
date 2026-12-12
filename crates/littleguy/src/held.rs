@@ -430,7 +430,16 @@ impl Held {
         let pass = key.as_str().starts_with(PASS_KEY);
         let block = op.block().to_owned();
         let edit = match op {
-            MemoryOp::Add { text, .. } => HeldEdit::Add { text },
+            // A fact with the key of an entry replaces that entry below,
+            // so it waits as a replace. The owner then sees the entry it
+            // ends, and a keep fails when that entry changed meanwhile.
+            MemoryOp::Add { text, .. } => match &write.old_entry {
+                Some(old) => HeldEdit::Replace {
+                    old: old.clone(),
+                    text,
+                },
+                None => HeldEdit::Add { text },
+            },
             MemoryOp::Replace { old, text, .. } => HeldEdit::Replace {
                 old: write.old_entry.clone().unwrap_or(old),
                 text,
@@ -557,7 +566,25 @@ pub async fn keep(
         },
     };
     let scope = MemoryScope::new(entry.scope.clone());
-    let key = EditKey::new(format!("held:{id}"));
+    // The store keeps the answer of each edit key, an error too. The key
+    // names the state of the block, so a keep that failed on a full block
+    // runs again once the block changed or its limit grew.
+    let blocks = store
+        .load(&scope)
+        .await
+        .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
+    let state = blocks
+        .iter()
+        .find(|block| block.label == entry.block)
+        .map_or(0, |block| {
+            let mut text = format!("{}\n", block.limit_chars);
+            for line in &block.entries {
+                text.push_str(line);
+                text.push('\n');
+            }
+            crate::fnv::fnv1a(&text)
+        });
+    let key = EditKey::new(format!("held:{id}:{state:016x}"));
     store
         .apply(&scope, op, &key)
         .await

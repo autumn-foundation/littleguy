@@ -113,6 +113,23 @@ impl SqliteStores {
         })
     }
 
+    /// The block and text of each fact of `scope` that came into the
+    /// backlog after the check `id`, and still waits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn checks_after(&self, scope: &str, id: i64) -> Result<Vec<(String, String)>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT block, fact FROM fact_checks WHERE scope = ?1 AND id > ?2 ORDER BY id",
+            )?;
+            let rows =
+                statement.query_map(params![scope, id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// When the newest fact of `scope` came into the backlog, if any waits.
     ///
     /// # Errors

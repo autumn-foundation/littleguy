@@ -415,3 +415,90 @@ async fn the_parts_wrap_both_stores() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_held_same_key_fact_waits_as_a_replace_and_a_changed_target_fails_the_keep() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    kit.mark.see();
+    let newer = "mark | lives in | Peru [episodes: 1:s2]";
+    let _ = kit
+        .held(OutsidePolicy::Hold)
+        .apply(&scope(), add("memory", newer), &EditKey::new("r:1:2"))
+        .await;
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(
+        waiting[0].edit,
+        HeldEdit::Replace {
+            old: String::from(FACT),
+            text: String::from(newer)
+        },
+        "the owner sees the entry that the fact ends"
+    );
+    // A clean write changes the target while the proposal waits.
+    let replace = MemoryOp::Replace {
+        block: String::from("memory"),
+        old: String::from(FACT),
+        text: String::from("mark | lives in | Chile [episodes: 1:s3]"),
+    };
+    kit.inner
+        .apply(&scope(), replace, &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let stale = keep(&kit.record, store, waiting[0].id, &digest(&waiting[0]))
+        .await
+        .unwrap_err();
+    assert!(stale.contains("did not apply"), "{stale}");
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![String::from("mark | lives in | Chile [episodes: 1:s3]")],
+        "the newer fact stays"
+    );
+}
+
+#[tokio::test]
+async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
+    let kit = Kit::new();
+    kit.inner
+        .ensure_block(
+            &scope(),
+            autumn_harvest_agent::memory::MemoryBlock::new("memory", "", 12),
+        )
+        .await
+        .unwrap();
+    kit.inner
+        .apply(
+            &scope(),
+            add("memory", "aaaaaaaaaa"),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap();
+    kit.mark.see();
+    let _ = kit
+        .held(OutsidePolicy::Hold)
+        .apply(&scope(), add("memory", "bbbb"), &EditKey::new("r:1:2"))
+        .await;
+    let entry = kit.record.held_waiting().unwrap().remove(0);
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let full = keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap_err();
+    assert!(full.contains("did not apply"), "{full}");
+    let remove = MemoryOp::Remove {
+        block: String::from("memory"),
+        old: String::from("aaaaaaaaaa"),
+    };
+    kit.inner
+        .apply(&scope(), remove, &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap();
+    assert_eq!(kit.entries("memory").await, vec![String::from("bbbb")]);
+}

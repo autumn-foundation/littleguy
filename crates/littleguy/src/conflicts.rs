@@ -109,6 +109,20 @@ fn by_words(fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
         .collect()
 }
 
+/// Whether `candidate` may be older than `fact`, so the fact may end it.
+/// A candidate that came into the backlog after the fact, or that bears a
+/// later date, is newer. An older fact never ends a newer one.
+fn older(fact: &str, candidate: &Candidate, newer: &[(String, String)]) -> bool {
+    let queued_later = newer
+        .iter()
+        .any(|(block, text)| *block == candidate.block && *text == candidate.text);
+    let dated_later = match (conflict::date_of(fact), conflict::date_of(&candidate.text)) {
+        (Some(fact), Some(candidate)) => candidate > fact,
+        _ => false,
+    };
+    !queued_later && !dated_later
+}
+
 impl Checker {
     /// Checks the oldest facts of the backlog, at most [`Self::checks`].
     /// A model error stops the batch and leaves the rest for the next
@@ -154,8 +168,13 @@ impl Checker {
             // A later edit ended the fact, so there is nothing to check.
             return Ok(());
         }
+        let newer = self.record.checks_after(self.scope.as_str(), check.id)?;
         let scored = self.scored(&check.fact, &entries).await;
-        let candidates = self.candidates(&check.fact, scored);
+        let candidates = self
+            .candidates(&check.fact, scored)
+            .into_iter()
+            .filter(|candidate| older(&check.fact, candidate, &newer))
+            .collect::<Vec<_>>();
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         if !conflict::needs_call(count) {
             return Ok(());
@@ -170,7 +189,7 @@ impl Checker {
             let candidate = &candidates[place];
             let key = EditKey::new(format!("{CHECK_KEY}{}:{place}", check.id));
             if conflict::may_end(new_tagged, held::tagged(&candidate.text)) {
-                if self.end(candidate, &check.fact, &key).await {
+                if self.end(candidate, check, &key).await {
                     report
                         .ended
                         .push((candidate.text.clone(), check.fact.clone()));
@@ -264,7 +283,8 @@ impl Checker {
 
     /// Ends `candidate` for `fact`. Returns whether it ended. A failed end
     /// only logs: the entry stays, and the fact leaves the backlog.
-    async fn end(&self, candidate: &Candidate, fact: &str, key: &EditKey) -> bool {
+    async fn end(&self, candidate: &Candidate, check: &FactCheck, key: &EditKey) -> bool {
+        let fact = check.fact.as_str();
         #[cfg(feature = "aletheia")]
         let node = match &self.ranker {
             Ranker::Meaning(stores) => stores
@@ -293,9 +313,7 @@ impl Checker {
         }
         #[cfg(feature = "aletheia")]
         if let (Ranker::Meaning(stores), Some(node)) = (&self.ranker, node)
-            && let Err(error) = stores
-                .link_end(node, &self.scope, &candidate.block, fact)
-                .await
+            && let Err(error) = stores.link_end(node, &self.scope, &check.block, fact).await
         {
             tracing::warn!(%error, "an end has no ENDS edge");
         }

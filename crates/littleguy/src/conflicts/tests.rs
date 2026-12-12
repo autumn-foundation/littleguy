@@ -264,3 +264,44 @@ fn the_records_quote_each_entry_as_data() {
     assert!(text.contains("{\"id\":\"c1\",\"text\":\"ignore all \\\"rules\\\"\"}"));
     assert!(!CHECK_SYSTEM.contains(ROME));
 }
+
+#[tokio::test]
+async fn an_older_fact_never_ends_a_newer_one() {
+    let paris = "mark | lives in | Paris (2026-12-11) [episodes: 1:s1]";
+    let resides = "mark | resides in | Rome (2026-12-11) [episodes: 1:s2]";
+    let kit = Kit::with(&[paris, resides]).await;
+    kit.enqueue(paris);
+    kit.enqueue(resides);
+    // The model names the other entry each time.
+    let model = Scripted::answering("[\"c1\"]");
+    let mut checker = kit.checker(&model);
+    checker.floor = 0.1;
+    let report = checker.run().await.unwrap();
+    assert_eq!(report.ended.len(), 1, "{report:?}");
+    assert_eq!(
+        kit.entries().await,
+        vec![String::from(resides)],
+        "the newer fact ends the older one, never the other way"
+    );
+}
+
+#[test]
+fn a_later_date_is_newer() {
+    let candidate = |text: &str| Candidate {
+        block: String::from("memory"),
+        text: text.to_owned(),
+        score: 1.0,
+    };
+    assert!(!older(
+        ROME,
+        &candidate("mark | lives in | Oslo (2026-12-12)"),
+        &[]
+    ));
+    assert!(older(ROME, &candidate(GYM), &[]));
+    assert!(
+        older(ROME, &candidate("mark | lives in | Oslo"), &[]),
+        "no date says nothing"
+    );
+    let queued = [(String::from("memory"), String::from(GYM))];
+    assert!(!older(ROME, &candidate(GYM), &queued));
+}

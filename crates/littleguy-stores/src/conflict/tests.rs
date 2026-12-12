@@ -24,6 +24,12 @@ fn the_backlog_keeps_each_fact_once_oldest_first() {
     assert_eq!(due[0].at_ms, 1, "a second enqueue keeps the first");
     assert_eq!(stores.checks_due(SCOPE, 1).unwrap().len(), 1);
     assert_eq!(stores.newest_check(SCOPE).unwrap(), Some(3));
+    assert_eq!(
+        stores.checks_after(SCOPE, due[0].id).unwrap(),
+        vec![(String::from("memory"), String::from("d | e | f"))],
+        "only the newer fact of the same scope"
+    );
+    assert_eq!(stores.checks_after(SCOPE, due[1].id).unwrap(), Vec::new());
     assert_eq!(stores.check_failed(due[0].id).unwrap(), 1);
     assert_eq!(stores.check_failed(due[0].id).unwrap(), 2);
     stores.check_done(due[0].id).unwrap();

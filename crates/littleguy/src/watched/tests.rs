@@ -40,7 +40,7 @@ fn broken() -> Arc<dyn Tool> {
 fn watched_by(live: &Arc<Live>, tools: bool) -> mpsc::Receiver<Piece> {
     let (tx, rx) = mpsc::channel(8);
     if tools {
-        live.watch_tools("m-1", tx);
+        live.watch_tools("m-1", tx, None);
     } else {
         live.watch("m-1", tx);
     }

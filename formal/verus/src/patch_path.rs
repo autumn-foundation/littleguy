@@ -222,4 +222,45 @@ pub fn is_patch_path_bytes(p: &[u8]) -> (r: bool)
     r
 }
 
+/// What a path inside a folder is, read plainly: a patch path that may
+/// start with `.github`.
+pub open spec fn tree_path(p: Seq<u8>) -> bool {
+    p.len() >= 1 && (forall|i: int| 0 <= i < p.len() ==> #[trigger] local_ok(p, i))
+}
+
+// mirror: crates/littleguy-core/src/patch_path.rs is_tree_path_bytes
+pub fn is_tree_path_bytes(p: &[u8]) -> (r: bool)
+    requires
+        p@.len() < usize::MAX - 4,
+    ensures
+        // The kernel is exactly the plain reading of a path in a folder.
+        r <==> tree_path(p@),
+        // So an accepted path is relative,
+        r ==> p@[0] != 47,
+        // never names the .git folder,
+        r ==> (forall|i: int| 0 <= i < p@.len() && #[trigger] starts(p@, i) ==> !git_segment(p@, i)),
+        // and never names a `..` segment, which would leave the folder.
+        r ==> (forall|i: int| 0 <= i < p@.len() && #[trigger] starts(p@, i) ==> !dot_segment(p@, i)),
+        // A patch path is a path in a folder.
+        patch_path(p@) ==> r,
+{
+    let r =
+    // mirror-begin is_tree_path_bytes
+    !p.is_empty() && all_ok(p, 0)
+    // mirror-end is_tree_path_bytes
+    ;
+    proof {
+        if r {
+            assert(local_ok(p@, 0));
+            assert forall|i: int| 0 <= i < p@.len() && #[trigger] starts(p@, i) implies !dot_segment(p@, i) by {
+                assert(local_ok(p@, i));
+            }
+            assert forall|i: int| 0 <= i < p@.len() && #[trigger] starts(p@, i) implies !git_segment(p@, i) by {
+                assert(local_ok(p@, i));
+            }
+        }
+    }
+    r
+}
+
 } // verus!

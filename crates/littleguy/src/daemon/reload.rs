@@ -119,6 +119,10 @@ pub(super) struct Kit {
     pub(super) memory_down: Option<String>,
     /// The config that runs.
     pub(super) config: Config,
+    /// The window of the main model, found at start (ADR
+    /// `the-window-of-the-model-bounds-the-op`). `[model]` applies at the
+    /// next start, so it never changes in a process.
+    pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
     /// How often the daemon looks at the config file.
@@ -267,6 +271,10 @@ impl Kit {
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
         let tools = self.own_tools(config, tools)?;
+        // The files of an editor, in the op of an editor message (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.with(crate::editor::tools::tools(&self.live));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
@@ -287,6 +295,22 @@ impl Kit {
             .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
+    /// Shares with the skill tools the consolidation of `config` and the
+    /// tool calls of the run that drafts (ADR
+    /// `skills-consolidate-before-accept`).
+    #[cfg(feature = "skills")]
+    fn share_skill_context(&self, config: &Config) {
+        self.skills_dir.set_consolidate(config.skills.consolidate);
+        #[cfg(feature = "self-debug")]
+        {
+            let traces = std::sync::Arc::clone(self.live.traces());
+            self.skills_dir
+                .set_run_tools(std::sync::Arc::new(move |run_id: &str| {
+                    traces.tools_of(run_id)
+                }));
+        }
+    }
+
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
     /// wakes and skills, and its notes. Each lives in the memory store.
     ///
@@ -298,6 +322,8 @@ impl Kit {
         config: &Config,
         mut tools: crate::tools::Tools,
     ) -> Result<crate::tools::Tools> {
+        #[cfg(feature = "skills")]
+        self.share_skill_context(config);
         if config.tools.plans {
             tools = tools.with(crate::plans::tools(
                 &self.stores()?,
@@ -368,8 +394,26 @@ impl Kit {
             let mirror = None;
             tools = tools.with(crate::notes::tools(&self.stores()?, mirror));
         }
-        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         #[cfg(feature = "aletheia")]
+        {
+            tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// Adds `recall`, and `connect` where the build has it, when memory is
+    /// on and the AletheiaDB store is open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "aletheia")]
+    fn memory_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         if config.memory.enabled
             && let Some(aletheia) = self.aletheia.clone()
         {
@@ -682,7 +726,7 @@ impl Kit {
         let _ = config;
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
-        let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
@@ -721,9 +765,10 @@ impl Kit {
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
-        let models = self
+        let mut models = self
             .batching
             .models(Arc::clone(&self.model), stores.as_ref())?;
+        models.window = self.window;
         self.set_limits(config, stores.as_ref())?;
         let delivery = config
             .brief
@@ -788,6 +833,7 @@ impl Kit {
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
+                mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
                 tick_calls: calls,
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),
@@ -893,7 +939,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
 )]
 fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "compaction"))]
-    if config.compaction.is_some() {
+    if config.compaction.is_some_and(|section| section.enabled) {
         anyhow::bail!(crate::features::missing("[compaction]", "compaction"));
     }
     #[cfg(not(feature = "research"))]

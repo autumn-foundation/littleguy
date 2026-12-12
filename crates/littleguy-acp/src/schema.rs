@@ -92,12 +92,35 @@ pub enum StopReason {
     Cancelled,
 }
 
-/// The `initialize` request. The bridge reads only the version.
+/// The `initialize` request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeRequest {
     /// The newest version that the editor speaks.
     pub protocol_version: u16,
+    /// What the editor can do.
+    #[serde(default)]
+    pub client_capabilities: ClientCapabilities,
+}
+
+/// What the editor can do. The bridge reads only the file methods.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct ClientCapabilities {
+    /// The file methods of the editor.
+    #[serde(default)]
+    pub fs: FileSystemCapability,
+}
+
+/// The file methods of the editor.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSystemCapability {
+    /// Whether the editor offers `fs/read_text_file`.
+    #[serde(default)]
+    pub read_text_file: bool,
+    /// Whether the editor offers `fs/write_text_file`.
+    #[serde(default)]
+    pub write_text_file: bool,
 }
 
 /// The answer to `initialize`.
@@ -149,6 +172,9 @@ pub struct Implementation {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionRequest {
+    /// The folder of the session: an absolute path.
+    #[serde(default)]
+    pub cwd: String,
     /// The MCP servers of the editor. The bridge does not use them.
     #[serde(default)]
     pub mcp_servers: Vec<Value>,
@@ -160,6 +186,74 @@ pub struct NewSessionRequest {
 pub struct NewSessionResponse {
     /// The id of the new session.
     pub session_id: String,
+    /// The modes of the session.
+    pub modes: SessionModeState,
+}
+
+/// The modes of a session, and the one that it is in.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModeState {
+    /// The mode now.
+    pub current_mode_id: String,
+    /// Each mode.
+    pub available_modes: Vec<SessionMode>,
+}
+
+/// One mode of a session.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionMode {
+    /// The id.
+    pub id: String,
+    /// The name that the editor shows.
+    pub name: String,
+    /// What the mode does.
+    pub description: String,
+}
+
+/// The `session/set_mode` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeRequest {
+    /// The session.
+    pub session_id: String,
+    /// The mode.
+    pub mode_id: String,
+}
+
+/// The `fs/read_text_file` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadTextFileRequest {
+    /// The session.
+    pub session_id: String,
+    /// The absolute path.
+    pub path: String,
+    /// The first line, from 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The most lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The answer of the editor to `fs/read_text_file`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReadTextFileResponse {
+    /// The text.
+    pub content: String,
+}
+
+/// The `fs/write_text_file` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteTextFileRequest {
+    /// The session.
+    pub session_id: String,
+    /// The absolute path.
+    pub path: String,
+    /// The whole new text.
+    pub content: String,
 }
 
 /// The `session/prompt` request.
@@ -281,6 +375,16 @@ pub enum ToolCallContent {
     Content {
         /// The block.
         content: ContentBlock,
+    },
+    /// A change of a file, which the editor shows for review.
+    #[serde(rename_all = "camelCase")]
+    Diff {
+        /// The absolute path.
+        path: String,
+        /// The text before, or `None` for a new file.
+        old_text: Option<String>,
+        /// The text after.
+        new_text: String,
     },
 }
 

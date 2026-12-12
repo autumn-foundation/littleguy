@@ -127,6 +127,31 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
         })
 }
 
+/// The digest of the skills in `dir`, by name: each name, description,
+/// category and body. A prompt run pins it, so a skill that changes during
+/// the run ends the run rather than counts as a prompt edit (littleguy ADR
+/// `a-prompt-edit-proves-itself`). A missing folder has no skills.
+///
+/// # Errors
+///
+/// Returns an error when the folder does not read.
+#[cfg(feature = "prompt-optimizer")]
+pub fn skills_digest(dir: Option<&Path>) -> Result<String> {
+    let Some(dir) = dir.filter(|dir| dir.exists()) else {
+        return Ok(digest([]));
+    };
+    let mut skills = crate::skills::load(dir)?.skills;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(digest(skills.iter().flat_map(|skill| {
+        [
+            skill.name.as_bytes(),
+            skill.description.as_bytes(),
+            skill.category.as_deref().unwrap_or_default().as_bytes(),
+            skill.body.as_bytes(),
+        ]
+    })))
+}
+
 /// The basis of a run: the digest of the config of `settings` and of the
 /// skills in each folder of `dirs`, by name. The folders are the arms that
 /// the trials read, not the folder of the agent, which may change while
@@ -198,6 +223,11 @@ pub struct TrialSpec<'a> {
     pub max_steps: u32,
     /// The digest of the config that the run pinned.
     pub config: &'a str,
+    /// The overlay JSON that the trial runs under, for a trial of the
+    /// prompt optimizer. `None` runs the config profile.
+    pub overlay: Option<&'a str>,
+    /// Whether the trial keeps its trajectory, in ATIF.
+    pub trajectory: bool,
 }
 
 /// What one trial left.
@@ -216,6 +246,9 @@ pub struct TrialResult {
     /// The config copy no longer matched the run, so the trial did not
     /// start.
     pub stale: bool,
+    /// The trajectory of the trial in ATIF JSON, when the spec asked for
+    /// it and `lg run` wrote it.
+    pub trajectory: Option<String>,
 }
 
 /// Runs a trial. The process runner starts `lg run`. A test gives its own.
@@ -235,6 +268,16 @@ pub struct Link {
     copy: Option<ConfigCopy>,
     tx: watch::Sender<Settings>,
     rx: Option<watch::Receiver<Settings>>,
+    /// The settings of the prompt optimizer, which runs its trials the
+    /// same way (ADR `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    prompts: watch::Sender<crate::prompt_evals::Settings>,
+    /// The refine state of the prompt optimizer.
+    #[cfg(feature = "prompt-optimizer")]
+    brain: crate::prompt_evals::SharedBrain,
+    /// Whether the prompt optimizer started.
+    #[cfg(feature = "prompt-optimizer")]
+    prompts_started: bool,
 }
 
 impl std::fmt::Debug for Link {
@@ -262,6 +305,12 @@ impl Link {
             copy: None,
             tx,
             rx: Some(rx),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts: watch::channel(crate::prompt_evals::Settings::default()).0,
+            #[cfg(feature = "prompt-optimizer")]
+            brain: Arc::default(),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts_started: false,
         }
     }
 
@@ -297,6 +346,25 @@ impl Link {
             model: (self.label)(&config.model),
             config: self.config_digest(accepted),
         };
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            let prompts = crate::prompt_evals::Settings {
+                optimize: config
+                    .refine
+                    .as_ref()
+                    .map(littleguy_core::RefineConfig::optimize),
+                skills_dir: settings.skills_dir.clone(),
+                model: settings.model.clone(),
+                config: settings.config.clone(),
+            };
+            self.prompts.send_if_modified(|current| {
+                let changed = *current != prompts;
+                if changed {
+                    *current = prompts;
+                }
+                changed
+            });
+        }
         self.tx.send_if_modified(|current| {
             let changed = *current != settings;
             if changed {
@@ -304,6 +372,36 @@ impl Link {
             }
             changed
         });
+    }
+
+    /// Sets the refine state that the prompt optimizer reads, after each
+    /// open or reload of the `[refine]` section.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn set_brain(&self, brain: Option<Arc<dyn crate::prompt_evals::Brain>>) {
+        if let Ok(mut slot) = self.brain.write() {
+            *slot = brain;
+        }
+    }
+
+    /// Starts the prompt optimizer on `stores`, once.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn start_prompts(
+        &mut self,
+        stores: Arc<SqliteStores>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.prompts_started {
+            return None;
+        }
+        self.prompts_started = true;
+        let task = crate::prompt_evals::Task {
+            stores,
+            brain: Arc::clone(&self.brain),
+            trials: Arc::new(Process::new(self.launch.clone())),
+        };
+        Some(tokio::spawn(crate::prompt_evals::run_forever(
+            task,
+            self.prompts.subscribe(),
+        )))
     }
 
     /// Starts the eval task on `stores`, once.
@@ -525,6 +623,8 @@ async fn one_trial(
         timeout_secs: config.timeout_secs,
         max_steps: config.max_steps,
         config: &settings.config,
+        overlay: None,
+        trajectory: false,
     };
     let result = trials.run(spec).await;
     if result.stale {
@@ -835,6 +935,25 @@ impl Process {
             std::fs::write(&own, &text).with_context(|| format!("writing {}", own.display()))?;
             command.arg("--config").arg(own);
         }
+        let trajectory = place.0.join("trajectory.json");
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            if let Some(overlay) = spec.overlay {
+                let file = place.0.join("overlay.json");
+                std::fs::write(&file, overlay)
+                    .with_context(|| format!("writing {}", file.display()))?;
+                command.arg("--overlay").arg(file);
+            }
+            if spec.trajectory {
+                command.arg("--trajectory").arg(&trajectory);
+            }
+        }
+        // A build without the optimizer has no `--overlay` flag, so it
+        // refuses an overlay trial rather than run the config profile.
+        #[cfg(not(feature = "prompt-optimizer"))]
+        if spec.overlay.is_some() {
+            anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
+        }
         command
             .arg("--trial")
             .arg("--skills-dir")
@@ -883,6 +1002,11 @@ impl Process {
             tokens,
             usage: usage(db).await,
             stale: false,
+            trajectory: if spec.trajectory {
+                std::fs::read_to_string(&trajectory).ok()
+            } else {
+                None
+            },
         })
     }
 }

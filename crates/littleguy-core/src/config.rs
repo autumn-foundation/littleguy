@@ -15,6 +15,7 @@
 //!
 //! [compaction]
 //! at_percent = 80
+//! soft_percent = 60
 //! max_resets = 20
 //! notes_bytes = 8192
 //!
@@ -58,6 +59,9 @@
 //! memory_chars = 16000
 //! user_chars = 4000
 //! pass_episodes = 8
+//! outside = "hold"
+//! conflict_floor = 0.55
+//! conflict_checks = 20
 //!
 //! [brief]
 //! schedule = "30 7 * * 1-5"
@@ -207,11 +211,20 @@
 //! jumps by about half the window at a time. It is on by default. Set
 //! `steady_window = false` to send the whole window each time.
 //!
-//! The `[compaction]` section turns on compaction (ADR 0043). When a request
+//! Compaction is on by default (ADR 0043, ADR
+//! `the-window-of-the-model-bounds-the-op`). The `[compaction]` section
+//! changes its settings, and `enabled = false` turns it off. When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
 //! notes of at most `notes_bytes` bytes. Then the engine resets the window
 //! to the task and the notes. `max_resets` bounds the resets of one op. It
-//! has no bound by default.
+//! has no bound by default. At `soft_percent` of the cap, 60 by default,
+//! the mask of old tool results also moves inside a long op. 0 turns that
+//! off.
+//!
+//! `[model] window` gives the window of the main model in tokens. With no
+//! `max_request_bytes`, the request cap is three bytes for each token of
+//! the window. With no key, lg finds the window in the model list of
+//! OpenRouter or in its own table.
 //!
 //! The `[research]` section gives the assistant the `sweep` tool (ADR
 //! 0044). One call reads many sources, each in its own read-only `research`
@@ -366,6 +379,9 @@ pub enum ConfigError {
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
     ModelName(&'static str),
+    /// The window of the model is zero tokens.
+    #[error("model.window must be at least 1 token. Remove the key to look the window up")]
+    ModelWindow,
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
@@ -395,8 +411,19 @@ pub enum ConfigError {
     #[error("compaction.at_percent must be from 1 to 100, not {0}")]
     CompactionPercent(u8),
     /// The compaction allows no reset.
-    #[error("compaction.max_resets must be at least 1. Remove [compaction] to turn it off")]
+    #[error("compaction.max_resets must be at least 1. Set enabled = false to turn it off")]
     CompactionResets,
+    /// The soft mark is not under the reset mark.
+    #[error(
+        "compaction.soft_percent must be under at_percent ({at}), not {soft}. Give 0 to turn \
+         the soft mark off"
+    )]
+    CompactionSoft {
+        /// The soft mark, in percent.
+        soft: u8,
+        /// The reset mark, in percent.
+        at: u8,
+    },
     /// The notes bound is zero.
     #[error("compaction.notes_bytes must be at least 1")]
     CompactionNotes,
@@ -473,6 +500,12 @@ pub enum ConfigError {
     /// The judge of the research names no model.
     #[error("research.judge must name a model")]
     ResearchJudge,
+    /// The conflict floor is no share.
+    #[error("memory.conflict_floor must be from 0 to 1")]
+    ConflictFloor,
+    /// A pass may check no fact.
+    #[error("memory.conflict_checks must be at least 1")]
+    ConflictChecks,
     /// The embeddings section does not work.
     #[error("memory.embeddings.{0}")]
     Embeddings(&'static str),
@@ -514,6 +547,9 @@ pub enum ConfigError {
     /// A name in `[skills] catalog_keep` cannot be a skill name.
     #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
     SkillKeepName(String),
+    /// `[skills.consolidate] distinct_below` is out of its bounds.
+    #[error("skills.consolidate.distinct_below must be from 0 to 1000")]
+    SkillDistinctBound,
     /// A key of `[skills.evals]` is out of its bounds.
     #[error("skills.evals.{key} must be from {low} to {high}")]
     SkillEvalsBound {
@@ -1115,6 +1151,9 @@ pub struct RefineConfig {
     pub messages: u32,
     /// The part of the setup that a proposal edits.
     pub dimension: RefineDimension,
+    /// `[refine.optimize]` as written, or `None` when the config has no such
+    /// table. [`Self::optimize`] gives the settings that apply.
+    pub optimize: Option<OptimizeConfig>,
 }
 
 impl Default for RefineConfig {
@@ -1122,8 +1161,122 @@ impl Default for RefineConfig {
         Self {
             messages: DEFAULT_REFINE_MESSAGES,
             dimension: RefineDimension::default(),
+            optimize: None,
         }
     }
+}
+
+impl RefineConfig {
+    /// Whether the config has a `[refine.optimize]` table.
+    #[must_use]
+    pub const fn sets_optimize(&self) -> bool {
+        self.optimize.is_some()
+    }
+
+    /// The settings of the prompt optimizer: the table, or its defaults.
+    #[must_use]
+    pub fn optimize(&self) -> OptimizeConfig {
+        self.optimize.unwrap_or_default()
+    }
+}
+
+/// The prompt optimizer (ADR `a-prompt-edit-proves-itself`): runs that
+/// diagnose failed trials, write overlays and judge them on held-out
+/// cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptimizeConfig {
+    /// Whether runs may start.
+    pub on: bool,
+    /// Trials per arm per case, from 5 to 20.
+    pub trials: u32,
+    /// The candidates that one run writes, from 1 to 5.
+    pub k: u32,
+    /// How far a case mean must move to count as fixed or broken, in
+    /// percent of a full score.
+    pub margin_percent: u32,
+    /// The cap of one trial, in seconds.
+    pub timeout_secs: u64,
+    /// The tool rounds of one trial.
+    pub max_steps: u32,
+    /// The most trials of one run, or `None` for no bound (ADR 0034).
+    pub max_trials: Option<u32>,
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            trials: crate::skill_gate::MIN_TRIALS,
+            k: 3,
+            margin_percent: 10,
+            timeout_secs: 300,
+            max_steps: 20,
+            max_trials: None,
+        }
+    }
+}
+
+impl OptimizeConfig {
+    /// The margin in the units of a score, where a full score is 1000.
+    #[must_use]
+    pub const fn margin(&self) -> u32 {
+        self.margin_percent * 10
+    }
+}
+
+/// `[refine.optimize]`: the prompt optimizer (ADR
+/// `a-prompt-edit-proves-itself`).
+#[derive(Debug, Default, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawOptimize {
+    /// Whether runs may start. On by default.
+    on: Option<bool>,
+    /// Trials per arm per case, from 5 to 20. 5 by default.
+    trials: Option<u32>,
+    /// The candidate overlays that one run writes, one per diagnosed cause,
+    /// from 1 to 5. 3 by default.
+    k: Option<u32>,
+    /// How far a case mean must move to count as fixed or broken, in
+    /// percent of a full score, from 0 to 100. 10 by default.
+    margin_percent: Option<u32>,
+    /// The cap of one trial, in seconds. 300 by default.
+    timeout_secs: Option<u64>,
+    /// The tool rounds of one trial. 20 by default.
+    max_steps: Option<u32>,
+    /// The most trials of one run. No bound by default.
+    max_trials: Option<u32>,
+}
+
+/// Checks `[refine.optimize]`.
+fn optimize(raw: RawOptimize) -> Result<OptimizeConfig, ConfigError> {
+    let base = OptimizeConfig::default();
+    let bad = |text: &str| Err(ConfigError::Refine(format!("[refine.optimize] {text}")));
+    let trials = raw.trials.unwrap_or(base.trials);
+    if !(crate::skill_gate::MIN_TRIALS..=crate::skill_gate::MAX_TRIALS).contains(&trials) {
+        return bad("trials must be from 5 to 20");
+    }
+    let k = raw.k.unwrap_or(base.k);
+    if !(1..=5).contains(&k) {
+        return bad("k must be from 1 to 5");
+    }
+    let margin_percent = raw.margin_percent.unwrap_or(base.margin_percent);
+    if margin_percent > 100 {
+        return bad("margin_percent must be from 0 to 100");
+    }
+    let timeout_secs = raw.timeout_secs.unwrap_or(base.timeout_secs);
+    let max_steps = raw.max_steps.unwrap_or(base.max_steps);
+    if timeout_secs == 0 || max_steps == 0 || raw.max_trials == Some(0) {
+        return bad("timeout_secs, max_steps and max_trials must be 1 or more");
+    }
+    Ok(OptimizeConfig {
+        on: raw.on.unwrap_or(base.on),
+        trials,
+        k,
+        margin_percent,
+        timeout_secs,
+        max_steps,
+        max_trials: raw.max_trials,
+    })
 }
 
 /// The refine loop: proposals for the assistant profile, from its own
@@ -1135,6 +1288,9 @@ struct RawRefine {
     messages: Option<u32>,
     /// The part of the setup that a proposal edits.
     dimension: Option<RefineDimension>,
+    /// The prompt optimizer: runs that diagnose failed trials, write one
+    /// overlay per cause and judge it on held-out cases.
+    optimize: Option<RawOptimize>,
 }
 
 /// Checks the refine section.
@@ -1148,6 +1304,7 @@ fn refine(raw: RawRefine) -> Result<RefineConfig, ConfigError> {
     Ok(RefineConfig {
         messages,
         dimension: raw.dimension.unwrap_or_default(),
+        optimize: raw.optimize.map(optimize).transpose()?,
     })
 }
 
@@ -1247,6 +1404,13 @@ pub struct ModelConfig {
     /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
     /// OpenRouter, only.
     pub prefix_cache_ttl: Option<ModelCacheTtl>,
+    /// The context window of the main model, in tokens. With no
+    /// `max_request_bytes`, the request cap is three bytes for each token
+    /// (ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model
+    /// list of OpenRouter, then the table of lg. A model with no known
+    /// window keeps the engine cap of 2 MiB.
+    #[schemars(range(min = 1))]
+    pub window: Option<u64>,
 }
 
 /// How long the frozen system prompt stays in the cache of the provider,
@@ -1298,6 +1462,9 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         && !(1..=crate::batch_wait::MAX_WAIT_MINUTES).contains(&minutes)
     {
         return Err(ConfigError::BatchWait(minutes));
+    }
+    if raw.window == Some(0) {
+        return Err(ConfigError::ModelWindow);
     }
     Ok(ModelConfig {
         name: raw.name.map(|name| name.trim().to_owned()),
@@ -1431,6 +1598,33 @@ pub struct MemoryConfig {
     /// score. It has no default: a score of the hashing embedder and a
     /// score of a model embedder do not compare.
     pub recall_floor: Option<u16>,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from outside text (ADR `outside-text-is-held-apart`). `None` holds
+    /// it, as [`OutsidePolicy::Hold`] does. A build without the
+    /// `held-memory` feature refuses a set value.
+    pub outside: Option<OutsidePolicy>,
+    /// The similarity floor of a candidate that a new fact may make false,
+    /// in thousandths (ADR `a-fact-ends-what-it-makes-false`). `None` takes
+    /// 550. A build without the `fact-conflicts` feature refuses a set
+    /// value.
+    pub conflict_floor: Option<u16>,
+    /// The most facts of the backlog that one pass checks. `None` takes 20.
+    pub conflict_checks: Option<u32>,
+}
+
+/// What a memory write from outside text does (ADR
+/// `outside-text-is-held-apart`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OutsidePolicy {
+    /// The write waits for the owner, who keeps or drops it.
+    #[default]
+    Hold,
+    /// The write goes into the block with an ` [outside]` tag. A replace or
+    /// a remove of an entry with no tag still waits for the owner.
+    Tag,
+    /// The write goes into the block, as before the ADR.
+    Off,
 }
 
 /// The store of the memory blocks and the episode log.
@@ -1498,6 +1692,9 @@ impl Default for MemoryConfig {
             embeddings: None,
             history: DEFAULT_HISTORY,
             recall_floor: None,
+            outside: None,
+            conflict_floor: None,
+            conflict_checks: None,
         }
     }
 }
@@ -1549,6 +1746,18 @@ struct RawMemory {
     /// hashing embedder and of a model embedder do not compare, so pick it
     /// for the embedder in use.
     recall_floor: Option<f64>,
+    /// What a write to the `memory` or the `user` block does when it comes
+    /// from a conversation that read outside text: `hold` waits for the
+    /// owner, `tag` writes it with an ` [outside]` tag, `off` writes it as
+    /// before (ADR `outside-text-is-held-apart`). When unset, it holds.
+    outside: Option<OutsidePolicy>,
+    /// The similarity floor, from 0 to 1, of an older entry that a new
+    /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
+    /// check asks a model only about an entry over it. When unset, 0.55.
+    conflict_floor: Option<f64>,
+    /// The most new facts that the check after one consolidation pass
+    /// reads. The rest wait for the next pass. When unset, 20.
+    conflict_checks: Option<u32>,
 }
 
 /// An endpoint that speaks the OpenAI `/v1/embeddings` API.
@@ -1642,7 +1851,27 @@ fn memory(raw: RawMemory) -> Result<MemoryConfig, ConfigError> {
             Some(p) if (0.0..=1.0).contains(&p) => Some(crate::gate::thousandths(p)),
             Some(_) => return Err(ConfigError::RecallFloor),
         },
+        outside: raw.outside,
+        conflict_floor: raw.conflict_floor.map(floor).transpose()?,
+        conflict_checks: match raw.conflict_checks {
+            Some(0) => return Err(ConfigError::ConflictChecks),
+            checks => checks,
+        },
     })
+}
+
+/// The conflict floor in thousandths. Only a share from 0 to 1 works.
+fn floor(raw: f64) -> Result<u16, ConfigError> {
+    if !(0.0..=1.0).contains(&raw) {
+        return Err(ConfigError::ConflictFloor);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the share is from 0 to 1, so the thousandths fit"
+    )]
+    let permille = (raw * 1000.0).round() as u16;
+    Ok(permille)
 }
 
 /// A block size. The owner picks it and the model that pays for it, so
@@ -2033,13 +2262,31 @@ fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig
 /// The default percent of the request cap at which a reset is due.
 pub const DEFAULT_COMPACTION_PERCENT: u8 = 80;
 
+/// The fewest bytes of notes that a fitted compaction keeps. Under it, a
+/// save turn holds too little to be worth the reset.
+pub const MIN_FITTED_NOTES_BYTES: u32 = 1024;
+
+/// The default soft mark: the percent of the request cap at which the mask
+/// moves inside an op.
+///
+/// ADR `the-window-of-the-model-bounds-the-op` takes it from arXiv
+/// 2609.20804, which elides at 60% of the window and summarizes at 85%.
+pub const DEFAULT_SOFT_PERCENT: u8 = 60;
+
 /// The settings of compaction (ADR 0043). autumn-harvest runs it as a
 /// context reset (issue #2453).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionConfig {
+    /// Whether compaction runs. `enabled = false` turns it off. A build
+    /// without the `compaction` feature refuses a section that is on.
+    pub enabled: bool,
     /// A request that reaches this percent of the request cap makes a reset
     /// due. From 1 to 100.
     pub at_percent: u8,
+    /// A request that reaches this percent of the request cap moves the
+    /// mask of old tool results inside the op. `None` keeps the mask at the
+    /// end of each message. Under `at_percent`.
+    pub soft_percent: Option<u8>,
     /// The most resets of one op. `None` sets no bound (ADR 0034).
     pub max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
@@ -2047,6 +2294,33 @@ pub struct CompactionConfig {
 }
 
 impl CompactionConfig {
+    /// These settings under the request cap `cap`, or `None` when no save
+    /// turn fits.
+    ///
+    /// A derived cap of a small window can leave less room than the notes
+    /// ask for. The engine then resets with no save turn, and the op loses
+    /// its notes. So the notes shrink, down to [`MIN_FITTED_NOTES_BYTES`].
+    /// With less room, compaction is off.
+    ///
+    /// A request grows by whole tool rounds, so it passes the mark by more
+    /// than one byte. The notes take at most half of the room above the
+    /// mark. The other half takes the overshoot of the last round.
+    #[must_use]
+    pub fn fitted(self, cap: u64) -> Option<Self> {
+        let notice = crate::compaction::notice_bytes();
+        let due = crate::compaction::due_bytes(cap, self.at_percent);
+        let room = cap.saturating_sub(due).saturating_sub(u64::from(notice));
+        let half = u32::try_from(room / 2).unwrap_or(u32::MAX);
+        if self.notes_bytes <= half {
+            return Some(self);
+        }
+        let notes_bytes = half;
+        (notes_bytes >= MIN_FITTED_NOTES_BYTES).then_some(Self {
+            notes_bytes,
+            ..self
+        })
+    }
+
     /// The engine setting of this section.
     #[must_use]
     pub const fn context_reset(&self) -> autumn_harvest_agent::ContextReset {
@@ -2062,7 +2336,9 @@ impl CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             at_percent: DEFAULT_COMPACTION_PERCENT,
+            soft_percent: Some(DEFAULT_SOFT_PERCENT),
             max_resets: None,
             notes_bytes: autumn_harvest_agent::context_reset::DEFAULT_MAX_NOTES_BYTES,
         }
@@ -2074,9 +2350,15 @@ impl Default for CompactionConfig {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCompaction {
+    /// Whether compaction runs. It is on by default. `false` turns it off.
+    enabled: Option<bool>,
     /// A request that reaches this percent of the request cap makes a reset
     /// due. From 1 to 100.
     at_percent: Option<u8>,
+    /// A request that reaches this percent of the request cap moves the
+    /// mask of old tool results inside the op. 60 by default. 0 turns it
+    /// off. Under `at_percent`.
+    soft_percent: Option<u8>,
     /// The most resets of one op. When unset, it sets no bound (ADR 0034).
     max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
@@ -2110,6 +2392,30 @@ fn compaction(raw: &RawCompaction, cap: u64) -> Result<CompactionConfig, ConfigE
     if notes_bytes == 0 {
         return Err(ConfigError::CompactionNotes);
     }
+    // The default soft mark applies only under the reset mark. A soft mark
+    // that the owner writes must sit under it.
+    let soft_percent = match raw.soft_percent {
+        Some(0) => None,
+        Some(soft) if soft >= at_percent => {
+            return Err(ConfigError::CompactionSoft {
+                soft,
+                at: at_percent,
+            });
+        }
+        Some(soft) => Some(soft),
+        None => (DEFAULT_SOFT_PERCENT < at_percent).then_some(DEFAULT_SOFT_PERCENT),
+    };
+    let enabled = raw.enabled.unwrap_or(true);
+    if !enabled {
+        // A section that is off saves nothing, so its room does not count.
+        return Ok(CompactionConfig {
+            enabled,
+            at_percent,
+            soft_percent,
+            max_resets: raw.max_resets,
+            notes_bytes,
+        });
+    }
     let notice = crate::compaction::notice_bytes();
     if !crate::compaction::save_turn_fits(cap, at_percent, notes_bytes, notice) {
         return Err(ConfigError::CompactionRoom {
@@ -2119,7 +2425,9 @@ fn compaction(raw: &RawCompaction, cap: u64) -> Result<CompactionConfig, ConfigE
         });
     }
     Ok(CompactionConfig {
+        enabled,
         at_percent,
+        soft_percent,
         max_resets: raw.max_resets,
         notes_bytes,
     })
@@ -2256,6 +2564,28 @@ pub struct SkillsConfig {
     pub catalog_keep: Vec<String>,
     /// The evals that a draft must pass (ADR `a-skill-proves-its-gain`).
     pub evals: SkillEvalsConfig,
+    /// The gates that keep a library from variants (ADR
+    /// `skills-consolidate-before-accept`).
+    pub consolidate: SkillConsolidateConfig,
+}
+
+/// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillConsolidateConfig {
+    /// Whether the gates run. Off, a draft waits as it did before.
+    pub on: bool,
+    /// The overlap, from 0 to 1000, at or above which a draft is a
+    /// variant of a skill that the agent has.
+    pub distinct_below: u32,
+}
+
+impl Default for SkillConsolidateConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            distinct_below: 600,
+        }
+    }
 }
 
 /// The evals of a skill draft (ADR `a-skill-proves-its-gain`): each case
@@ -2324,6 +2654,46 @@ struct RawSkills {
     /// a gain: each case runs in fresh trials with the skill and without it.
     #[serde(default)]
     evals: RawSkillEvals,
+    /// The gates that keep the library of skills free of variants: a draft
+    /// that does what a kept skill does becomes a revision of it.
+    #[serde(default)]
+    consolidate: RawSkillConsolidate,
+}
+
+/// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillConsolidate {
+    /// Whether the gates run. Off, a draft waits as it did before. It is on
+    /// by default.
+    on: Option<bool>,
+    /// The overlap of the tools of two skills, from 0 to 1000, at or above
+    /// which a draft is a variant of a kept skill. It is 600 by default.
+    distinct_below: Option<u32>,
+}
+
+/// Checks `[skills]`.
+fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
+    Ok(SkillsConfig {
+        catalog_keep: skill_keep(raw.catalog_keep.as_ref())?,
+        catalog: raw.catalog,
+        evals: skill_evals(&raw.evals)?,
+        consolidate: skill_consolidate(&raw.consolidate)?,
+        dir: raw.dir.map(std::path::PathBuf::from),
+    })
+}
+
+/// Checks `[skills.consolidate]`.
+fn skill_consolidate(raw: &RawSkillConsolidate) -> Result<SkillConsolidateConfig, ConfigError> {
+    let base = SkillConsolidateConfig::default();
+    let distinct_below = raw.distinct_below.unwrap_or(base.distinct_below);
+    if distinct_below > crate::skill_overlap::FULL {
+        return Err(ConfigError::SkillDistinctBound);
+    }
+    Ok(SkillConsolidateConfig {
+        on: raw.on.unwrap_or(base.on),
+        distinct_below,
+    })
 }
 
 /// The evals of a skill draft (ADR `a-skill-proves-its-gain`).
@@ -4154,7 +4524,9 @@ pub struct Config {
     /// `the-window-moves-in-halves`). `None` is the default, which is on.
     /// A build without the `steady-window` feature refuses `Some(true)`.
     pub steady_window: Option<bool>,
-    /// Compaction, when the config has the section (ADR 0043).
+    /// The `[compaction]` section, when the config has one (ADR 0043).
+    /// With no section, compaction runs with its defaults: read
+    /// [`Self::compaction_settings`].
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
     pub research: Option<ResearchConfig>,
@@ -4253,6 +4625,32 @@ impl Config {
     pub fn mask_over(&self) -> Option<usize> {
         let over = self.mask_tool_results_over.unwrap_or(DEFAULT_MASK_OVER);
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
+    }
+
+    /// The settings of compaction: the `[compaction]` section, or its
+    /// defaults with no section, or `None` with `enabled = false` (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It does not read the
+    /// `compaction` feature: a build without it runs no compaction.
+    #[must_use]
+    pub fn compaction_settings(&self) -> Option<CompactionConfig> {
+        match self.compaction {
+            Some(section) if !section.enabled => None,
+            Some(section) => Some(section),
+            None => Some(CompactionConfig::default()),
+        }
+    }
+
+    /// The request cap in bytes, for a main model with a window of
+    /// `window_tokens` tokens: `max_request_bytes` when it is set, else
+    /// three bytes for each token of a known window, at most the engine
+    /// payload cap. `None` keeps the engine cap.
+    #[must_use]
+    pub fn request_cap(&self, window_tokens: Option<u64>) -> Option<u64> {
+        self.max_request_bytes.or_else(|| {
+            window_tokens.filter(|tokens| *tokens > 0).map(|tokens| {
+                crate::compaction::window_cap(tokens, crate::compaction::DEFAULT_REQUEST_CAP)
+            })
+        })
     }
 
     /// Whether the head of the window moves in halves: on unless
@@ -4390,12 +4788,7 @@ impl Config {
             memory,
             brief,
             heartbeat,
-            skills: SkillsConfig {
-                catalog_keep: skill_keep(raw.skills.catalog_keep.as_ref())?,
-                catalog: raw.skills.catalog,
-                evals: skill_evals(&raw.skills.evals)?,
-                dir: raw.skills.dir.map(std::path::PathBuf::from),
-            },
+            skills: skills_section(raw.skills)?,
             gate: raw.gate.map(gate::gate).transpose()?,
             tools: tools_section,
             sandbox: sandbox_section,
@@ -4585,6 +4978,30 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn skill_consolidation_is_on_at_600_and_bounded() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.consolidate, SkillConsolidateConfig::default());
+        assert!(none.skills.consolidate.on);
+        assert_eq!(none.skills.consolidate.distinct_below, 600);
+        let set = Config::parse(
+            "owner = \"mark\"\n[skills.consolidate]\non = false\ndistinct_below = 1000",
+        )
+        .unwrap();
+        assert_eq!(
+            set.skills.consolidate,
+            SkillConsolidateConfig {
+                on: false,
+                distinct_below: 1000,
+            }
+        );
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[skills.consolidate]\ndistinct_below = 1001"),
+            Err(ConfigError::SkillDistinctBound)
+        ));
+        assert!(Config::parse("owner = \"mark\"\n[skills.consolidate]\ncluster_at = 3").is_err());
     }
 
     #[test]
@@ -4890,8 +5307,37 @@ mod tests {
             Some(RefineConfig {
                 messages: 12,
                 dimension: RefineDimension::Dom,
+                optimize: None,
             })
         );
+    }
+
+    #[test]
+    fn the_optimize_table_is_read_with_its_defaults_and_bounds() {
+        let bare = Config::parse("owner = \"mark\"\n[refine]").unwrap();
+        let refine = bare.refine.unwrap();
+        assert_eq!(refine.optimize, None);
+        assert_eq!(refine.optimize(), OptimizeConfig::default());
+        assert_eq!(refine.optimize().max_trials, None, "no bound by default");
+        let set = Config::parse(
+            "owner = \"mark\"\n[refine.optimize]\ntrials = 7\nk = 2\nmax_trials = 400",
+        )
+        .unwrap();
+        let optimize = set.refine.unwrap().optimize.unwrap();
+        assert_eq!((optimize.trials, optimize.k), (7, 2));
+        assert_eq!(optimize.max_trials, Some(400));
+        assert_eq!(optimize.margin(), 100);
+        for bad in [
+            "trials = 4",
+            "trials = 21",
+            "k = 0",
+            "k = 6",
+            "margin_percent = 101",
+            "max_trials = 0",
+        ] {
+            let result = Config::parse(&format!("owner = \"mark\"\n[refine.optimize]\n{bad}"));
+            assert!(matches!(result, Err(ConfigError::Refine(_))), "{bad}");
+        }
     }
 
     #[test]
@@ -5416,8 +5862,23 @@ mod tests {
                 embeddings: None,
                 history: DEFAULT_HISTORY,
                 recall_floor: None,
+                outside: None,
+                conflict_floor: None,
+                conflict_checks: None,
             }
         );
+        let tag = Config::parse("owner = \"mark\"\n[memory]\noutside = \"tag\"").unwrap();
+        assert_eq!(tag.memory.outside, Some(OutsidePolicy::Tag));
+        let none = Config::parse("owner = \"mark\"\n[memory]\noutside = \"off\"").unwrap();
+        assert_eq!(none.memory.outside, Some(OutsidePolicy::Off));
+        assert!(Config::parse("owner = \"mark\"\n[memory]\noutside = \"drop\"").is_err());
+        let gate =
+            Config::parse("owner = \"mark\"\n[memory]\nconflict_floor = 0.6\nconflict_checks = 5")
+                .unwrap();
+        assert_eq!(gate.memory.conflict_floor, Some(600));
+        assert_eq!(gate.memory.conflict_checks, Some(5));
+        assert!(Config::parse("owner = \"mark\"\n[memory]\nconflict_floor = 1.5").is_err());
+        assert!(Config::parse("owner = \"mark\"\n[memory]\nconflict_checks = 0").is_err());
         let off = Config::parse("owner = \"mark\"\n[memory]\nhistory = 0").unwrap();
         assert_eq!(off.memory.history, 0, "zero turns the index off");
         let long = Config::parse("owner = \"mark\"\n[memory]\nhistory = 20000").unwrap();
@@ -6105,9 +6566,115 @@ mod tests {
     }
 
     #[test]
-    fn compaction_is_off_without_its_section() {
+    fn compaction_is_on_without_its_section() {
         let config = Config::parse("owner = \"mark\"").unwrap();
-        assert_eq!(config.compaction, None);
+        assert_eq!(config.compaction, None, "no section was written");
+        assert_eq!(
+            config.compaction_settings(),
+            Some(CompactionConfig::default()),
+            "the defaults run (ADR the-window-of-the-model-bounds-the-op)"
+        );
+    }
+
+    #[test]
+    fn enabled_false_turns_compaction_off() {
+        let config = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
+        assert!(config.compaction.is_some_and(|c| !c.enabled));
+        assert_eq!(config.compaction_settings(), None);
+        // A section that is off is not checked for room.
+        Config::parse("owner = \"mark\"\nmax_request_bytes = 100\n[compaction]\nenabled = false")
+            .unwrap();
+    }
+
+    #[test]
+    fn the_soft_mark_sits_under_the_reset() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
+        let bare = parse("[compaction]").unwrap();
+        assert_eq!(bare.compaction.unwrap().soft_percent, Some(60));
+        let off = parse("[compaction]\nsoft_percent = 0").unwrap();
+        assert_eq!(off.compaction.unwrap().soft_percent, None);
+        let set = parse("[compaction]\nat_percent = 90\nsoft_percent = 70").unwrap();
+        assert_eq!(set.compaction.unwrap().soft_percent, Some(70));
+        let low = parse("[compaction]\nat_percent = 50").unwrap();
+        assert_eq!(
+            low.compaction.unwrap().soft_percent,
+            None,
+            "no default over the reset"
+        );
+        for (at, soft) in [(80, 80), (80, 90), (50, 60)] {
+            assert!(
+                matches!(
+                    parse(&format!(
+                        "[compaction]\nat_percent = {at}\nsoft_percent = {soft}"
+                    )),
+                    Err(ConfigError::CompactionSoft { .. })
+                ),
+                "{soft} at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cap_follows_the_window_of_the_model() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.request_cap(None), None, "the engine cap stays");
+        assert_eq!(bare.request_cap(Some(0)), None);
+        assert_eq!(bare.request_cap(Some(200_000)), Some(600_000));
+        assert_eq!(
+            bare.request_cap(Some(1_000_000)),
+            Some(crate::compaction::DEFAULT_REQUEST_CAP),
+            "never over the payload cap of the engine"
+        );
+        let set = Config::parse("owner = \"mark\"\nmax_request_bytes = 500000").unwrap();
+        assert_eq!(
+            set.request_cap(Some(200_000)),
+            Some(500_000),
+            "the owner wins"
+        );
+    }
+
+    #[test]
+    fn the_notes_shrink_to_fit_a_small_window() {
+        let defaults = CompactionConfig::default();
+        let big = crate::compaction::window_cap(200_000, crate::compaction::DEFAULT_REQUEST_CAP);
+        assert_eq!(defaults.fitted(big), Some(defaults), "room enough");
+        // An 8k window: a 24 576 byte cap, due at 19 661 bytes.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = defaults.fitted(small).unwrap();
+        assert!(fitted.notes_bytes < defaults.notes_bytes);
+        assert!(crate::compaction::save_turn_fits(
+            small,
+            fitted.at_percent,
+            fitted.notes_bytes,
+            crate::compaction::notice_bytes()
+        ));
+        // A cap with no room for the least notes turns compaction off.
+        assert_eq!(defaults.fitted(2_000), None);
+    }
+
+    #[test]
+    fn fitted_notes_leave_headroom_past_the_mark() {
+        // A tool round overshoots the mark. The save turn must still fit.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = CompactionConfig::default().fitted(small).unwrap();
+        let due = crate::compaction::due_bytes(small, fitted.at_percent);
+        let notice = u64::from(crate::compaction::notice_bytes());
+        let notes = u64::from(fitted.notes_bytes);
+        let overshoot = small - due - notice - notes;
+        assert!(
+            overshoot >= notes,
+            "a request past the mark by {notes} bytes still saves: {overshoot}"
+        );
+    }
+
+    #[test]
+    fn the_window_of_the_model_is_read() {
+        let set = Config::parse("owner = \"mark\"\n[model]\nwindow = 128000").unwrap();
+        assert_eq!(set.model.window, Some(128_000));
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[model]\nwindow = 0"),
+            Err(ConfigError::ModelWindow)
+        ));
     }
 
     #[test]
@@ -6131,7 +6698,9 @@ mod tests {
         assert_eq!(
             section,
             CompactionConfig {
+                enabled: true,
                 at_percent: 70,
+                soft_percent: Some(60),
                 max_resets: Some(3),
                 notes_bytes: 4_000,
             }

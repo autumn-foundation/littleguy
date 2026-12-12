@@ -1074,11 +1074,20 @@ pub enum Piece {
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
+    /// Whether the editor reads files. An older bridge lends a folder
+    /// only to an editor that reads, so a missing field means it does.
+    #[serde(default = "reads_by_default")]
+    pub read: bool,
     /// Whether the editor writes files.
     pub write: bool,
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+}
+
+/// The `read` of an [`EditorFolder`] that does not say.
+const fn reads_by_default() -> bool {
+    true
 }
 
 /// A call of an op on the files of the editor.

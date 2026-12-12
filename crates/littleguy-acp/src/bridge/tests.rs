@@ -1111,3 +1111,27 @@ async fn a_cancel_kills_the_command_and_releases_its_terminal() {
         }
     }
 }
+
+/// An editor that runs commands but reads no files still lends its
+/// terminals, and no files.
+#[tokio::test]
+async fn an_editor_with_terminals_only_lends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default().stream(vec![Line::Response(reply("Hi."))]);
+    let mut editor = start(script.clone());
+    let caps = json!({"terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "hi").await;
+    editor.until(id).await;
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => {
+            assert!(folder.terminal);
+            assert!(!folder.read);
+            assert!(!folder.write);
+        }
+        other => panic!("no folder: {other:?}"),
+    }
+}

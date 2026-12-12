@@ -221,6 +221,9 @@ pub fn tools(live: &Arc<Live>, run: bool) -> Vec<Arc<dyn Tool>> {
 impl EditorTool {
     async fn read(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let folder = folder(&self.live, ctx)?;
+        if !folder.read {
+            return Err(refuse("this editor does not let the assistant read files"));
+        }
         let asked = input
             .get("path")
             .and_then(Value::as_str)
@@ -244,7 +247,7 @@ impl EditorTool {
 
     async fn edit(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let folder = folder(&self.live, ctx)?;
-        if !folder.write {
+        if !(folder.read && folder.write) {
             return Err(refuse("this editor does not let the assistant write files"));
         }
         let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).map_err(|e| {

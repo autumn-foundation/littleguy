@@ -193,4 +193,5 @@ the other way round: the gate knows nothing, so the draft stays and asks.
   of the daemon (`<db>.lock`) and never writes its conversation.
 - The gate for agent-written tests (a mutant-kill gate, as in @factory)
   is the same idea on another artifact. It needs a mutation tool in the
-  sandbox, so it is its own issue.
+  sandbox, so it has its own ADR:
+  [a test proves its kills](a-test-proves-its-kills.md).

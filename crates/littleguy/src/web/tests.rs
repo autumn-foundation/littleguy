@@ -808,6 +808,38 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
     assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
+/// A bridge behind a control plane sends the editor kinds to the owner
+/// hook (ADR `the-assistant-in-an-editor`).
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_at_once() {
+    let rig = rig(&owner_hooked()).await;
+    let call = r#"{"owner":"mark","request":{"kind":"editor_chat","message_id":"zed-s","text":"hi","editor":{"cwd":"/w","write":false}}}"#;
+    let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
+    streamed.assert_status(200);
+    streamed.assert_header_contains("content-type", super::hooks::NDJSON);
+    let body = streamed.text();
+    let kinds: Vec<String> = body
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["reply", "status"], "{body}");
+    // No call waits, and the answer does not wait for the loop.
+    let answer = r#"{"owner":"mark","request":{"kind":"editor_answer","call":"e-9","answer":{"kind":"missing"}}}"#;
+    let answered = owner_call(&rig.client, Some(OWNER_TOKEN), answer).await;
+    answered.assert_status(200);
+    assert!(
+        matches!(answer_of(&answered), Response::Error { message } if message.contains("e-9")),
+        "{}",
+        answered.text()
+    );
+}
+
 /// A config with public hooks and an owner hook token.
 fn owner_hooked() -> Config {
     let mut config = hooked("0.0.0.0:0");
@@ -879,7 +911,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0")
     );
     let ticked = rig
         .client
@@ -2380,7 +2412,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0"),
             "the {kind} read says what waits"
         );
     }

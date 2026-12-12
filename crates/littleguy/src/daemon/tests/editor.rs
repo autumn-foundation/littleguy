@@ -303,3 +303,71 @@ async fn an_editor_message_reads_a_file_through_the_editor() {
     let output = ended[0]["content"][0]["content"]["text"].as_str().unwrap();
     assert!(output.contains("unsaved notes"), "{output}");
 }
+
+/// A control plane reaches the editor tools through a handle, as the owner
+/// hook does: the pieces carry the editor call, and the answer goes beside
+/// the loop, which waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                write: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        let mut calls = Vec::new();
+        let answer = loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match piece {
+                live::Piece::EditorCall(call) => {
+                    let given = handle.editor_answer(
+                        &call.call,
+                        crate::protocol::EditorAnswer::Text {
+                            text: String::from("unsaved notes"),
+                        },
+                    );
+                    assert!(matches!(given, Response::Answered), "{given:?}");
+                    calls.push(call);
+                }
+                live::Piece::Answer(answer) => break answer,
+                _ => {}
+            }
+        };
+        let late = handle.editor_answer("e-404", crate::protocol::EditorAnswer::Missing);
+        stop_tx.send(()).unwrap();
+        (calls, answer, late, handle.side_status())
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (calls, answer, late, _status) = client.await.unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        matches!(&calls[0].op, crate::protocol::EditorOp::Read { path, .. } if path == "notes.txt"),
+        "{calls:?}"
+    );
+    assert!(
+        matches!(&answer, Response::Reply { text, .. } if text == "Read it."),
+        "{answer:?}"
+    );
+    assert!(matches!(late, Response::Error { .. }), "{late:?}");
+}

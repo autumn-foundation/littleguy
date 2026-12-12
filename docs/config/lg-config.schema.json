@@ -173,6 +173,15 @@
             "string",
             "null"
           ]
+        },
+        "window": {
+          "description": "The context window of the main model, in tokens. With no\n`max_request_bytes`, the request cap is three bytes for each token\n(ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model\nlist of OpenRouter, then the table of lg. A model with no known\nwindow keeps the engine cap of 2 MiB.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -484,6 +493,14 @@
             "null"
           ]
         },
+        "enabled": {
+          "default": true,
+          "description": "Whether compaction runs. It is on by default. `false` turns it off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "max_resets": {
           "description": "The most resets of one op. When unset, it sets no bound (ADR 0034).",
           "format": "uint32",
@@ -497,6 +514,17 @@
           "default": 8192,
           "description": "The bound on the progress notes, in bytes.",
           "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "soft_percent": {
+          "default": 60,
+          "description": "A request that reaches this percent of the request cap moves the\nmask of old tool results inside the op. 60 by default. 0 turns it\noff. Under `at_percent`.",
+          "format": "uint8",
+          "maximum": 255,
           "minimum": 0,
           "type": [
             "integer",
@@ -1271,6 +1299,74 @@
       },
       "type": "object"
     },
+    "RawOptimize": {
+      "additionalProperties": false,
+      "description": "`[refine.optimize]`: the prompt optimizer (ADR\n`a-prompt-edit-proves-itself`).",
+      "properties": {
+        "k": {
+          "description": "The candidate overlays that one run writes, one per diagnosed cause,\nfrom 1 to 5. 3 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "margin_percent": {
+          "description": "How far a case mean must move to count as fixed or broken, in\npercent of a full score, from 0 to 100. 10 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_steps": {
+          "description": "The tool rounds of one trial. 20 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_trials": {
+          "description": "The most trials of one run. No bound by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether runs may start. On by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The cap of one trial, in seconds. 300 by default.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trials": {
+          "description": "Trials per arm per case, from 5 to 20. 5 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawOwnership": {
       "additionalProperties": false,
       "description": "The slot ownership store in zerg (ADR 0053).",
@@ -1424,6 +1520,17 @@
             "integer",
             "null"
           ]
+        },
+        "optimize": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawOptimize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The prompt optimizer: runs that diagnose failed trials, write one\noverlay per cause and judge it on held-out cases."
         }
       },
       "type": "object"

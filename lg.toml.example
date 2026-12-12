@@ -277,6 +277,13 @@ bind = "127.0.0.1:3004"
 # [refine]
 # messages = 40
 # dimension = "inv"                 ## "inv" (how it works) or "dom" (what it knows)
+## The prompt optimizer: `lg refine optimize` judges prompt edits on
+## held-out cases (ADR a-prompt-edit-proves-itself). On with [refine].
+# [refine.optimize]
+# trials = 5                        ## per arm per case, 5 to 20
+# k = 3                             ## edits per run, one per cause
+# margin_percent = 10               ## how far a case mean must move
+# max_trials = 400                  ## no bound by default
 
 ## A council of model calls that decides clean proposals for you
 ## (ADR 0027). A proposal from a run that read outside text still waits.

@@ -52,7 +52,9 @@ pub fn plan(git_ref: &str, sha: &str, files: &[String]) -> Vec<GhCall> {
         let mut create = strings(&["release", "create", tag]);
         create.extend(files.iter().cloned());
         create.extend(strings(&["--verify-tag", "--title", tag, "--notes"]));
-        create.push(format!("lg {tag} for Linux x86_64."));
+        create.push(format!(
+            "lg {tag} for Linux x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
+        ));
         return vec![call(create, false)];
     }
     Vec::new()
@@ -145,7 +147,9 @@ mod tests {
         assert!(!create.contains(&"--prerelease".to_owned()));
         assert_eq!(
             create.last().map(String::as_str),
-            Some("lg v0.4.0 for Linux x86_64.")
+            Some(
+                "lg v0.4.0 for Linux x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
+            )
         );
     }
 

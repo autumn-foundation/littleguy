@@ -3417,6 +3417,95 @@ impl Handle {
         receiver
     }
 
+    /// Sends an `editor_chat` or `editor_decide` as the owner, and returns
+    /// its pieces as the socket streams them: the text, the tool calls and
+    /// the editor calls, then the answer (ADR `the-assistant-in-an-editor`).
+    /// Another request answers as its one piece. The op runs to its end
+    /// even when the receiver goes.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_live(&self, request: Request) -> mpsc::Receiver<live::Piece> {
+        let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
+        let (request, watched) = match request {
+            Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor.clone());
+                let request = Request::EditorChat {
+                    message_id,
+                    text,
+                    editor,
+                };
+                (request, Some(watched))
+            }
+            // The editor of a decision goes to the reader only, as on the
+            // socket.
+            Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                editor,
+            } => {
+                let watched = (message_id.clone(), editor);
+                let request = Request::EditorDecide {
+                    message_id,
+                    id,
+                    approve,
+                    reason,
+                    editor: None,
+                };
+                (request, Some(watched))
+            }
+            other => (other, None),
+        };
+        if let (Some(live), Some((message_id, editor))) = (&self.live, &watched) {
+            live.watch_tools(message_id, pieces.clone(), editor.clone());
+        }
+        let handle = self.clone();
+        crate::sprite_task::spawn(
+            async move {
+                let answer = handle
+                    .ask(request)
+                    .await
+                    .unwrap_or_else(|error| Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                if let (Some(live), Some((message_id, _))) = (&handle.live, &watched) {
+                    live.forget(message_id);
+                }
+                let _ = pieces.send(live::Piece::Answer(answer)).await;
+            }
+            .in_current_span(),
+        );
+        receiver
+    }
+
+    /// Gives `answer` to the editor call `call` at once, beside the loop:
+    /// the loop waits for it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_answer(&self, call: &str, answer: crate::protocol::EditorAnswer) -> Response {
+        let given = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.answer(call, answer));
+        crate::editor::answered(given, call)
+    }
+
+    /// The status that the reads keep beside the loop. A hook that answers
+    /// beside the loop, such as an editor answer, sends it.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn side_status(&self) -> HookStatus {
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.status())
+            .unwrap_or_default()
+    }
+
     /// The next wake of the runtime and what waits for the owner.
     ///
     /// # Errors

@@ -11,6 +11,7 @@ publish = false
 smop = { version = "0.4.0", default-features = false, features = ["sh", "fs", "path", "env", "cli", "json"] }
 regex = "1"
 serde_json = { workspace = true }
+sha2 = "0.11"
 
 [lints]
 workspace = true

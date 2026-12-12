@@ -16,6 +16,19 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "sync"] }
 tracing = { workspace = true }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["http2", "rustls-no-provider"] }
+rustls = { version = "0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+[features]
+# The `lg-acp` binary: the bridge reaches an agent on a Sprite through
+# zerg over HTTPS, so it runs on Linux, macOS or Windows (zerg ADR
+# `an-editor-reaches-an-agent`). `lg acp` needs none of it.
+zerg = ["dep:reqwest", "dep:rustls", "tokio/rt-multi-thread"]
+
+[[bin]]
+name = "lg-acp"
+path = "src/bin/lg-acp.rs"
+required-features = ["zerg"]
 
 [dev-dependencies]
 proptest = { workspace = true }

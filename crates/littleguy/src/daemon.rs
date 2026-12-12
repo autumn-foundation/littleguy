@@ -1498,9 +1498,46 @@ impl Daemon {
             // The socket server streams `editor_chat`. Here it is a chat,
             // and only the owner may send one.
             #[cfg(feature = "acp")]
-            Request::EditorChat { message_id, text } => {
+            Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            } => {
+                let text = crate::editor::framed(&text, editor.as_ref());
                 self.chat_request(uid, message_id, text).await
             }
+            // The socket server streams `editor_decide`. The op that goes on
+            // is the first run that writes, so its editor calls reach the
+            // reader of this stream.
+            #[cfg(feature = "acp")]
+            Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                ..
+            } => {
+                let choice = if approve {
+                    crate::approvals::Choice::Approve
+                } else {
+                    crate::approvals::Choice::Deny(
+                        reason
+                            .unwrap_or_else(|| String::from(crate::approvals::DEFAULT_DENY_REASON)),
+                    )
+                };
+                self.live.begin(&message_id);
+                self.live.expect_first();
+                let answer = self.decide_and_resume(id, choice).await;
+                self.live.end();
+                answer
+            }
+            // The socket server answers an editor call at once, because the
+            // loop waits for it. This arm serves a caller of the loop.
+            #[cfg(feature = "acp")]
+            Request::EditorAnswer { call, answer } => Ok(crate::editor::answered(
+                self.live.answer(&call, answer),
+                &call,
+            )),
             #[cfg(feature = "acp")]
             Request::EditorCommand { line } => {
                 match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
@@ -1512,7 +1549,10 @@ impl Daemon {
                 }
             }
             #[cfg(not(feature = "acp"))]
-            Request::EditorChat { .. } | Request::EditorCommand { .. } => Ok(Response::Error {
+            Request::EditorChat { .. }
+            | Request::EditorCommand { .. }
+            | Request::EditorDecide { .. }
+            | Request::EditorAnswer { .. } => Ok(Response::Error {
                 message: String::from("this lg was built without editor support (feature acp)"),
             }),
             Request::Approve { id } => {
@@ -3993,14 +4033,14 @@ async fn answer_socket(
 }
 
 /// What a stream of a chat shows of its message.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Watch<'a> {
     /// The text of the message with this id.
     Text(&'a str),
     /// The text and the tool calls of the message with this id (ADR
     /// `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
-    Tools(&'a str),
+    Tools(&'a str, Option<crate::protocol::EditorFolder>),
 }
 
 async fn stream_chat(
@@ -4018,8 +4058,8 @@ async fn stream_chat(
             message_id
         }
         #[cfg(feature = "acp")]
-        Watch::Tools(message_id) => {
-            taps.watch_tools(message_id, pieces);
+        Watch::Tools(message_id, editor) => {
+            taps.watch_tools(message_id, pieces, editor);
             message_id
         }
     };
@@ -4076,6 +4116,8 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
         #[cfg(feature = "acp")]
         live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
+        #[cfg(feature = "acp")]
+        live::Piece::EditorCall(call) => Some(crate::protocol::Piece::EditorCall(call)),
         live::Piece::Answer(_) => None,
     }
 }
@@ -4150,13 +4192,47 @@ async fn serve_connection(
                 stream_chat(uid, request, watch, &tx, taps, &mut write).await?
             }
             #[cfg(feature = "acp")]
-            Ok(Request::EditorChat { message_id, text }) => {
+            Ok(Request::EditorChat {
+                message_id,
+                text,
+                editor,
+            }) => {
                 let request = Request::EditorChat {
                     message_id: message_id.clone(),
                     text,
+                    editor: editor.clone(),
                 };
-                let watch = Watch::Tools(&message_id);
+                let watch = Watch::Tools(&message_id, editor);
                 stream_chat(uid, request, watch, &tx, taps, &mut write).await?
+            }
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorDecide {
+                message_id,
+                id,
+                approve,
+                reason,
+                editor,
+            }) => {
+                let request = Request::EditorDecide {
+                    message_id: message_id.clone(),
+                    id,
+                    approve,
+                    reason,
+                    editor: None,
+                };
+                let watch = Watch::Tools(&message_id, editor);
+                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
+            }
+            // The loop waits for this answer, so it never queues there.
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorAnswer { call, answer }) => {
+                if reads.owner_uid() == Some(uid) {
+                    crate::editor::answered(taps.answer(&call, answer), &call)
+                } else {
+                    Response::Error {
+                        message: String::from("only the owner of the daemon may do that"),
+                    }
+                }
             }
             // A command answers at once when its request is a read.
             #[cfg(feature = "acp")]

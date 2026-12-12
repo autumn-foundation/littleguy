@@ -183,6 +183,21 @@ An op that an editor message starts gets the files of the editor:
   So it waits for a permission each time, it offers no `allow_always`,
   and `[editor] run` is off by default.
 
+A decision from the editor streams too, as an `editor_decide` request.
+After an approval the op goes on in another drive. Without a stream, it
+would find no editor, and an `editor_edit` that a flow rule held could
+never write. A decision on a busy call is the call of another message,
+so it goes as a plain `approve` or `deny`. An editor message starts with
+one line that names the folder and the tools that reach it, so the model
+knows which files are which.
+
+The bridge checks each path again on its own machine: the real path of
+the file, or of its nearest folder that exists, lies in the real path of
+the folder of the session. The daemon may run on a Sprite, where it
+cannot see a symbolic link of the laptop. In `ask` mode, an `editor_edit`
+shows each diff on its tool call and waits for one permission for the
+whole set. In `edit` mode, it writes at once.
+
 The daemon sends each editor call as a `Piece::EditorCall` line on the
 stream. The bridge does it and sends the result back with a new
 `editor_answer` request on a second connection. The tool waits up to 60
@@ -194,7 +209,10 @@ catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So
 a tick, a reflection or a colleague message never reaches the files of
 the owner. Each path must lie under the `cwd` of the session, after `..`
-and symbolic links resolve. A kernel checks that. Verus proves it, with a
+and symbolic links resolve. The kernel `is_tree_path` of
+`littleguy-core::patch_path` checks the path that the model gives: it is
+relative, and no segment is empty, `.`, `..` or `.git`. It is the patch
+path rule without the `.github` rule. Verus proves it, with a
 `verus_mirror` block.
 
 The files on a Sprite (`[projects]`) and the files of the editor are not

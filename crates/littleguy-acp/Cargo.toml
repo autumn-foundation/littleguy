@@ -19,6 +19,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+tempfile = { workspace = true }
 tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]

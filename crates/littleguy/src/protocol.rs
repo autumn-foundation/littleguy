@@ -101,6 +101,34 @@ pub enum Request {
         message_id: String,
         /// The text.
         text: String,
+        /// The folder of the editor, when it lends its files to the op.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editor: Option<EditorFolder>,
+    },
+    /// A decision on a call that waits, from an editor. It streams as
+    /// `editor_chat` does: the op goes on, and its editor calls reach the
+    /// editor that decided. Only the owner may.
+    EditorDecide {
+        /// The key of the stream, as the id of an editor message.
+        message_id: String,
+        /// The id of the approval.
+        id: i64,
+        /// Whether the owner approves the call.
+        approve: bool,
+        /// Why the owner refuses it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The folder of the editor, when it lends its files to the op.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editor: Option<EditorFolder>,
+    },
+    /// The result of a [`Piece::EditorCall`], from the editor. Only the
+    /// owner may.
+    EditorAnswer {
+        /// The id of the editor call.
+        call: String,
+        /// What the editor did.
+        answer: EditorAnswer,
     },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
@@ -990,6 +1018,87 @@ pub enum Piece {
     },
     /// A tool call starts or ends. Only an `editor_chat` gets it.
     Tool(ToolPiece),
+    /// The op asks the editor to read or write its files. The bridge does
+    /// it and sends an `editor_answer`.
+    EditorCall(EditorCall),
+}
+
+/// The folder that an editor lends to an op (ADR
+/// `the-assistant-in-an-editor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFolder {
+    /// The folder of the session, as the editor names it.
+    pub cwd: String,
+    /// Whether the editor writes files.
+    pub write: bool,
+}
+
+/// A call of an op on the files of the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorCall {
+    /// The id of this editor call, for the answer.
+    pub call: String,
+    /// The tool call that makes it, so the editor shows it there.
+    pub tool_call: String,
+    /// What to do.
+    pub op: EditorOp,
+}
+
+/// What an editor call does. Each path is relative to the folder of the
+/// editor, and the path kernel accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EditorOp {
+    /// Read a file, with the text that the editor has not saved.
+    Read {
+        /// The path.
+        path: String,
+        /// The first line, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        /// The most lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Write files, all or none. Each one shows as a diff.
+    Write {
+        /// The files.
+        files: Vec<FileWrite>,
+    },
+}
+
+/// One file that an editor call writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWrite {
+    /// The path.
+    pub path: String,
+    /// The text before, or `None` for a new file.
+    #[serde(default)]
+    pub old: Option<String>,
+    /// The text after.
+    pub new: String,
+}
+
+/// What the editor did with an editor call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditorAnswer {
+    /// The text of a read.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// The file of a read does not exist.
+    Missing,
+    /// The write is done.
+    Done,
+    /// The owner refused the write in the editor.
+    Refused,
+    /// The call failed.
+    Failed {
+        /// Why.
+        message: String,
+    },
 }
 
 /// What a tool call does now.
@@ -1278,6 +1387,8 @@ pub enum Response {
     },
     /// The seen mark is kept.
     Seen,
+    /// The editor call took the answer.
+    Answered,
     /// The files of the assistant workspace, by path.
     Workspace {
         /// The files.

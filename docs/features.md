@@ -46,7 +46,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live (ADR `the-assistant-in-an-editor`). | `littleguy-acp` |
+| `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live and the files of the editor through `editor_read` and `editor_edit` (ADR `the-assistant-in-an-editor`). | `async-trait`, `axum`, `chrono`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `ahead` | yes | `lg ahead` and the Ahead page: one list of what wakes the assistant next, the booked wakes, the goal checks, the brief slots and the armed heartbeat, and whether that heartbeat spends a model call (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`. | none |
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, at every time, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |

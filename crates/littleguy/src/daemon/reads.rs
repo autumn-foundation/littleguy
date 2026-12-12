@@ -93,6 +93,17 @@ impl Reads {
         *self.now.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
     }
 
+    /// The uid of the owner, from the newest view. `None` before the first
+    /// view.
+    #[cfg(feature = "acp")]
+    pub fn owner_uid(&self) -> Option<u32> {
+        self.now
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|view| view.owner_uid)
+    }
+
     /// The status of a hook answer, from the newest view: the next wake as
     /// the loop last saw it, and the waiting counts read now. `None` before
     /// the first view.

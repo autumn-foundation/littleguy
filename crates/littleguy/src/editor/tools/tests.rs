@@ -1,0 +1,330 @@
+use std::sync::Arc;
+
+use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::protocol::{EditorAnswer, EditorFolder, EditorOp};
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        run_id: RunId::new("r"),
+        call_id: String::from("t-1"),
+        session_id: None,
+        step: 0,
+        workspace: None,
+    }
+}
+
+fn folder(write: bool) -> EditorFolder {
+    EditorFolder {
+        cwd: String::from("/w"),
+        write,
+    }
+}
+
+/// The taps of an editor op on `folder`, with its reader.
+fn attached(folder: Option<EditorFolder>) -> (Arc<Live>, mpsc::Receiver<Piece>) {
+    let live = Arc::new(Live::default());
+    let (tx, rx) = mpsc::channel(8);
+    live.watch_tools("m-1", tx, folder);
+    live.begin("m-1");
+    live.expect("r");
+    (live, rx)
+}
+
+fn tool(live: &Arc<Live>, name: &str) -> Arc<dyn Tool> {
+    tools(live)
+        .into_iter()
+        .find(|tool| tool.name() == name)
+        .unwrap()
+}
+
+/// An editor that answers each call with the next of `answers`, and keeps
+/// each op that it saw.
+fn editor(
+    live: &Arc<Live>,
+    mut rx: mpsc::Receiver<Piece>,
+    answers: Vec<EditorAnswer>,
+) -> tokio::task::JoinHandle<Vec<EditorOp>> {
+    let live = Arc::clone(live);
+    tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let mut answers = answers.into_iter().peekable();
+        while answers.peek().is_some() {
+            let Some(piece) = rx.recv().await else {
+                return seen;
+            };
+            if let Piece::EditorCall(call) = piece {
+                assert_eq!(call.tool_call, "t-1");
+                seen.push(call.op);
+                if let Some(answer) = answers.next() {
+                    assert!(live.answer(&call.call, answer));
+                }
+            }
+        }
+        seen
+    })
+}
+
+#[test]
+fn a_path_reads_relative_to_the_folder() {
+    assert_eq!(relative("/w", "src/a.rs").unwrap(), "src/a.rs");
+    assert_eq!(relative("/w", "./src/a.rs").unwrap(), "src/a.rs");
+    assert_eq!(relative("/w/", "/w/src/a.rs").unwrap(), "src/a.rs");
+    assert_eq!(relative("/w", "file:///w/src/a.rs").unwrap(), "src/a.rs");
+    assert_eq!(relative("/w", ".github/ci.yml").unwrap(), ".github/ci.yml");
+    assert_eq!(
+        relative("C:\\Users\\m\\p", "C:\\Users\\m\\p\\src\\a.rs").unwrap(),
+        "src/a.rs"
+    );
+    assert_eq!(
+        relative("C:\\Users\\m\\p", "src\\a.rs").unwrap(),
+        "src/a.rs"
+    );
+    for bad in [
+        "/etc/passwd",
+        "/wx/a.rs",
+        "../a.rs",
+        "src/../../a.rs",
+        ".git/config",
+        "",
+        "/w",
+        "a//b",
+    ] {
+        let error = relative("/w", bad).unwrap_err();
+        assert!(error.contains("not a file inside"), "{bad:?}: {error}");
+    }
+    assert!(
+        relative("/w", "a\\b").is_err(),
+        "a `\\` is no separator on Unix"
+    );
+}
+
+#[test]
+fn the_tools_read_and_write_with_outside_text() {
+    let live = Arc::new(Live::default());
+    let read = tool(&live, "editor_read");
+    let edit = tool(&live, "editor_edit");
+    assert_eq!(read.effect(), ToolEffect::ReadOnly);
+    assert_eq!(edit.effect(), ToolEffect::Write);
+    for tool in [read, edit] {
+        assert_eq!(tool.labels(), [labels::UNTRUSTED_INPUT.to_owned()]);
+        assert_ne!(tool.description(), "");
+        assert_eq!(tool.input_schema()["type"], "object");
+    }
+}
+
+#[tokio::test]
+async fn outside_an_editor_op_no_tool_reaches_a_file() {
+    for folder in [None, Some(folder(true))] {
+        let (live, _rx) = attached(folder.clone());
+        if folder.is_some() {
+            // A tick is another run than the op of the editor message.
+            live.expect("tick");
+        }
+        let error = tool(&live, "editor_read")
+            .execute(json!({"path": "a.rs"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no editor is attached"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_read_asks_the_editor_and_returns_its_text() {
+    let (live, rx) = attached(Some(folder(false)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Text {
+                text: String::from("unsaved"),
+            },
+            EditorAnswer::Missing,
+        ],
+    );
+    let read = tool(&live, "editor_read");
+    let out = read
+        .execute(
+            json!({"path": "/w/src/a.rs", "line": 3, "limit": 10}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, json!({"path": "src/a.rs", "text": "unsaved"}));
+    let missing = read
+        .execute(json!({"path": "b.rs"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(missing.to_string().contains("no file `b.rs`"));
+    for bad in [
+        json!({"path": "../x"}),
+        json!({}),
+        json!({"path": "a", "line": 0}),
+    ] {
+        assert!(read.execute(bad, &ctx()).await.is_err());
+    }
+    live.forget("m-1");
+    assert_eq!(
+        seen.await.unwrap(),
+        vec![
+            EditorOp::Read {
+                path: String::from("src/a.rs"),
+                line: Some(3),
+                limit: Some(10),
+            },
+            EditorOp::Read {
+                path: String::from("b.rs"),
+                line: None,
+                limit: None,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_edit_reads_each_file_applies_all_then_writes_once() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Text {
+                text: String::from("let a = 1;\n"),
+            },
+            EditorAnswer::Missing,
+            EditorAnswer::Done,
+        ],
+    );
+    let edit = tool(&live, "editor_edit");
+    let out = edit
+        .execute(
+            json!({"edits": [
+                {"path": ".github/a.rs", "old": "1", "new": "2"},
+                {"path": "new.rs", "create": "fn x() {}\n"},
+            ]}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["files"], json!([".github/a.rs", "new.rs"]));
+    assert!(out["diff"].as_str().unwrap().contains("+let a = 2;"));
+    let ops = seen.await.unwrap();
+    assert_eq!(ops.len(), 3);
+    assert_eq!(
+        ops[2],
+        EditorOp::Write {
+            files: vec![
+                FileWrite {
+                    path: String::from(".github/a.rs"),
+                    old: Some(String::from("let a = 1;\n")),
+                    new: String::from("let a = 2;\n"),
+                },
+                FileWrite {
+                    path: String::from("new.rs"),
+                    old: None,
+                    new: String::from("fn x() {}\n"),
+                },
+            ],
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_edit_that_does_not_apply_writes_nothing() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Text {
+                text: String::from("x x"),
+            },
+            EditorAnswer::Refused,
+        ],
+    );
+    let edit = tool(&live, "editor_edit");
+    let error = edit
+        .execute(
+            json!({"edits": [{"path": "a.rs", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("a.rs"), "{error}");
+    for bad in [
+        json!({"edits": [{"path": "a.rs", "delete": true}]}),
+        json!({"edits": [{"path": "../a.rs", "create": "x"}]}),
+        json!({"edits": []}),
+        json!({}),
+    ] {
+        assert!(edit.execute(bad, &ctx()).await.is_err());
+    }
+    live.forget("m-1");
+    assert_eq!(seen.await.unwrap().len(), 1, "only the read went out");
+}
+
+#[tokio::test]
+async fn a_refused_or_failed_write_is_an_error_and_a_reader_never_writes() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Missing,
+            EditorAnswer::Refused,
+            EditorAnswer::Missing,
+            EditorAnswer::Failed {
+                message: String::from("disk full"),
+            },
+        ],
+    );
+    let edit = tool(&live, "editor_edit");
+    let create = json!({"edits": [{"path": "n.rs", "create": "x"}]});
+    let refused = edit.execute(create.clone(), &ctx()).await.unwrap_err();
+    assert!(refused.to_string().contains("refused"));
+    let failed = edit.execute(create.clone(), &ctx()).await.unwrap_err();
+    assert!(failed.to_string().contains("disk full"));
+    let (live, _rx) = attached(Some(folder(false)));
+    let error = tool(&live, "editor_edit")
+        .execute(create, &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("does not let"));
+}
+
+#[tokio::test]
+async fn an_answer_for_no_call_is_refused() {
+    let live = Live::default();
+    assert!(!live.answer("e-9", EditorAnswer::Done));
+    match crate::editor::answered(false, "e-9") {
+        crate::protocol::Response::Error { message } => assert!(message.contains("e-9")),
+        other => panic!("not an error: {other:?}"),
+    }
+    assert_eq!(
+        crate::editor::answered(true, "e-9"),
+        crate::protocol::Response::Answered
+    );
+}
+
+#[test]
+fn a_long_read_is_cut_with_a_note() {
+    let long = "é".repeat(MAX_READ_CHARS + 3);
+    let cut_text = cut(&long, MAX_READ_CHARS);
+    assert!(cut_text.contains("[cut at"));
+    assert_eq!(cut("short", 10), "short");
+}
+
+/// The bridge bounds the permission prompt of an edit by less than the
+/// wait of the tool, so an edit that the owner allows late never lands
+/// after the tool gave up on it.
+#[test]
+fn an_edit_waits_longer_than_its_permission_prompt() {
+    assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
+    assert!(ANSWER_WAIT < WRITE_WAIT);
+}

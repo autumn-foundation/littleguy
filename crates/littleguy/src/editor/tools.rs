@@ -1,6 +1,7 @@
 //! The editor tools (ADR `the-assistant-in-an-editor`): `editor_read` and
 //! `editor_edit` act on the files of the editor that sent the message of
-//! the op.
+//! the op. `editor_run` runs a command in a terminal of that editor, when
+//! `[editor] run` turns it on.
 //!
 //! The daemon has no file of the editor. So each call goes to the bridge
 //! as a [`Piece::EditorCall`] on the stream of the editor message. The
@@ -29,6 +30,16 @@ use crate::protocol::{EditorAnswer, EditorCall, EditorFolder, EditorOp, FileWrit
 
 /// How long a tool waits for the editor.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
+/// How long `editor_run` waits for the editor: the owner decides, then
+/// the command runs up to the limit of the bridge.
+pub const RUN_WAIT: Duration = Duration::from_mins(15);
+
+/// The most characters of the output of a command that the model gets.
+pub const MAX_OUTPUT_CHARS: usize = 30_000;
+
+/// The longest command line, in characters.
+pub const MAX_COMMAND_CHARS: usize = 4_000;
 
 /// The most characters of a read that the model gets.
 pub const MAX_READ_CHARS: usize = 100_000;
@@ -87,6 +98,16 @@ pub fn relative(cwd: &str, path: &str) -> Result<String, String> {
 
 /// Sends `op` to the editor of the op of `ctx`, and waits for its answer.
 async fn ask(live: &Live, ctx: &ToolContext, op: EditorOp) -> Result<EditorAnswer, AgentError> {
+    ask_within(live, ctx, op, ANSWER_WAIT).await
+}
+
+/// Sends `op` as [`ask`] does, and waits up to `wait`.
+async fn ask_within(
+    live: &Live,
+    ctx: &ToolContext,
+    op: EditorOp,
+    wait: Duration,
+) -> Result<EditorAnswer, AgentError> {
     let (_, reader) = live
         .editor(ctx.run_id.as_str())
         .ok_or_else(|| refuse(NO_EDITOR))?;
@@ -100,7 +121,7 @@ async fn ask(live: &Live, ctx: &ToolContext, op: EditorOp) -> Result<EditorAnswe
         live.drop_call(&call);
         return Err(refuse("the editor went away"));
     }
-    let answer = tokio::time::timeout(ANSWER_WAIT, answer).await;
+    let answer = tokio::time::timeout(wait, answer).await;
     live.drop_call(&call);
     match answer {
         Ok(Ok(answer)) => Ok(answer),
@@ -114,6 +135,17 @@ fn folder(live: &Live, ctx: &ToolContext) -> Result<EditorFolder, AgentError> {
     live.editor(ctx.run_id.as_str())
         .map(|(folder, _)| folder)
         .ok_or_else(|| refuse(NO_EDITOR))
+}
+
+/// The last `max` characters of `text`, with a note when it was cut. The
+/// end of an output holds the result and the errors.
+fn tail(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let start = text.char_indices().nth(count - max).map_or(0, |(at, _)| at);
+    format!("[cut: the last {max} characters]\n{}", &text[start..])
 }
 
 /// `text`, cut to `max` characters, with a note when it was cut.
@@ -145,6 +177,7 @@ fn number(input: &Value, key: &str) -> Result<Option<u32>, AgentError> {
 enum Which {
     Read,
     Edit,
+    Run,
 }
 
 /// An editor tool.
@@ -155,16 +188,22 @@ pub struct EditorTool {
     labels: Vec<String>,
 }
 
-/// The editor tools, on the taps of `live`.
+/// The editor tools, on the taps of `live`. `editor_run` is one of them
+/// only when `run` is on (`[editor] run`).
 #[must_use]
-pub fn tools(live: &Arc<Live>) -> Vec<Arc<dyn Tool>> {
-    [Which::Read, Which::Edit]
+pub fn tools(live: &Arc<Live>, run: bool) -> Vec<Arc<dyn Tool>> {
+    let mut which = vec![Which::Read, Which::Edit];
+    if run {
+        which.push(Which::Run);
+    }
+    which
         .into_iter()
         .map(|which| {
             Arc::new(EditorTool {
                 which,
                 live: Arc::clone(live),
-                // A file of the editor holds text that anyone could write.
+                // A file of the editor, or the output of a command, holds
+                // text that anyone could write.
                 labels: vec![labels::UNTRUSTED_INPUT.to_owned()],
             }) as Arc<dyn Tool>
         })
@@ -273,11 +312,61 @@ impl EditorTool {
     }
 }
 
+impl EditorTool {
+    async fn run(&self, input: Value, ctx: &ToolContext) -> Result<Value, AgentError> {
+        let folder = folder(&self.live, ctx)?;
+        if !folder.terminal {
+            return Err(refuse("this editor offers no terminal"));
+        }
+        let command = input
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .ok_or_else(|| refuse("`command` is the program to run"))?
+            .to_owned();
+        let args: Vec<String> = match input.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(args) => serde_json::from_value(args.clone())
+                .map_err(|_| refuse("`args` is a list of strings"))?,
+        };
+        let chars =
+            command.chars().count() + args.iter().map(|a| a.chars().count() + 1).sum::<usize>();
+        if chars > MAX_COMMAND_CHARS {
+            return Err(refuse(format!(
+                "the command line holds {chars} characters, over {MAX_COMMAND_CHARS}"
+            )));
+        }
+        let op = EditorOp::Run { command, args };
+        match ask_within(&self.live, ctx, op, RUN_WAIT).await? {
+            EditorAnswer::Ran {
+                output,
+                truncated,
+                exit_code,
+                signal,
+                timed_out,
+            } => Ok(json!({
+                "exit_code": exit_code,
+                "signal": signal,
+                "timed_out": timed_out,
+                "output": tail(&output, MAX_OUTPUT_CHARS),
+                "output_cut": truncated || output.chars().count() > MAX_OUTPUT_CHARS,
+            })),
+            EditorAnswer::Refused => Err(refuse("the owner refused this command in the editor")),
+            EditorAnswer::Failed { message } => Err(refuse(message)),
+            other => Err(refuse(format!(
+                "the editor answered {other:?} to a command"
+            ))),
+        }
+    }
+}
+
 impl Tool for EditorTool {
     fn name(&self) -> &str {
         match self.which {
             Which::Read => "editor_read",
             Which::Edit => "editor_edit",
+            Which::Run => "editor_run",
         }
     }
 
@@ -294,6 +383,13 @@ impl Tool for EditorTool {
                  a new file {path, create}. The edits apply in order, all or none, and the \
                  editor shows each diff. Paths are relative to the folder of the editor. It \
                  never deletes a file. Works only while you answer a message from an editor."
+            }
+            Which::Run => {
+                "Run a command in a terminal of the editor that sent this message, in its \
+                 folder, on the machine of the owner. `command` is the program and `args` its \
+                 arguments; no shell reads them. The owner approves each command in the \
+                 editor. You get the exit code and the end of the output. Works only while \
+                 you answer a message from an editor."
             }
         }
     }
@@ -328,6 +424,14 @@ impl Tool for EditorTool {
                 },
                 "required": ["edits"],
             }),
+            Which::Run => json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["command"],
+            }),
         }
     }
 
@@ -340,6 +444,7 @@ impl Tool for EditorTool {
             match self.which {
                 Which::Read => self.read(input, ctx).await,
                 Which::Edit => self.edit(input, ctx).await,
+                Which::Run => self.run(input, ctx).await,
             }
         })
     }
@@ -348,6 +453,8 @@ impl Tool for EditorTool {
         match self.which {
             Which::Read => ToolEffect::ReadOnly,
             Which::Edit => ToolEffect::Write,
+            // A command runs outside every sandbox of littleguy.
+            Which::Run => ToolEffect::External,
         }
     }
 

@@ -253,7 +253,10 @@ impl Kit {
         // The files of an editor, in the op of an editor message (ADR
         // `the-assistant-in-an-editor`).
         #[cfg(feature = "acp")]
-        let tools = tools.with(crate::editor::tools::tools(&self.live));
+        let tools = tools.with(crate::editor::tools::tools(
+            &self.live,
+            config.editor.is_some_and(|editor| editor.run),
+        ));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");

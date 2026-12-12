@@ -637,6 +637,20 @@
       },
       "type": "object"
     },
+    "RawEditor": {
+      "additionalProperties": false,
+      "description": "The `[editor]` section as the file holds it.",
+      "properties": {
+        "run": {
+          "description": "Whether the assistant may run a command in a terminal of the editor\n(`editor_run`). The command runs on the machine of the editor,\noutside every sandbox, and the editor asks before each one. Off by\ndefault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawEmbeddings": {
       "additionalProperties": false,
       "description": "An endpoint that speaks the OpenAI `/v1/embeddings` API.",
@@ -2320,6 +2334,17 @@
         }
       ],
       "description": "The tenant database and its replica, when the config has the\nsection (ADR `durability`)."
+    },
+    "editor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawEditor"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What an editor may do for the assistant, when the config has the\nsection (ADR `the-assistant-in-an-editor`)."
     },
     "flow": {
       "$ref": "#/$defs/RawFlow",

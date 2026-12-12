@@ -87,6 +87,8 @@ pub struct Bridge<D> {
     reads: AtomicBool,
     /// Whether the editor writes files for the assistant.
     writes: AtomicBool,
+    /// Whether the editor runs commands in its terminals.
+    terminals: AtomicBool,
 }
 
 /// How a prompt goes on after a response.
@@ -216,6 +218,7 @@ impl<D: Daemon> Bridge<D> {
             made: AtomicU64::new(0),
             reads: AtomicBool::new(false),
             writes: AtomicBool::new(false),
+            terminals: AtomicBool::new(false),
         }
     }
 
@@ -236,6 +239,8 @@ impl<D: Daemon> Bridge<D> {
         self.reads.store(fs.read_text_file, Ordering::Relaxed);
         self.writes
             .store(fs.read_text_file && fs.write_text_file, Ordering::Relaxed);
+        self.terminals
+            .store(request.client_capabilities.terminal, Ordering::Relaxed);
         Reply::of(InitializeResponse {
             protocol_version: request.protocol_version.min(PROTOCOL_VERSION),
             agent_capabilities: AgentCapabilities {
@@ -304,6 +309,7 @@ impl<D: Daemon> Bridge<D> {
         (self.reads.load(Ordering::Relaxed) && !session.cwd.is_empty()).then(|| EditorFolder {
             cwd: session.cwd.clone(),
             write: self.writes.load(Ordering::Relaxed),
+            terminal: self.terminals.load(Ordering::Relaxed),
         })
     }
 

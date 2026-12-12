@@ -9,7 +9,8 @@ first" (2026-12-11): the bridge reaches the existing assistant first, and
 a fresh local agent (`lg acp --run`) comes after.
 Mark merged the design and said to build it (2026-12-11). Built: step 1
 (#291), step 2 (#295), step 3 (the owner hook streams the editor kinds,
-`lg-acp` reaches zerg, and the release ships it; zerg#167).
+`lg-acp` reaches zerg, and the release ships it; zerg#167), step 4
+(`editor_run` behind `[editor] run`).
 
 ## Context
 
@@ -181,10 +182,15 @@ An op that an editor message starts gets the files of the editor:
   the daemon applies the edits, and the bridge calls `fs/write_text_file`.
   The tool call carries each diff, so Zed shows it for review. It never
   deletes a file.
-- `editor_run` (later step): a command in a terminal of the editor. It
+- `editor_run` (`External`): a command in a terminal of the editor. It
   runs on the machine of the owner, outside every sandbox of littleguy.
-  So it waits for a permission each time, it offers no `allow_always`,
-  and `[editor] run` is off by default.
+  So it waits for a permission each time, in each mode, it offers no
+  `allow_always`, and `[editor] run` is off by default: without it the
+  tool does not exist. The bridge uses the ACP `terminal/*` methods only
+  when the editor offers `terminal`, shows the terminal on the tool call,
+  kills the command after 10 minutes, and releases the terminal. The tool
+  gives the model the exit code and the end of the output, as untrusted
+  input. No shell reads `command` and `args`.
 
 A decision from the editor streams too, as an `editor_decide` request.
 After an approval the op goes on in another drive. Without a stream, it

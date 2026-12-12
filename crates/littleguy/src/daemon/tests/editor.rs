@@ -328,6 +328,7 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
             editor: Some(crate::protocol::EditorFolder {
                 cwd: String::from("/w"),
                 write: false,
+                terminal: false,
             }),
         };
         let mut pieces = handle.editor_live(request);

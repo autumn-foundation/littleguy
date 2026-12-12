@@ -73,6 +73,9 @@ pub struct EditorFolder {
     pub cwd: String,
     /// Whether the editor writes files.
     pub write: bool,
+    /// Whether the editor runs commands in its terminals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 /// A call of an op on the files of the editor.
@@ -106,6 +109,15 @@ pub enum EditorOp {
         /// The files.
         files: Vec<FileWrite>,
     },
+    /// Run a command in a terminal of the editor, in the folder of the
+    /// session. The editor asks the owner first, each time.
+    Run {
+        /// The program.
+        command: String,
+        /// Its arguments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
 }
 
 /// One file that an editor call writes.
@@ -133,8 +145,25 @@ pub enum EditorAnswer {
     Missing,
     /// The write is done.
     Done,
-    /// The owner refused the write in the editor.
+    /// The owner refused the write or the command in the editor.
     Refused,
+    /// A command ran to its end, or to its time limit.
+    Ran {
+        /// The output of the terminal, maybe cut at its start.
+        output: String,
+        /// Whether the editor cut the output.
+        #[serde(default)]
+        truncated: bool,
+        /// The exit code, when the command exited.
+        #[serde(default)]
+        exit_code: Option<i64>,
+        /// The signal that ended the command, if any.
+        #[serde(default)]
+        signal: Option<String>,
+        /// Whether the bridge killed the command at its time limit.
+        #[serde(default)]
+        timed_out: bool,
+    },
     /// The call failed.
     Failed {
         /// Why.

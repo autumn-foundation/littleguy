@@ -219,7 +219,26 @@ pub async fn execute(
         cwd: line.cwd.display().to_string(),
         output_byte_limit: OUTPUT_LIMIT,
     };
-    let terminal = match peer.request("terminal/create", create).await {
+    // A cancel may drop this wait after the editor started the command.
+    // The terminal that comes then is killed and released at once.
+    let owner = session.to_owned();
+    let orphan: crate::rpc::Orphan = Box::new(move |peer, made| {
+        let made = made
+            .ok()
+            .and_then(|value| serde_json::from_value::<CreateTerminalResponse>(value).ok());
+        if let Some(made) = made {
+            let this = TerminalRequest {
+                session_id: owner,
+                terminal_id: made.terminal_id,
+            };
+            peer.request_and_forget("terminal/kill", &this);
+            peer.request_and_forget("terminal/release", &this);
+        }
+    });
+    let terminal = match peer
+        .request_or_else("terminal/create", create, orphan)
+        .await
+    {
         Ok(value) => match serde_json::from_value::<CreateTerminalResponse>(value) {
             Ok(made) => made.terminal_id,
             Err(error) => return failed(format!("the terminal does not parse: {error}")),

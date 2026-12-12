@@ -1135,3 +1135,43 @@ async fn an_editor_with_terminals_only_lends_them() {
         other => panic!("no folder: {other:?}"),
     }
 }
+
+/// A cancel before the editor says which terminal it made still kills
+/// that terminal and releases it, once its id comes.
+#[tokio::test]
+async fn a_cancel_while_the_terminal_is_made_kills_it_when_it_comes() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Run {
+            command: String::from("sleep"),
+            args: vec![String::from("600")],
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "wait").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    editor
+        .answer(&create, json!({"terminalId": "term-late"}))
+        .await;
+    let kill = editor.asked("terminal/kill").await;
+    assert_eq!(kill["params"]["terminalId"], "term-late");
+    let release = editor.asked("terminal/release").await;
+    assert_eq!(release["params"]["terminalId"], "term-late");
+}

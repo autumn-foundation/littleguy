@@ -6055,8 +6055,11 @@ mod tests {
             )
             .await;
         let answer = reply_text(&variant);
-        assert!(answer.contains("variant_of"), "{answer}");
-        assert!(answer.contains("fix-ci"), "{answer}");
+        assert!(
+            answer.contains("variant_of"),
+            "a revision of the kept skill"
+        );
+        assert!(answer.contains("fix-ci"), "the kept skill is named");
         let drafts = waiting_drafts(&mut daemon).await;
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].name, "fix-ci", "it revises the kept skill");
@@ -6068,8 +6071,7 @@ mod tests {
                 .variant_diff
                 .iter()
                 .any(|change| change.heading == "Steps" && change.change == "changed"),
-            "{:?}",
-            drafts[0].variant_diff
+            "the Steps section changed"
         );
 
         // The owner keeps it apart: it takes its own name again.
@@ -6099,8 +6101,7 @@ mod tests {
             .await;
         assert!(
             reply_text(&tie).contains("variant_of"),
-            "{}",
-            reply_text(&tie)
+            "a tie revises the kept skill"
         );
 
         // A retired skill is no rival any more, so the same steps now do
@@ -6117,7 +6118,10 @@ mod tests {
             .handle_request(UID, propose("v-4", "tend-ci", "1. Fetch."))
             .await;
         let refused = reply_text(&refused);
-        assert!(refused.contains("does what the waiting draft"), "{refused}");
+        assert!(
+            refused.contains("does what the waiting draft"),
+            "the waiting draft is named"
+        );
 
         // With no rival left, the steps make a new draft.
         let waiting = waiting_drafts(&mut daemon).await;
@@ -6131,8 +6135,7 @@ mod tests {
             .await;
         assert!(
             !reply_text(&fresh).contains("variant_of"),
-            "{}",
-            reply_text(&fresh)
+            "with no rival the draft is new"
         );
     }
 

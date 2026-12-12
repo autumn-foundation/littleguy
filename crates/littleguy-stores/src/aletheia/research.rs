@@ -26,7 +26,9 @@ use autumn_harvest_agent::memory::MemoryScope;
 use serde_json::Value;
 
 use super::edges::link;
-use super::graph::{EMBEDDING, FINDING, FROM, PAGE, find_all, join, props, text, vector};
+use super::graph::{
+    CONTRADICTS, EMBEDDING, FINDING, FROM, PAGE, find_all, join, patch, props, text, vector,
+};
 use super::mirror::EMBED_CHARS;
 use super::{AletheiaStores, agent, now_ms};
 
@@ -54,7 +56,42 @@ pub enum Learned {
         instruction: String,
         /// The answer of the item.
         answer: String,
+        /// The verbatim quote of the answer, from its `> ` lines (ADR
+        /// `a-finding-quotes-its-source`).
+        quote: Option<String>,
     },
+}
+
+/// A finding that the support pass has not graded yet (ADR
+/// `a-finding-quotes-its-source`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    /// The node id.
+    pub id: u64,
+    /// The id of the sweep call.
+    pub call: String,
+    /// The label of the item.
+    pub label: String,
+    /// The instruction of the call.
+    pub instruction: String,
+    /// The answer of the item, quote lines included.
+    pub answer: String,
+    /// The quote, when the answer had one.
+    pub quote: Option<String>,
+    /// The kept window of the page that the finding read, through its
+    /// `FROM` edge.
+    pub page: Option<String>,
+}
+
+/// The grade that the support pass gives a finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grade {
+    /// `full`, `partial`, `none`, `contradicted` or `unchecked`.
+    pub support: String,
+    /// What the quote leaves out, for `partial`.
+    pub missing: Option<String>,
+    /// A better quote from the kept page, which replaces the old one.
+    pub quote: Option<String>,
 }
 
 impl Learned {
@@ -117,13 +154,19 @@ impl Learned {
                 source,
                 instruction,
                 answer,
-            } => more.extend([
-                ("call", Value::from(call.clone())),
-                ("name", Value::from(label.clone())),
-                ("source", Value::from(source.clone())),
-                ("instruction", Value::from(instruction.clone())),
-                ("text", Value::from(answer.clone())),
-            ]),
+                quote,
+            } => {
+                more.extend([
+                    ("call", Value::from(call.clone())),
+                    ("name", Value::from(label.clone())),
+                    ("source", Value::from(source.clone())),
+                    ("instruction", Value::from(instruction.clone())),
+                    ("text", Value::from(answer.clone())),
+                ]);
+                if let Some(quote) = quote {
+                    more.push(("quote", Value::from(quote.clone())));
+                }
+            }
         }
         more
     }
@@ -230,6 +273,93 @@ impl AletheiaStores {
             .await
             .map_err(|e| agent(&e))
     }
+
+    /// The current findings of `scope` that the support pass has not
+    /// graded, oldest first, each with the kept page it read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn unchecked_findings(
+        &self,
+        scope: &MemoryScope,
+    ) -> Result<Vec<Unchecked>, AgentError> {
+        let scope = scope.as_str().to_owned();
+        self.db
+            .read(move |tx| {
+                let mut out = Vec::new();
+                for node in find_all(tx, FINDING, "scope", &scope)? {
+                    let ended = node
+                        .properties
+                        .get("ended_ms")
+                        .is_some_and(|v| !v.is_null());
+                    if ended || text(&node, "support").is_some() {
+                        continue;
+                    }
+                    let page = match tx.outgoing(node.id, Some(FROM))?.first() {
+                        Some(edge) => text(&tx.get_node(edge.target)?, "text"),
+                        None => None,
+                    };
+                    out.push(Unchecked {
+                        id: node.id,
+                        call: text(&node, "call").unwrap_or_default(),
+                        label: text(&node, "name").unwrap_or_default(),
+                        instruction: text(&node, "instruction").unwrap_or_default(),
+                        answer: text(&node, "text").unwrap_or_default(),
+                        quote: text(&node, "quote"),
+                        page,
+                    });
+                }
+                out.sort_by_key(|item| item.id);
+                Ok(out)
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
+    /// Writes `grade` on the finding `id`. A new quote replaces the old
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn grade_finding(&self, id: u64, grade: Grade) -> Result<(), AgentError> {
+        let _writer = self.writer.lock().await;
+        self.db
+            .write(move |tx| {
+                let mut more = vec![
+                    ("support", Value::from(grade.support)),
+                    ("missing", grade.missing.map_or(Value::Null, Value::from)),
+                ];
+                if let Some(quote) = grade.quote {
+                    more.push(("quote", Value::from(quote)));
+                }
+                tx.update_node(id, &patch(more))?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
+    /// Links the findings `a` and `b` with a `CONTRADICTS` edge and marks
+    /// both `disputed`. It picks no winner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn mark_contradiction(&self, a: u64, b: u64) -> Result<(), AgentError> {
+        let _writer = self.writer.lock().await;
+        self.db
+            .write(move |tx| {
+                link(tx, a, b, CONTRADICTS)?;
+                for id in [a, b] {
+                    tx.update_node(id, &patch(vec![("disputed", Value::Bool(true))]))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +405,7 @@ mod tests {
             source: source.to_owned(),
             instruction: "Say what each source says about tides.".to_owned(),
             answer: answer.to_owned(),
+            quote: littleguy_core::quote::split(answer).quote,
         }
     }
 
@@ -358,5 +489,96 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// ADR `a-finding-quotes-its-source`: a new finding waits for its
+    /// grade with its quote and page, a grade takes it off the list, and
+    /// recall shows the quote and the grade.
+    #[tokio::test]
+    async fn a_finding_keeps_its_quote_and_takes_its_grade() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let items = vec![
+            page(
+                "c1",
+                "https://tides.example/cove",
+                "High tide at the cove is at noon. It floods on spring tides.",
+            ),
+            finding(
+                "c2",
+                "cove",
+                "https://tides.example/cove",
+                "The cove floods at noon.\n> High tide at the cove is at noon.",
+            ),
+        ];
+        stores.keep_research(&scope(), items).await.unwrap();
+        let waiting = stores.unchecked_findings(&scope()).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        let item = &waiting[0];
+        assert_eq!(item.label, "cove");
+        assert_eq!(
+            item.quote.as_deref(),
+            Some("High tide at the cove is at noon.")
+        );
+        assert!(item.page.as_deref().unwrap().contains("spring tides"));
+        stores
+            .grade_finding(
+                item.id,
+                Grade {
+                    support: String::from("full"),
+                    missing: None,
+                    quote: Some(String::from(
+                        "High tide at the cove is at noon. It floods on spring tides.",
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+        let hits = stores
+            .recall(&recall("cove floods noon", vec![RecallKind::Finding]))
+            .await
+            .unwrap();
+        let grounding = hits[0].grounding.clone().unwrap();
+        assert_eq!(grounding.support.as_deref(), Some("full"));
+        assert!(
+            grounding.quote.unwrap().contains("spring tides"),
+            "the new quote"
+        );
+        assert!(!grounding.disputed);
+    }
+
+    /// Two findings that contradict get one edge and are both disputed.
+    #[tokio::test]
+    async fn a_contradiction_marks_both_findings() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let items = vec![
+            finding("c1", "cove", "a", "Noon.\n> High tide is at noon."),
+            finding("c1", "bay", "b", "Two.\n> High tide is at two."),
+        ];
+        stores.keep_research(&scope(), items).await.unwrap();
+        let waiting = stores.unchecked_findings(&scope()).await.unwrap();
+        stores
+            .mark_contradiction(waiting[0].id, waiting[1].id)
+            .await
+            .unwrap();
+        let hits = stores
+            .recall(&recall("high tide", vec![RecallKind::Finding]))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.grounding.as_ref().unwrap().disputed)
+        );
+        let edges = stores
+            .db
+            .read(move |tx| tx.outgoing(waiting[0].id, Some(CONTRADICTS)))
+            .await
+            .unwrap();
+        assert_eq!(edges.len(), 1);
     }
 }

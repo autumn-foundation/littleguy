@@ -832,6 +832,19 @@ pub struct RecallHit {
     pub undated: bool,
 }
 
+/// What the filter of a recall dropped (ADR
+/// `recall-drops-what-does-not-fit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallDropped {
+    /// The hits under `[memory] recall_floor`.
+    pub floor: u32,
+    /// The hits that the gate found did not fit the query.
+    pub gate: u32,
+    /// Whether the gate failed or ran late, so it dropped nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
 /// One open or answered idea.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeaEntry {
@@ -1352,6 +1365,10 @@ pub enum Response {
     Recalled {
         /// Each hit.
         hits: Vec<RecallHit>,
+        /// What the floor and the gate dropped (ADR
+        /// `recall-drops-what-does-not-fit`). `None` with no filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dropped: Option<RecallDropped>,
     },
     /// The health of the memory store.
     MemoryHealth {

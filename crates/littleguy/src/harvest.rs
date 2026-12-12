@@ -120,6 +120,7 @@ fn findings(call: &str, arguments: &Value, result: Value) -> Vec<Learned> {
             label: label.to_owned(),
             source: sources.get(label).copied().unwrap_or_default().to_owned(),
             instruction: instruction.to_owned(),
+            quote: littleguy_core::quote::split(&answer).quote,
             answer,
         })
         .collect()
@@ -150,8 +151,16 @@ fn answers<'a>(text: &str, labels: &[&'a str]) -> Vec<(&'a str, String)> {
 }
 
 /// Keeps the research of `transcript` in `stores`, in the background. A
-/// failure only logs: the next op hands the window over again.
-pub fn keep(stores: &Arc<AletheiaStores>, owner: &str, transcript: &[ChatMessage]) {
+/// failure only logs: the next op hands the window over again. With
+/// `judge`, the support pass then grades each new finding (ADR
+/// `a-finding-quotes-its-source`), in the same task, so it reads what the
+/// keep wrote.
+pub fn keep(
+    stores: &Arc<AletheiaStores>,
+    owner: &str,
+    transcript: &[ChatMessage],
+    judge: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
+) {
     let found = learned(transcript);
     if found.is_empty() {
         return;
@@ -162,8 +171,17 @@ pub fn keep(stores: &Arc<AletheiaStores>, owner: &str, transcript: &[ChatMessage
         match stores.keep_research(&scope, found).await {
             Ok(0) => {}
             Ok(count) => tracing::debug!(count, "kept research from the transcript"),
-            Err(error) => tracing::warn!(%error, "the research waits for the next op"),
+            Err(error) => {
+                tracing::warn!(%error, "the research waits for the next op");
+                return;
+            }
         }
+        #[cfg(feature = "research")]
+        if let Some(judge) = judge {
+            crate::support::pass(&stores, &scope, judge.as_ref()).await;
+        }
+        #[cfg(not(feature = "research"))]
+        drop(judge);
     });
 }
 
@@ -247,6 +265,7 @@ mod tests {
                     source: "https://tides.example/cove".into(),
                     instruction: "When is high tide?".into(),
                     answer: "Noon.\n\nIt floods on spring tides.".into(),
+                    quote: None,
                 },
                 Learned::Finding {
                     call: "s1".into(),
@@ -254,9 +273,39 @@ mod tests {
                     source: "https://tides.example/bay".into(),
                     instruction: "When is high tide?".into(),
                     answer: "Two in the afternoon.".into(),
+                    quote: None,
                 },
             ]
         );
+    }
+
+    /// ADR `a-finding-quotes-its-source`: a row with `> ` lines keeps its
+    /// quote apart.
+    #[test]
+    fn a_finding_keeps_the_quote_of_its_row() {
+        let transcript = vec![
+            call(
+                "s1",
+                SWEEP_TOOL,
+                json!({
+                    "instruction": "When is high tide?",
+                    "items": [{"label": "cove", "source": "https://tides.example/cove"}]
+                }),
+            ),
+            result(
+                "s1",
+                &sweep_result(
+                    "cove: Noon.\n> High tide at the cove is at noon.",
+                    &[("cove", true)],
+                ),
+            ),
+        ];
+        let found = learned(&transcript);
+        let [Learned::Finding { quote, answer, .. }] = found.as_slice() else {
+            panic!("one finding: {found:?}");
+        };
+        assert_eq!(quote.as_deref(), Some("High tide at the cove is at noon."));
+        assert!(answer.starts_with("Noon."));
     }
 
     #[test]

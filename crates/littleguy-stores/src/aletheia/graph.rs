@@ -55,6 +55,10 @@ pub const REPLACES: &str = "REPLACES";
 /// The label of the edge from a fact to the episode of the run that wrote
 /// it, and from a finding to the page it read.
 pub const FROM: &str = "FROM";
+/// A finding that contradicts another finding of the same sweep (ADR
+/// `a-finding-quotes-its-source`). The judge names the pair. It never
+/// picks a winner.
+pub const CONTRADICTS: &str = "CONTRADICTS";
 /// The label of the edge from an episode to the next episode of its scope.
 pub const NEXT: &str = "NEXT";
 

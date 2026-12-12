@@ -709,7 +709,18 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     if kit.config.memory.enabled
         && let Some(aletheia) = &kit.aletheia
     {
-        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript);
+        // The support pass of the findings (ADR `a-finding-quotes-its-source`)
+        // runs with `[research] support`, on the judge model.
+        #[cfg(feature = "research")]
+        let judge = kit
+            .config
+            .research
+            .as_ref()
+            .filter(|research| research.support)
+            .map(|_| Arc::clone(&kit.judge));
+        #[cfg(not(feature = "research"))]
+        let judge = None;
+        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript, judge);
     }
 }
 
@@ -949,6 +960,11 @@ pub struct Extras {
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub reviewer: Option<Arc<dyn AgentModel>>,
+    /// The model of the support judge of research findings, from
+    /// `[research] judge`. `None` takes the model of the assistant (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub judge: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1170,6 +1186,8 @@ impl Daemon {
             reviewer: extras.reviewer.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(all(feature = "research", feature = "aletheia"))]
+            judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -4782,7 +4800,7 @@ mod tests {
             limit: None,
             as_of: None,
         };
-        let Response::Recalled { hits } = daemon.handle_request(UID, ask.clone()).await else {
+        let Response::Recalled { hits, .. } = daemon.handle_request(UID, ask.clone()).await else {
             panic!("a recall");
         };
         assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
@@ -4791,7 +4809,10 @@ mod tests {
         daemon.publish();
         assert_eq!(
             daemon.reads().answer(UID, &ask).await,
-            Some(Response::Recalled { hits })
+            Some(Response::Recalled {
+                hits,
+                dropped: None
+            })
         );
         let stranger = daemon.handle_request(UID + 1, ask).await;
         assert!(

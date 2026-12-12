@@ -194,7 +194,7 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
         })),
         // A null bound is no bound of its own: the ceiling of the call
         // applies (ADR 0044).
-        "research": config.research.map(|section| json!({
+        "research": config.research.as_ref().map(|section| json!({
             "max_tokens_per_call": section.max_tokens_per_call.map(std::num::NonZeroU32::get),
             "max_tokens_per_item": section.max_tokens_per_item.map(std::num::NonZeroU32::get),
             "max_steps_per_item": section.max_steps_per_item.map(std::num::NonZeroU32::get),
@@ -202,6 +202,8 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_items": section.max_items.map(std::num::NonZeroU32::get),
             "warm_first": section.warm_first,
             "warm_wait_secs": section.warm_wait.as_secs(),
+            "support": section.support,
+            "judge": section.judge,
         })),
         "refine": config.refine.as_ref().map(|refine| json!({"messages": refine.messages})),
         "skills": {

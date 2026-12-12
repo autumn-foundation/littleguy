@@ -87,9 +87,9 @@ impl GateConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum RawBackend {
-    /// The Jev decision model of `TypeSafe`.
+    /// The Jev decision model of `TypeSafe`, over the network.
     Jev,
-    /// Shared words, with no network.
+    /// Shared words only. No key and no network.
     Words,
 }
 
@@ -97,45 +97,50 @@ pub(super) enum RawBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum RawKind {
-    /// The skills of the skills folder.
+    /// The skills in the skills folder.
     Skills,
-    /// The catalog tools, behind `execute_tool`.
+    /// The tools that are not always loaded (the tool catalog).
     Tools,
 }
 
-/// The context gate: before each message op, a fast decision model picks
-/// the skills and catalog tools that fit the message, and one line at the
-/// head of the message names them.
+/// The context gate. Before the agent answers a message, a fast decision
+/// model picks the few skills and tools that fit it, and a short note at
+/// the top of the message suggests them to the agent.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawGate {
-    /// Which gate answers: `jev` (the Jev model of `TypeSafe`) or `words`
-    /// (shared words, with no network). The default is `jev`.
+    /// Which model decides what fits each message. `jev` asks the Jev
+    /// model of `TypeSafe` over the network. `words` only matches shared
+    /// words, needs no key and works offline, but misses more. The default
+    /// is `jev`.
     backend: Option<RawBackend>,
-    /// The full URL of the Jev endpoint. The default is
-    /// `https://api.typesafe.ai/v1/systemone`. Through `OpenRouter`, it is
-    /// `https://openrouter.ai/api/alpha/decisions`, with the model
-    /// `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.
+    /// Where to send the Jev request. The default is `TypeSafe`,
+    /// `https://api.typesafe.ai/v1/systemone`. To go through `OpenRouter`
+    /// instead, use `https://openrouter.ai/api/alpha/decisions`, with the
+    /// model `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.
     url: Option<String>,
-    /// The Jev model. The default is `jev-latest`.
+    /// Which Jev model to ask. The default is `jev-latest`.
     model: Option<String>,
-    /// The house key that holds the `TypeSafe` API key. The default is
+    /// The name of the saved key that pays for Jev. The default is
     /// `TYPESAFE_API_KEY`.
     key_env: Option<String>,
-    /// The kinds that the gate picks from: `skills` and `tools`. The
-    /// default is both.
+    /// What the gate picks for each message: `skills`, `tools`, or both.
+    /// The default is both.
     kinds: Option<Vec<RawKind>>,
-    /// The probability that a piece needs, from 0 to 1. The default is 0.5.
+    /// How sure the gate must be that a skill or tool fits the message
+    /// before it suggests it, from 0 (always) to 1 (only when certain).
+    /// The default is 0.5.
     threshold: Option<f64>,
-    /// The most pieces of each kind in the line, from 1 to 16. The default
-    /// is 4.
+    /// The most skills, and the most tools, that one message can suggest,
+    /// from 1 to 16. The default is 4.
     max: Option<usize>,
-    /// The pieces of each kind that the line names even when none passes.
-    /// The default is 0.
+    /// Always suggest at least this many of the best-scoring skills, and
+    /// of tools, even when none clears the threshold. The default, 0,
+    /// suggests only the ones that clear it.
     at_least: Option<usize>,
-    /// How long the message waits for the gate, in milliseconds, up to
-    /// 30000. The default is 2000. A gate that does not answer in time
-    /// names nothing.
+    /// How long a message waits for the gate, in milliseconds, up to
+    /// 30000. The default is 2000. When the gate is late, the message
+    /// goes on with no suggestions.
     timeout_ms: Option<u64>,
 }
 

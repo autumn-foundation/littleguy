@@ -1565,6 +1565,9 @@ fn eval_log_doc(
                                 td {
                                     @if let (Some(draft), "no_gain", Some("no_gain")) = (run.draft, run.state.as_str(), run.draft_status.as_deref()) {
                                         (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                                        @if let Some(name) = &run.keeps_apart_as {
+                                            " " (skill_button("keep-apart", &draft.to_string(), &format!("Keep as a new skill, {name}")))
+                                        }
                                     }
                                 }
                             }

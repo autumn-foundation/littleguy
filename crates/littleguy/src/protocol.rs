@@ -554,6 +554,10 @@ pub struct EvalRunEntry {
     /// `accepted`, `declined` or `no_gain`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_status: Option<String>,
+    /// For a run of a variant, the name that it takes when the owner keeps
+    /// it apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_apart_as: Option<String>,
     /// The trials of each case, in the order of `evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,

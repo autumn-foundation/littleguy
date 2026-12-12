@@ -409,8 +409,10 @@ impl SqliteStores {
         })
     }
 
-    /// The owner keeps the waiting variant `id` as a new skill: it takes
-    /// back the name that the assistant gave it, and its evals run again.
+    /// The owner keeps the variant `id` as a new skill: it takes back the
+    /// name that the assistant gave it, waits again, and its evals run
+    /// again. A variant that found no gain as a revision may still gain as
+    /// a skill of its own, so it may be kept apart too.
     ///
     /// # Errors
     ///
@@ -420,7 +422,7 @@ impl SqliteStores {
             let Some((name, proposed, evals)) = tx
                 .query_row(
                     "SELECT name, proposed_name, evals FROM skill_drafts \
-                     WHERE id = ?1 AND status = 'draft' AND variant_of <> ''",
+                     WHERE id = ?1 AND status IN ('draft', 'no_gain') AND variant_of <> ''",
                     params![id],
                     |row| {
                         Ok((
@@ -444,8 +446,8 @@ impl SqliteStores {
                 return Ok(KeepApart::NameTaken(proposed));
             }
             tx.execute(
-                "UPDATE skill_drafts SET name = ?2, variant_of = '', proposed_name = '' \
-                 WHERE id = ?1",
+                "UPDATE skill_drafts SET name = ?2, variant_of = '', proposed_name = '', \
+                 status = 'draft' WHERE id = ?1",
                 params![id, proposed],
             )?;
             // A new skill asks another question than a revision: with it

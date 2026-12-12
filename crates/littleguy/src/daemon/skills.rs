@@ -627,6 +627,7 @@ fn eval_run_entry(
         created_ms: run.created_ms,
         finished_ms: run.finished_ms,
         draft_status: run.draft_status,
+        keeps_apart_as: run.keeps_apart_as,
         evals,
         cases,
     }
@@ -681,6 +682,7 @@ mod tests {
             created_ms: 0,
             finished_ms: None,
             draft_status: Some(String::from("draft")),
+            keeps_apart_as: None,
         }
     }
 

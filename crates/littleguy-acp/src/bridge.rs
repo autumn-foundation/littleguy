@@ -29,7 +29,9 @@ use crate::schema::{
     StopReason, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
 };
 use crate::text::{self, Answer};
-use crate::wire::{EditorFolder, Line, Piece, Request, Response, ToolPhase, ToolPiece};
+use crate::wire::{
+    EditorAnswer, EditorFolder, Line, Piece, Request, Response, ToolPhase, ToolPiece,
+};
 
 /// The prefix of each message id of the bridge. The history of the web
 /// and the CLI shows the turns whose id starts with `cli-`.
@@ -70,6 +72,8 @@ struct Session {
     mode: Mutex<Mode>,
     /// The message id of the stream that runs now, for a stop.
     streaming: Mutex<Option<String>>,
+    /// The editor call that the bridge does now, for a cancel.
+    calling: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -279,6 +283,7 @@ impl<D: Daemon> Bridge<D> {
             cwd: request.cwd.clone(),
             mode: Mutex::new(Mode::Ask),
             streaming: Mutex::new(None),
+            calling: Mutex::new(None),
         };
         self.sessions().insert(id.clone(), Arc::new(session));
         let mut reply = Reply::of(NewSessionResponse {
@@ -346,6 +351,19 @@ impl<D: Daemon> Bridge<D> {
             }
             StopReason::Cancelled
         };
+        // A cancel drops the editor call that the bridge did. The op waits
+        // for its answer, so it gets a refusal now.
+        let calling = session
+            .calling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(call) = calling {
+            let answer = EditorAnswer::Refused;
+            if let Err(error) = self.call(Request::EditorAnswer { call, answer }).await {
+                tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+            }
+        }
         Reply::of(PromptResponse { stop_reason: stop })
     }
 
@@ -502,7 +520,15 @@ impl<D: Daemon> Bridge<D> {
                 Line::Piece(Piece::EditorCall(call)) => {
                     let name = call.call.clone();
                     let cwd = PathBuf::from(&session.cwd);
+                    let calling = || {
+                        session
+                            .calling
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                    };
+                    *calling() = Some(name.clone());
                     let answer = files::run(peer, id, &cwd, session.mode(), call).await;
+                    calling().take();
                     let sent = self
                         .call(Request::EditorAnswer { call: name, answer })
                         .await?;

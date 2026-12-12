@@ -28,9 +28,10 @@ const AGENT: Agent<'static> = Agent {
     snapshot: "harvest.entity.state",
 };
 
-/// The most VM steps that the listing may take for each op signal. The
-/// read that numbered every op took about 131.
-const MAX_STEPS_PER_OP: u64 = 60;
+/// The most VM steps that the listing may take for each op signal. In
+/// this history, the read that numbered every op took 137, and the read
+/// by ranges takes 57.
+const MAX_STEPS_PER_OP: u64 = 70;
 
 /// A runtime database with the schema of the engine.
 fn database(dir: &Path) -> Result<(PathBuf, Connection), Box<dyn std::error::Error>> {

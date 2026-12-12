@@ -4311,6 +4311,7 @@ dependencies = [
  "getrandom 0.4.3",
  "harvest-camel",
  "jiff 1.0.2",
+ "littleguy-acp",
  "littleguy-channels",
  "littleguy-core",
  "littleguy-models",
@@ -4341,6 +4342,18 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "littleguy-acp"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

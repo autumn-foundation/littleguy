@@ -404,6 +404,60 @@ impl SqliteStores {
         })
     }
 
+    /// Pins the run `id` to `basis`, the digest of the skills folder and
+    /// the config that its trials run on. The first pin sets it, and the
+    /// same basis again holds. A run with trials on another basis must not
+    /// mix them with new ones: it ends `superseded`, keeps its trials for
+    /// the cap and the spend, and a fresh run waits under `reason`. Returns
+    /// whether the run goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn pin_eval_run_basis(
+        &self,
+        id: i64,
+        basis: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let found: Option<(Option<String>, bool)> = tx
+                .query_row(
+                    "SELECT basis, EXISTS (SELECT 1 FROM skill_trials t WHERE t.run = r.id) \
+                     FROM skill_eval_runs r WHERE id = ?1 AND state = 'running'",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((pinned, tried)) = found else {
+                return Ok(false);
+            };
+            if pinned.as_deref() == Some(basis) {
+                return Ok(true);
+            }
+            // A run with no trials yet, or from before the pin, takes the
+            // basis that it runs on now.
+            if pinned.is_none() || !tried {
+                tx.execute(
+                    "UPDATE skill_eval_runs SET basis = ?2 WHERE id = ?1",
+                    params![id, basis],
+                )?;
+                return Ok(true);
+            }
+            tx.execute(
+                "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
+                 SELECT subject, draft, name, ?2, evals, ?3 FROM skill_eval_runs WHERE id = ?1",
+                params![id, reason, now_ms],
+            )?;
+            tx.execute(
+                "UPDATE skill_eval_runs SET state = 'superseded', finished_ms = ?2 WHERE id = ?1",
+                params![id, now_ms],
+            )?;
+            Ok(false)
+        })
+    }
+
     /// Starts the queued run `id` with `trials` and `margin`. Returns
     /// whether it waited.
     ///
@@ -1312,5 +1366,62 @@ mod tests {
         let own = end_next(&stores, gain(), 14);
         let runs = stores.kept_skill_runs().unwrap();
         assert_eq!(runs.iter().map(|run| run.id).collect::<Vec<_>>(), [own]);
+    }
+
+    #[test]
+    fn a_run_with_trials_on_another_basis_starts_again() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(
+            !stores
+                .pin_eval_run_basis(run.id, "a", "basis changed", 11)
+                .unwrap(),
+            "not running"
+        );
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(
+            stores
+                .pin_eval_run_basis(run.id, "a", "basis changed", 11)
+                .unwrap()
+        );
+        // No trial yet, so a new basis just takes its place.
+        assert!(
+            stores
+                .pin_eval_run_basis(run.id, "b", "basis changed", 12)
+                .unwrap()
+        );
+        stores
+            .record_skill_trial(run.id, &trial(0, Arm::With, 1000, 13), &[])
+            .unwrap();
+        assert!(
+            stores
+                .pin_eval_run_basis(run.id, "b", "basis changed", 14)
+                .unwrap()
+        );
+        // A trial ran on "b", so "c" starts the run again.
+        assert!(
+            !stores
+                .pin_eval_run_basis(run.id, "c", "basis changed", 15)
+                .unwrap()
+        );
+        assert_eq!(
+            stores.eval_run(run.id).unwrap().unwrap().state,
+            "superseded"
+        );
+        assert_eq!(
+            stores.skill_trials_since(0).unwrap(),
+            1,
+            "its trial still counts"
+        );
+        let fresh = stores.draft_eval_run(draft).unwrap().unwrap();
+        assert_ne!(fresh.id, run.id);
+        assert_eq!(
+            (fresh.state.as_str(), fresh.reason.as_str()),
+            ("queued", "basis changed")
+        );
+        assert_eq!(stores.eval_run_trials(fresh.id).unwrap(), []);
     }
 }

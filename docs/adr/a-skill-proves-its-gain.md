@@ -49,9 +49,14 @@ alternating the arms. A trial is a child process, `lg run --trial`:
 - It runs on a fresh database in its own temp folder, so it has no
   conversation and no memory of the agent. The sealed house keys are
   copied beside it, so it reaches the same model.
-- It reads the config file of the agent, with the same model flags.
-  `--trial` drops the sections that `lg run` does not start, rather than
-  refusing them.
+- It reads a copy of the config that the daemon runs, with the same
+  model flags. A reload writes the copy again: the reloaded file, with
+  each section that waits for a restart (`[model]` among them) kept as
+  the daemon started it. So a trial never runs on a model that the
+  daemon does not run yet. Each trial reads a private copy of that
+  file, and starts only when its digest is the config of its run.
+  `--trial` drops the sections that `lg run`
+  does not start, rather than refusing them.
 - `--skills-dir` names its skills folder: a copy of the folder of the
   agent, with the draft for the `with` arm and without it for the
   `without` arm. A draft that revises a skill replaces that skill in the
@@ -61,6 +66,15 @@ alternating the arms. A trial is a child process, `lg run --trial`:
   is denied, and the model reads the denial. So a trial sends no mail,
   writes no file outside its temp folder and opens no pull request.
 - `[skills.evals] timeout_secs` and `max_steps` bound each trial.
+
+**A run measures one basis from its first trial to its last** (issue
+#283). The basis is a digest of the config copy and of every skill in
+the folder: name, description and body. The run pins it before its
+first trial. A run that resumes after a restart or a pause checks it
+again. When the skills or the config changed and the run has trials,
+the run is superseded and a fresh run queues with the reason "skills or
+config changed". A reload between two trials pauses the run in the same
+way. So the two arms of one run never mix two folders or two configs.
 
 A trial scores the share of its checks that pass, from 0 to 1000. A trial
 that fails, stops early or times out scores 0. Each trial keeps its
@@ -179,4 +193,5 @@ the other way round: the gate knows nothing, so the draft stays and asks.
   of the daemon (`<db>.lock`) and never writes its conversation.
 - The gate for agent-written tests (a mutant-kill gate, as in @factory)
   is the same idea on another artifact. It needs a mutation tool in the
-  sandbox, so it is its own issue.
+  sandbox, so it has its own ADR:
+  [a test proves its kills](a-test-proves-its-kills.md).

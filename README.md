@@ -1274,6 +1274,48 @@ lg run --config /installed-agent/lg.toml \
 **This is dangerous outside a disposable container**: each call runs as
 the user of `lg`, with the network, and no call waits for a person.
 
+## In an editor
+
+`lg acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+on stdin and stdout, so Zed and other ACP editors talk to the assistant
+that `lg serve` runs on this machine. It is one more channel of the owner:
+the same conversation and memory as the web, Discord or Slack. A session
+in the editor does not start the conversation over. `/new` does.
+
+In Zed, add the assistant to `agent_servers` in the settings:
+
+```json
+{
+  "agent_servers": {
+    "littleguy": {
+      "type": "custom",
+      "command": "lg",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+Pass `--socket` in `args` when `lg serve` listens on another socket.
+
+- **Text and tool calls.** The answer streams into the agent panel, and
+  each tool call shows as it starts and ends.
+- **Approvals.** A call that waits for the owner becomes a permission
+  prompt in the editor. Approve or deny it there. A cancel leaves the
+  request open, so another channel can still decide it.
+- **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
+  `/recall` run as `lg` runs them, and answer with the same text.
+- **Cancel.** A cancel ends the prompt in the editor at once. The op runs
+  on in the assistant, and its answer stays in the conversation.
+- **Files.** A file that you add to a prompt goes as a link. The MCP
+  servers of the editor are not used: the tools of the assistant come
+  from its own config.
+
+Build without the `acp` feature to leave `lg acp` out. The ADR
+[The assistant in an editor](docs/adr/the-assistant-in-an-editor.md)
+has the design and the later steps: the files of the editor, an
+assistant on a Sprite through zerg, and a fresh agent per session.
+
 ## MCP servers
 
 Each `[[mcp.server]]` gives the assistant the tools of one MCP server. A

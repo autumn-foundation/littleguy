@@ -1,6 +1,7 @@
 //! The catalog kernel (ADR `tools-behind-a-catalog`): which tools the lens
 //! hides, and which calls it unwraps. The skill lens keeps only core skills
-//! in the skill listing (ADR `skills-behind-a-catalog`).
+//! in the skill listing (ADR `skills-behind-a-catalog`). A discover call
+//! pages its matches with no gap and no repeat.
 //!
 //! Each function mirrors `littleguy-core/src/catalog.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
@@ -61,6 +62,33 @@ pub fn lists_skill(lens_on: bool, kept: bool) -> (r: bool)
     // mirror-begin lists_skill
     !lens_on || kept
     // mirror-end lists_skill
+}
+
+// mirror: crates/littleguy-core/src/catalog.rs page
+pub fn page(total: usize, offset: usize, limit: usize) -> (r: (usize, usize))
+    ensures
+        // The window lies inside the matches.
+        r.0 <= r.1 <= total,
+        // A page holds at most `limit` matches.
+        r.1 - r.0 <= limit,
+        // A page starts at its offset, or at the end past the last match.
+        r.0 == if offset < total { offset } else { total },
+        // A page that ends before the last match is full. So the next page
+        // starts at `r.1`, and no match falls between two pages.
+        r.1 < total ==> r.1 - r.0 == limit,
+        // A page with room moves forward. So pages that follow `r.1`
+        // reach `total`.
+        (limit > 0 && offset < total) ==> r.1 > offset,
+{
+    // mirror-begin page
+    let start = if offset < total { offset } else { total };
+    let end = if limit < total - start {
+        start + limit
+    } else {
+        total
+    };
+    (start, end)
+    // mirror-end page
 }
 
 // An unwrap that uses the verdict of `hides` never reaches a core tool or

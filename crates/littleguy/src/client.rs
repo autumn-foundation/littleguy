@@ -64,7 +64,7 @@ fn may_be_starting(error: &std::io::Error) -> bool {
 
 /// Connects to the daemon on `socket`. While the daemon may be starting,
 /// it tries again for up to `wait`.
-async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
+pub async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
     let started = Instant::now();
     loop {
         match UnixStream::connect(socket).await {

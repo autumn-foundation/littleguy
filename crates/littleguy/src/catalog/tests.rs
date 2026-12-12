@@ -5,7 +5,9 @@ use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatMessage, ChatResponse, ChatRole, FnTool, RunId, StopReason,
     TokenUsage, ToolContext,
 };
-use littleguy_core::catalog::{DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, META_TOOLS, marked};
+use littleguy_core::catalog::{
+    DEFAULT_LIMIT, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, MAX_LIMIT, META_TOOLS, marked,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -760,4 +762,133 @@ fn the_wrapper_gives_the_id_and_the_cost_of_the_inner_model() {
     let model = wrap(recorder() as Arc<dyn AgentModel>, Some(catalog()));
     assert_eq!(model.model_id(), Some("recorder"));
     assert_eq!(model.cost_usd_micros(&TokenUsage::new(1, 1)), Some(7));
+}
+
+/// A catalog of `count` read-only tools, `tool_00` and on.
+fn wide(count: usize) -> Arc<Catalog> {
+    let tools: Vec<Arc<dyn Tool>> = (0..count)
+        .map(|n| {
+            tool(
+                &format!("tool_{n:03}"),
+                "Reads a thing.",
+                ToolEffect::ReadOnly,
+            )
+        })
+        .collect();
+    Arc::new(Catalog::new(&tools, &[]))
+}
+
+fn listed(out: &Value) -> Vec<String> {
+    out["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Regression: a call with no query listed only the first 20 tools of a
+/// catalog of 33, but the description promised all of them.
+#[tokio::test]
+async fn discover_tools_with_no_query_lists_a_catalog_of_33_whole() {
+    let catalog = wide(33);
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let out = discover.execute(json!({}), &ctx()).await.unwrap();
+    assert_eq!(listed(&out).len(), 33);
+    assert_eq!(out["matches"], 33);
+    assert_eq!(out["more"], 0);
+    assert!(!out["next"].as_str().unwrap().contains("more"));
+}
+
+#[tokio::test]
+async fn discover_tools_pages_a_catalog_past_the_most_of_one_call() {
+    let catalog = wide(MAX_LIMIT + 50);
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let first = discover.execute(json!({}), &ctx()).await.unwrap();
+    assert_eq!(listed(&first).len(), MAX_LIMIT);
+    assert_eq!(first["offset"], 0);
+    assert_eq!(first["more"], 50);
+    let next = first["next"].as_str().unwrap();
+    assert!(next.contains("50 more"), "{next}");
+    assert!(next.contains(&format!("offset {MAX_LIMIT}")), "{next}");
+    let rest = discover
+        .execute(json!({"offset": MAX_LIMIT}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(listed(&rest).len(), 50);
+    assert_eq!(rest["offset"], MAX_LIMIT);
+    assert_eq!(rest["more"], 0);
+    let mut all = listed(&first);
+    all.extend(listed(&rest));
+    assert_eq!(all, catalog.names());
+}
+
+#[tokio::test]
+async fn discover_tools_with_a_query_pages_from_the_default() {
+    let catalog = wide(30);
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let first = discover
+        .execute(json!({"query": "tool"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(listed(&first).len(), DEFAULT_LIMIT);
+    assert_eq!(first["more"], 30 - DEFAULT_LIMIT);
+    let rest = discover
+        .execute(json!({"query": "tool", "offset": DEFAULT_LIMIT}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(listed(&rest).len(), 30 - DEFAULT_LIMIT);
+    let mut all = listed(&first);
+    all.extend(listed(&rest));
+    assert_eq!(all, catalog.names());
+}
+
+#[tokio::test]
+async fn discover_tools_past_the_last_match_says_so() {
+    let catalog = catalog();
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let out = discover
+        .execute(json!({"offset": 9}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out["tools"], json!([]));
+    assert_eq!(out["offset"], 3);
+    assert_eq!(out["more"], 0);
+    assert!(out["next"].as_str().unwrap().contains("below 3"));
+}
+
+#[tokio::test]
+async fn discover_tools_refuses_a_bad_offset() {
+    let catalog = catalog();
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    for input in [
+        json!({"offset": -1}),
+        json!({"offset": "two"}),
+        json!({"offset": 1.5}),
+    ] {
+        let error = discover.execute(input.clone(), &ctx()).await.unwrap_err();
+        assert!(error.to_string().contains("`offset`"), "{input}");
+    }
+}
+
+#[test]
+fn discover_tools_says_what_one_call_lists() {
+    let catalog = catalog();
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let about = discover.description();
+    assert!(about.contains(&format!("up to {MAX_LIMIT}")), "{about}");
+    assert!(about.contains("offset"), "{about}");
+    let schema = discover.input_schema();
+    let limit = schema["properties"]["limit"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        limit.contains(&format!("{MAX_LIMIT} with no query")),
+        "{limit}"
+    );
+    assert!(
+        limit.contains(&format!("{DEFAULT_LIMIT} with a query")),
+        "{limit}"
+    );
+    assert_eq!(schema["properties"]["offset"]["minimum"], 0);
 }

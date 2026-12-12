@@ -675,6 +675,10 @@ impl Kit {
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
         let tools = tools.traced(self.live.traces());
+        // An editor shows each tool call as it starts and ends (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.watched(&self.live);
         tools
     }
 
@@ -991,8 +995,19 @@ impl Daemon {
             .file
             .clone()
             .context("this daemon runs without a config file, so it cannot reload one")?;
-        let next = Config::load(&file).with_context(|| format!("reading {}", file.display()))?;
-        self.reload(next)
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        // The eval trials read the text that this reload accepts, never the
+        // file as it is later (ADR `a-skill-proves-its-gain`).
+        #[cfg(feature = "skills")]
+        let previous = self.config_text.replace(text);
+        let merged = self.reload(next);
+        #[cfg(feature = "skills")]
+        if merged.is_err() {
+            self.config_text = previous;
+        }
+        merged
     }
 
     /// Applies `next`. Each live section takes its new value. Each section

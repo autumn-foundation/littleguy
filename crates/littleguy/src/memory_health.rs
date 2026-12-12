@@ -141,14 +141,19 @@ pub fn fill_line(fill: &littleguy_stores::memory_health::Fill) -> String {
         format!("filling, {} of {} nodes", fill.done, fill.waiting)
     } else if fill.finished_ms.is_none() {
         String::from("no pass yet")
-    } else if fill.done < fill.waiting {
+    } else if fill.done + fill.skipped < fill.waiting {
         format!("{} of {} nodes, then stopped", fill.done, fill.waiting)
     } else {
         format!("done, {} nodes in the last pass", fill.done)
     };
+    let refused = match (fill.skipped, &fill.skip_error) {
+        (0, _) => String::new(),
+        (count, Some(error)) => format!("; the embedder refused {count} ({error})"),
+        (count, None) => format!("; the embedder refused {count}"),
+    };
     fill.last_error.as_ref().map_or_else(
-        || format!("vector fill: {state}"),
-        |error| format!("vector fill: {state} ({error})"),
+        || format!("vector fill: {state}{refused}"),
+        |error| format!("vector fill: {state}{refused} ({error})"),
     )
 }
 
@@ -309,7 +314,8 @@ pub async fn sample_forever(
     loop {
         ticker.tick().await;
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        if let Err(error) = sample_if_due(&memory, &stores, now_ms).await {
+        let sample = sample_if_due(&memory, &stores, now_ms);
+        if let Err(error) = crate::sprite_task::while_busy(sample).await {
             tracing::warn!(error = %format!("{error:#}"), "the memory sample waits for the next tick");
         }
     }
@@ -450,6 +456,14 @@ mod tests {
         assert_eq!(
             fill_line(&fill),
             "vector fill: done, 900 nodes in the last pass"
+        );
+        fill.done = 899;
+        fill.skipped = 1;
+        fill.skip_error = Some(String::from("answered 400: too long"));
+        assert_eq!(
+            fill_line(&fill),
+            "vector fill: done, 899 nodes in the last pass; the embedder refused 1 \
+             (answered 400: too long)"
         );
     }
 

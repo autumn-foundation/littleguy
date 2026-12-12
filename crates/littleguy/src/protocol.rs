@@ -92,6 +92,23 @@ pub enum Request {
         /// The text.
         text: String,
     },
+    /// A message for the assistant from an editor such as Zed, through `lg
+    /// acp` (ADR `the-assistant-in-an-editor`). It streams as `chat_stream`
+    /// does, with a [`Piece::Tool`] line for each tool call of its op. Only
+    /// the owner may.
+    EditorChat {
+        /// The id of the message. A retry with the same id delivers it once.
+        message_id: String,
+        /// The text.
+        text: String,
+    },
+    /// A command that the owner typed in an editor, such as `/ahead 12`.
+    /// The daemon runs the owner request that it names, and answers with a
+    /// reply of the text that `lg` prints. Only the owner may.
+    EditorCommand {
+        /// The line, with its slash.
+        line: String,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -979,7 +996,46 @@ pub enum Piece {
         /// The text.
         text: String,
     },
+    /// A tool call starts or ends. Only an `editor_chat` gets it.
+    Tool(ToolPiece),
 }
+
+/// What a tool call does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPhase {
+    /// The call starts.
+    Start,
+    /// The call returned a result.
+    Done,
+    /// The call returned an error.
+    Failed,
+}
+
+/// A tool call of an op, as an editor shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPiece {
+    /// The id of the call. The start and the end of a call share it.
+    pub call: String,
+    /// The tool.
+    pub tool: String,
+    /// The effect of the tool, such as `read_only` or `write`.
+    pub effect: String,
+    /// What the call does now.
+    pub phase: ToolPhase,
+    /// The arguments as compact JSON, cut to
+    /// [`MAX_TOOL_PIECE_CHARS`]. Only a start has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// The result or the error, cut to [`MAX_TOOL_PIECE_CHARS`]. Only an
+    /// end has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// The most characters of the input or the output of a [`ToolPiece`].
+#[cfg(feature = "acp")]
+pub const MAX_TOOL_PIECE_CHARS: usize = 2_000;
 
 /// What one op spent: the model calls that its drive recorded in the cost
 /// ledger.

@@ -158,7 +158,7 @@ pub fn keep(stores: &Arc<AletheiaStores>, owner: &str, transcript: &[ChatMessage
     }
     let stores = Arc::clone(stores);
     let scope = research_scope(owner);
-    tokio::spawn(async move {
+    crate::sprite_task::spawn(async move {
         match stores.keep_research(&scope, found).await {
             Ok(0) => {}
             Ok(count) => tracing::debug!(count, "kept research from the transcript"),

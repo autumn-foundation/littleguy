@@ -34,6 +34,7 @@ harvest-camel = { version = "0.6", optional = true, default-features = false, fe
 clap = { workspace = true }
 getrandom = "0.4"
 littleguy-channels = { workspace = true }
+littleguy-acp = { workspace = true, optional = true }
 littleguy-core = { workspace = true }
 littleguy-models = { workspace = true }
 littleguy-stores = { workspace = true }
@@ -65,7 +66,11 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "diary"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp", "diary"]
+# `lg acp`: the assistant as an agent of Zed and other editors over the
+# Agent Client Protocol, with each tool call shown live (ADR
+# `the-assistant-in-an-editor`).
+acp = ["dep:littleguy-acp"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -132,7 +137,7 @@ reflection = ["plans"]
 memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab.
-skills = ["refine", "littleguy-stores/skills"]
+skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots and the armed
 # heartbeat, and whether that heartbeat spends a model call (ADR

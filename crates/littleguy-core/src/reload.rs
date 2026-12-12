@@ -104,6 +104,51 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     }
 }
 
+/// The top-level keys of the sections that [`merge`] keeps until a
+/// restart. Each one is a `keep!` field of [`merge`]. The test
+/// `the_restart_sections_match_the_merge` fails when the two drift.
+pub const RESTART_SECTIONS: &[&str] = &[
+    "owner",
+    "model",
+    "san_mateo",
+    "google",
+    "sandbox",
+    "scripts",
+    "jobs",
+    "mcp",
+    "ui",
+    "hooks",
+    "chat_relay",
+    "durability",
+    "telemetry",
+];
+
+/// The text of the config that runs after a reload.
+///
+/// It is the reloaded file `reloaded`, with each restart section taken
+/// from the file `started` that the daemon started with. A copy of the running config, such as
+/// the one that skill eval trials read, writes this text, so a trial
+/// never runs on a `[model]` that waits for a restart.
+///
+/// # Errors
+///
+/// Returns an error when either text is not TOML.
+pub fn running_text(started: &str, reloaded: &str) -> Result<String, toml::de::Error> {
+    let started: toml::Table = toml::from_str(started)?;
+    let mut running: toml::Table = toml::from_str(reloaded)?;
+    for key in RESTART_SECTIONS {
+        match started.get(*key) {
+            Some(value) => {
+                running.insert((*key).to_owned(), value.clone());
+            }
+            None => {
+                running.remove(*key);
+            }
+        }
+    }
+    Ok(running.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +260,49 @@ mod tests {
         assert!(merge.is_empty());
         assert_eq!(merge.restart, ["owner"]);
         assert_eq!(merge.config.owner, current.owner);
+    }
+
+    #[test]
+    fn the_restart_sections_match_the_merge() {
+        let source = include_str!("reload.rs");
+        let body = &source[source.find("pub fn merge(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let mut kept: Vec<String> = Vec::new();
+        for call in body.split("keep!(").skip(1) {
+            let names = &call[..call.find(')').unwrap()];
+            if names.contains('$') {
+                continue;
+            }
+            kept.extend(names.split(',').map(|name| name.trim().to_owned()));
+        }
+        assert_eq!(kept, RESTART_SECTIONS);
+    }
+
+    #[test]
+    fn the_running_text_keeps_the_restart_sections_of_the_start() {
+        let started = "owner = \"mark\"\n[model]\nname = \"old\"\n[mcp]\nservers = []\n";
+        let reloaded = "owner = \"mark\"\nsystem = \"new\"\n[model]\nname = \"new\"\n\
+                        [sandbox]\nruntime = \"x\"\n";
+        let running: toml::Table =
+            toml::from_str(&running_text(started, reloaded).unwrap()).unwrap();
+        assert_eq!(
+            running["system"].as_str(),
+            Some("new"),
+            "a live key takes its new value"
+        );
+        assert_eq!(
+            running["model"]["name"].as_str(),
+            Some("old"),
+            "the model waits"
+        );
+        assert!(
+            running.contains_key("mcp"),
+            "a restart section that went keeps running"
+        );
+        assert!(
+            !running.contains_key("sandbox"),
+            "a new restart section waits"
+        );
+        assert!(running_text("owner = ", reloaded).is_err());
     }
 }

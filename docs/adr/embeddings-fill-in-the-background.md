@@ -45,11 +45,22 @@ No upkeep of the memory blocks a read or a write.
   whose text changed or that has its vector since the read. A retry waits
   and doubles its wait, and a rate limit halves the batch. One pass runs
   at a time: a second call returns at once.
+- **One text that the provider refuses does not stop the pass.** A
+  provider answers a text over the input limit of its model with a 400.
+  Before, that one text failed its batch on every pass, and the nodes
+  after it never filled (agent `prompt`, 2026-12-11: 65 of 441 nodes).
+  Now the pass halves the batch until it finds the text, skips it and
+  goes on. The batch grows back after each call that passes. Three
+  refusals of single texts in a row stop the pass, since the provider
+  then refuses each text, as with a wrong model or URL. The health counts
+  the texts that the pass skipped (`skipped`, `skip_error`). The
+  embedder also cuts each text to 8,000 characters and quotes the reason
+  of the provider in its error.
 - **`lg serve` runs the fill beside the loop**, at the start and then
   every five minutes. A failed pass only logs.
 - **The health reports the fill** (`embedding` in `memory_health`):
-  whether a pass runs, how many nodes waited, how many it filled, and the
-  last error. `lg memory` prints it.
+  whether a pass runs, how many nodes waited, how many it filled, how
+  many it skipped, and the last error. `lg memory` prints it.
 - **lg does not save the indexes.** AletheiaDB saves them on its own
   thread.
 

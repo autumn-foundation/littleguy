@@ -7,6 +7,11 @@
 //!
 //! The request does not send `dimensions`. Only some models take it, and
 //! others refuse a request that has it.
+//!
+//! Each text goes cut to [`MAX_INPUT_CHARS`]. A provider refuses a text
+//! over the input limit of its model with an HTTP 400, and one such text
+//! failed the whole batch. The head of a long text still finds it by
+//! meaning.
 
 use std::time::Duration;
 
@@ -20,6 +25,38 @@ use crate::http;
 /// How long one embeddings request may take. An embedding is quick, and an
 /// edit waits for it.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most characters of one text that the embedder sends. At two
+/// characters a token, as dense code or JSON runs, it stays under 4,096
+/// tokens, half the limit of the OpenAI embedding models.
+pub const MAX_INPUT_CHARS: usize = 8_000;
+
+/// The most characters of an error answer that an error quotes.
+const DETAIL_CHARS: usize = 300;
+
+/// `text` cut to [`MAX_INPUT_CHARS`] characters.
+#[must_use]
+pub fn clip_input(text: &str) -> String {
+    text.chars().take(MAX_INPUT_CHARS).collect()
+}
+
+/// The error of an answer with `status` and `body`. It quotes the start
+/// of the body, as the reason of a 400, with control characters removed.
+#[must_use]
+pub fn refusal(status: u16, body: &str) -> AgentError {
+    let detail: String = body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(DETAIL_CHARS)
+        .collect();
+    let detail = detail.trim();
+    let message = if detail.is_empty() {
+        format!("the embeddings endpoint answered {status}")
+    } else {
+        format!("the embeddings endpoint answered {status}: {detail}")
+    };
+    AgentError::new(http::error_kind(status), message)
+}
 
 /// An embedder that calls an OpenAI-compatible endpoint.
 pub struct OpenAiEmbedder {
@@ -70,7 +107,10 @@ impl OpenAiEmbedder {
             .client
             .post(&self.endpoint)
             .timeout(REQUEST_TIMEOUT)
-            .json(&json!({ "model": self.model, "input": texts }));
+            .json(&json!({
+                "model": self.model,
+                "input": texts.iter().map(|text| clip_input(text)).collect::<Vec<_>>(),
+            }));
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
         }
@@ -84,10 +124,7 @@ impl OpenAiEmbedder {
         let status = response.status().as_u16();
         let body = http::read_body(response).await?;
         if !(200..300).contains(&status) {
-            return Err(AgentError::new(
-                http::error_kind(status),
-                format!("the embeddings endpoint answered {status}"),
-            ));
+            return Err(refusal(status, &body));
         }
         let value: Value = serde_json::from_str(&body).map_err(|e| {
             AgentError::new(
@@ -216,6 +253,31 @@ mod tests {
             let error = vectors(&answer, count, 1).err();
             assert_eq!(error.map(|e| e.kind()), Some(ErrorKind::Decode), "{answer}");
         }
+    }
+
+    #[test]
+    fn a_long_text_goes_cut_at_a_character() {
+        let long = "é".repeat(MAX_INPUT_CHARS + 10);
+        let cut = clip_input(&long);
+        assert_eq!(cut.chars().count(), MAX_INPUT_CHARS);
+        assert_eq!(clip_input("short"), "short");
+    }
+
+    #[test]
+    fn a_refusal_quotes_the_reason_of_the_provider() {
+        let body = "{\"error\":{\"message\":\"maximum context length is 8192 tokens\"}}\n";
+        let error = refusal(400, body);
+        assert_eq!(error.kind(), ErrorKind::Provider);
+        assert!(error.message().contains("answered 400"));
+        assert!(error.message().contains("maximum context length"));
+        assert!(!error.message().contains('\n'));
+        let long = refusal(400, &"x".repeat(5_000));
+        assert!(long.message().len() < 400);
+        assert_eq!(
+            refusal(503, "").message(),
+            "the embeddings endpoint answered 503"
+        );
+        assert_eq!(refusal(429, "").kind(), ErrorKind::RateLimited);
     }
 
     #[test]

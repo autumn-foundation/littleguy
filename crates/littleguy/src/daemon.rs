@@ -1556,6 +1556,7 @@ impl Daemon {
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
+            | Request::KeepSkillApart { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
@@ -5980,6 +5981,161 @@ mod tests {
         Daemon::open(db, config, Arc::new(OfflineModel::new()), UID, false).unwrap()
     }
 
+    /// A daemon with a skills folder and the evals off, for the
+    /// consolidation tests.
+    #[cfg(feature = "skills")]
+    fn consolidating_daemon(dir: &std::path::Path) -> Daemon {
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        with_refine.skills.catalog = Some(false);
+        Daemon::open(
+            &dir.join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.join("skills"))
+    }
+
+    /// A `propose_skill` call whose record fetches and greps.
+    #[cfg(feature = "skills")]
+    fn propose_ci(key: &str, name: &str, body: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+            ),
+        )
+    }
+
+    /// The waiting drafts of `daemon`.
+    #[cfg(feature = "skills")]
+    async fn waiting_drafts(daemon: &mut Daemon) -> Vec<crate::protocol::SkillDraftEntry> {
+        let Response::Skills { drafts, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no skills");
+        };
+        drafts
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let propose = propose_ci;
+        daemon
+            .handle_request(UID, propose("v-1", "fix-ci", "## Steps\\n1. Fetch."))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert!(
+            drafts[0].record.contains("grep_files"),
+            "the record is kept"
+        );
+        assert_eq!(drafts[0].variant_of, "");
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+
+        // The same steps under a new name wait as a revision of the kept
+        // skill, with a diff by section.
+        let variant = daemon
+            .handle_request(
+                UID,
+                propose("v-2", "repair-ci", "## Steps\\n1. Fetch.\\n2. Grep."),
+            )
+            .await;
+        let answer = reply_text(&variant);
+        assert!(answer.contains("variant_of"), "{answer}");
+        assert!(answer.contains("fix-ci"), "{answer}");
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].name, "fix-ci", "it revises the kept skill");
+        assert_eq!(drafts[0].variant_of, "fix-ci");
+        assert_eq!(drafts[0].proposed_name, "repair-ci");
+        assert!(drafts[0].revises);
+        assert!(
+            drafts[0]
+                .variant_diff
+                .iter()
+                .any(|change| change.heading == "Steps" && change.change == "changed"),
+            "{:?}",
+            drafts[0].variant_diff
+        );
+
+        // The owner keeps it apart: it takes its own name again.
+        let Response::Skills { drafts: kept, .. } = daemon
+            .handle_request(
+                UID,
+                Request::KeepSkillApart {
+                    draft: drafts[0].id,
+                },
+            )
+            .await
+        else {
+            panic!("the keep failed");
+        };
+        assert_eq!(kept[0].name, "repair-ci");
+        assert_eq!(kept[0].variant_of, "");
+        assert!(matches!(
+            daemon
+                .handle_request(UID, Request::KeepSkillApart { draft: kept[0].id })
+                .await,
+            Response::Error { message } if message.contains("not a variant")
+        ));
+
+        // A tie goes to the kept skill: the same steps again revise it.
+        let tie = daemon
+            .handle_request(UID, propose("v-3", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            reply_text(&tie).contains("variant_of"),
+            "{}",
+            reply_text(&tie)
+        );
+
+        // A retired skill is no rival any more, so the same steps now do
+        // what a waiting draft does: they are refused and named.
+        daemon
+            .handle_request(
+                UID,
+                Request::RetireSkill {
+                    name: String::from("fix-ci"),
+                },
+            )
+            .await;
+        let refused = daemon
+            .handle_request(UID, propose("v-4", "tend-ci", "1. Fetch."))
+            .await;
+        let refused = reply_text(&refused);
+        assert!(refused.contains("does what the waiting draft"), "{refused}");
+
+        // With no rival left, the steps make a new draft.
+        let waiting = waiting_drafts(&mut daemon).await;
+        for draft in waiting {
+            daemon
+                .handle_request(UID, Request::DeclineSkill { draft: draft.id })
+                .await;
+        }
+        let fresh = daemon
+            .handle_request(UID, propose("v-5", "mend-ci", "1. Fetch."))
+            .await;
+        assert!(
+            !reply_text(&fresh).contains("variant_of"),
+            "{}",
+            reply_text(&fresh)
+        );
+    }
+
     #[cfg(not(feature = "oauth"))]
     #[tokio::test]
     async fn oauth_requests_name_the_missing_feature() {
@@ -8784,7 +8940,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9004,7 +9160,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
                 ),
             )
         };
@@ -9263,7 +9419,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9345,7 +9501,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -9447,7 +9603,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;

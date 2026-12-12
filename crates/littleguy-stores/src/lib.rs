@@ -90,7 +90,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -178,7 +178,11 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
     null_hypothesis TEXT NOT NULL DEFAULT '',
-    evals       TEXT NOT NULL DEFAULT '[]'
+    evals       TEXT NOT NULL DEFAULT '[]',
+    record      TEXT NOT NULL DEFAULT '',
+    trace       TEXT NOT NULL DEFAULT '[]',
+    variant_of  TEXT NOT NULL DEFAULT '',
+    proposed_name TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,6 +228,12 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     null_hypothesis TEXT NOT NULL,
     evals           TEXT NOT NULL,
     kept_ms         INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_records (
+    name    TEXT PRIMARY KEY,
+    record  TEXT NOT NULL,
+    trace   TEXT NOT NULL,
+    kept_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
     key   TEXT PRIMARY KEY,
@@ -435,7 +445,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 27] = [
+const TABLES: [&str; 28] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -451,6 +461,7 @@ const TABLES: [&str; 27] = [
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
+    "skill_records",
     "tick_log",
     "council_marks",
     "council_log",
@@ -1070,6 +1081,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_drafts", "evals", "TEXT NOT NULL DEFAULT '[]'"),
     // Version 19 (ADR `a-skill-proves-its-gain`): what a run measures.
     ("skill_eval_runs", "basis", "TEXT"),
+    // Version 20 (ADR `skills-consolidate-before-accept`): the structure of
+    // a draft, and the kept skill that it is a variant of.
+    ("skill_drafts", "record", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "trace", "TEXT NOT NULL DEFAULT '[]'"),
+    ("skill_drafts", "variant_of", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "proposed_name", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -274,6 +274,22 @@ impl Kit {
             .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
+    /// Shares with the skill tools the consolidation of `config` and the
+    /// tool calls of the run that drafts (ADR
+    /// `skills-consolidate-before-accept`).
+    #[cfg(feature = "skills")]
+    fn share_skill_context(&self, config: &Config) {
+        self.skills_dir.set_consolidate(config.skills.consolidate);
+        #[cfg(feature = "self-debug")]
+        {
+            let traces = std::sync::Arc::clone(self.live.traces());
+            self.skills_dir
+                .set_run_tools(std::sync::Arc::new(move |run_id: &str| {
+                    traces.tools_of(run_id)
+                }));
+        }
+    }
+
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
     /// wakes and skills, and its notes. Each lives in the memory store.
     ///
@@ -285,6 +301,8 @@ impl Kit {
         config: &Config,
         mut tools: crate::tools::Tools,
     ) -> Result<crate::tools::Tools> {
+        #[cfg(feature = "skills")]
+        self.share_skill_context(config);
         if config.tools.plans {
             tools = tools.with(crate::plans::tools(
                 &self.stores()?,

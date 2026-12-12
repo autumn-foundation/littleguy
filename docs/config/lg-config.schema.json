@@ -1776,6 +1776,29 @@
       },
       "type": "object"
     },
+    "RawSkillConsolidate": {
+      "additionalProperties": false,
+      "description": "The consolidation of the skills (ADR `skills-consolidate-before-accept`).",
+      "properties": {
+        "distinct_below": {
+          "description": "The overlap of the tools of two skills, from 0 to 1000, at or above\nwhich a draft is a variant of a kept skill. It is 600 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether the gates run. Off, a draft waits as it did before. It is on\nby default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkillEvals": {
       "additionalProperties": false,
       "description": "The evals of a skill draft (ADR `a-skill-proves-its-gain`).",
@@ -1855,6 +1878,10 @@
             "array",
             "null"
           ]
+        },
+        "consolidate": {
+          "$ref": "#/$defs/RawSkillConsolidate",
+          "description": "The gates that keep the library of skills free of variants: a draft\nthat does what a kept skill does becomes a revision of it."
         },
         "dir": {
           "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file.",

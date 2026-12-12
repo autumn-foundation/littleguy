@@ -381,6 +381,14 @@ pub enum Request {
         /// Why, for the log.
         reason: String,
     },
+    /// Keep the waiting variant `draft` as a new skill under the name that
+    /// the assistant gave it, not as a revision of the skill that it
+    /// overlaps (ADR `skills-consolidate-before-accept`). Its evals run
+    /// again. Only the owner may.
+    KeepSkillApart {
+        /// The draft.
+        draft: i64,
+    },
     /// Decline the draft `draft`. Only the owner may.
     DeclineSkill {
         /// The draft.
@@ -574,6 +582,10 @@ pub struct EvalRunEntry {
     /// `accepted`, `declined` or `no_gain`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_status: Option<String>,
+    /// For a run of a variant, the name that it takes when the owner keeps
+    /// it apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps_apart_as: Option<String>,
     /// The trials of each case, in the order of `evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,
@@ -619,6 +631,39 @@ pub struct SkillDraftEntry {
     /// The newest eval run of the draft, with its trials.
     #[serde(default)]
     pub evals: Option<EvalRunEntry>,
+    /// What the skill does, as JSON: trigger, steps, check and boundary
+    /// (ADR `skills-consolidate-before-accept`). Empty for a draft from
+    /// before it.
+    #[serde(default)]
+    pub record: String,
+    /// The kept skill that this draft overlaps, and so revises. Empty for
+    /// a skill of its own.
+    #[serde(default)]
+    pub variant_of: String,
+    /// The name that the assistant gave a variant. "Keep as a new skill"
+    /// gives it back.
+    #[serde(default)]
+    pub proposed_name: String,
+    /// The changes of a variant against the skill that it revises, by
+    /// section.
+    #[serde(default)]
+    pub variant_diff: Vec<SectionChange>,
+}
+
+/// One section of a skill, compared with the same section of another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionChange {
+    /// The heading of the section, or empty for the text before the first
+    /// heading.
+    pub heading: String,
+    /// `same`, `changed`, `added` or `removed`.
+    pub change: String,
+    /// The text of the kept skill.
+    #[serde(default)]
+    pub old: String,
+    /// The text of the draft.
+    #[serde(default)]
+    pub new: String,
 }
 
 /// One patch of the assistant (ADR 0042).
@@ -1986,6 +2031,7 @@ mod tests {
             Request::NewConversation,
             Request::Skills,
             Request::DeclineSkill { draft: 3 },
+            Request::KeepSkillApart { draft: 4 },
             Request::RetireSkill {
                 name: String::from("deploy"),
             },

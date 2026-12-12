@@ -114,29 +114,90 @@ fn idea_json(idea: &Idea) -> Value {
     })
 }
 
-/// The skills folder, which the daemon sets at each sync of the skills. The
-/// skill tools read it at each call, so a reload or a default folder that
-/// comes after the tools reaches them.
+/// The tool calls of a run so far, by run id (ADR 0028). It is empty in a
+/// build without the traces.
 #[cfg(feature = "skills")]
-#[derive(Debug, Clone, Default)]
-pub struct SkillsDir(Arc<std::sync::RwLock<Option<std::path::PathBuf>>>);
+pub type RunTools = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// What the skill tools read at each call: the skills folder, which the
+/// daemon sets at each sync of the skills, the consolidation of the config
+/// that runs, and the tool calls of a run. A reload or a default folder
+/// that comes after the tools reaches them.
+#[cfg(feature = "skills")]
+#[derive(Clone, Default)]
+pub struct SkillsDir {
+    dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    consolidate: Arc<std::sync::RwLock<littleguy_core::config::SkillConsolidateConfig>>,
+    run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
+}
+
+#[cfg(feature = "skills")]
+impl std::fmt::Debug for SkillsDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillsDir")
+            .field("dir", &self.get())
+            .field("consolidate", &self.consolidate())
+            .finish_non_exhaustive()
+    }
+}
 
 #[cfg(feature = "skills")]
 impl SkillsDir {
     /// Sets the folder.
     pub fn set(&self, dir: Option<std::path::PathBuf>) {
         *self
-            .0
+            .dir
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
     }
 
     /// The folder now.
     pub(crate) fn get(&self) -> Option<std::path::PathBuf> {
-        self.0
+        self.dir
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Sets the consolidation of the config that runs.
+    pub fn set_consolidate(&self, consolidate: littleguy_core::config::SkillConsolidateConfig) {
+        *self
+            .consolidate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = consolidate;
+    }
+
+    /// The consolidation now.
+    pub(crate) fn consolidate(&self) -> littleguy_core::config::SkillConsolidateConfig {
+        *self
+            .consolidate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets where the tool calls of a run come from. The traces of a run
+    /// exist only with `self-debug`.
+    #[cfg(feature = "self-debug")]
+    pub fn set_run_tools(&self, run_tools: RunTools) {
+        *self
+            .run_tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_tools);
+    }
+
+    /// The tool calls of `run_id` so far, without the skill tools.
+    pub(crate) fn run_tools(&self, run_id: &str) -> Vec<String> {
+        let source = self
+            .run_tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        source.map_or_else(Vec::new, |tools| {
+            tools(run_id)
+                .into_iter()
+                .filter(|tool| tool != "propose_skill" && tool != "list_plans")
+                .collect()
+        })
     }
 }
 
@@ -414,6 +475,95 @@ fn evals_schema() -> Value {
     })
 }
 
+/// The JSON Schema of the `record` of a draft (ADR
+/// `skills-consolidate-before-accept`).
+#[cfg(feature = "skills")]
+fn record_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "What the skill does, beside its text: the gate compares skills by it.",
+        "properties": {
+            "trigger": {"type": "string", "description": "When the skill applies, in one sentence."},
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": littleguy_core::skill_overlap::MAX_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "verb": {"type": "string", "description": "What the step does."},
+                        "tools": {
+                            "type": "array",
+                            "maxItems": littleguy_core::skill_overlap::MAX_STEP_TOOLS,
+                            "items": {"type": "string"},
+                            "description": "The tools that the step calls, by name. None for a step that only thinks.",
+                        },
+                    },
+                    "required": ["verb"],
+                },
+            },
+            "check": {"type": "string", "description": "How you know that it worked."},
+            "boundary": {"type": "string", "description": "When not to use the skill."},
+        },
+        "required": ["trigger", "steps", "check", "boundary"],
+    })
+}
+
+/// The record of a draft, checked. A record that does not parse or does
+/// not hold refuses the draft.
+#[cfg(feature = "skills")]
+fn parsed_record(record: &Value) -> Result<littleguy_core::skill_overlap::Record, AgentError> {
+    let record: littleguy_core::skill_overlap::Record = serde_json::from_value(record.clone())
+        .map_err(|error| {
+            refuse(format!(
+                "`record` must be {{\"trigger\", \"steps\": [{{\"verb\", \"tools\"}}], \
+                 \"check\", \"boundary\"}}: {error}"
+            ))
+        })?;
+    littleguy_core::skill_overlap::refusal(&record).map_or(Ok(record), |reason| Err(refuse(reason)))
+}
+
+/// The kept skills and the waiting drafts that have a record. A kept
+/// record counts only while its skill is in the folder.
+#[cfg(feature = "skills")]
+fn rivals(
+    stores: &SqliteStores,
+    dir: Option<&std::path::Path>,
+) -> Result<Vec<crate::skill_consolidate::Rival>, AgentError> {
+    let present: Vec<String> = active_skills(dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let parse = |record: &str, trace: &str| {
+        let record = serde_json::from_str(record).ok()?;
+        let trace = serde_json::from_str(trace).unwrap_or_default();
+        Some((record, trace))
+    };
+    let kept = stores
+        .skill_records()?
+        .into_iter()
+        .filter(|kept| present.contains(&kept.name))
+        .filter_map(|kept| {
+            let (record, trace) = parse(&kept.record, &kept.trace)?;
+            Some(crate::skill_consolidate::Rival {
+                name: kept.name,
+                kept: true,
+                record,
+                trace,
+            })
+        });
+    let waiting = stores.skill_drafts()?.into_iter().filter_map(|draft| {
+        let (record, trace) = parse(&draft.record, &draft.trace)?;
+        Some(crate::skill_consolidate::Rival {
+            name: draft.name,
+            kept: false,
+            record,
+            trace,
+        })
+    });
+    Ok(kept.chain(waiting).collect())
+}
+
 /// The eval cases of `evals`, checked and encoded for the store. A case
 /// that does not parse or does not hold refuses the draft.
 #[cfg(feature = "skills")]
@@ -430,6 +580,81 @@ fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
     }
     serde_json::to_string(&cases)
         .map_err(|error| refuse(format!("the evals do not encode: {error}")))
+}
+
+/// Refuses `name` when it is close to the name of a skill or a waiting
+/// draft that the agent did not name in `checked`.
+#[cfg(feature = "skills")]
+fn near_name(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    name: &str,
+    checked: &Value,
+) -> Result<(), AgentError> {
+    let checked: Vec<&str> = checked
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let drafts = stores.skill_drafts()?;
+    let others = active_skills(shelf.get().as_deref()).into_iter().chain(
+        drafts
+            .into_iter()
+            .map(|draft| (draft.name, draft.description)),
+    );
+    for (other, about) in others {
+        if other != name && crate::skills::near(name, &other) && !checked.contains(&other.as_str())
+        {
+            return Err(refuse(format!(
+                "`{name}` is close to `{other}` ({about}). To revise it, draft with \
+                 the name `{other}`. If yours is a different skill, call again with \
+                 not_a_duplicate_of: [\"{other}\"]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a draft does what a kept skill or a waiting draft does. A draft
+/// that does what a waiting draft does is refused: the agent revises that
+/// draft.
+#[cfg(feature = "skills")]
+fn distinct(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    name: &str,
+    record: &littleguy_core::skill_overlap::Record,
+    trace: &[String],
+) -> Result<crate::skill_consolidate::Distinct, AgentError> {
+    let rivals = rivals(stores, shelf.get().as_deref())?;
+    let distinct =
+        crate::skill_consolidate::check(name, record, trace, &rivals, shelf.consolidate());
+    if let crate::skill_consolidate::Distinct::VariantOfDraft { of, score } = &distinct {
+        return Err(refuse(format!(
+            "this draft does what the waiting draft `{of}` does (overlap {score} of 1000). \
+             Read it with list_plans and its `draft` id, then revise it with the name `{of}`"
+        )));
+    }
+    Ok(distinct)
+}
+
+/// The answer of `propose_skill` for the stored draft `id`.
+#[cfg(feature = "skills")]
+fn draft_answer(id: i64, distinct: crate::skill_consolidate::Distinct) -> Value {
+    match distinct {
+        crate::skill_consolidate::Distinct::VariantOfKept { of, score } => json!({
+            "skill_draft": id,
+            "variant_of": of,
+            "status": format!(
+                "this draft does what the kept skill `{of}` does (overlap {score} of 1000), so \
+                 it waits as a revision of `{of}`. The owner sees it beside `{of}` and may keep \
+                 it apart. Next time, revise `{of}` by its name"
+            ),
+        }),
+        _ => json!({
+            "skill_draft": id,
+            "status": "the harness measures it with and without the skill; the owner sees it with the result",
+        }),
+    }
 }
 
 /// `propose_skill`: a draft that the owner accepts or declines.
@@ -452,7 +677,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          1 to 5 evals, each a task with checks on its answer. The harness runs each task \
          at least 5 times with the skill and 5 times without it, read-only, and the owner \
          sees the draft only when it does at least as well. Write tasks whose answer shows \
-         the difference.",
+         the difference. Give its `record`: the trigger, the steps with the tools each one \
+         calls, the check and the boundary. A draft whose steps do what a kept skill does \
+         becomes a revision of that skill, and one that does what a waiting draft does is \
+         refused: revise that draft.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -468,53 +696,50 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "description": "What you did before this skill existed, and what concretely changes with it.",
                 },
                 "evals": evals_schema(),
+                "record": record_schema(),
             }),
-            &["name", "description", "body", "null_hypothesis", "evals"],
+            &["name", "description", "body", "null_hypothesis", "evals", "record"],
         ),
         move |input, ctx| {
             let stores = Arc::clone(&draft);
             let shelf = shelf.clone();
             async move {
                 let name = text(&input, "name")?.trim();
-                let checked: Vec<&str> = input["not_a_duplicate_of"]
-                    .as_array()
-                    .map(|names| names.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let drafts = stores.skill_drafts()?;
-                let others = active_skills(shelf.get().as_deref()).into_iter().chain(
-                    drafts
-                        .into_iter()
-                        .map(|draft| (draft.name, draft.description)),
-                );
-                for (other, about) in others {
-                    if other != name
-                        && crate::skills::near(name, &other)
-                        && !checked.contains(&other.as_str())
-                    {
-                        return Err(refuse(format!(
-                            "`{name}` is close to `{other}` ({about}). To revise it, draft with \
-                             the name `{other}`. If yours is a different skill, call again with \
-                             not_a_duplicate_of: [\"{other}\"]"
-                        )));
-                    }
-                }
+                near_name(&stores, &shelf, name, &input["not_a_duplicate_of"])?;
                 let hypothesis = text(&input, "null_hypothesis")?;
                 let evals = parsed_evals(hypothesis, &input["evals"])?;
-                let id = stores.add_skill_draft(
+                let record = parsed_record(&input["record"])?;
+                let trace = crate::skill_consolidate::plain_trace(
+                    shelf.run_tools(ctx.run_id.as_str()),
+                );
+                let distinct = distinct(&stores, &shelf, name, &record, &trace)?;
+                let variant_of = match &distinct {
+                    crate::skill_consolidate::Distinct::VariantOfKept { of, .. } => of.as_str(),
+                    _ => "",
+                };
+                let stored_name = if variant_of.is_empty() { name } else { variant_of };
+                let record_json = serde_json::to_string(&record)
+                    .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
+                let trace_json = serde_json::to_string(&trace)
+                    .map_err(|error| refuse(format!("the trace does not encode: {error}")))?;
+                let id = stores.add_shaped_skill_draft(
                     &call_key(&ctx),
-                    name,
+                    stored_name,
                     text(&input, "description")?,
                     text(&input, "body")?,
                     littleguy_stores::skill_drafts::DraftEvals {
                         null_hypothesis: hypothesis,
                         evals: &evals,
                     },
+                    littleguy_stores::skill_drafts::DraftShape {
+                        record: &record_json,
+                        trace: &trace_json,
+                        variant_of,
+                        proposed_name: if variant_of.is_empty() { "" } else { name },
+                    },
                     now_ms(),
                 )?;
-                Ok(json!({
-                    "skill_draft": id,
-                    "status": "the harness measures it with and without the skill; the owner sees it with the result",
-                }))
+                Ok(draft_answer(id, distinct))
             }
         },
     )

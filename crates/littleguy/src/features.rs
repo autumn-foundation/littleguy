@@ -303,6 +303,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),
         (config.projects.is_some(), "[projects]", "projects"),
+        (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),

@@ -101,6 +101,9 @@ pub(super) enum RawKind {
     Skills,
     /// The tools that are not always loaded (the tool catalog).
     Tools,
+    /// The hits of `recall`: the gate drops each hit that does not fit
+    /// the query (ADR `recall-drops-what-does-not-fit`).
+    Recall,
 }
 
 /// The context gate. Before the agent answers a message, a fast decision
@@ -124,8 +127,9 @@ pub(super) struct RawGate {
     /// The name of the saved key that pays for Jev. The default is
     /// `TYPESAFE_API_KEY`.
     key_env: Option<String>,
-    /// What the gate picks for each message: `skills`, `tools`, or both.
-    /// The default is both.
+    /// What the gate picks for each message: `skills`, `tools` or `recall`.
+    /// The default is `skills` and `tools`. With `recall`, the `recall`
+    /// tool drops each hit that does not fit its query.
     kinds: Option<Vec<RawKind>>,
     /// How sure the gate must be that a skill or tool fits the message
     /// before it suggests it, from 0 (always) to 1 (only when certain).
@@ -192,7 +196,7 @@ pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
     let kinds = match raw.kinds {
         None => vec![Kind::Skill, Kind::Tool],
         Some(kinds) if kinds.is_empty() => {
-            return Err(bad("kinds must name skills, tools or both"));
+            return Err(bad("kinds must name skills, tools, recall or some of them"));
         }
         Some(kinds) => {
             let mut out: Vec<Kind> = kinds
@@ -200,6 +204,7 @@ pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
                 .map(|kind| match kind {
                     RawKind::Skills => Kind::Skill,
                     RawKind::Tools => Kind::Tool,
+                    RawKind::Recall => Kind::Recall,
                 })
                 .collect();
             out.sort_unstable();
@@ -285,6 +290,17 @@ mod tests {
             parse("backend = \"words\"").unwrap().backend,
             GateBackend::Words
         );
+    }
+
+    /// ADR `recall-drops-what-does-not-fit`: `recall` is a kind of its own,
+    /// off by default.
+    #[test]
+    fn recall_is_a_kind_that_the_owner_turns_on() {
+        assert!(!parse("").unwrap().picks(Kind::Recall));
+        let config = parse("kinds = [\"recall\", \"skills\"]").unwrap();
+        assert_eq!(config.kinds, [Kind::Skill, Kind::Recall]);
+        assert!(config.picks(Kind::Recall));
+        assert!(!config.picks(Kind::Tool));
     }
 
     #[test]

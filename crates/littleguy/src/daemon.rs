@@ -838,7 +838,18 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     if kit.config.memory.enabled
         && let Some(aletheia) = &kit.aletheia
     {
-        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript);
+        // The support pass of the findings (ADR `a-finding-quotes-its-source`)
+        // runs with `[research] support`, on the judge model.
+        #[cfg(feature = "research")]
+        let judge = kit
+            .config
+            .research
+            .as_ref()
+            .filter(|research| research.support)
+            .map(|_| Arc::clone(&kit.judge));
+        #[cfg(not(feature = "research"))]
+        let judge = None;
+        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript, judge);
     }
 }
 
@@ -1084,6 +1095,11 @@ pub struct Extras {
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub reviewer: Option<Arc<dyn AgentModel>>,
+    /// The model of the support judge of research findings, from
+    /// `[research] judge`. `None` takes the model of the assistant (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub judge: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1320,6 +1336,8 @@ impl Daemon {
             reviewer: extras.reviewer.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(all(feature = "research", feature = "aletheia"))]
+            judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1766,6 +1784,7 @@ impl Daemon {
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
+            | Request::SkillConsolidation
             | Request::AcceptSkill { .. }
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
@@ -2680,11 +2699,13 @@ impl Daemon {
     )]
     fn skills_request(&self, request: Request) -> std::future::Ready<Result<Response>> {
         let message = crate::features::missing("skills", "skills");
-        std::future::ready(Ok(if matches!(request, Request::Skills) {
-            Response::Off { message }
-        } else {
-            Response::Error { message }
-        }))
+        std::future::ready(Ok(
+            if matches!(request, Request::Skills | Request::SkillConsolidation) {
+                Response::Off { message }
+            } else {
+                Response::Error { message }
+            },
+        ))
     }
 
     /// Plans one reflection when a consolidation pass completed that no
@@ -5174,7 +5195,7 @@ mod tests {
             limit: None,
             as_of: None,
         };
-        let Response::Recalled { hits } = daemon.handle_request(UID, ask.clone()).await else {
+        let Response::Recalled { hits, .. } = daemon.handle_request(UID, ask.clone()).await else {
             panic!("a recall");
         };
         assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
@@ -5183,7 +5204,10 @@ mod tests {
         daemon.publish();
         assert_eq!(
             daemon.reads().answer(UID, &ask).await,
-            Some(Response::Recalled { hits })
+            Some(Response::Recalled {
+                hits,
+                dropped: None
+            })
         );
         let stranger = daemon.handle_request(UID + 1, ask).await;
         assert!(
@@ -6409,6 +6433,79 @@ mod tests {
             panic!("no skills");
         };
         drafts
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        for (key, name, tools) in [
+            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
+            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
+            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            ("k4", "send-mail", r#"["send_mail"]"#),
+        ] {
+            let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
+                .unwrap()
+                .into_iter()
+                .map(|tool| format!(r#"{{"verb": "v", "tools": ["{tool}"]}}"#))
+                .collect();
+            let record = format!(
+                r#"{{"trigger": "t", "steps": [{}], "check": "c", "boundary": "b"}}"#,
+                steps.join(", ")
+            );
+            let id = stores
+                .add_shaped_skill_draft(
+                    key,
+                    name,
+                    "Fix it.",
+                    "1. Do it.",
+                    littleguy_stores::skill_drafts::DraftEvals::NONE,
+                    littleguy_stores::skill_drafts::DraftShape {
+                        record: &record,
+                        trace: "[]",
+                        variant_of: "",
+                        proposed_name: "",
+                    },
+                    1,
+                )
+                .unwrap();
+            daemon
+                .handle_request(
+                    UID,
+                    Request::AcceptSkill {
+                        draft: id,
+                        anyway: true,
+                    },
+                )
+                .await;
+        }
+        let Response::SkillConsolidation { consolidation } = daemon
+            .handle_request(UID, Request::SkillConsolidation)
+            .await
+        else {
+            panic!("no consolidation");
+        };
+        assert_eq!(consolidation.clusters.len(), 1, "send-mail stands alone");
+        let names: Vec<&str> = consolidation.clusters[0]
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(names, ["fix-ci", "heal-ci", "mend-ci"]);
+        assert!(consolidation.clusters[0].mergeable);
+        assert_eq!(consolidation.unrecorded, Vec::<String>::new());
+        // The listing of the tab carries the same consolidation.
+        let Response::Skills {
+            consolidation: Some(listed),
+            ..
+        } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(listed, consolidation);
     }
 
     #[cfg(feature = "skills")]

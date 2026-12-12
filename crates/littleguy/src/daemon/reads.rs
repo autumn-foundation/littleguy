@@ -328,7 +328,8 @@ impl View {
             }
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
-            Request::Skills => self.skills_listing(),
+            Request::Skills => self.skills_listing(false),
+            Request::SkillConsolidation => self.skills_listing(true),
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -364,14 +365,16 @@ impl View {
         })
     }
 
-    /// The skills, the drafts and the evals of the skills.
+    /// The skills, the drafts and the evals of the skills, or the
+    /// consolidation alone when `consolidation_only`.
     #[cfg(feature = "skills")]
-    fn skills_listing(&self) -> Result<Response> {
+    fn skills_listing(&self, consolidation_only: bool) -> Result<Response> {
         super::skills::listing_of(
             self.skills_dir.as_deref(),
             self.refine.is_some(),
             self.stores.as_deref(),
-            &self.config.skills.evals,
+            &self.config.skills,
+            consolidation_only,
         )
     }
 
@@ -382,7 +385,7 @@ impl View {
         clippy::unused_self,
         reason = "the build with skills reads the store, which can fail"
     )]
-    fn skills_listing(&self) -> Result<Response> {
+    fn skills_listing(&self, _consolidation_only: bool) -> Result<Response> {
         Ok(Response::Off {
             message: crate::features::missing("skills", "skills"),
         })

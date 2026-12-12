@@ -117,7 +117,9 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
                 text: String::from("t"),
                 editor: Some(littleguy_acp::wire::EditorFolder {
                     cwd: String::from("C:\\w"),
+                    read: true,
                     write: true,
+                    terminal: true,
                 }),
             },
             Request::EditorChat {
@@ -125,7 +127,9 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
                 text: String::from("t"),
                 editor: Some(crate::protocol::EditorFolder {
                     cwd: String::from("C:\\w"),
+                    read: true,
                     write: true,
+                    terminal: true,
                 }),
             },
         ),
@@ -281,13 +285,17 @@ fn an_editor_message_says_which_files_the_tools_reach() {
     assert_eq!(framed("hi", None), "hi");
     let mut folder = EditorFolder {
         cwd: String::from("/w"),
+        read: true,
         write: true,
+        terminal: false,
     };
     let text = framed("fix it", Some(&folder));
     assert!(text.starts_with("[From the editor, in the folder `/w`: editor_read and editor_edit"));
     assert!(text.ends_with("]\nfix it"));
     folder.write = false;
     assert!(framed("x", Some(&folder)).contains("lets you change none"));
+    folder.read = false;
+    assert!(framed("x", Some(&folder)).contains("only its terminals"));
 }
 
 /// Each editor answer of the bridge reads as the same answer here.
@@ -314,6 +322,22 @@ fn each_editor_answer_of_the_bridge_reads_in_the_daemon() {
         (
             littleguy_acp::wire::EditorAnswer::Refused,
             crate::protocol::EditorAnswer::Refused,
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Ran {
+                output: String::from("o"),
+                truncated: true,
+                exit_code: Some(2),
+                signal: Some(String::from("SIGKILL")),
+                timed_out: true,
+            },
+            crate::protocol::EditorAnswer::Ran {
+                output: String::from("o"),
+                truncated: true,
+                exit_code: Some(2),
+                signal: Some(String::from("SIGKILL")),
+                timed_out: true,
+            },
         ),
         (
             littleguy_acp::wire::EditorAnswer::Failed {
@@ -356,6 +380,10 @@ fn each_editor_call_of_the_daemon_reads_in_the_bridge() {
             path: String::from("src/a.rs"),
             line: Some(3),
             limit: None,
+        },
+        crate::protocol::EditorOp::Run {
+            command: String::from("cargo"),
+            args: vec![String::from("test")],
         },
         crate::protocol::EditorOp::Write {
             files: vec![crate::protocol::FileWrite {

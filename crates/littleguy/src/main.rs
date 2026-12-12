@@ -125,6 +125,8 @@ mod sprite_task;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;
+#[cfg(all(feature = "research", feature = "aletheia"))]
+mod support;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
@@ -321,6 +323,9 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// Read the skills of the assistant.
+    #[command(subcommand)]
+    Skills(SkillsCommand),
     /// List the saved scripts, the drafts that wait and the recent runs.
     Scripts,
     /// Show, accept, decline or retire one saved script.
@@ -656,6 +661,14 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         digest: found.digest.clone(),
     };
     ask(socket, &request).await
+}
+
+/// The skills of the assistant (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Subcommand)]
+enum SkillsCommand {
+    /// Print the clusters of skills that do the same thing, their
+    /// overlaps, and the categories over their cap. It writes nothing.
+    Cluster,
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -1021,7 +1034,11 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 
 /// The model `name`, when set: the provider of the assistant with another
 /// model name. `flag` names the setting in an error.
-#[cfg(any(feature = "auto-approve", feature = "council"))]
+#[cfg(any(
+    feature = "auto-approve",
+    feature = "council",
+    all(feature = "research", feature = "aletheia")
+))]
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
@@ -1992,7 +2009,11 @@ async fn shared_extras(
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
     let window = model_window(config, args, db).await;
-    #[cfg(not(any(feature = "auto-approve", feature = "council")))]
+    #[cfg(not(any(
+        feature = "auto-approve",
+        feature = "council",
+        all(feature = "research", feature = "aletheia")
+    )))]
     let _ = (args, db);
     Ok(daemon::Extras {
         window,
@@ -2006,6 +2027,17 @@ async fn shared_extras(
         reviewer: build_reviewer(args, db, secret)?,
         #[cfg(feature = "council")]
         council: build_council(args, db, secret)?,
+        #[cfg(all(feature = "research", feature = "aletheia"))]
+        judge: build_side_model(
+            args,
+            config
+                .research
+                .as_ref()
+                .and_then(|research| research.judge.as_ref()),
+            "[research] judge",
+            db,
+            secret,
+        )?,
         #[cfg(feature = "batch")]
         batch: build_batch(args, config, secret)?,
         keys: Arc::clone(keys),
@@ -2453,6 +2485,7 @@ async fn run(cli: Cli) -> Result<bool> {
             ask(&socket, &request).await
         }
         Command::Patches => ask(&socket, &Request::Patches).await,
+        Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,

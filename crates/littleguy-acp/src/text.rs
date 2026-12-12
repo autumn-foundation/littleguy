@@ -39,8 +39,8 @@ pub fn clip(text: &str, max: usize) -> String {
 
 /// The argument keys that name what a call acts on, in the order the
 /// title prefers them.
-const NAMING_KEYS: [&str; 8] = [
-    "path", "url", "query", "name", "project", "title", "pattern", "runtime",
+const NAMING_KEYS: [&str; 9] = [
+    "path", "url", "query", "name", "project", "title", "pattern", "runtime", "command",
 ];
 
 /// The title of a call of `tool` with the compact JSON `input`: the tool,
@@ -69,7 +69,7 @@ pub fn title(tool: &str, input: Option<&str>) -> String {
 #[must_use]
 pub fn kind(tool: &str, effect: &str) -> ToolKind {
     let words = |any: &[&str]| any.iter().any(|word| tool.contains(word));
-    if words(&["run_code", "run_script", "start_job"]) {
+    if words(&["run_code", "run_script", "start_job", "editor_run"]) {
         ToolKind::Execute
     } else if words(&["fetch", "browse"]) {
         ToolKind::Fetch

@@ -28,6 +28,18 @@ fn each_mode_reads_back_from_its_id() {
     assert_eq!(Mode::of("plan"), None);
 }
 
+#[test]
+fn a_command_shows_as_one_short_line() {
+    assert_eq!(title("ls", &[]), "Run `ls`");
+    assert_eq!(
+        title("cargo", &[String::from("test"), String::from("-q")]),
+        "Run `cargo test -q`"
+    );
+    let long = title("echo", &["x".repeat(500)]);
+    assert!(long.ends_with("…`"), "{long}");
+    assert!(long.chars().count() < 220);
+}
+
 /// A link to a file that does not exist does not resolve, but a write
 /// follows it. So it counts as outside, also when the link sits inside.
 #[cfg(unix)]

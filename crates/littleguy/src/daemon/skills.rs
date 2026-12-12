@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::config::SkillsConfig;
 
 use super::Daemon;
 use crate::protocol::{InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry};
@@ -79,12 +79,58 @@ pub(super) fn listing_of(
     dir: Option<&std::path::Path>,
     has_refine: bool,
     stores: Option<&littleguy_stores::SqliteStores>,
-    evals: &SkillEvalsConfig,
+    config: &SkillsConfig,
+    consolidation_only: bool,
 ) -> Result<Response> {
     if let Some(message) = off_for(dir.is_some(), has_refine) {
         return Ok(Response::Off { message });
     }
-    listing(dir, stores, evals)
+    let listed = listing(dir, stores, config)?;
+    Ok(if consolidation_only {
+        only_consolidation(listed)
+    } else {
+        listed
+    })
+}
+
+/// The clusters of the kept skills of `found` and the waiting drafts, and
+/// the categories over their cap.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn consolidation_of(
+    found: &skills::Shelf,
+    stores: &littleguy_stores::SqliteStores,
+    config: &SkillsConfig,
+) -> Result<Box<crate::protocol::SkillConsolidation>> {
+    let kept: Vec<(String, Option<String>)> = found
+        .skills
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.category.clone()))
+        .collect();
+    let present: Vec<String> = kept.iter().map(|(name, _)| name.clone()).collect();
+    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
+    Ok(Box::new(crate::skill_consolidate::consolidation(
+        &rivals,
+        &kept,
+        config.consolidate,
+    )))
+}
+
+/// The consolidation of a listing alone. Any other answer, such as off,
+/// stays as it is.
+fn only_consolidation(listed: Response) -> Response {
+    match listed {
+        Response::Skills {
+            consolidation: Some(consolidation),
+            ..
+        } => Response::SkillConsolidation { consolidation },
+        Response::Skills { .. } => Response::Off {
+            message: String::from("the consolidation needs the memory store"),
+        },
+        other => other,
+    }
 }
 
 /// Why the owner may not accept a draft whose newest eval run is `run`
@@ -244,7 +290,7 @@ impl Daemon {
         listing(
             self.skills_dir().as_deref(),
             self.kit.stores.as_deref(),
-            &self.kit.config.skills.evals,
+            &self.kit.config.skills,
         )
     }
 
@@ -252,11 +298,16 @@ impl Daemon {
     /// listing after it, and syncs the overlay at once.
     pub(super) async fn skills_request(&mut self, request: Request) -> Result<Response> {
         if let Some(message) = off_reason(self) {
-            return Ok(if matches!(request, Request::Skills) {
-                Response::Off { message }
-            } else {
-                Response::Error { message }
-            });
+            return Ok(
+                if matches!(request, Request::Skills | Request::SkillConsolidation) {
+                    Response::Off { message }
+                } else {
+                    Response::Error { message }
+                },
+            );
+        }
+        if matches!(request, Request::SkillConsolidation) {
+            return self.skills_listing().map(only_consolidation);
         }
         let Some(dir) = self.skills_dir() else {
             return self.skills_listing();
@@ -522,8 +573,9 @@ fn variant_diff(
 fn listing(
     dir: Option<&std::path::Path>,
     stores: Option<&littleguy_stores::SqliteStores>,
-    evals: &SkillEvalsConfig,
+    config: &SkillsConfig,
 ) -> Result<Response> {
+    let evals = &config.evals;
     let Some(dir) = dir else {
         return Ok(Response::Off {
             message: String::from("skills need a folder: set `dir` under [skills]"),
@@ -592,7 +644,12 @@ fn listing(
         }
         None => (None, Vec::new(), Vec::new()),
     };
+    let consolidation = match stores {
+        Some(stores) => Some(consolidation_of(&found, stores, config)?),
+        None => None,
+    };
     Ok(Response::Skills {
+        consolidation,
         drafts: entries,
         skills: found
             .skills

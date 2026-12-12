@@ -8,8 +8,14 @@
 //! what a waiting draft does is refused, so the assistant revises that
 //! draft after it reads it.
 
+use autumn_harvest_agent::AgentError;
 use littleguy_core::config::SkillConsolidateConfig;
 use littleguy_core::skill_overlap::{self, Record, Sided};
+use littleguy_stores::SqliteStores;
+
+use crate::protocol::{
+    CategoryCount, ClusterLink, ClusterMember, SkillCluster, SkillConsolidation,
+};
 
 /// One skill to compare a draft with.
 #[derive(Debug, Clone)]
@@ -112,6 +118,135 @@ pub fn check(
     }
 }
 
+/// The kept skills named in `present` and the waiting drafts, each with
+/// its record. A skill or a draft with no record that parses is left out.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn rivals(stores: &SqliteStores, present: &[String]) -> Result<Vec<Rival>, AgentError> {
+    let parse = |record: &str, trace: &str| {
+        let record = serde_json::from_str(record).ok()?;
+        let trace = serde_json::from_str(trace).unwrap_or_default();
+        Some((record, trace))
+    };
+    let kept = stores
+        .skill_records()?
+        .into_iter()
+        .filter(|kept| present.contains(&kept.name))
+        .filter_map(|kept| {
+            let (record, trace) = parse(&kept.record, &kept.trace)?;
+            Some(Rival {
+                name: kept.name,
+                kept: true,
+                record,
+                trace,
+            })
+        });
+    let waiting = stores.skill_drafts()?.into_iter().filter_map(|draft| {
+        let (record, trace) = parse(&draft.record, &draft.trace)?;
+        Some(Rival {
+            name: draft.name,
+            kept: false,
+            record,
+            trace,
+        })
+    });
+    Ok(kept.chain(waiting).collect())
+}
+
+/// The clusters of `rivals` at `config.cluster_at`, the largest first, and
+/// the categories of `kept` over `config.per_category`.
+///
+/// `kept` names each kept skill with its category. A kept skill that no
+/// rival records is listed as unrecorded: no cluster can count it yet.
+#[must_use]
+pub fn consolidation(
+    rivals: &[Rival],
+    kept: &[(String, Option<String>)],
+    config: SkillConsolidateConfig,
+) -> SkillConsolidation {
+    let items: Vec<Sided<'_>> = rivals
+        .iter()
+        .map(|rival| Sided {
+            record: &rival.record,
+            trace: &rival.trace,
+        })
+        .collect();
+    let mut clusters: Vec<SkillCluster> = skill_overlap::clusters(&items, config.cluster_at)
+        .into_iter()
+        .filter(|members| members.len() > 1)
+        .map(|members| cluster_of(rivals, &items, &members, config))
+        .collect();
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.members[0].name.cmp(&b.members[0].name))
+    });
+    let mut counts: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    for category in kept.iter().filter_map(|(_, category)| category.as_deref()) {
+        *counts.entry(category).or_default() += 1;
+    }
+    let over_cap = counts
+        .into_iter()
+        .filter(|(_, count)| *count > config.per_category)
+        .map(|(category, count)| CategoryCount {
+            category: category.to_owned(),
+            kept: count,
+        })
+        .collect();
+    let unrecorded = kept
+        .iter()
+        .filter(|(name, _)| !rivals.iter().any(|rival| rival.kept && &rival.name == name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    SkillConsolidation {
+        on: config.on,
+        cluster_at: config.cluster_at,
+        cluster_min: config.cluster_min,
+        per_category: config.per_category,
+        clusters,
+        over_cap,
+        unrecorded,
+    }
+}
+
+/// The cluster of the `members` indices of `rivals`, with each link.
+fn cluster_of(
+    rivals: &[Rival],
+    items: &[Sided<'_>],
+    members: &[usize],
+    config: SkillConsolidateConfig,
+) -> SkillCluster {
+    let mut ordered = members.to_vec();
+    ordered.sort_by(|a, b| rivals[*a].name.cmp(&rivals[*b].name));
+    let mut links = Vec::new();
+    for (at, a) in ordered.iter().enumerate() {
+        for b in &ordered[at + 1..] {
+            let score = skill_overlap::overlap(items[*a], items[*b]);
+            if score >= config.cluster_at {
+                links.push(ClusterLink {
+                    a: rivals[*a].name.clone(),
+                    b: rivals[*b].name.clone(),
+                    score,
+                });
+            }
+        }
+    }
+    SkillCluster {
+        mergeable: u32::try_from(ordered.len()).unwrap_or(u32::MAX) >= config.cluster_min,
+        members: ordered
+            .iter()
+            .map(|at| ClusterMember {
+                name: rivals[*at].name.clone(),
+                kept: rivals[*at].kept,
+            })
+            .collect(),
+        links,
+    }
+}
+
 /// The sections of a markdown `body`: each heading line starts one, and
 /// the text before the first heading is the section with no heading. A
 /// section is named by its heading path, such as `Deploy / Check`, so a
@@ -211,6 +346,9 @@ mod tests {
     const ON: SkillConsolidateConfig = SkillConsolidateConfig {
         on: true,
         distinct_below: 600,
+        cluster_at: 450,
+        cluster_min: 3,
+        per_category: 5,
     };
 
     #[test]
@@ -272,6 +410,51 @@ mod tests {
         let draft = record(&["fetch", "grep"]);
         assert_eq!(check("repair-ci", &draft, &[], &rivals, ON), Distinct::New);
         assert_eq!(check("fix-ci", &draft, &[], &rivals, ON), Distinct::New);
+    }
+
+    #[test]
+    fn consolidation_lists_clusters_caps_and_unrecorded_skills() {
+        let rivals = [
+            rival("a-fix", true, &["fetch", "grep", "write"]),
+            rival("b-fix", true, &["fetch", "grep", "write", "test"]),
+            rival("c-fix", false, &["fetch", "grep", "test"]),
+            rival("mail", true, &["send_mail"]),
+        ];
+        let kept = [
+            ("a-fix".to_owned(), Some("ci".to_owned())),
+            ("b-fix".to_owned(), Some("ci".to_owned())),
+            ("mail".to_owned(), Some("ci".to_owned())),
+            ("old".to_owned(), None),
+        ];
+        let config = SkillConsolidateConfig {
+            per_category: 2,
+            ..ON
+        };
+        let found = consolidation(&rivals, &kept, config);
+        assert_eq!(found.clusters.len(), 1, "mail stands alone");
+        let cluster = &found.clusters[0];
+        let names: Vec<&str> = cluster.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a-fix", "b-fix", "c-fix"]);
+        assert!(cluster.mergeable);
+        assert!(!cluster.members[2].kept);
+        assert!(cluster.links.iter().all(|link| link.score >= 450));
+        assert_eq!(
+            found.over_cap,
+            [CategoryCount {
+                category: "ci".to_owned(),
+                kept: 3
+            }]
+        );
+        assert_eq!(found.unrecorded, ["old"]);
+        let strict = consolidation(
+            &rivals,
+            &kept,
+            SkillConsolidateConfig {
+                cluster_min: 4,
+                ..config
+            },
+        );
+        assert!(!strict.clusters[0].mergeable);
     }
 
     #[test]

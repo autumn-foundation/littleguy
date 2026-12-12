@@ -274,10 +274,6 @@ pub fn check(config: &Config) -> Result<()> {
 /// Each part of `config` that needs a feature: whether `config` uses it,
 /// its name in the config, and the feature.
 fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
-    let optimize = config
-        .refine
-        .as_ref()
-        .is_some_and(RefineConfig::sets_optimize);
     vec![
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
@@ -324,6 +320,10 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
 /// The parts of `config` that need a capability feature, as [`needs`]
 /// lists them. The list is split in two, so each half stays short.
 fn capability_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
     vec![
         (config.refine.is_some(), "[refine]", "refine"),
         (optimize, "[refine.optimize]", "prompt-optimizer"),

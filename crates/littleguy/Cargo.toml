@@ -222,10 +222,12 @@ council = ["plans", "skills", "littleguy-stores/council"]
 # relation. The AletheiaDB store keeps the older one as history (ADR
 # `a-newer-fact-replaces-the-older`). It adds no crate.
 fact-overwrite = []
-# `[compaction]`: near the request cap, the assistant saves progress notes,
-# and the engine resets the window to the task and the notes (ADR 0043).
-# The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no
-# crate.
+# Compaction, on with its defaults unless `[compaction] enabled = false`:
+# near the request cap, the assistant saves progress notes, and the engine
+# resets the window to the task and the notes (ADR 0043). The notes keep
+# what failed (ADR `a-recap-keeps-what-failed`). At a soft mark the mask of
+# old results also moves inside a long op (ADR
+# `the-window-of-the-model-bounds-the-op`). It adds no crate.
 compaction = []
 # `[research]`: the `sweep` tool reads many sources in read-only `research`
 # runs and returns one short row per source (ADR 0044). The first call of a

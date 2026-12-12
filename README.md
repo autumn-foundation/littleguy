@@ -1832,10 +1832,15 @@ How you work:
 - Keep proposed goals, skills, scripts, and changes small, focused, and reversible."""
 window = 80
 # max_steps = 50                      # tool rounds per message or tick; no bound by default
-# max_request_bytes = 600000          # bytes of one model request; the engine cap of 2 MiB by default
+# max_request_bytes = 600000          # bytes of one model request; 3 bytes a token of the model window by default
 
-# [compaction]                        # save notes and reset the window near the cap (ADR 0043)
-# at_percent = 80
+# [model]
+# window = 200000                     # the window in tokens; looked up when unset
+
+# [compaction]                        # on by default: save notes and reset near the cap (ADR 0043)
+# enabled = true                      # false turns it off
+# at_percent = 80                     # the reset
+# soft_percent = 60                   # old results of a long op hide here; 0 turns it off
 
 # [research]                          # the sweep tool: many sources, one row each (ADR 0044)
 # max_tokens_per_call = 1280000       # the token ceiling of one call; none by default
@@ -1855,22 +1860,37 @@ rounds stops and says so. Each round is a model call. A tool result is cut
 only by the tool's own setting, such as `fetch_max_chars`, not by the
 engine ([ADR 0034](docs/adr/0034-no-arbitrary-caps-on-model-work.md)).
 
-A long op can grow its window until a request passes the request cap,
-`max_request_bytes`. The engine then does not send it, and the op stops:
-"the conversation got too long". With a `[compaction]` section, the
-assistant gets a `save_progress` tool. When a request reaches
-`at_percent` of the cap, the assistant saves its progress notes, and the
-engine resets the window to the system prompt, the task and the notes.
-The op then goes on. `max_resets` bounds the resets of one op, with no
-bound by default, and `notes_bytes` bounds the notes (8192 by default).
-The notes stay for later messages until the assistant saves new ones. Set
-`max_request_bytes` under the context window of your model, or the
-provider refuses a request before a reset is due. The config refuses a
-setting with no room for the save turn, such as `at_percent = 100`. A
-tick (a heartbeat, a brief, a reflection or a booked wake) resets too: it
-may keep its progress notes and its memory, and it stays read-only. The
-`compaction` feature builds it.
+A long op can grow its window until a request passes the request cap.
+The engine then does not send it, and the op stops: "the conversation got
+too long". A model also refuses a request over its own window. lg then
+ends the op with `window_full` in its reason. So the request cap follows
+the window of the model: three bytes for each token. lg reads the window
+from `[model] window`, from the model list of OpenRouter (kept in the data
+folder for a day), or from its own table, at start. `max_request_bytes`
+wins over it. `config_summary` shows the cap, the window and where the
+window came from. A model with no known window keeps the engine cap of
+2 MiB: set `[model] window` for it.
+
+Compaction is on by default. The assistant gets a `save_progress` tool.
+When a request reaches `at_percent` of the cap, the assistant saves its
+progress notes, and the engine resets the window to the system prompt,
+the task and the notes. The op then goes on. `max_resets` bounds the
+resets of one op, with no bound by default, and `notes_bytes` bounds the
+notes (8192 by default). The notes stay for later messages until the
+assistant saves new ones. The config refuses a setting with no room for
+the save turn, such as `at_percent = 100`. A tick (a heartbeat, a brief, a
+reflection or a booked wake) resets too: it may keep its progress notes
+and its memory, and it stays read-only. `[compaction] enabled = false`
+turns it off. The `compaction` feature builds it.
 [ADR 0043](docs/adr/0043-compaction.md) explains the design.
+
+Before the reset, at `soft_percent` of the cap (60 by default), the mask
+of old tool results also moves inside a long op. It hides each large
+result of the op except the recent rounds, then holds still until the
+next crossing, so the provider cache misses once a crossing. A hidden
+result is one tool call away. `soft_percent = 0` turns it off.
+[ADR: the window of the model bounds the op](docs/adr/the-window-of-the-model-bounds-the-op.md)
+explains why.
 
 The notes are all that the assistant keeps of an op after a reset. So
 littleguy asks them to keep what failed, not only what was found. The

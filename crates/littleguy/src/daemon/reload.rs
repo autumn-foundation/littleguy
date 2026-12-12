@@ -115,6 +115,10 @@ pub(super) struct Kit {
     pub(super) memory_down: Option<String>,
     /// The config that runs.
     pub(super) config: Config,
+    /// The window of the main model, found at start (ADR
+    /// `the-window-of-the-model-bounds-the-op`). `[model]` applies at the
+    /// next start, so it never changes in a process.
+    pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
     /// How often the daemon looks at the config file.
@@ -663,7 +667,7 @@ impl Kit {
         let _ = config;
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
-        let tools = crate::config_view::with_summary(tools, config, &self.boot);
+        let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
@@ -702,9 +706,10 @@ impl Kit {
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
-        let models = self
+        let mut models = self
             .batching
             .models(Arc::clone(&self.model), stores.as_ref())?;
+        models.window = self.window;
         self.set_limits(config, stores.as_ref())?;
         let delivery = config
             .brief
@@ -874,7 +879,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
 )]
 fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "compaction"))]
-    if config.compaction.is_some() {
+    if config.compaction.is_some_and(|section| section.enabled) {
         anyhow::bail!(crate::features::missing("[compaction]", "compaction"));
     }
     #[cfg(not(feature = "research"))]

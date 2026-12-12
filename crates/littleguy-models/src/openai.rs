@@ -282,11 +282,8 @@ impl OpenAiModel {
         }
         // The body names the error. It holds no secret: the key is a header.
         let text = read_body(response).await?;
-        let detail: String = text.chars().take(500).collect();
-        Err(AgentError::new(
-            error_kind(status),
-            format!("HTTP {status}: {detail}"),
-        ))
+        // A request over the window ends the op as `window_full`.
+        Err(crate::windows::refusal(status, &text, error_kind(status)))
     }
 }
 

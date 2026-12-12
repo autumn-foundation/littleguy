@@ -311,7 +311,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
-        (config.compaction.is_some(), "[compaction]", "compaction"),
+        (
+            config.compaction.is_some_and(|section| section.enabled),
+            "[compaction]",
+            "compaction",
+        ),
         (config.research.is_some(), "[research]", "research"),
         (config.clock == Some(true), "clock = true", "clock"),
         (

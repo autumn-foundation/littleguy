@@ -26,6 +26,10 @@ pub struct Models {
     pub main: Arc<dyn AgentModel>,
     /// The model of the unattended calls, under [`BATCH_MODEL`].
     pub batch: Option<Arc<dyn AgentModel>>,
+    /// The window of the live model, when it is known (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It sets the request cap
+    /// when the config sets none.
+    pub window: Option<crate::window::Window>,
 }
 
 impl Models {
@@ -168,9 +172,14 @@ impl Batching {
             return Ok(Models {
                 main,
                 batch: Some(plan.model(book, Arc::clone(&self.pace))?),
+                window: None,
             });
         }
-        Ok(Models { main, batch: None })
+        Ok(Models {
+            main,
+            batch: None,
+            window: None,
+        })
     }
 
     /// The models of one assembly: `main` alone, since this build has no
@@ -191,6 +200,10 @@ impl Batching {
         main: Arc<dyn AgentModel>,
         _stores: Option<&Arc<littleguy_stores::SqliteStores>>,
     ) -> anyhow::Result<Models> {
-        Ok(Models { main, batch: None })
+        Ok(Models {
+            main,
+            batch: None,
+            window: None,
+        })
     }
 }

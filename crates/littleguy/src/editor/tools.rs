@@ -5,7 +5,8 @@
 //! The daemon has no file of the editor. So each call goes to the bridge
 //! as a [`Piece::EditorCall`] on the stream of the editor message. The
 //! bridge does it through the editor and sends an `editor_answer`. The
-//! tool waits for that answer up to [`ANSWER_WAIT`].
+//! tool waits for that answer up to [`ANSWER_WAIT`], and an edit up to
+//! [`WRITE_WAIT`], because the owner may take a while to allow it.
 //!
 //! Outside the op of an editor message, no reader lends a folder. So a
 //! tick, a reflection or a colleague message never reaches the files of
@@ -29,6 +30,11 @@ use crate::protocol::{EditorAnswer, EditorCall, EditorFolder, EditorOp, FileWrit
 
 /// How long a tool waits for the editor.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
+
+/// How long an edit waits for the editor. It covers the permission
+/// prompt, which the bridge bounds by a shorter limit, so a write that
+/// the owner allows never lands after the tool gave up on it.
+pub const WRITE_WAIT: Duration = Duration::from_mins(15);
 
 /// The most characters of a read that the model gets.
 pub const MAX_READ_CHARS: usize = 100_000;
@@ -87,6 +93,17 @@ pub fn relative(cwd: &str, path: &str) -> Result<String, String> {
 
 /// Sends `op` to the editor of the op of `ctx`, and waits for its answer.
 async fn ask(live: &Live, ctx: &ToolContext, op: EditorOp) -> Result<EditorAnswer, AgentError> {
+    ask_within(live, ctx, op, ANSWER_WAIT).await
+}
+
+/// Sends `op` to the editor of the op of `ctx`, and waits for its answer
+/// up to `wait`.
+async fn ask_within(
+    live: &Live,
+    ctx: &ToolContext,
+    op: EditorOp,
+    wait: Duration,
+) -> Result<EditorAnswer, AgentError> {
     let (_, reader) = live
         .editor(ctx.run_id.as_str())
         .ok_or_else(|| refuse(NO_EDITOR))?;
@@ -100,7 +117,7 @@ async fn ask(live: &Live, ctx: &ToolContext, op: EditorOp) -> Result<EditorAnswe
         live.drop_call(&call);
         return Err(refuse("the editor went away"));
     }
-    let answer = tokio::time::timeout(ANSWER_WAIT, answer).await;
+    let answer = tokio::time::timeout(wait, answer).await;
     live.drop_call(&call);
     match answer {
         Ok(Ok(answer)) => Ok(answer),
@@ -261,7 +278,7 @@ impl EditorTool {
                 })
             })
             .collect();
-        match ask(&self.live, ctx, EditorOp::Write { files }).await? {
+        match ask_within(&self.live, ctx, EditorOp::Write { files }, WRITE_WAIT).await? {
             EditorAnswer::Done => Ok(json!({
                 "files": unkeyed.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
                 "diff": cut(&edit::diff(&unkeyed), MAX_DIFF_CHARS),

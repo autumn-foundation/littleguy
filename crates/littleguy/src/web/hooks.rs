@@ -51,6 +51,12 @@ pub const TOKEN_HEADER: &str = "x-lg-hook-token";
 /// epoch milliseconds. It is absent when nothing waits.
 pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
 
+/// The header of a hook answer that holds the kind of the next wake:
+/// `heartbeat`, `brief`, `reflection` or `follow-up` (ADR
+/// `the-next-wake-names-its-kind`). It is absent when the next wake is
+/// another timer of the engine, or when nothing waits.
+pub const NEXT_WAKE_KIND_HEADER: &str = "x-lg-next-wake-kind";
+
 /// The header of a hook answer that holds what waits for the owner, as
 /// `approvals=1;goals=0;skills=2;scripts=0;patches=0` (ADR 0057). It is
 /// absent when the daemon has no stores.
@@ -201,6 +207,9 @@ pub const NDJSON: &str = "application/x-ndjson";
 pub struct StatusLine {
     /// As [`NEXT_WAKE_HEADER`].
     pub next_wake_ms: Option<i64>,
+    /// As [`NEXT_WAKE_KIND_HEADER`]. An older zerg skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_kind: Option<String>,
     /// As [`WAITING_HEADER`].
     pub waiting: Option<String>,
 }
@@ -209,6 +218,7 @@ impl From<HookStatus> for StatusLine {
     fn from(status: HookStatus) -> Self {
         Self {
             next_wake_ms: status.next_wake_ms,
+            next_wake_kind: status.next_wake_kind.map(str::to_owned),
             waiting: status.waiting.map(|waiting| waiting.header()),
         }
     }
@@ -406,6 +416,12 @@ fn with_status(mut response: Response, status: HookStatus) -> Response {
             .headers_mut()
             .insert(NEXT_WAKE_HEADER, header::HeaderValue::from(next));
     }
+    if let Some(kind) = status.next_wake_kind {
+        response.headers_mut().insert(
+            NEXT_WAKE_KIND_HEADER,
+            header::HeaderValue::from_static(kind),
+        );
+    }
     if let Some(waiting) = status
         .waiting
         .and_then(|waiting| header::HeaderValue::from_str(&waiting.header()).ok())
@@ -497,16 +513,33 @@ mod tests {
         assert!(plain.headers().get(WAITING_HEADER).is_none());
         let status = HookStatus {
             next_wake_ms: Some(1_700_000_000_000),
+            next_wake_kind: None,
             waiting: None,
         };
         let next = with_status(StatusCode::OK.into_response(), status);
         assert_eq!(next.headers()[NEXT_WAKE_HEADER], "1700000000000");
+        assert!(next.headers().get(NEXT_WAKE_KIND_HEADER).is_none());
+    }
+
+    #[test]
+    fn the_kind_of_the_next_wake_rides_in_its_header() {
+        let status = HookStatus {
+            next_wake_ms: Some(7),
+            next_wake_kind: Some("heartbeat"),
+            waiting: None,
+        };
+        let next = with_status(StatusCode::OK.into_response(), status);
+        assert_eq!(next.headers()[NEXT_WAKE_KIND_HEADER], "heartbeat");
+        let line: serde_json::Value =
+            serde_json::from_str(&line(&StatusLine::from(status))).unwrap();
+        assert_eq!(line["next_wake_kind"], "heartbeat");
     }
 
     #[test]
     fn the_waiting_counts_ride_in_their_header() {
         let status = HookStatus {
             next_wake_ms: Some(20),
+            next_wake_kind: None,
             waiting: Some(Waiting {
                 approvals: 1,
                 goals: 3,
@@ -526,6 +559,7 @@ mod tests {
     fn the_status_line_says_what_the_headers_say() {
         let status = HookStatus {
             next_wake_ms: Some(42),
+            next_wake_kind: None,
             waiting: None,
         };
         let line: serde_json::Value =

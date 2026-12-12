@@ -146,3 +146,39 @@ async fn each_session_of_an_editor_talks_to_its_own_fresh_assistant() {
     assert_eq!(stops, ["end_turn", "end_turn"]);
     assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+/// A session that goes while its op waits for the editor ends that wait,
+/// so the loop can take its shutdown.
+#[tokio::test]
+async fn a_session_that_goes_ends_the_wait_of_its_op() {
+    let live = Arc::new(daemon::live::Live::default());
+    let (tx, _rx) = mpsc::channel(8);
+    live.watch_tools(
+        "m-1",
+        tx,
+        Some(crate::protocol::EditorFolder {
+            cwd: String::from("/w"),
+            read: true,
+            write: true,
+            terminal: false,
+        }),
+    );
+    live.begin("m-1");
+    live.expect("r");
+    let (_, answer) = live.ask();
+    let dir = tempfile::tempdir().unwrap();
+    let held = Held {
+        live: Some(Arc::clone(&live)),
+        stop: None,
+        dir: dir.path().join("gone"),
+    };
+    drop(held);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        .await
+        .expect("the wait ends at once")
+        .unwrap();
+    assert!(
+        matches!(answer, crate::protocol::EditorAnswer::Failed { ref message } if message == daemon::live::STOPPED),
+        "{answer:?}"
+    );
+}

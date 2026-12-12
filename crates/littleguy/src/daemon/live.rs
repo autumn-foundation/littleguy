@@ -248,6 +248,15 @@ impl Live {
         true
     }
 
+    /// Stops the op of the drive that runs now, whatever its message, as
+    /// [`Live::stop`] does. A fresh assistant whose editor went uses it,
+    /// so its loop can end. Returns whether an op ran.
+    #[cfg(feature = "acp")]
+    pub fn stop_current(&self) -> bool {
+        let current = self.taps().current.clone();
+        current.is_some_and(|message_id| self.stop(&message_id))
+    }
+
     /// Whether `run_id` is the op of a message that the owner stopped.
     #[cfg(feature = "acp")]
     pub fn stopped(&self, run_id: &str) -> bool {

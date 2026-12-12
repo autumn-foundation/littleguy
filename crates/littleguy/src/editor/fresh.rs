@@ -74,12 +74,20 @@ pub struct Fresh {
 /// The loop and the folder of a session. Both go with it.
 #[derive(Debug)]
 struct Held {
+    /// The taps of the assistant, to stop its op.
+    live: Option<Arc<daemon::live::Live>>,
     stop: Option<oneshot::Sender<()>>,
     dir: PathBuf,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        // The editor went, so no one answers an editor call. The loop
+        // takes its shutdown only between ops, so the op of the drive
+        // stops first: each call that waits ends, and no later tool runs.
+        if let Some(live) = self.live.take() {
+            live.stop_current();
+        }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -100,7 +108,8 @@ impl Fresh {
         let dir = one_shot::fresh_dir(&std::env::temp_dir())?;
         let (stop, stopped) = oneshot::channel::<()>();
         // From here the folder goes with `held`, also on an error.
-        let held = Held {
+        let mut held = Held {
+            live: None,
             stop: Some(stop),
             dir: dir.clone(),
         };
@@ -116,6 +125,7 @@ impl Fresh {
             None,
         )
         .await?;
+        held.live = Some(opened.live());
         let listener = daemon::bind(&socket).await?;
         let (_, jobs) = daemon::jobs(setup.uid);
         let looped = daemon::run(

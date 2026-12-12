@@ -1307,14 +1307,25 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   `/recall` run as `lg` runs them, and answer with the same text.
 - **Cancel.** A cancel ends the prompt in the editor at once. The op runs
   on in the assistant, and its answer stays in the conversation.
-- **Files.** A file that you add to a prompt goes as a link. The MCP
-  servers of the editor are not used: the tools of the assistant come
-  from its own config.
+- **Files.** In the op of a message from the editor, `editor_read` reads
+  a file of the folder of the session, with the text that you have not
+  saved, and `editor_edit` changes files, all or none, with the same
+  exact edits as `project_edit`. Each path stays inside the folder: no
+  `..`, no `.git`, and no symbolic link out of it. A tick, a reflection or
+  a message from another channel never reaches these files. A file that
+  you add to a prompt goes as a link, and the assistant reads it with
+  `editor_read`.
+- **Modes.** In `Ask` mode, the default, each edit shows its diff and
+  waits for your permission in the editor. In `Edit` mode, edits go at
+  once, and the editor still shows each diff for review.
+- **MCP servers.** The MCP servers of the editor are not used: the tools
+  of the assistant come from its own config.
 
 Build without the `acp` feature to leave `lg acp` out. The ADR
 [The assistant in an editor](docs/adr/the-assistant-in-an-editor.md)
-has the design and the later steps: the files of the editor, an
-assistant on a Sprite through zerg, and a fresh agent per session.
+has the design and the later steps: an assistant on a Sprite through
+zerg, commands in a terminal of the editor, and a fresh agent per
+session.
 
 ## MCP servers
 

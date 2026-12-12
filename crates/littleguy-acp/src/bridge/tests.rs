@@ -241,7 +241,15 @@ async fn a_prompt_streams_its_text_and_tool_calls_then_ends_its_turn() {
         "page text"
     );
     match &script.seen()[0] {
-        Request::EditorChat { message_id, text } => {
+        Request::EditorChat {
+            message_id,
+            text,
+            editor,
+        } => {
+            assert_eq!(
+                *editor, None,
+                "an editor with no file methods lends no folder"
+            );
             assert!(message_id.starts_with("cli-acp-"));
             assert!(message_id.ends_with("-0"));
             assert_eq!(text, "read a.b");
@@ -265,7 +273,7 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         .call(Response::Approvals {
             entries: vec![entry],
         })
-        .call(reply("It printed 4."));
+        .stream(vec![Line::Response(reply("It printed 4."))]);
     let mut editor = start(script.clone());
     let session = editor.session().await;
     let id = editor.prompt(&session, "run 2+2").await;
@@ -288,7 +296,15 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
     let (done, before) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert_eq!(said(&before), "It printed 4.");
-    assert_eq!(script.seen()[2], Request::Approve { id: 9 });
+    match &script.seen()[2] {
+        Request::EditorDecide {
+            id: 9,
+            approve: true,
+            reason: None,
+            ..
+        } => {}
+        other => panic!("not an approval: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -298,7 +314,7 @@ async fn a_denial_sends_its_reason_and_a_cancelled_ask_leaves_the_wait() {
         .call(Response::Approvals {
             entries: Vec::new(),
         })
-        .call(reply("Fine, I will not."))
+        .stream(vec![Line::Response(reply("Fine, I will not."))])
         .stream(vec![Line::Response(Response::Waiting { approval: 3 })])
         .call(Response::Approvals {
             entries: Vec::new(),
@@ -321,13 +337,15 @@ async fn a_denial_sends_its_reason_and_a_cancelled_ask_leaves_the_wait() {
         let (done, _) = editor.until(id).await;
         assert_eq!(done["result"]["stopReason"], stop);
     }
-    assert_eq!(
-        script.seen()[2],
-        Request::Deny {
+    match &script.seen()[2] {
+        Request::EditorDecide {
             id: 2,
-            reason: Some(String::from(DENY_REASON))
-        }
-    );
+            approve: false,
+            reason: Some(reason),
+            ..
+        } => assert_eq!(reason, DENY_REASON),
+        other => panic!("not a denial: {other:?}"),
+    }
     assert_eq!(script.seen().len(), 5, "a cancelled ask decides nothing");
 }
 
@@ -464,4 +482,260 @@ async fn a_closed_stream_or_an_unknown_session_is_an_error() {
     let id = editor.ask("session/load", json!({})).await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["error"]["code"], crate::rpc::METHOD_NOT_FOUND);
+}
+
+impl Editor {
+    /// A session in `cwd` of an editor that reads and writes files.
+    async fn session_in(&mut self, cwd: &std::path::Path) -> String {
+        let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}});
+        let id = self
+            .ask(
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": caps}),
+            )
+            .await;
+        self.until(id).await;
+        let id = self
+            .ask(
+                "session/new",
+                json!({"cwd": cwd.display().to_string(), "mcpServers": []}),
+            )
+            .await;
+        let (made, _) = self.until(id).await;
+        assert_eq!(made["result"]["modes"]["currentModeId"], "ask");
+        let session = made["result"]["sessionId"].as_str().unwrap().to_owned();
+        self.next().await;
+        session
+    }
+
+    /// Reads until a request of the bridge with `method`.
+    async fn asked(&mut self, method: &str) -> Value {
+        loop {
+            let message = self.next().await;
+            if message["method"] == method && message.get("id").is_some() {
+                return message;
+            }
+        }
+    }
+
+    async fn answer(&mut self, request: &Value, result: Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .await;
+    }
+}
+
+fn editor_call(op: crate::wire::EditorOp) -> Line {
+    Line::Piece(Piece::EditorCall(crate::wire::EditorCall {
+        call: String::from("e-0"),
+        tool_call: String::from("t-1"),
+        op,
+    }))
+}
+
+fn answers(script: &Script) -> Vec<crate::wire::EditorAnswer> {
+    script
+        .seen()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::EditorAnswer { call, answer } => {
+                assert_eq!(call, "e-0");
+                Some(answer)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_editor_read_goes_through_the_editor_and_its_text_goes_back() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "on disk").unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("a.rs"),
+                line: Some(2),
+                limit: None,
+            }),
+            editor_call(EditorOp::Read {
+                path: String::from("gone.rs"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Read it.")),
+        ])
+        .call(Response::Answered)
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.rs").await;
+    let read = editor.asked("fs/read_text_file").await;
+    assert_eq!(
+        read["params"]["path"],
+        dir.path().join("a.rs").display().to_string()
+    );
+    assert_eq!(read["params"]["line"], 2);
+    editor
+        .answer(&read, json!({"content": "unsaved text"}))
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        answers(&script),
+        vec![
+            EditorAnswer::Text {
+                text: String::from("unsaved text")
+            },
+            EditorAnswer::Missing,
+        ]
+    );
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => {
+            assert_eq!(folder.cwd, dir.path().display().to_string());
+            assert!(folder.write);
+        }
+        other => panic!("no folder: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_edit_shows_its_diff_and_waits_for_a_permission_in_ask_mode() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let write = || {
+        editor_call(EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("src/new.rs"),
+                old: None,
+                new: String::from("fn main() {}\n"),
+            }],
+        })
+    };
+    let script = Script::default()
+        .stream(vec![write(), Line::Response(reply("Refused."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Written."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Written again."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let full = dir.path().join("src").join("new.rs").display().to_string();
+    // Ask mode: the owner rejects, then allows.
+    for (option, then) in [("reject", None), ("allow", Some(()))] {
+        let id = editor.prompt(&session, "add a file").await;
+        let mut diff = None;
+        let ask = loop {
+            let message = editor.next().await;
+            if message["params"]["update"]["sessionUpdate"] == "tool_call_update" {
+                diff = Some(message.clone());
+            }
+            if message["method"] == "session/request_permission" {
+                break message;
+            }
+        };
+        let diff = diff.expect("the diff shows before the question");
+        assert_eq!(diff["params"]["update"]["toolCallId"], "t-1");
+        let content = &diff["params"]["update"]["content"][0];
+        assert_eq!(content["type"], "diff");
+        assert_eq!(content["path"], full);
+        assert_eq!(content["oldText"], Value::Null);
+        assert_eq!(content["newText"], "fn main() {}\n");
+        assert_eq!(ask["params"]["toolCall"]["toolCallId"], "t-1");
+        editor
+            .answer(
+                &ask,
+                json!({"outcome": {"outcome": "selected", "optionId": option}}),
+            )
+            .await;
+        if then.is_some() {
+            let written = editor.asked("fs/write_text_file").await;
+            assert_eq!(written["params"]["path"], full);
+            assert_eq!(written["params"]["content"], "fn main() {}\n");
+            editor.answer(&written, Value::Null).await;
+        }
+        editor.until(id).await;
+    }
+    // Edit mode: no question.
+    let id = editor
+        .ask(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "edit"}),
+        )
+        .await;
+    let (set, _) = editor.until(id).await;
+    assert!(set.get("error").is_none());
+    let id = editor.prompt(&session, "add it again").await;
+    let written = editor.asked("fs/write_text_file").await;
+    editor.answer(&written, Value::Null).await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before
+            .iter()
+            .all(|m| m["method"] != "session/request_permission")
+    );
+    assert_eq!(
+        answers(&script),
+        vec![
+            EditorAnswer::Refused,
+            EditorAnswer::Done,
+            EditorAnswer::Done
+        ]
+    );
+    let id = editor
+        .ask(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "yolo"}),
+        )
+        .await;
+    let (bad, _) = editor.until(id).await;
+    assert_eq!(bad["error"]["code"], crate::rpc::INVALID_PARAMS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_out_of_the_folder_is_refused_on_this_machine() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("out/secret"),
+                line: None,
+                limit: None,
+            }),
+            editor_call(EditorOp::Write {
+                files: vec![FileWrite {
+                    path: String::from("out/new"),
+                    old: None,
+                    new: String::from("x"),
+                }],
+            }),
+            Line::Response(reply("No.")),
+        ])
+        .call(Response::Answered)
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read out/secret").await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before.iter().all(|m| m.get("id").is_none()),
+        "no fs request"
+    );
+    let got = answers(&script);
+    assert_eq!(got.len(), 2);
+    for answer in got {
+        match answer {
+            EditorAnswer::Failed { message } => assert!(message.contains("symbolic link")),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
 }

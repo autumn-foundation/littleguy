@@ -15,6 +15,8 @@ use littleguy_acp::{Daemon, DaemonError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+pub mod tools;
+
 use crate::client::DAEMON_START_WAIT;
 use crate::protocol::{Request, Response};
 
@@ -191,6 +193,41 @@ pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
         std::sync::Arc::new(bridge),
     )
     .await
+}
+
+/// The text of an editor message for the conversation. With a folder, a
+/// first line says which files the editor tools reach. The files of a
+/// project on this machine are not the same files.
+#[must_use]
+pub fn framed(text: &str, editor: Option<&crate::protocol::EditorFolder>) -> String {
+    editor.map_or_else(
+        || text.to_owned(),
+        |folder| {
+            let can = if folder.write {
+                "editor_read and editor_edit reach its files"
+            } else {
+                "editor_read reaches its files, and it lets you change none"
+            };
+            format!(
+                "[From the editor, in the folder `{}`: {can}. The project tools act on other \
+                 copies.]\n{text}",
+                folder.cwd
+            )
+        },
+    )
+}
+
+/// The answer to an `editor_answer` for `call`: whether an editor call
+/// waited for it.
+#[must_use]
+pub fn answered(waited: bool, call: &str) -> Response {
+    if waited {
+        Response::Answered
+    } else {
+        Response::Error {
+            message: format!("no editor call `{call}` waits for an answer"),
+        }
+    }
 }
 
 #[cfg(test)]

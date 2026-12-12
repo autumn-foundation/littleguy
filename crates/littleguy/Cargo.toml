@@ -68,9 +68,10 @@ reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default
 [features]
 default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
-# Agent Client Protocol, with each tool call shown live (ADR
+# Agent Client Protocol, with each tool call shown live and the files of
+# the editor through `editor_read` and `editor_edit` (ADR
 # `the-assistant-in-an-editor`).
-acp = ["dep:littleguy-acp"]
+acp = ["dep:littleguy-acp", "patches"]
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.

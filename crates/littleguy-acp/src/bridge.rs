@@ -8,7 +8,8 @@
 //! for an approval becomes a permission request of the editor.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,17 +18,18 @@ use tokio::sync::{mpsc, watch};
 
 use crate::commands::{self, COMMANDS};
 use crate::daemon::{Daemon, DaemonError};
+use crate::files::{self, Mode};
 use crate::rpc::{Handler, Notice, Peer, Reply, RpcError};
 use crate::schema::{
     AgentCapabilities, AvailableCommand, CancelNotification, CommandInput, ContentBlock,
     Implementation, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
     PROTOCOL_VERSION, PermissionOption, PermissionOptionKind, PromptCapabilities, PromptRequest,
     PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SessionNotification, SessionUpdate, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate,
+    SessionMode, SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
+    StopReason, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
 };
 use crate::text::{self, Answer};
-use crate::wire::{Line, Piece, Request, Response, ToolPhase, ToolPiece};
+use crate::wire::{EditorFolder, Line, Piece, Request, Response, ToolPhase, ToolPiece};
 
 /// The prefix of each message id of the bridge. The history of the web
 /// and the CLI shows the turns whose id starts with `cli-`.
@@ -62,6 +64,17 @@ struct Session {
     cancel: watch::Sender<u64>,
     /// The prompts so far, for the message ids.
     prompts: AtomicU64,
+    /// The folder of the session, which the editor tools reach.
+    cwd: String,
+    /// The mode of the session.
+    mode: Mutex<Mode>,
+}
+
+impl Session {
+    fn mode(&self) -> Mode {
+        // A panic while the lock is held leaves a mode that is still whole.
+        *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The ACP agent of one editor.
@@ -70,6 +83,10 @@ pub struct Bridge<D> {
     daemon: D,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     made: AtomicU64,
+    /// Whether the editor reads files for the assistant.
+    reads: AtomicBool,
+    /// Whether the editor writes files for the assistant.
+    writes: AtomicBool,
 }
 
 /// How a prompt goes on after a response.
@@ -144,6 +161,30 @@ pub fn tool_update(session: &str, piece: &ToolPiece) -> SessionNotification {
     }
 }
 
+/// The modes of a session in `mode`.
+fn modes(mode: Mode) -> SessionModeState {
+    let one = |mode: Mode, name: &str, description: &str| SessionMode {
+        id: mode.id().to_owned(),
+        name: name.to_owned(),
+        description: description.to_owned(),
+    };
+    SessionModeState {
+        current_mode_id: mode.id().to_owned(),
+        available_modes: vec![
+            one(
+                Mode::Ask,
+                "Ask",
+                "Each edit of your files waits for your permission.",
+            ),
+            one(
+                Mode::Edit,
+                "Edit",
+                "Edits of your files go without a question. Each diff shows for review.",
+            ),
+        ],
+    }
+}
+
 /// The update that lists the slash commands.
 #[must_use]
 pub fn commands_update(session: &str) -> SessionNotification {
@@ -173,6 +214,8 @@ impl<D: Daemon> Bridge<D> {
             daemon,
             sessions: Mutex::new(HashMap::new()),
             made: AtomicU64::new(0),
+            reads: AtomicBool::new(false),
+            writes: AtomicBool::new(false),
         }
     }
 
@@ -188,7 +231,11 @@ impl<D: Daemon> Bridge<D> {
             .ok_or_else(|| RpcError::new(crate::rpc::INVALID_PARAMS, format!("no session `{id}`")))
     }
 
-    fn initialize(request: &InitializeRequest) -> Result<Reply, RpcError> {
+    fn initialize(&self, request: &InitializeRequest) -> Result<Reply, RpcError> {
+        let fs = request.client_capabilities.fs;
+        self.reads.store(fs.read_text_file, Ordering::Relaxed);
+        self.writes
+            .store(fs.read_text_file && fs.write_text_file, Ordering::Relaxed);
         Reply::of(InitializeResponse {
             protocol_version: request.protocol_version.min(PROTOCOL_VERSION),
             agent_capabilities: AgentCapabilities {
@@ -222,10 +269,13 @@ impl<D: Daemon> Bridge<D> {
         let session = Session {
             cancel,
             prompts: AtomicU64::new(0),
+            cwd: request.cwd.clone(),
+            mode: Mutex::new(Mode::Ask),
         };
         self.sessions().insert(id.clone(), Arc::new(session));
         let mut reply = Reply::of(NewSessionResponse {
             session_id: id.clone(),
+            modes: modes(Mode::Ask),
         })?;
         let commands = serde_json::to_value(commands_update(&id))
             .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -234,6 +284,27 @@ impl<D: Daemon> Bridge<D> {
             params: commands,
         });
         Ok(reply)
+    }
+
+    fn set_mode(&self, request: &SetSessionModeRequest) -> Result<Reply, RpcError> {
+        let session = self.session(&request.session_id)?;
+        let mode = Mode::of(&request.mode_id).ok_or_else(|| {
+            RpcError::new(
+                crate::rpc::INVALID_PARAMS,
+                format!("no mode `{}`", request.mode_id),
+            )
+        })?;
+        *session.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        Reply::of(serde_json::json!({}))
+    }
+
+    /// The folder that the editor lends to an op of `session`, when it
+    /// reads files and the session has a folder.
+    fn folder(&self, session: &Session) -> Option<EditorFolder> {
+        (self.reads.load(Ordering::Relaxed) && !session.cwd.is_empty()).then(|| EditorFolder {
+            cwd: session.cwd.clone(),
+            write: self.writes.load(Ordering::Relaxed),
+        })
     }
 
     async fn prompt(
@@ -279,33 +350,47 @@ impl<D: Daemon> Bridge<D> {
         let n = session.prompts.fetch_add(1, Ordering::Relaxed);
         let message_id = format!("{MESSAGE_ID_PREFIX}{id}-{n}");
         let mut busy = 0;
+        let mut decisions = 0;
         loop {
             let request = Request::EditorChat {
                 message_id: message_id.clone(),
                 text: text.clone(),
+                editor: self.folder(session),
             };
-            let lines = self
-                .daemon
-                .stream(request)
-                .await
-                .map_err(|e| daemon_error(&e))?;
-            let mut response = self.relay(peer, id, lines).await?;
+            let mut response = self.streamed(peer, id, session, request).await?;
             loop {
                 match self.next(peer, id, response) {
                     Next::Stop(stop) => return Ok(stop),
                     Next::Ask { approval, retry } => {
                         let choice = self.ask(peer, id, approval).await?;
-                        response = match choice {
-                            Choice::Cancelled => return Ok(StopReason::Cancelled),
-                            Choice::Approve => self.call(Request::Approve { id: approval }).await?,
-                            Choice::Deny => {
-                                let reason = Some(String::from(DENY_REASON));
-                                self.call(Request::Deny {
+                        if choice == Choice::Cancelled {
+                            return Ok(StopReason::Cancelled);
+                        }
+                        let approve = choice == Choice::Approve;
+                        let reason = (!approve).then(|| String::from(DENY_REASON));
+                        response = if retry {
+                            // The call belongs to the op of another
+                            // message. Its text and its files are not this
+                            // prompt's, so the decision does not stream.
+                            let decide = if approve {
+                                Request::Approve { id: approval }
+                            } else {
+                                Request::Deny {
                                     id: approval,
                                     reason,
-                                })
-                                .await?
-                            }
+                                }
+                            };
+                            self.call(decide).await?
+                        } else {
+                            decisions += 1;
+                            let decide = Request::EditorDecide {
+                                message_id: format!("{message_id}-d{decisions}"),
+                                id: approval,
+                                approve,
+                                reason,
+                                editor: self.folder(session),
+                            };
+                            self.streamed(peer, id, session, decide).await?
                         };
                         if retry {
                             busy += 1;
@@ -331,11 +416,29 @@ impl<D: Daemon> Bridge<D> {
             .map_err(|e| daemon_error(&e))
     }
 
-    /// Shows each piece of `lines`, and returns the response that ends it.
+    /// Streams `request`, and returns the response that ends it.
+    async fn streamed(
+        &self,
+        peer: &Peer,
+        id: &str,
+        session: &Session,
+        request: Request,
+    ) -> Result<Response, RpcError> {
+        let lines = self
+            .daemon
+            .stream(request)
+            .await
+            .map_err(|e| daemon_error(&e))?;
+        self.relay(peer, id, session, lines).await
+    }
+
+    /// Shows each piece of `lines`, does each editor call, and returns the
+    /// response that ends it.
     async fn relay(
         &self,
         peer: &Peer,
         id: &str,
+        session: &Session,
         mut lines: mpsc::Receiver<Result<Line, DaemonError>>,
     ) -> Result<Response, RpcError> {
         let mut answer = Answer::default();
@@ -351,6 +454,19 @@ impl<D: Daemon> Bridge<D> {
                 Line::Piece(Piece::Tool(piece)) => {
                     answer.restart();
                     peer.notify("session/update", tool_update(id, &piece));
+                }
+                // The op waits for this answer, so the stream holds no
+                // line until it goes.
+                Line::Piece(Piece::EditorCall(call)) => {
+                    let name = call.call.clone();
+                    let cwd = PathBuf::from(&session.cwd);
+                    let answer = files::run(peer, id, &cwd, session.mode(), call).await;
+                    let sent = self
+                        .call(Request::EditorAnswer { call: name, answer })
+                        .await?;
+                    if let Response::Error { message } = sent {
+                        tracing::warn!(%message, "the assistant did not take an editor answer");
+                    }
                 }
                 Line::Response(Response::Reply { text }) => {
                     if let Some(rest) = answer.missing(&text) {
@@ -409,7 +525,7 @@ impl<D: Daemon> Bridge<D> {
                 approval,
                 retry: true,
             },
-            Response::Approvals { .. } => Next::Stop(StopReason::EndTurn),
+            Response::Approvals { .. } | Response::Answered => Next::Stop(StopReason::EndTurn),
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",
@@ -485,7 +601,8 @@ impl<D: Daemon> Handler for Bridge<D> {
         value: Value,
     ) -> Result<Reply, RpcError> {
         match method.as_str() {
-            "initialize" => Self::initialize(&params(value)?),
+            "initialize" => self.initialize(&params(value)?),
+            "session/set_mode" => self.set_mode(&params(value)?),
             "authenticate" => Reply::of(serde_json::json!({})),
             "session/new" => self.new_session(&params(value)?),
             "session/prompt" => self.prompt(&peer, place, params(value)?).await,

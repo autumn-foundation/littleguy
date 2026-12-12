@@ -102,7 +102,8 @@ fn each_request_writes_its_kind_and_fields() {
     assert_eq!(
         line(&Request::EditorChat {
             message_id: String::from("m"),
-            text: String::from("t")
+            text: String::from("t"),
+            editor: None,
         }),
         r#"{"kind":"editor_chat","message_id":"m","text":"t"}"#
     );

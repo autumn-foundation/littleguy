@@ -178,3 +178,128 @@ async fn the_bridge_says_when_no_daemon_answers() {
         "{error}"
     );
 }
+
+/// Reads a file of the editor once, then answers.
+#[derive(Debug, Default)]
+struct Reader;
+
+impl AgentModel for Reader {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let after_tool = request
+            .messages
+            .last()
+            .is_some_and(|message| message.role == ChatRole::Tool);
+        let (content, stop_reason) = if after_tool {
+            (
+                vec![ContentPart::Text(String::from("Read it."))],
+                StopReason::EndTurn,
+            )
+        } else {
+            (
+                vec![ContentPart::ToolCall {
+                    id: String::from("t-1"),
+                    name: String::from("editor_read"),
+                    arguments: serde_json::json!({"path": "notes.txt"}),
+                }],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_message_reads_a_file_through_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("notes.txt"), "on disk").unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let (agent, editor) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(agent);
+    let bridge = littleguy_acp::Bridge::new(crate::editor::Socket::new(socket.clone()));
+    tokio::spawn(littleguy_acp::rpc::serve(read, write, Arc::new(bridge)));
+    let (read, write) = tokio::io::split(editor);
+    let mut zed = Zed {
+        write,
+        lines: BufReader::new(read).lines(),
+    };
+    let cwd = folder.path().display().to_string();
+    // The engine runs a tool with `block_in_place`, which holds the task
+    // that drives it. So the editor runs on a task of its own, as Zed runs
+    // in a process of its own.
+    let client = tokio::spawn(async move {
+        let caps = serde_json::json!({"fs": {"readTextFile": true, "writeTextFile": true}});
+        zed.ask(
+            1,
+            "initialize",
+            serde_json::json!({"protocolVersion": 1, "clientCapabilities": caps}),
+        )
+        .await;
+        let _ = zed.until(1).await;
+        zed.ask(
+            2,
+            "session/new",
+            serde_json::json!({"cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+        let (made, _) = zed.until(2).await;
+        let session = made["result"]["sessionId"].clone();
+        zed.ask(
+            3,
+            "session/prompt",
+            serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": "read my notes"}]}),
+        )
+        .await;
+        // The bridge asks the editor for the file, with its unsaved text.
+        let read = loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), zed.lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == "fs/read_text_file" {
+                break message;
+            }
+        };
+        let line = serde_json::json!({"jsonrpc": "2.0", "id": read["id"], "result": {"content": "unsaved notes"}});
+        zed.write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let done = zed.until(3).await;
+        stop_tx.send(()).unwrap();
+        (read, done)
+    });
+    run(daemon, listener, Links::default(), None, jobs(UID).1, stop)
+        .await
+        .unwrap();
+    let (read, (done, before)) = client.await.unwrap();
+    assert_eq!(
+        read["params"]["path"],
+        folder.path().join("notes.txt").display().to_string()
+    );
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let ended = updates(&before, "tool_call_update");
+    assert_eq!(ended.len(), 1, "{before:?}");
+    assert_eq!(ended[0]["status"], "completed");
+    let output = ended[0]["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(output.contains("unsaved notes"), "{output}");
+}

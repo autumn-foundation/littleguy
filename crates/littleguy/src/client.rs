@@ -297,6 +297,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
+        Response::Answered => (String::from("the editor answer is in"), true),
         Response::Conversations {
             entries,
             keep_days,

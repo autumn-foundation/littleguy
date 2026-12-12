@@ -250,6 +250,10 @@ impl Kit {
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
         let tools = self.own_tools(config, tools)?;
+        // The files of an editor, in the op of an editor message (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.with(crate::editor::tools::tools(&self.live));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");

@@ -22,6 +22,7 @@
 pub mod bridge;
 pub mod commands;
 pub mod daemon;
+pub mod files;
 pub mod rpc;
 pub mod schema;
 pub mod text;

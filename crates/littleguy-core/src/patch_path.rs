@@ -112,6 +112,25 @@ pub const fn is_patch_path_bytes(p: &[u8]) -> bool {
     // mirror-end is_patch_path_bytes
 }
 
+/// [`is_tree_path`] on the bytes of a path.
+#[must_use]
+pub const fn is_tree_path_bytes(p: &[u8]) -> bool {
+    // mirror-begin is_tree_path_bytes
+    !p.is_empty() && all_ok(p, 0)
+    // mirror-end is_tree_path_bytes
+}
+
+/// Whether `path` names a file inside a folder.
+///
+/// It is the rule of a patch path without the `.github` rule. The editor
+/// tools (ADR
+/// `the-assistant-in-an-editor`) read and write only such a path under
+/// the folder of the editor.
+#[must_use]
+pub const fn is_tree_path(path: &str) -> bool {
+    is_tree_path_bytes(path.as_bytes())
+}
+
 /// Whether a patch may write the repository path `path`.
 #[must_use]
 pub const fn is_patch_path(path: &str) -> bool {
@@ -185,10 +204,38 @@ mod tests {
             .all(|s| !s.is_empty() && *s != "." && *s != ".." && !s.eq_ignore_ascii_case(".git"))
     }
 
+    #[test]
+    fn a_tree_path_may_name_github_and_nothing_else_changes() {
+        assert!(is_tree_path(".github/workflows/ci.yml"));
+        assert!(is_tree_path("src/main.rs"));
+        for path in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            ".git/config",
+            "a\\b",
+        ] {
+            assert!(!is_tree_path(path), "{path:?} is refused");
+        }
+    }
+
     proptest! {
         #[test]
         fn the_kernel_is_the_plain_reading(path in "[a-zA-Z./\\\\\t_-]{0,24}") {
             prop_assert_eq!(is_patch_path(&path), plain(&path));
+        }
+
+        #[test]
+        fn the_tree_kernel_is_the_plain_reading(path in "[a-zA-Z./\\\\\t_-]{0,24}") {
+            let github = path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".github"));
+            let plain_tree = if github {
+                plain(&format!("x{}", &path[7..]))
+            } else {
+                plain(&path)
+            };
+            prop_assert_eq!(is_tree_path(&path), plain_tree);
         }
 
         #[test]

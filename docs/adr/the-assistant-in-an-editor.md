@@ -208,7 +208,12 @@ The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So
 a tick, a reflection or a colleague message never reaches the files of
-the owner. Each path must lie under the `cwd` of the session, after `..`
+the owner. A wake that is due within a few seconds of an editor message
+may run first and take the run that the daemon expects for the op. So
+then the daemon names no run: the op streams nothing, its editor tools
+fail with "no editor is attached", and the answer comes whole at the
+end. The daemon names the run after the context gate, which may wait on
+a model, so the gap before the drive stays short. Each path must lie under the `cwd` of the session, after `..`
 and symbolic links resolve. The kernel `is_tree_path` of
 `littleguy-core::patch_path` checks the path that the model gives: it is
 relative, and no segment is empty, `.`, `..` or `.git`. It is the patch

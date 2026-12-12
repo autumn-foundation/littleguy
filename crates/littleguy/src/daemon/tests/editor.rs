@@ -318,15 +318,15 @@ struct Near {
     calls: Vec<crate::protocol::EditorCall>,
     /// The tool calls that the editor saw.
     tools: Vec<crate::protocol::ToolPiece>,
-    /// Whether the heartbeat ran its read in the drive of the message.
-    ticked: bool,
+    /// The transcript after the message.
+    transcript: String,
 }
 
 /// An editor message at 12:59:58, two seconds before the heartbeat. The
 /// clock passes the heartbeat after `reads` more reads, so the heartbeat
 /// falls due at some point in the drive of the message, as it does when
 /// the message takes time on its way to the run.
-async fn near_the_heartbeat(reads: i64) -> Near {
+async fn near_the_heartbeat(reads: i64, model: Arc<dyn AgentModel>) -> Near {
     use std::sync::atomic::{AtomicI64, Ordering};
     let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
     let dir = tempfile::tempdir().unwrap();
@@ -338,7 +338,6 @@ async fn near_the_heartbeat(reads: i64) -> Near {
     let left = Arc::new(AtomicI64::new(i64::MAX));
     let past = at("2026-11-14T13:00:01Z");
     let (hand, count) = (Arc::clone(&now), Arc::clone(&left));
-    let model: Arc<dyn AgentModel> = Arc::new(MemoryModel::default());
     let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false)
         .unwrap()
         .with_clock(move || {
@@ -394,7 +393,7 @@ async fn near_the_heartbeat(reads: i64) -> Near {
     Near {
         calls,
         tools,
-        ticked: transcript.contains("editor_read"),
+        transcript,
     }
 }
 
@@ -406,8 +405,8 @@ async fn near_the_heartbeat(reads: i64) -> Near {
 async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor() {
     let mut ticked = 0;
     for reads in 0..12 {
-        let near = near_the_heartbeat(reads).await;
-        ticked += usize::from(near.ticked);
+        let near = near_the_heartbeat(reads, Arc::new(MemoryModel::default())).await;
+        ticked += usize::from(near.transcript.contains("editor_read"));
         assert!(
             near.calls.is_empty(),
             "with the heartbeat due after {reads} reads, it read the editor: {:?}",
@@ -421,4 +420,56 @@ async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor(
     // The heartbeat ran its read in the drive of the message for some
     // timings, so the loop covers the race.
     assert!(ticked > 0, "no heartbeat ran in the drive of a message");
+}
+
+/// Reads a file of the editor once in the op of an editor message. Any
+/// other op, such as a heartbeat, goes to the memory model.
+#[derive(Debug, Default)]
+struct EditorOnly(MemoryModel);
+
+impl AgentModel for EditorOnly {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let last = request.messages.last();
+        let from_editor = last.is_some_and(|message| {
+            message.role == ChatRole::User
+                && message.content.iter().any(|part| {
+                    matches!(part, ContentPart::Text(text) if text.contains("[From the editor"))
+                })
+        });
+        if !from_editor {
+            return self.0.chat(request);
+        }
+        let content = vec![ContentPart::ToolCall {
+            id: String::from("t-1"),
+            name: String::from("editor_read"),
+            arguments: serde_json::json!({"path": "notes.txt"}),
+        }];
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+/// The heartbeat that is due already runs before the op. So the op of the
+/// message still reaches its editor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_after_the_heartbeat_ran_still_reads_its_editor() {
+    let near = near_the_heartbeat(0, Arc::new(EditorOnly::default())).await;
+    assert!(near.transcript.contains("[littleguy heartbeat]"));
+    let paths: Vec<_> = near
+        .calls
+        .iter()
+        .map(|call| match &call.op {
+            crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
+            crate::protocol::EditorOp::Write { .. } => "a write",
+        })
+        .collect();
+    assert_eq!(paths, ["notes.txt"]);
 }

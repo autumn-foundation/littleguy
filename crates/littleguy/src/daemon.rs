@@ -1851,17 +1851,25 @@ impl Daemon {
         let before = sqlite::state(&self.rt, &id).await?;
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
         self.mark_input(before.as_ref(), inbound);
+        // The gate names the context that fits the message (ADR
+        // `a-gate-picks-the-context`). It may ask a model, which takes
+        // time. So the run of the op is named after it.
+        #[cfg(feature = "gate")]
+        let routed = self.route_gate(inbound).await;
         // With no run yet, nothing can run before this op: the first run
-        // that writes is its run.
+        // that writes is its run. A wake that is near may take the run
+        // that the op expects, as it does for the tick rule below. Then
+        // no run is named, so no piece of a tick reaches the reader, and
+        // no tick reaches the files of an editor. The answer still comes
+        // whole at the end.
         match &before {
+            Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
+                tracing::info!("a wake is due before this op, so its pieces go to no reader");
+            }
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
         let attend = self.attendance(before.as_ref());
-        // The gate names the context that fits the message (ADR
-        // `a-gate-picks-the-context`).
-        #[cfg(feature = "gate")]
-        let routed = self.route_gate(inbound).await;
         let sent = self.send_op(&id, inbound, held, before.as_ref());
         let run = match sent {
             Ok((mark, true)) => {

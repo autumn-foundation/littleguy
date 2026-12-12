@@ -507,6 +507,9 @@ pub enum ConfigError {
     /// A name in `[skills] catalog_keep` cannot be a skill name.
     #[error("skills.catalog_keep: `{0}` is not a skill name. Use 1 to 64 of a-z, 0-9, `_` and `-`")]
     SkillKeepName(String),
+    /// `[skills.consolidate] distinct_below` is out of its bounds.
+    #[error("skills.consolidate.distinct_below must be from 0 to 1000")]
+    SkillDistinctBound,
     /// A key of `[skills.evals]` is out of its bounds.
     #[error("skills.evals.{key} must be from {low} to {high}")]
     SkillEvalsBound {
@@ -2214,6 +2217,28 @@ pub struct SkillsConfig {
     pub catalog_keep: Vec<String>,
     /// The evals that a draft must pass (ADR `a-skill-proves-its-gain`).
     pub evals: SkillEvalsConfig,
+    /// The gates that keep a library from variants (ADR
+    /// `skills-consolidate-before-accept`).
+    pub consolidate: SkillConsolidateConfig,
+}
+
+/// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillConsolidateConfig {
+    /// Whether the gates run. Off, a draft waits as it did before.
+    pub on: bool,
+    /// The overlap, from 0 to 1000, at or above which a draft is a
+    /// variant of a skill that the agent has.
+    pub distinct_below: u32,
+}
+
+impl Default for SkillConsolidateConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            distinct_below: 600,
+        }
+    }
 }
 
 /// The evals of a skill draft (ADR `a-skill-proves-its-gain`): each case
@@ -2282,6 +2307,46 @@ struct RawSkills {
     /// a gain: each case runs in fresh trials with the skill and without it.
     #[serde(default)]
     evals: RawSkillEvals,
+    /// The gates that keep the library of skills free of variants: a draft
+    /// that does what a kept skill does becomes a revision of it.
+    #[serde(default)]
+    consolidate: RawSkillConsolidate,
+}
+
+/// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillConsolidate {
+    /// Whether the gates run. Off, a draft waits as it did before. It is on
+    /// by default.
+    on: Option<bool>,
+    /// The overlap of the tools of two skills, from 0 to 1000, at or above
+    /// which a draft is a variant of a kept skill. It is 600 by default.
+    distinct_below: Option<u32>,
+}
+
+/// Checks `[skills]`.
+fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
+    Ok(SkillsConfig {
+        catalog_keep: skill_keep(raw.catalog_keep.as_ref())?,
+        catalog: raw.catalog,
+        evals: skill_evals(&raw.evals)?,
+        consolidate: skill_consolidate(&raw.consolidate)?,
+        dir: raw.dir.map(std::path::PathBuf::from),
+    })
+}
+
+/// Checks `[skills.consolidate]`.
+fn skill_consolidate(raw: &RawSkillConsolidate) -> Result<SkillConsolidateConfig, ConfigError> {
+    let base = SkillConsolidateConfig::default();
+    let distinct_below = raw.distinct_below.unwrap_or(base.distinct_below);
+    if distinct_below > crate::skill_overlap::FULL {
+        return Err(ConfigError::SkillDistinctBound);
+    }
+    Ok(SkillConsolidateConfig {
+        on: raw.on.unwrap_or(base.on),
+        distinct_below,
+    })
 }
 
 /// The evals of a skill draft (ADR `a-skill-proves-its-gain`).
@@ -4348,12 +4413,7 @@ impl Config {
             memory,
             brief,
             heartbeat,
-            skills: SkillsConfig {
-                catalog_keep: skill_keep(raw.skills.catalog_keep.as_ref())?,
-                catalog: raw.skills.catalog,
-                evals: skill_evals(&raw.skills.evals)?,
-                dir: raw.skills.dir.map(std::path::PathBuf::from),
-            },
+            skills: skills_section(raw.skills)?,
             gate: raw.gate.map(gate::gate).transpose()?,
             tools: tools_section,
             sandbox: sandbox_section,
@@ -4539,6 +4599,30 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn skill_consolidation_is_on_at_600_and_bounded() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.consolidate, SkillConsolidateConfig::default());
+        assert!(none.skills.consolidate.on);
+        assert_eq!(none.skills.consolidate.distinct_below, 600);
+        let set = Config::parse(
+            "owner = \"mark\"\n[skills.consolidate]\non = false\ndistinct_below = 1000",
+        )
+        .unwrap();
+        assert_eq!(
+            set.skills.consolidate,
+            SkillConsolidateConfig {
+                on: false,
+                distinct_below: 1000,
+            }
+        );
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[skills.consolidate]\ndistinct_below = 1001"),
+            Err(ConfigError::SkillDistinctBound)
+        ));
+        assert!(Config::parse("owner = \"mark\"\n[skills.consolidate]\ncluster_at = 3").is_err());
     }
 
     #[test]

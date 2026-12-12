@@ -1575,7 +1575,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
@@ -2720,4 +2720,36 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!measuring.contains(rerun));
     let gained = super::pages::draft_doc(&draft("gain")).into_string();
     assert!(!gained.contains(rerun));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
+    let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 9,
+        "name": "fix-ci",
+        "description": "Fix a red run.",
+        "body": "## Steps\n1. Fetch.\n2. Grep.",
+        "created_ms": 1,
+        "revises": true,
+        "record": "{\"trigger\":\"a red run\",\"steps\":[{\"verb\":\"fetch\",\"tools\":[\"fetch\"]}],\"check\":\"green\",\"boundary\":\"no forks\"}",
+        "variant_of": "fix-ci",
+        "proposed_name": "repair-ci",
+        "variant_diff": [
+            {"heading": "Steps", "change": "changed", "old": "1. Fetch.", "new": "1. Fetch.\n2. Grep."}
+        ]
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&draft).into_string();
+    assert!(page.contains("/skills/keep-apart/9"), "{page}");
+    assert!(page.contains("Keep as a new skill, repair-ci"));
+    assert!(page.contains("change-changed"));
+    assert!(page.contains("Applies when") && page.contains("no forks"));
+    let plain = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 10, "name": "x", "description": "d", "body": "b", "created_ms": 1, "revises": false
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&plain).into_string();
+    assert!(!page.contains("keep-apart"));
+    assert!(!page.contains("Applies when"));
 }

@@ -103,6 +103,7 @@ fn context(found: crate::protocol::SkillConsolidation) -> MergeContext {
         ],
         kept_means: vec![(String::from("fix-ci"), 800)],
         waiting: Vec::new(),
+        measuring: Vec::new(),
     }
 }
 
@@ -253,6 +254,15 @@ fn a_merge_is_refused_when_declined_waiting_off_or_named_after_another_skill() {
     let error = plan(&ask(), "other-name", BODY, &[], &waits).unwrap_err();
     assert!(error.contains("waits"), "{error}");
     assert!(plan(&ask(), "ci-repair", BODY, &[], &waits).is_ok());
+
+    let mut busy = context({
+        let (_, mut found) = three();
+        mark(&mut found, &rivals, &[], &[]);
+        found
+    });
+    busy.measuring = vec![String::from("heal-ci")];
+    let error = plan(&ask(), "ci-repair", BODY, &[], &busy).unwrap_err();
+    assert!(error.contains("`heal-ci` run again"), "{error}");
 
     let (_, mut off) = three();
     off.on = false;

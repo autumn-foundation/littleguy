@@ -94,6 +94,9 @@ pub struct MergeContext {
     pub kept_means: Vec<(String, u32)>,
     /// The waiting merge drafts: name and sources.
     pub waiting: Vec<(String, Vec<String>)>,
+    /// The kept skills whose evals run again now. Their kept mean is not
+    /// known until the run ends.
+    pub measuring: Vec<String>,
 }
 
 /// The digest of the kept skills of a cluster: each name and record, in
@@ -225,6 +228,16 @@ pub fn plan(
         return Err(format!(
             "`{name}` is a kept skill that the merge does not absorb. Name the merge \
              after one of its sources or a new name"
+        ));
+    }
+    if let Some(busy) = ask
+        .sources
+        .iter()
+        .find(|source| context.measuring.contains(source))
+    {
+        return Err(format!(
+            "the evals of `{busy}` run again now, so its kept mean is not known. \
+             Merge after that run ends"
         ));
     }
     check_sections(ask, body)?;
@@ -473,8 +486,13 @@ pub fn context(
             (evals.name, cases)
         })
         .collect();
-    let kept_means = stores
-        .kept_skill_runs()?
+    let runs = stores.kept_skill_runs()?;
+    let measuring = runs
+        .iter()
+        .filter(|run| run.is_open())
+        .map(|run| run.name.clone())
+        .collect();
+    let kept_means = runs
         .into_iter()
         .filter(|run| matches!(run.state.as_str(), "gain" | "no_gain"))
         .filter_map(|run| Some((run.name, run.with_mean?)))
@@ -496,6 +514,7 @@ pub fn context(
         kept_cases,
         kept_means,
         waiting,
+        measuring,
     })
 }
 

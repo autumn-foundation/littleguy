@@ -50,7 +50,7 @@ async fn put(daemon: &mut Daemon, task: &str) -> Response {
 fn error(response: &Response) -> &str {
     match response {
         Response::Error { message } => message,
-        other => panic!("expected an error, got {other:?}"),
+        _ => panic!("expected an error"),
     }
 }
 
@@ -98,7 +98,7 @@ async fn a_case_with_no_check_or_of_a_skill_is_refused() {
         checks: Vec::new(),
     };
     let refused = daemon.handle_request(UID, empty).await;
-    assert!(error(&refused).contains("checks"), "{refused:?}");
+    assert!(error(&refused).contains("checks"));
     let skill = Request::PromptCasePut {
         id: Some(String::from("skill:deploy:0")),
         task: String::from("Ship."),
@@ -130,7 +130,7 @@ async fn a_run_starts_with_enough_cases_and_only_once() {
     }
     let started = daemon.handle_request(UID, Request::PromptOptimize).await;
     let Response::PromptRunQueued { id } = started else {
-        panic!("expected a queued run, got {started:?}");
+        panic!("expected a queued run");
     };
     let twice = daemon.handle_request(UID, Request::PromptOptimize).await;
     assert!(error(&twice).contains("open already"));

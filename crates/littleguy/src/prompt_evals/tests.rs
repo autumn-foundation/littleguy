@@ -454,6 +454,92 @@ async fn a_config_change_ends_the_run_at_the_next_pass() {
     assert!(run.note.unwrap().contains("changed during the run"));
 }
 
+/// A settings change during the last held-out trial passes the check
+/// before that trial. The run must not judge or store a winner then.
+#[tokio::test]
+async fn a_change_during_the_last_trial_stores_no_winner() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let mind = Mind::new(
+        r#"{"system": "Be kind."}"#,
+        RULE,
+        &[r#"{"system": "Be kind. Say good."}"#],
+    );
+    optimize(&stores);
+    let before = settings();
+    let changed = Settings {
+        model: String::from("openrouter:b"),
+        ..settings()
+    };
+    // One read of the settings per trial: 60 trials, then the read before
+    // the verdict sees the new model.
+    let reads = AtomicUsize::new(0);
+    let after = changed.clone();
+    let fresh = move || {
+        if reads.fetch_add(1, Ordering::SeqCst) < 60 {
+            settings()
+        } else {
+            after.clone()
+        }
+    };
+    let trials = Fake::new("good");
+    let stopped = pass(&stores, &before, &fresh, Some(&mind), &trials, now).await;
+    assert_eq!(stopped.unwrap(), Pass::Ended);
+    let runs = stores.prompt_runs(5).unwrap();
+    let optimize_run = runs.iter().find(|run| run.kind == OPTIMIZE).unwrap();
+    assert!(optimize_run.is_open(), "{optimize_run:?}");
+    assert_eq!(stores.prompt_trials(optimize_run.id).unwrap().len(), 60);
+    assert!(
+        mind.stored.lock().unwrap().is_empty(),
+        "no winner is stored"
+    );
+    let fixed = changed.clone();
+    let fresh = move || fixed.clone();
+    pass(&stores, &changed, &fresh, Some(&mind), &trials, now)
+        .await
+        .unwrap();
+    let ended = stores.prompt_run(optimize_run.id).unwrap().unwrap();
+    assert_eq!(ended.state, "unmeasured");
+    assert_eq!(ended.version, None);
+    assert!(mind.stored.lock().unwrap().is_empty());
+}
+
+/// A skill that changes during a run would count as a prompt edit, so the
+/// run ends.
+#[tokio::test]
+async fn a_skill_change_ends_the_run_at_the_next_pass() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let mind = Mind::new("{}", RULE, &[]);
+    optimize(&stores);
+    let dir = tempfile::tempdir().unwrap();
+    let with_skills = Settings {
+        skills_dir: Some(dir.path().to_path_buf()),
+        ..settings()
+    };
+    // The first pass pins the run, then stops before its first trial.
+    let stop = Settings {
+        config: String::from("other"),
+        ..with_skills.clone()
+    };
+    let fresh = move || stop.clone();
+    let trials = Fake::new("good");
+    pass(&stores, &with_skills, &fresh, Some(&mind), &trials, now)
+        .await
+        .unwrap();
+    let skill = dir.path().join("deploy");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Ship the site.\n---\n1. Build.\n",
+    )
+    .unwrap();
+    let run = drive(&stores, &with_skills, Some(&mind), &trials).await;
+    assert_eq!(run.state, "unmeasured", "{run:?}");
+    assert!(run.note.unwrap().contains("skills changed"));
+}
+
 #[tokio::test]
 async fn kept_skill_cases_join_with_their_own_side() {
     let stores = SqliteStores::open_in_memory().unwrap();

@@ -127,6 +127,31 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
         })
 }
 
+/// The digest of the skills in `dir`, by name: each name, description,
+/// category and body. A prompt run pins it, so a skill that changes during
+/// the run ends the run rather than counts as a prompt edit (littleguy ADR
+/// `a-prompt-edit-proves-itself`). A missing folder has no skills.
+///
+/// # Errors
+///
+/// Returns an error when the folder does not read.
+#[cfg(feature = "prompt-optimizer")]
+pub fn skills_digest(dir: Option<&Path>) -> Result<String> {
+    let Some(dir) = dir.filter(|dir| dir.exists()) else {
+        return Ok(digest([]));
+    };
+    let mut skills = crate::skills::load(dir)?.skills;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(digest(skills.iter().flat_map(|skill| {
+        [
+            skill.name.as_bytes(),
+            skill.description.as_bytes(),
+            skill.category.as_deref().unwrap_or_default().as_bytes(),
+            skill.body.as_bytes(),
+        ]
+    })))
+}
+
 /// The basis of a run: the digest of the config of `settings` and of the
 /// skills in each folder of `dirs`, by name. The folders are the arms that
 /// the trials read, not the folder of the agent, which may change while

@@ -276,6 +276,10 @@ pub struct Report {
     /// The arm of the winner, if any.
     #[serde(default)]
     pub winner: Option<String>,
+    /// The digest of the skills folder that the run pinned. A change ends
+    /// the run, so a skill change never counts as a prompt edit.
+    #[serde(default)]
+    pub skills: String,
 }
 
 impl Report {
@@ -485,6 +489,11 @@ pub async fn pass(
             unmeasured,
             "the config or the model changed during the run: start it again",
         );
+    } else if report.skills != skills_now(settings) {
+        return end(
+            unmeasured,
+            "the skills changed during the run: start it again",
+        );
     }
     let mut step = Step {
         stores,
@@ -517,6 +526,16 @@ pub async fn pass(
     }
 }
 
+/// The digest of the skills that the trials of `settings` read now. A
+/// folder that does not read has a digest of its own, so a run never
+/// measures it as unchanged.
+fn skills_now(settings: &Settings) -> String {
+    crate::skill_evals::skills_digest(settings.skills_dir.as_deref()).unwrap_or_else(|error| {
+        tracing::warn!(error = %format!("{error:#}"), "the skills folder of a prompt run does not read");
+        String::from("unreadable")
+    })
+}
+
 /// The report of the first pass of `run`, or the note of an unmeasured
 /// run.
 async fn pin(
@@ -528,6 +547,7 @@ async fn pin(
     let mut report = Report {
         config: settings.config.clone(),
         model: settings.model.clone(),
+        skills: skills_now(settings),
         ..Report::default()
     };
     for case in cases(stores)? {
@@ -688,6 +708,11 @@ impl Step<'_> {
         if let Some(flow) = self.fill(&arms, Side::HeldOut).await? {
             return Ok(flow);
         }
+        // The settings can change during the last trial, after its check.
+        // A verdict under old settings never stores a winner.
+        if self.moved(&(self.fresh)()) {
+            return Ok(Flow::Stop);
+        }
         self.judge(brain, &base, &survivors).await
     }
 
@@ -737,13 +762,19 @@ impl Step<'_> {
         Ok(None)
     }
 
+    /// Whether the config, the model, the switch or the skills moved
+    /// since the run pinned them. The next pass then ends the run.
+    fn moved(&self, now: &Settings) -> bool {
+        now.config != self.settings.config
+            || now.model != self.settings.model
+            || !now.optimize.is_some_and(|config| config.on)
+            || skills_now(now) != self.report.skills
+    }
+
     /// Why the run stops before its next trial, if it does.
     fn stop_before_trial(&self) -> Option<Flow> {
         let now = (self.fresh)();
-        if now.config != self.settings.config
-            || now.model != self.settings.model
-            || !now.optimize.is_some_and(|config| config.on)
-        {
+        if self.moved(&now) {
             // The next pass reads the new settings and ends the run.
             return Some(Flow::Stop);
         }

@@ -732,6 +732,17 @@ mod tests {
         ),
         ("littleguy/src/sprite_task.rs", 5, "the keeper itself"),
         (
+            "littleguy/src/editor.rs",
+            1,
+            "the stream pump of `lg acp`, a bridge of an editor, not `lg serve`; \
+             the daemon holds each request that it sends",
+        ),
+        (
+            "littleguy-acp/src/rpc.rs",
+            1,
+            "the line writer of the ACP bridge, not `lg serve`",
+        ),
+        (
             "littleguy-stores/src/sql_profile.rs",
             1,
             "the pause watch measures pauses and must not hold",

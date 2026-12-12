@@ -1668,10 +1668,10 @@ const fn tenant_files(_host: Option<&HostDurability>) -> (Option<PathBuf>, Optio
 
 /// `args` with each key of `[model]` that is set over its flag (ADR 0060).
 /// A control plane that writes the config so picks the model of each agent.
-/// The flags of `args` that `lg run` takes, as `lg serve` got them, and
-/// `--config` with `file` when it exists (ADR `a-skill-proves-its-gain`).
+/// The flags of `args` that `lg run` takes, as `lg serve` got them (ADR
+/// `a-skill-proves-its-gain`).
 #[cfg(feature = "skills")]
-fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
+fn run_flags(args: &ServeArgs) -> Vec<std::ffi::OsString> {
     use clap::ValueEnum as _;
     let mut flags: Vec<std::ffi::OsString> = Vec::new();
     let mut flag = |name: &str, value: Option<String>| {
@@ -1700,10 +1700,6 @@ fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
             .as_ref()
             .map(|path| path.display().to_string()),
     );
-    if let Some(file) = file.filter(|file| file.exists()) {
-        flags.push("--config".into());
-        flags.push(file.as_os_str().to_owned());
-    }
     flags
 }
 
@@ -1714,36 +1710,46 @@ fn run_flags(args: &ServeArgs, file: Option<&Path>) -> Vec<std::ffi::OsString> {
 struct Snapshot {
     /// The copy, beside the database.
     file: PathBuf,
+    /// The text of the config file at start.
+    started: String,
     /// The folder of the original config. Relative paths of the config,
     /// such as the scripts and the projects, start here.
     folder: PathBuf,
 }
 
 /// Copies the config file `file` beside the database `db`, for the eval
-/// trials. A trial runs in its own folder, so each path is absolute. The
-/// copy keeps the config as the daemon started, so a trial never runs on
-/// a `[model]` that waits for a restart.
+/// trials. A trial runs in its own folder, so each path is absolute. A
+/// reload writes the copy again as the config that runs, so a trial never
+/// runs on a `[model]` that waits for a restart (see
+/// [`skill_evals::ConfigCopy`]).
 #[cfg(feature = "skills")]
 fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
     let Some(file) = file.filter(|file| file.exists()) else {
         return Ok(None);
     };
-    let text = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let original = std::path::absolute(file).context("finding the config folder")?;
     let folder = original
         .parent()
         .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
     let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
-    std::fs::write(&copy, text).with_context(|| format!("writing {}", copy.display()))?;
-    Ok(Some(Snapshot { file: copy, folder }))
+    std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
+    Ok(Some(Snapshot {
+        file: copy,
+        started: text,
+        folder,
+    }))
 }
 
-/// The flags of an eval trial: those of `lg serve`, the copy of the
-/// config, and the folder of the original config.
+/// The flags of an eval trial: those of `lg serve` and the folder of the
+/// original config. The trial adds the config copy of its run.
 #[cfg(feature = "skills")]
 fn trial_flags(args: &ServeArgs, snapshot: Option<&Snapshot>) -> Vec<std::ffi::OsString> {
-    let mut flags = run_flags(args, snapshot.map(|snapshot| snapshot.file.as_path()));
+    // Each trial adds `--config` itself, with a private copy of the
+    // config that its run pinned.
+    let mut flags = run_flags(args);
     if let Some(snapshot) = snapshot {
         flags.push("--config-folder".into());
         flags.push(snapshot.folder.as_os_str().to_owned());
@@ -1940,19 +1946,26 @@ async fn start_owner(
         }
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).
-        // They read a copy of the config as it started, since an edit of
-        // `[model]` waits for a restart of the daemon.
+        // They read a copy of the config that runs: each reload writes it
+        // again, with the sections that wait for a restart as they started.
         #[cfg(feature = "skills")]
         let snapshot = config_snapshot(&db, file.as_deref())?;
         #[cfg(feature = "skills")]
-        let daemon = daemon.with_skill_evals(skill_evals::Link::new(
-            skill_evals::Launch {
-                exe: std::env::current_exe().context("finding the lg program")?,
-                args: trial_flags(args, snapshot.as_ref()),
-                db: db.clone(),
-            },
-            model_label(args.clone()),
-        ));
+        let daemon = daemon.with_skill_evals(
+            skill_evals::Link::new(
+                skill_evals::Launch {
+                    exe: std::env::current_exe().context("finding the lg program")?,
+                    args: trial_flags(args, snapshot.as_ref()),
+                    db: db.clone(),
+                    config: snapshot.as_ref().map(|snapshot| snapshot.file.clone()),
+                },
+                model_label(args.clone()),
+            )
+            .with_config_copy(snapshot.map(|snapshot| skill_evals::ConfigCopy {
+                to: snapshot.file,
+                started: snapshot.started,
+            })),
+        );
         // The daemon watches its config file, and `lg reload` reads it too.
         let daemon = with_config_file(daemon, file);
         let listener = daemon::bind(&socket).await?;
@@ -2378,11 +2391,48 @@ mod tests {
         let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
         // Relative paths of the config keep the folder of the original.
         assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
-        let copy = snapshot.file;
+        let copy = snapshot.file.clone();
         assert!(copy.is_absolute());
-        // An edit after the start does not reach the trials.
-        std::fs::write(&file, "[model]\nname = \"b\"\n").unwrap();
+        // An edit after the start does not reach the trials by itself.
+        std::fs::write(&file, "system = \"new\"\n[model]\nname = \"b\"\n").unwrap();
         assert!(std::fs::read_to_string(&copy).unwrap().contains("\"a\""));
+        // A reload writes the config that runs: the live `system`, and the
+        // `[model]` that waits for a restart.
+        let link = crate::skill_evals::Link::new(
+            crate::skill_evals::Launch {
+                exe: PathBuf::from("lg"),
+                args: Vec::new(),
+                db: db.clone(),
+                config: None,
+            },
+            std::sync::Arc::new(|_: &littleguy_core::ModelConfig| String::from("m")),
+        )
+        .with_config_copy(Some(crate::skill_evals::ConfigCopy {
+            to: copy.clone(),
+            started: snapshot.started,
+        }));
+        assert_eq!(
+            link.config_digest(None),
+            link.config_digest(None),
+            "no reload keeps the copy"
+        );
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("\"a\""));
+        // The copy takes the text that the reload accepted, never the file
+        // as it is later.
+        let accepted = "system = \"new\"\n[model]\nname = \"b\"\n";
+        std::fs::write(&file, "system = \"later\"\n").unwrap();
+        let digest = link.config_digest(Some(accepted));
+        let running = std::fs::read_to_string(&copy).unwrap();
+        assert!(
+            running.contains("\"new\"") && running.contains("\"a\""),
+            "{running}"
+        );
+        assert_eq!(digest.len(), 64);
+        assert_eq!(
+            link.config_digest(Some(accepted)),
+            digest,
+            "the same config, the same digest"
+        );
         assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
         let missing = dir.path().join("none.toml");
         assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);

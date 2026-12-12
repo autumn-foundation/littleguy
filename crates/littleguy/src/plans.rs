@@ -1214,11 +1214,11 @@ mod tests {
             ], "check": "c", "boundary": "b"},
         });
         let first = propose
-            .execute(input.clone(), &ctx("call_7", 0))
+            .execute(input.clone(), &bare("call_7"))
             .await
             .unwrap();
         assert_eq!(first["variant_of"], "fix-ci");
-        let again = propose.execute(input, &ctx("call_7", 0)).await.unwrap();
+        let again = propose.execute(input, &bare("call_7")).await.unwrap();
         assert_eq!(again["skill_draft"], first["skill_draft"]);
         assert_eq!(again["variant_of"], "fix-ci");
     }

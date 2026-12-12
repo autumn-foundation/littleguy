@@ -77,9 +77,9 @@ The verified findings:
   call with the counts offered, dropped by the floor and dropped by the
   gate, under the routing fingerprint. The `loads` view gains a recall
   row. A change of floor or gate then starts a new measure.
-- **Trust fields are not ours.** The memory-hardening work (Pillar 15)
-  adds `labels` and `written` to each hit. This ADR does not drop a hit
-  on its labels. A later change that does reads those fields.
+- **Trust fields are not ours.** The memory-hardening work (Pillar 15,
+  littleguy#299) adds `held` to each hit. This ADR does not drop a hit on
+  it. A later change that does reads that field.
 
 ## Consequences
 

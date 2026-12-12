@@ -128,6 +128,7 @@ mod warm;
 #[cfg(feature = "acp")]
 mod watched;
 mod web;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1846,9 +1847,11 @@ async fn shared_extras(
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
+    let window = model_window(config, args, db).await;
     #[cfg(not(any(feature = "auto-approve", feature = "council")))]
     let _ = (args, db);
     Ok(daemon::Extras {
+        window,
         sandbox,
         #[cfg(feature = "scripts")]
         scripts: scripts::runtime(config)?,
@@ -1868,6 +1871,54 @@ async fn shared_extras(
         memory_down,
         ..daemon::Extras::default()
     })
+}
+
+/// The window of the main model of `args` (ADR
+/// `the-window-of-the-model-bounds-the-op`): `[model] window`, the model
+/// list of OpenRouter, kept beside `db`, or the table of lg.
+#[cfg_attr(
+    not(feature = "openai"),
+    expect(
+        clippy::unused_async,
+        reason = "the build with openai reads the model list of OpenRouter"
+    )
+)]
+async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<window::Window> {
+    let name = match args.model {
+        ModelChoice::Offline => None,
+        #[cfg(feature = "claude")]
+        ModelChoice::Claude => Some(
+            args.model_name
+                .as_deref()
+                .unwrap_or(littleguy_models::claude::DEFAULT_MODEL),
+        ),
+        _ => args.model_name.as_deref(),
+    };
+    #[cfg(feature = "openai")]
+    let listed = if config.model.window.is_none() && args.model == ModelChoice::OpenRouter {
+        window::openrouter_list(db.parent()).await
+    } else {
+        None
+    };
+    #[cfg(not(feature = "openai"))]
+    let listed: Option<std::collections::HashMap<String, u64>> = None;
+    #[cfg(not(feature = "openai"))]
+    let _ = db;
+    let found = window::resolve(config.model.window, name, listed.as_ref());
+    if let Some(found) = found {
+        tracing::info!(
+            tokens = found.tokens,
+            source = found.source.name(),
+            "the window of the model"
+        );
+    } else {
+        tracing::warn!(
+            model = name.unwrap_or("none"),
+            "the window of the model is not known, so the engine cap of 2 MiB stays. \
+             Set [model] window"
+        );
+    }
+    found
 }
 
 /// Opens the daemon of `owner`, its socket, its camel routes, its chat

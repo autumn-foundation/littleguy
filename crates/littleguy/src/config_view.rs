@@ -89,6 +89,16 @@ fn hhmm(minutes: u16) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
+/// The compaction that runs, or `None` when the build or the config turns
+/// it off.
+fn compaction_on(config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    if cfg!(feature = "compaction") {
+        config.compaction_settings()
+    } else {
+        None
+    }
+}
+
 /// The size over which an old tool result is masked, or `None` when the
 /// build or the config sends each result in full.
 fn masks_over(config: &Config) -> Option<usize> {
@@ -117,7 +127,7 @@ fn is_set(name: &str) -> bool {
     clippy::too_many_lines,
     reason = "one allow list of fields reads best in one place"
 )]
-pub fn summary(config: &Config, boot: &Boot) -> Value {
+pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Window>) -> Value {
     let features: Vec<&str> = crate::features::ALL
         .iter()
         .filter(|feature| feature.on)
@@ -144,6 +154,15 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "max_steps": config.max_steps,
             // null is the engine cap.
             "max_request_bytes": config.max_request_bytes,
+            // The cap that runs: the key, or three bytes a token of the
+            // window. null is the engine cap (ADR
+            // `the-window-of-the-model-bounds-the-op`).
+            "request_cap": config.request_cap(window.map(|window| window.tokens)),
+            // null when the window of the model is not known.
+            "model_window": window.map(|window| json!({
+                "tokens": window.tokens,
+                "source": window.source.name(),
+            })),
             // The length only. The text is in every model call already.
             "user_about_chars": config.user.about.as_ref().map(|about| about.chars().count()),
             "user_agents_md_chars": config.user.agents_md.as_ref().map(|rules| rules.chars().count()),
@@ -186,9 +205,11 @@ pub fn summary(config: &Config, boot: &Boot) -> Value {
             "timezone": brief.timezone,
             "sends_to_a_chat": brief.to.is_some(),
         })),
-        // A null max_resets is no bound.
-        "compaction": config.compaction.map(|section| json!({
+        // A null max_resets is no bound. null is off: `enabled = false`,
+        // or a build without the feature. With no section the defaults run.
+        "compaction": compaction_on(config).map(|section| json!({
             "at_percent": section.at_percent,
+            "soft_percent": section.soft_percent,
             "max_resets": section.max_resets,
             "notes_bytes": section.notes_bytes,
         })),
@@ -325,9 +346,10 @@ pub fn with_summary(
     tools: crate::tools::Tools,
     config: &Config,
     boot: &Boot,
+    window: Option<crate::window::Window>,
 ) -> crate::tools::Tools {
     if config.tools.runs {
-        tools.with([config_tool(summary(config, boot))])
+        tools.with([config_tool(summary(config, boot, window))])
     } else {
         tools
     }
@@ -388,7 +410,7 @@ mod tests {
 
     #[test]
     fn the_summary_says_what_is_on_and_leaks_no_id_path_url_or_prompt() {
-        let text = summary(&full(), &boot()).to_string();
+        let text = summary(&full(), &boot(), None).to_string();
         for private in [
             "123456789012345678",
             "876543210987654321",
@@ -402,7 +424,7 @@ mod tests {
         ] {
             assert!(!text.contains(private), "the summary holds {private}");
         }
-        let value = summary(&full(), &boot());
+        let value = summary(&full(), &boot(), None);
         assert_eq!(value["heartbeat"]["every_minutes"], 45);
         assert_eq!(value["heartbeat"]["quiet"], "22:00-08:00");
         assert_eq!(value["discord"]["chat"]["allowed_senders"], 1);
@@ -426,13 +448,13 @@ mod tests {
     #[test]
     fn the_summary_shows_the_catalog_and_the_kept_tools() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot());
+        let value = summary(&plain, &boot(), None);
         assert_eq!(value["tools"]["catalog"], cfg!(feature = "catalog"));
         assert_eq!(value["tools"]["catalog_keep"], serde_json::json!([]));
         let mut off = plain;
         off.tools.catalog = Some(false);
         off.tools.catalog_keep = vec![String::from("run_log")];
-        let value = summary(&off, &boot());
+        let value = summary(&off, &boot(), None);
         assert_eq!(value["tools"]["catalog"], false);
         assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
     }
@@ -444,7 +466,7 @@ mod tests {
              work_dir = \"/private/app\"\napprove = \"dangerous\"",
         )
         .unwrap();
-        let value = summary(&host, &boot());
+        let value = summary(&host, &boot(), None);
         assert_eq!(value["sandbox"]["backend"], "host");
         assert_eq!(value["sandbox"]["network"], true);
         assert_eq!(value["sandbox"]["approve"], "dangerous");
@@ -454,10 +476,25 @@ mod tests {
     #[test]
     fn an_absent_section_is_null_and_differs_from_off() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot());
+        let value = summary(&plain, &boot(), None);
         assert_eq!(value["heartbeat"], Value::Null, "no [heartbeat] section");
         assert_eq!(value["refine"], Value::Null);
-        assert_eq!(value["compaction"], Value::Null, "no [compaction] section");
+        // Compaction runs with its defaults when the config has no section
+        // (ADR `the-window-of-the-model-bounds-the-op`).
+        assert_eq!(value["compaction"]["at_percent"], 80);
+        assert_eq!(value["compaction"]["soft_percent"], 60);
+        assert_eq!(value["agent"]["request_cap"], Value::Null, "the engine cap");
+        assert_eq!(value["agent"]["model_window"], Value::Null, "not known");
+        let off = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
+        assert_eq!(summary(&off, &boot(), None)["compaction"], Value::Null);
+        let found = crate::window::Window {
+            tokens: 200_000,
+            source: crate::window::Source::Table,
+        };
+        let known = summary(&plain, &boot(), Some(found));
+        assert_eq!(known["agent"]["request_cap"], 600_000);
+        assert_eq!(known["agent"]["model_window"]["tokens"], 200_000);
+        assert_eq!(known["agent"]["model_window"]["source"], "table");
         assert_eq!(value["research"], Value::Null, "no [research] section");
         assert_eq!(value["agent"]["max_request_bytes"], Value::Null);
         assert_eq!(value["agent"]["user_about_chars"], Value::Null);
@@ -467,12 +504,15 @@ mod tests {
             "the flag decides"
         );
         let five = Config::parse("owner = \"mark\"\n[model]\nprefix_cache_ttl = \"5m\"").unwrap();
-        assert_eq!(summary(&five, &boot())["model"]["prefix_cache_ttl"], "5m");
+        assert_eq!(
+            summary(&five, &boot(), None)["model"]["prefix_cache_ttl"],
+            "5m"
+        );
         assert_eq!(value["skills"]["off_without_refine"], true);
         assert_eq!(value["skills"]["catalog"], cfg!(feature = "skill-catalog"));
         assert_eq!(value["skills"]["catalog_keep"], serde_json::json!([]));
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
-        assert_eq!(summary(&off, &boot())["tools"]["files"], false);
+        assert_eq!(summary(&off, &boot(), None)["tools"]["files"], false);
         assert!(value["build"]["features"].as_array().is_some());
         assert_eq!(value["agent"]["window"], 80);
         assert_eq!(
@@ -480,13 +520,16 @@ mod tests {
             cfg!(feature = "steady-window")
         );
         let still = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
-        assert_eq!(summary(&still, &boot())["agent"]["steady_window"], false);
+        assert_eq!(
+            summary(&still, &boot(), None)["agent"]["steady_window"],
+            false
+        );
     }
 
     #[test]
     fn the_summary_says_which_boot_and_which_build_it_is() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot());
+        let value = summary(&plain, &boot(), None);
         assert_eq!(value["boot"]["started_at"], "2026-11-17T03:00:00.250Z");
         assert_eq!(value["boot"]["id"], "00112233aabbccdd");
         assert_eq!(value["build"]["version"], VERSION);

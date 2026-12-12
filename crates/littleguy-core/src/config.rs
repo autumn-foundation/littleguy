@@ -15,6 +15,7 @@
 //!
 //! [compaction]
 //! at_percent = 80
+//! soft_percent = 60
 //! max_resets = 20
 //! notes_bytes = 8192
 //!
@@ -207,11 +208,20 @@
 //! jumps by about half the window at a time. It is on by default. Set
 //! `steady_window = false` to send the whole window each time.
 //!
-//! The `[compaction]` section turns on compaction (ADR 0043). When a request
+//! Compaction is on by default (ADR 0043, ADR
+//! `the-window-of-the-model-bounds-the-op`). The `[compaction]` section
+//! changes its settings, and `enabled = false` turns it off. When a request
 //! reaches `at_percent` of the request cap, the assistant saves progress
 //! notes of at most `notes_bytes` bytes. Then the engine resets the window
 //! to the task and the notes. `max_resets` bounds the resets of one op. It
-//! has no bound by default.
+//! has no bound by default. At `soft_percent` of the cap, 60 by default,
+//! the mask of old tool results also moves inside a long op. 0 turns that
+//! off.
+//!
+//! `[model] window` gives the window of the main model in tokens. With no
+//! `max_request_bytes`, the request cap is three bytes for each token of
+//! the window. With no key, lg finds the window in the model list of
+//! OpenRouter or in its own table.
 //!
 //! The `[research]` section gives the assistant the `sweep` tool (ADR
 //! 0044). One call reads many sources, each in its own read-only `research`
@@ -365,6 +375,9 @@ pub enum ConfigError {
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
     ModelName(&'static str),
+    /// The window of the model is zero tokens.
+    #[error("model.window must be at least 1 token. Remove the key to look the window up")]
+    ModelWindow,
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
@@ -394,8 +407,19 @@ pub enum ConfigError {
     #[error("compaction.at_percent must be from 1 to 100, not {0}")]
     CompactionPercent(u8),
     /// The compaction allows no reset.
-    #[error("compaction.max_resets must be at least 1. Remove [compaction] to turn it off")]
+    #[error("compaction.max_resets must be at least 1. Set enabled = false to turn it off")]
     CompactionResets,
+    /// The soft mark is not under the reset mark.
+    #[error(
+        "compaction.soft_percent must be under at_percent ({at}), not {soft}. Give 0 to turn \
+         the soft mark off"
+    )]
+    CompactionSoft {
+        /// The soft mark, in percent.
+        soft: u8,
+        /// The reset mark, in percent.
+        at: u8,
+    },
     /// The notes bound is zero.
     #[error("compaction.notes_bytes must be at least 1")]
     CompactionNotes,
@@ -1240,6 +1264,13 @@ pub struct ModelConfig {
     /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
     /// OpenRouter, only.
     pub prefix_cache_ttl: Option<ModelCacheTtl>,
+    /// The context window of the main model, in tokens. With no
+    /// `max_request_bytes`, the request cap is three bytes for each token
+    /// (ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model
+    /// list of OpenRouter, then the table of lg. A model with no known
+    /// window keeps the engine cap of 2 MiB.
+    #[schemars(range(min = 1))]
+    pub window: Option<u64>,
 }
 
 /// How long the frozen system prompt stays in the cache of the provider,
@@ -1291,6 +1322,9 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         && !(1..=crate::batch_wait::MAX_WAIT_MINUTES).contains(&minutes)
     {
         return Err(ConfigError::BatchWait(minutes));
+    }
+    if raw.window == Some(0) {
+        return Err(ConfigError::ModelWindow);
     }
     Ok(ModelConfig {
         name: raw.name.map(|name| name.trim().to_owned()),
@@ -2010,13 +2044,31 @@ fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig
 /// The default percent of the request cap at which a reset is due.
 pub const DEFAULT_COMPACTION_PERCENT: u8 = 80;
 
+/// The fewest bytes of notes that a fitted compaction keeps. Under it, a
+/// save turn holds too little to be worth the reset.
+pub const MIN_FITTED_NOTES_BYTES: u32 = 1024;
+
+/// The default soft mark: the percent of the request cap at which the mask
+/// moves inside an op.
+///
+/// ADR `the-window-of-the-model-bounds-the-op` takes it from arXiv
+/// 2609.20804, which elides at 60% of the window and summarizes at 85%.
+pub const DEFAULT_SOFT_PERCENT: u8 = 60;
+
 /// The settings of compaction (ADR 0043). autumn-harvest runs it as a
 /// context reset (issue #2453).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionConfig {
+    /// Whether compaction runs. `enabled = false` turns it off. A build
+    /// without the `compaction` feature refuses a section that is on.
+    pub enabled: bool,
     /// A request that reaches this percent of the request cap makes a reset
     /// due. From 1 to 100.
     pub at_percent: u8,
+    /// A request that reaches this percent of the request cap moves the
+    /// mask of old tool results inside the op. `None` keeps the mask at the
+    /// end of each message. Under `at_percent`.
+    pub soft_percent: Option<u8>,
     /// The most resets of one op. `None` sets no bound (ADR 0034).
     pub max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
@@ -2024,6 +2076,33 @@ pub struct CompactionConfig {
 }
 
 impl CompactionConfig {
+    /// These settings under the request cap `cap`, or `None` when no save
+    /// turn fits.
+    ///
+    /// A derived cap of a small window can leave less room than the notes
+    /// ask for. The engine then resets with no save turn, and the op loses
+    /// its notes. So the notes shrink, down to [`MIN_FITTED_NOTES_BYTES`].
+    /// With less room, compaction is off.
+    ///
+    /// A request grows by whole tool rounds, so it passes the mark by more
+    /// than one byte. The notes take at most half of the room above the
+    /// mark. The other half takes the overshoot of the last round.
+    #[must_use]
+    pub fn fitted(self, cap: u64) -> Option<Self> {
+        let notice = crate::compaction::notice_bytes();
+        let due = crate::compaction::due_bytes(cap, self.at_percent);
+        let room = cap.saturating_sub(due).saturating_sub(u64::from(notice));
+        let half = u32::try_from(room / 2).unwrap_or(u32::MAX);
+        if self.notes_bytes <= half {
+            return Some(self);
+        }
+        let notes_bytes = half;
+        (notes_bytes >= MIN_FITTED_NOTES_BYTES).then_some(Self {
+            notes_bytes,
+            ..self
+        })
+    }
+
     /// The engine setting of this section.
     #[must_use]
     pub const fn context_reset(&self) -> autumn_harvest_agent::ContextReset {
@@ -2039,7 +2118,9 @@ impl CompactionConfig {
 impl Default for CompactionConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             at_percent: DEFAULT_COMPACTION_PERCENT,
+            soft_percent: Some(DEFAULT_SOFT_PERCENT),
             max_resets: None,
             notes_bytes: autumn_harvest_agent::context_reset::DEFAULT_MAX_NOTES_BYTES,
         }
@@ -2051,9 +2132,15 @@ impl Default for CompactionConfig {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawCompaction {
+    /// Whether compaction runs. It is on by default. `false` turns it off.
+    enabled: Option<bool>,
     /// A request that reaches this percent of the request cap makes a reset
     /// due. From 1 to 100.
     at_percent: Option<u8>,
+    /// A request that reaches this percent of the request cap moves the
+    /// mask of old tool results inside the op. 60 by default. 0 turns it
+    /// off. Under `at_percent`.
+    soft_percent: Option<u8>,
     /// The most resets of one op. When unset, it sets no bound (ADR 0034).
     max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
@@ -2087,6 +2174,30 @@ fn compaction(raw: &RawCompaction, cap: u64) -> Result<CompactionConfig, ConfigE
     if notes_bytes == 0 {
         return Err(ConfigError::CompactionNotes);
     }
+    // The default soft mark applies only under the reset mark. A soft mark
+    // that the owner writes must sit under it.
+    let soft_percent = match raw.soft_percent {
+        Some(0) => None,
+        Some(soft) if soft >= at_percent => {
+            return Err(ConfigError::CompactionSoft {
+                soft,
+                at: at_percent,
+            });
+        }
+        Some(soft) => Some(soft),
+        None => (DEFAULT_SOFT_PERCENT < at_percent).then_some(DEFAULT_SOFT_PERCENT),
+    };
+    let enabled = raw.enabled.unwrap_or(true);
+    if !enabled {
+        // A section that is off saves nothing, so its room does not count.
+        return Ok(CompactionConfig {
+            enabled,
+            at_percent,
+            soft_percent,
+            max_resets: raw.max_resets,
+            notes_bytes,
+        });
+    }
     let notice = crate::compaction::notice_bytes();
     if !crate::compaction::save_turn_fits(cap, at_percent, notes_bytes, notice) {
         return Err(ConfigError::CompactionRoom {
@@ -2096,7 +2207,9 @@ fn compaction(raw: &RawCompaction, cap: u64) -> Result<CompactionConfig, ConfigE
         });
     }
     Ok(CompactionConfig {
+        enabled,
         at_percent,
+        soft_percent,
         max_resets: raw.max_resets,
         notes_bytes,
     })
@@ -4112,7 +4225,9 @@ pub struct Config {
     /// `the-window-moves-in-halves`). `None` is the default, which is on.
     /// A build without the `steady-window` feature refuses `Some(true)`.
     pub steady_window: Option<bool>,
-    /// Compaction, when the config has the section (ADR 0043).
+    /// The `[compaction]` section, when the config has one (ADR 0043).
+    /// With no section, compaction runs with its defaults: read
+    /// [`Self::compaction_settings`].
     pub compaction: Option<CompactionConfig>,
     /// The research tool, when the config has the section (ADR 0044).
     pub research: Option<ResearchConfig>,
@@ -4211,6 +4326,32 @@ impl Config {
     pub fn mask_over(&self) -> Option<usize> {
         let over = self.mask_tool_results_over.unwrap_or(DEFAULT_MASK_OVER);
         (over > 0).then(|| usize::try_from(over).unwrap_or(usize::MAX))
+    }
+
+    /// The settings of compaction: the `[compaction]` section, or its
+    /// defaults with no section, or `None` with `enabled = false` (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It does not read the
+    /// `compaction` feature: a build without it runs no compaction.
+    #[must_use]
+    pub fn compaction_settings(&self) -> Option<CompactionConfig> {
+        match self.compaction {
+            Some(section) if !section.enabled => None,
+            Some(section) => Some(section),
+            None => Some(CompactionConfig::default()),
+        }
+    }
+
+    /// The request cap in bytes, for a main model with a window of
+    /// `window_tokens` tokens: `max_request_bytes` when it is set, else
+    /// three bytes for each token of a known window, at most the engine
+    /// payload cap. `None` keeps the engine cap.
+    #[must_use]
+    pub fn request_cap(&self, window_tokens: Option<u64>) -> Option<u64> {
+        self.max_request_bytes.or_else(|| {
+            window_tokens.filter(|tokens| *tokens > 0).map(|tokens| {
+                crate::compaction::window_cap(tokens, crate::compaction::DEFAULT_REQUEST_CAP)
+            })
+        })
     }
 
     /// Whether the head of the window moves in halves: on unless
@@ -6026,9 +6167,115 @@ mod tests {
     }
 
     #[test]
-    fn compaction_is_off_without_its_section() {
+    fn compaction_is_on_without_its_section() {
         let config = Config::parse("owner = \"mark\"").unwrap();
-        assert_eq!(config.compaction, None);
+        assert_eq!(config.compaction, None, "no section was written");
+        assert_eq!(
+            config.compaction_settings(),
+            Some(CompactionConfig::default()),
+            "the defaults run (ADR the-window-of-the-model-bounds-the-op)"
+        );
+    }
+
+    #[test]
+    fn enabled_false_turns_compaction_off() {
+        let config = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
+        assert!(config.compaction.is_some_and(|c| !c.enabled));
+        assert_eq!(config.compaction_settings(), None);
+        // A section that is off is not checked for room.
+        Config::parse("owner = \"mark\"\nmax_request_bytes = 100\n[compaction]\nenabled = false")
+            .unwrap();
+    }
+
+    #[test]
+    fn the_soft_mark_sits_under_the_reset() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
+        let bare = parse("[compaction]").unwrap();
+        assert_eq!(bare.compaction.unwrap().soft_percent, Some(60));
+        let off = parse("[compaction]\nsoft_percent = 0").unwrap();
+        assert_eq!(off.compaction.unwrap().soft_percent, None);
+        let set = parse("[compaction]\nat_percent = 90\nsoft_percent = 70").unwrap();
+        assert_eq!(set.compaction.unwrap().soft_percent, Some(70));
+        let low = parse("[compaction]\nat_percent = 50").unwrap();
+        assert_eq!(
+            low.compaction.unwrap().soft_percent,
+            None,
+            "no default over the reset"
+        );
+        for (at, soft) in [(80, 80), (80, 90), (50, 60)] {
+            assert!(
+                matches!(
+                    parse(&format!(
+                        "[compaction]\nat_percent = {at}\nsoft_percent = {soft}"
+                    )),
+                    Err(ConfigError::CompactionSoft { .. })
+                ),
+                "{soft} at {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cap_follows_the_window_of_the_model() {
+        let bare = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(bare.request_cap(None), None, "the engine cap stays");
+        assert_eq!(bare.request_cap(Some(0)), None);
+        assert_eq!(bare.request_cap(Some(200_000)), Some(600_000));
+        assert_eq!(
+            bare.request_cap(Some(1_000_000)),
+            Some(crate::compaction::DEFAULT_REQUEST_CAP),
+            "never over the payload cap of the engine"
+        );
+        let set = Config::parse("owner = \"mark\"\nmax_request_bytes = 500000").unwrap();
+        assert_eq!(
+            set.request_cap(Some(200_000)),
+            Some(500_000),
+            "the owner wins"
+        );
+    }
+
+    #[test]
+    fn the_notes_shrink_to_fit_a_small_window() {
+        let defaults = CompactionConfig::default();
+        let big = crate::compaction::window_cap(200_000, crate::compaction::DEFAULT_REQUEST_CAP);
+        assert_eq!(defaults.fitted(big), Some(defaults), "room enough");
+        // An 8k window: a 24 576 byte cap, due at 19 661 bytes.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = defaults.fitted(small).unwrap();
+        assert!(fitted.notes_bytes < defaults.notes_bytes);
+        assert!(crate::compaction::save_turn_fits(
+            small,
+            fitted.at_percent,
+            fitted.notes_bytes,
+            crate::compaction::notice_bytes()
+        ));
+        // A cap with no room for the least notes turns compaction off.
+        assert_eq!(defaults.fitted(2_000), None);
+    }
+
+    #[test]
+    fn fitted_notes_leave_headroom_past_the_mark() {
+        // A tool round overshoots the mark. The save turn must still fit.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = CompactionConfig::default().fitted(small).unwrap();
+        let due = crate::compaction::due_bytes(small, fitted.at_percent);
+        let notice = u64::from(crate::compaction::notice_bytes());
+        let notes = u64::from(fitted.notes_bytes);
+        let overshoot = small - due - notice - notes;
+        assert!(
+            overshoot >= notes,
+            "a request past the mark by {notes} bytes still saves: {overshoot}"
+        );
+    }
+
+    #[test]
+    fn the_window_of_the_model_is_read() {
+        let set = Config::parse("owner = \"mark\"\n[model]\nwindow = 128000").unwrap();
+        assert_eq!(set.model.window, Some(128_000));
+        assert!(matches!(
+            Config::parse("owner = \"mark\"\n[model]\nwindow = 0"),
+            Err(ConfigError::ModelWindow)
+        ));
     }
 
     #[test]
@@ -6052,7 +6299,9 @@ mod tests {
         assert_eq!(
             section,
             CompactionConfig {
+                enabled: true,
                 at_percent: 70,
+                soft_percent: Some(60),
                 max_resets: Some(3),
                 notes_bytes: 4_000,
             }

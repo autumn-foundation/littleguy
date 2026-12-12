@@ -61,16 +61,36 @@ pub const CLI_CHANNEL: &str = "cli";
 
 /// `model` with the old tool results of each request masked, when the
 /// build has the `masking` feature and the config does not turn it off
-/// (ADR `old-tool-results-are-masked`).
+/// (ADR `old-tool-results-are-masked`). With compaction on, the mask also
+/// moves inside a long op at the soft mark of the request cap `cap` (ADR
+/// `the-window-of-the-model-bounds-the-op`).
 #[cfg(feature = "masking")]
-fn masked(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    crate::masking::wrap(model, config.mask_over())
+fn masked(model: Arc<dyn AgentModel>, config: &Config, cap: Option<u64>) -> Arc<dyn AgentModel> {
+    let cap = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let soft = compaction_of(config)
+        .and_then(|section| section.soft_percent)
+        .and_then(|percent| crate::masking::Soft::of(cap, percent));
+    crate::masking::wrap(model, config.mask_over(), soft)
 }
 
 /// A build without the `masking` feature sends each result in full.
 #[cfg(not(feature = "masking"))]
-fn masked(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> {
+fn masked(model: Arc<dyn AgentModel>, _config: &Config, _cap: Option<u64>) -> Arc<dyn AgentModel> {
     model
+}
+
+/// The settings of compaction, when the build has the `compaction`
+/// feature: the section, or its defaults with no section (ADR
+/// `the-window-of-the-model-bounds-the-op`). `None` with `enabled = false`.
+#[cfg(feature = "compaction")]
+fn compaction_of(config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    config.compaction_settings()
+}
+
+/// A build without the `compaction` feature runs no compaction.
+#[cfg(not(feature = "compaction"))]
+const fn compaction_of(_config: &Config) -> Option<littleguy_core::CompactionConfig> {
+    None
 }
 
 /// `model` with the head of the window moving in halves, when the build
@@ -157,6 +177,7 @@ fn stacked(
     shows_memory: bool,
     config: &Config,
     tools: &crate::tools::Tools,
+    cap: Option<u64>,
 ) -> Arc<dyn AgentModel> {
     let provider = if shows_memory {
         crate::same_tools::wrap(provider)
@@ -171,6 +192,7 @@ fn stacked(
                     config,
                 ),
                 config,
+                cap,
             ),
             config,
         ),
@@ -179,11 +201,11 @@ fn stacked(
 }
 
 /// `model` with the recap of a context reset, when the build has the
-/// `compaction` feature and the config has a `[compaction]` section. The
-/// notes of a reset then keep what failed (ADR `a-recap-keeps-what-failed`).
+/// `compaction` feature and compaction is on. The notes of a reset then
+/// keep what failed (ADR `a-recap-keeps-what-failed`).
 #[cfg(feature = "compaction")]
 fn recapped(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.compaction.is_some() {
+    if compaction_of(config).is_some() {
         crate::recap::wrap(model)
     } else {
         model
@@ -362,8 +384,10 @@ const fn chat_config(config: &Config, service: Service) -> &littleguy_core::Chat
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
 /// and a colleague gets only reads with no gate.
-/// With `[compaction]`, the assistant saves progress notes near the request
-/// cap, and the engine resets its window (ADR 0043). With `[user] about`,
+/// Unless `[compaction] enabled = false`, the assistant saves progress
+/// notes near the request cap, and the engine resets its window (ADR 0043).
+/// The cap follows the window of the model in `models` when the config
+/// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
 /// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
 /// each run that `holds` does not name as attended gets the tick rule (ADR
@@ -388,17 +412,27 @@ pub fn harness(
         // Each op ends its run, so the next op reads the profile again
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
-    // With no cap in the config, the engine cap applies.
-    profile.max_request_bytes = config.max_request_bytes;
+    // With no cap in the config, the cap follows the window of the model.
+    // With no known window, the engine cap applies.
+    let cap = config.request_cap(models.window.map(|window| window.tokens));
+    profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
-    #[cfg(feature = "compaction")]
-    let notes = config
-        .compaction
-        .as_ref()
-        .map(littleguy_core::CompactionConfig::context_reset);
-    #[cfg(not(feature = "compaction"))]
-    let notes: Option<autumn_harvest_agent::ContextReset> = None;
+    // A small window leaves less room for the notes, so they shrink to fit
+    // the cap that runs.
+    let effective = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let notes = compaction_of(config).and_then(|section| {
+        let fitted = section.fitted(effective);
+        if fitted.is_none() {
+            tracing::warn!(
+                cap = effective,
+                "the request cap has no room for a save turn, so compaction is off"
+            );
+        }
+        fitted
+            .as_ref()
+            .map(littleguy_core::CompactionConfig::context_reset)
+    });
     let writes = config.tools.tick_writes.workspace();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {
@@ -424,6 +458,7 @@ pub fn harness(
             memory.is_some(),
             config,
             &tools,
+            cap,
         ),
         config,
         stores,
@@ -436,7 +471,7 @@ pub fn harness(
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
             keyed(
-                stacked(Arc::clone(batch), memory.is_some(), config, &tools),
+                stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
                 config,
                 stores,
             ),
@@ -846,10 +881,16 @@ struct Planned {
     room: Option<Room>,
 }
 
-/// Whether a tick keeps its progress notes: `[compaction]` is set (ADR
-/// 0043).
-const fn keeps_notes(config: &Config) -> bool {
-    cfg!(feature = "compaction") && config.compaction.is_some()
+/// Whether a tick keeps its progress notes: compaction is on (ADR 0043).
+#[cfg_attr(
+    not(feature = "compaction"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "the build with compaction reads the config at run time"
+    )
+)]
+fn keeps_notes(config: &Config) -> bool {
+    compaction_of(config).is_some()
 }
 
 /// Whether `config` turns the clean-up of a full block on.
@@ -971,6 +1012,10 @@ pub struct Extras {
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
+    /// The window of the main model, when it is known (ADR
+    /// `the-window-of-the-model-bounds-the-op`). It sets the request cap
+    /// when the config sets none.
+    pub window: Option<crate::window::Window>,
     /// The AletheiaDB store of the memory, opened at start (ADR 0047).
     /// `None` keeps the memory in the SQLite stores.
     #[cfg(feature = "aletheia")]
@@ -1212,6 +1257,7 @@ impl Daemon {
             jobs: None,
             tenant: extras.tenant,
             keys: extras.keys,
+            window: extras.window,
             #[cfg(feature = "aletheia")]
             aletheia: extras.aletheia,
             #[cfg(feature = "aletheia")]
@@ -2699,7 +2745,7 @@ impl Daemon {
             "agent:{ASSISTANT_KIND}/{}",
             config.owner.as_str()
         ));
-        let context = crate::cleanup::context_of(config);
+        let context = crate::cleanup::context_of(config, self.kit.window);
         let notes = cfg!(feature = "notes") && config.tools.files;
         let blocks = memory.load(&scope).await?;
         let mut refusals = Vec::new();

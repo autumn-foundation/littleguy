@@ -54,7 +54,12 @@ fn defaults() -> Vec<KeyValue> {
     let mut all: Vec<KeyValue> = vec![
         (&["system"], json!(DEFAULT_SYSTEM)),
         (&["window"], json!(DEFAULT_WINDOW)),
+        (&["compaction", "enabled"], json!(compaction.enabled)),
         (&["compaction", "at_percent"], json!(compaction.at_percent)),
+        (
+            &["compaction", "soft_percent"],
+            json!(crate::config::DEFAULT_SOFT_PERCENT),
+        ),
         (
             &["compaction", "notes_bytes"],
             json!(compaction.notes_bytes),

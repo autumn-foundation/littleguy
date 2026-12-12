@@ -15,15 +15,45 @@
 //! and a value over 100 counts as 100. The save turn fits when that request,
 //! the notice and the notes stay within the cap.
 //!
+//! The request cap follows the window of the model (ADR
+//! `the-window-of-the-model-bounds-the-op`). A model refuses a request over
+//! its window before any reset is due under a larger cap. So with a known
+//! window and no `max_request_bytes`, the cap is [`window_cap`]: three bytes
+//! for each token of the window, and never over the payload cap of the
+//! engine.
+//!
 //! `formal/verus/src/compaction.rs` proves that [`save_turn_fits`] is
-//! exactly that rule, for every input, with no overflow. The test
-//! `verus_mirror` fails when a mirrored body drifts from its proof.
+//! exactly that rule, and [`window_cap`] its bounds, for every input, with
+//! no overflow. The test `verus_mirror` fails when a mirrored body drifts
+//! from its proof.
 
 use autumn_harvest_agent::context_reset::RESET_NOTICE;
 use autumn_harvest_agent::{ChatMessage, ChatRole};
 
 /// The request cap of the engine when the config sets none, in bytes.
 pub const DEFAULT_REQUEST_CAP: u64 = autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES;
+
+/// The bytes of JSON request for each token of the window. English text
+/// and code hold about 3.5 to 4 bytes per token, so 3 leaves room.
+pub const BYTES_PER_TOKEN: u64 = 3;
+
+/// The request cap for a window of `window_tokens` tokens, in bytes.
+///
+/// It is [`BYTES_PER_TOKEN`] bytes for each token, and never more than
+/// `payload_cap`, the largest activity input of the engine. A window of 0
+/// is not known, so the cap stays `payload_cap`.
+#[must_use]
+pub const fn window_cap(window_tokens: u64, payload_cap: u64) -> u64 {
+    // The division keeps the product within `payload_cap`, so it never
+    // overflows.
+    // mirror-begin window_cap
+    if window_tokens == 0 || window_tokens > payload_cap / BYTES_PER_TOKEN {
+        payload_cap
+    } else {
+        window_tokens * BYTES_PER_TOKEN
+    }
+    // mirror-end window_cap
+}
 
 /// The percent as the engine reads it: 0 counts as 1, and a value over 100
 /// counts as 100.
@@ -87,6 +117,37 @@ mod tests {
     }
 
     #[test]
+    fn a_known_window_sets_three_bytes_a_token() {
+        assert_eq!(window_cap(200_000, DEFAULT_REQUEST_CAP), 600_000);
+        assert_eq!(window_cap(128_000, DEFAULT_REQUEST_CAP), 384_000);
+    }
+
+    #[test]
+    fn an_unknown_window_keeps_the_payload_cap() {
+        assert_eq!(window_cap(0, DEFAULT_REQUEST_CAP), DEFAULT_REQUEST_CAP);
+    }
+
+    #[test]
+    fn a_large_window_stops_at_the_payload_cap() {
+        // A 1M window would need 3 MB, over the 2 MiB of the engine.
+        assert_eq!(
+            window_cap(1_000_000, DEFAULT_REQUEST_CAP),
+            DEFAULT_REQUEST_CAP
+        );
+        assert_eq!(window_cap(u64::MAX, u64::MAX), u64::MAX);
+        // The boundary: 3 bytes a token fit exactly.
+        assert_eq!(window_cap(10, 30), 30);
+        assert_eq!(window_cap(11, 32), 32);
+    }
+
+    #[test]
+    fn the_default_compaction_fits_under_a_small_window() {
+        // A 32k window is the smallest that the paper measured.
+        let cap = window_cap(32_000, DEFAULT_REQUEST_CAP);
+        assert!(save_turn_fits(cap, 80, 8_192, notice_bytes()));
+    }
+
+    #[test]
     fn the_engine_reads_the_percent_as_the_kernel_does() {
         assert_eq!(engine_percent(0), 1);
         assert_eq!(engine_percent(1), 1);
@@ -143,6 +204,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn the_window_cap_is_the_rule(window: u64, payload in 1_u64..) {
+            let cap = window_cap(window, payload);
+            let wanted = u128::from(window) * u128::from(BYTES_PER_TOKEN);
+            prop_assert!(cap <= payload);
+            if window == 0 || wanted > u128::from(payload) {
+                prop_assert_eq!(cap, payload);
+            } else {
+                prop_assert_eq!(u128::from(cap), wanted);
+            }
+        }
+
         #[test]
         fn the_kernel_is_the_rule(cap: u64, percent: u8, notes: u32, notice: u32) {
             prop_assert_eq!(

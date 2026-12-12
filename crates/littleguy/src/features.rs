@@ -326,6 +326,16 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "compaction",
         ),
         (config.research.is_some(), "[research]", "research"),
+    ]
+    .into_iter()
+    .chain(context_needs(config))
+    .collect()
+}
+
+/// The parts of `config` that shape the context or the memory and need a
+/// feature, as [`needs`] lists them.
+fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (config.clock == Some(true), "clock = true", "clock"),
         (
             config.mask_tool_results_over.is_some_and(|over| over > 0),

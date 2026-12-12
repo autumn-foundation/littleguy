@@ -94,7 +94,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -186,7 +186,8 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     record      TEXT NOT NULL DEFAULT '',
     trace       TEXT NOT NULL DEFAULT '[]',
     variant_of  TEXT NOT NULL DEFAULT '',
-    proposed_name TEXT NOT NULL DEFAULT ''
+    proposed_name TEXT NOT NULL DEFAULT '',
+    merge_of    TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,6 +239,11 @@ CREATE TABLE IF NOT EXISTS skill_records (
     record  TEXT NOT NULL,
     trace   TEXT NOT NULL,
     kept_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_merge_declines (
+    digest      TEXT PRIMARY KEY,
+    members     TEXT NOT NULL,
+    declined_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
     key   TEXT PRIMARY KEY,
@@ -548,7 +554,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 32] = [
+const TABLES: [&str; 33] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -565,6 +571,7 @@ const TABLES: [&str; 32] = [
     "skill_trials",
     "skill_evals",
     "skill_records",
+    "skill_merge_declines",
     "tick_log",
     "council_marks",
     "council_log",
@@ -1194,6 +1201,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_drafts", "trace", "TEXT NOT NULL DEFAULT '[]'"),
     ("skill_drafts", "variant_of", "TEXT NOT NULL DEFAULT ''"),
     ("skill_drafts", "proposed_name", "TEXT NOT NULL DEFAULT ''"),
+    // Version 22 (ADR `skills-consolidate-before-accept`): the kept skills
+    // that a draft merges.
+    ("skill_drafts", "merge_of", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

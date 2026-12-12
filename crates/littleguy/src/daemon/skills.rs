@@ -109,13 +109,11 @@ fn consolidation_of(
         .iter()
         .map(|skill| (skill.name.clone(), skill.category.clone()))
         .collect();
-    let present: Vec<String> = kept.iter().map(|(name, _)| name.clone()).collect();
-    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
-    Ok(Box::new(crate::skill_consolidate::consolidation(
-        &rivals,
+    Ok(Box::new(crate::skill_merge::standing(
+        stores,
         &kept,
         config.consolidate,
-    )))
+    )?))
 }
 
 /// The consolidation of a listing alone. Any other answer, such as off,
@@ -327,14 +325,7 @@ impl Daemon {
                 {
                     return refused(reason);
                 }
-                skills::write(
-                    &dir,
-                    &found.name,
-                    &found.description,
-                    &found.body,
-                    ASSISTANT_AUTHOR,
-                )?;
-                stores.accept_skill_draft(draft, jiff::Timestamp::now().as_millisecond())?;
+                write_draft(&dir, stores, &found, ASSISTANT_AUTHOR)?;
                 tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
             }
             Request::RerunSkillEvals { skill, reason } => {
@@ -360,11 +351,19 @@ impl Daemon {
             }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
-                    Some(stores) => stores.close_skill_draft(draft, false)?,
+                    Some(stores) => decline_draft(stores, draft)?,
                     None => false,
                 };
                 if !closed {
                     return refused(format!("{draft} is not a draft that waits"));
+                }
+            }
+            Request::DeclineSkillMerge { digest } => {
+                let consolidate = self.kit.config.skills.consolidate;
+                if let Some(reason) =
+                    decline_merge(self.kit.stores.as_deref(), &dir, consolidate, &digest)?
+                {
+                    return refused(reason);
                 }
             }
             Request::AddSkill {
@@ -397,6 +396,94 @@ impl Daemon {
         self.sync_skills().await;
         self.skills_listing()
     }
+}
+
+/// Writes the draft `found` into `dir` as the skill of `author`, and
+/// keeps its evals and its record. A merge first retires every skill that
+/// it absorbs (ADR `skills-consolidate-before-accept`).
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub(super) fn write_draft(
+    dir: &std::path::Path,
+    stores: &littleguy_stores::SqliteStores,
+    found: &littleguy_stores::skill_drafts::SkillDraft,
+    author: &str,
+) -> Result<()> {
+    if let Some(merge) = crate::skill_merge::of(found) {
+        crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
+    }
+    skills::write(dir, &found.name, &found.description, &found.body, author)?;
+    stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
+    Ok(())
+}
+
+/// Keeps the kept skills of the cluster `digest` apart, so no merge of
+/// them is due until one changes. Returns the reason when it cannot.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn decline_merge(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    digest: &str,
+) -> Result<Option<String>> {
+    let Some(stores) = stores else {
+        return Ok(Some(String::from(
+            "the consolidation needs the memory store",
+        )));
+    };
+    let kept: Vec<(String, Option<String>)> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, config)?;
+    let Some(cluster) = standing
+        .clusters
+        .iter()
+        .find(|cluster| cluster.digest == digest)
+    else {
+        return Ok(Some(String::from(
+            "no cluster has that digest now. Its skills changed",
+        )));
+    };
+    if cluster.merge != crate::protocol::MergeState::Due {
+        return Ok(Some(String::from("no merge of that cluster is due")));
+    }
+    let members: Vec<&str> = cluster
+        .members
+        .iter()
+        .filter(|member| member.kept)
+        .map(|member| member.name.as_str())
+        .collect();
+    stores.decline_skill_merge(
+        digest,
+        &members.join(","),
+        jiff::Timestamp::now().as_millisecond(),
+    )?;
+    tracing::info!(members = %members.join(","), "the owner kept a cluster of skills apart");
+    Ok(None)
+}
+
+/// Declines the waiting draft `draft`. A declined merge keeps its cluster
+/// apart until it changes. Returns whether it waited.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(super) fn decline_draft(stores: &littleguy_stores::SqliteStores, draft: i64) -> Result<bool> {
+    let found = stores.skill_draft(draft)?;
+    if !stores.close_skill_draft(draft, false)? {
+        return Ok(false);
+    }
+    if let Some(found) = found {
+        crate::skill_merge::note_decline(stores, &found)?;
+    }
+    Ok(true)
 }
 
 /// Queues the evals of the skill `skill`, or of every skill that keeps

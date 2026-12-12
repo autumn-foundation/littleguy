@@ -975,6 +975,7 @@ mod tests {
                     trace: "[]",
                     variant_of: "deploy",
                     proposed_name: "ship-site",
+                    merge_of: "",
                 },
                 10,
             )

@@ -516,10 +516,36 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
                 }
             })
             .collect();
-        let due = if cluster.mergeable { "  merge due" } else { "" };
+        let due = match cluster.merge {
+            crate::protocol::MergeState::Short => "",
+            crate::protocol::MergeState::Due => "  merge due",
+            crate::protocol::MergeState::Waiting => "  merge drafted",
+            crate::protocol::MergeState::Declined => "  kept apart",
+        };
         let _ = writeln!(out, "cluster: {}{due}", names.join(", "));
         for link in &cluster.links {
             let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
+        }
+    }
+    for merge in &found.merges {
+        let _ = writeln!(
+            out,
+            "merge {} (draft {}, evals {}):",
+            merge.name, merge.draft, merge.evals
+        );
+        for row in &merge.rows {
+            let score =
+                |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+            let _ = writeln!(
+                out,
+                "  {}: kept {}, merged {} (low {}) on {} cases{}",
+                row.name,
+                score(row.kept_mean),
+                score(row.merged_mean),
+                score(row.merged_low),
+                row.cases,
+                if row.regressed { ", fell" } else { "" }
+            );
         }
     }
     for count in &found.over_cap {

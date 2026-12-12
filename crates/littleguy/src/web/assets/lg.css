@@ -1009,3 +1009,13 @@ details.call pre {
   border-bottom: 1px solid var(--line);
   text-align: left;
 }
+
+/* A source of a merge whose trials fell below its kept mean. */
+.merge-matrix tr.regressed td {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.merge-matrix tr.merged td {
+  font-weight: 600;
+}

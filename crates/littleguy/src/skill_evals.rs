@@ -111,7 +111,7 @@ impl ConfigCopy {
 }
 
 /// The SHA-256 of `parts`, each with its length first, in hex.
-fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+pub fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     use sha2::Digest as _;
     use std::fmt::Write as _;
     let mut hash = sha2::Sha256::new();
@@ -576,17 +576,42 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let judged = skill_gate::judge(&scores(&done, cases.len()), config.trials, config.margin());
+    let by_case = scores(&done, cases.len());
+    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
+    let fell = merge_regression(stores, &run, &by_case, config.margin())?;
+    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
+        skill_gate::Verdict::NoGain
+    } else {
+        judged.verdict
+    };
     let ending = Ending {
-        state: judged.verdict.label(),
+        state: verdict.label(),
         with_mean: judged.with_mean,
         without_mean: judged.without_mean,
-        note: None,
+        note: fell.as_deref(),
     };
     if stores.finish_eval_run(run.id, ending, now())? {
         tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
     }
     Ok(Pass::Ended)
+}
+
+/// For the run of a merge draft, why the merge fell below one of its
+/// sources, if it did (ADR `skills-consolidate-before-accept`).
+fn merge_regression(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    by_case: &[CaseScores],
+    margin: u32,
+) -> Result<Option<String>> {
+    let Some(draft) = run.draft else {
+        return Ok(None);
+    };
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(None);
+    };
+    Ok(crate::skill_merge::of(&found)
+        .and_then(|merge| crate::skill_merge::regression(by_case, &merge, margin)))
 }
 
 /// The place of one trial in its run.
@@ -821,6 +846,13 @@ impl Arms {
                 let Some((found, _)) = stores.skill_draft_any(draft)? else {
                     return Ok(None);
                 };
+                // A merge is measured against the folder that it would
+                // leave: its sources go, and the merged skill comes.
+                if let Some(merge) = crate::skill_merge::of(&found) {
+                    for source in &merge.sources {
+                        crate::skills::retire(&arms.with, &source.name)?;
+                    }
+                }
                 crate::skills::write(
                     &arms.with,
                     &found.name,

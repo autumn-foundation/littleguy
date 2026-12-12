@@ -42,6 +42,9 @@ pub struct SkillDraft {
     /// The name that the assistant gave a variant, before it became a
     /// revision.
     pub proposed_name: String,
+    /// For a merge, the kept skills that it absorbs and its evidence as
+    /// JSON, or empty.
+    pub merge_of: String,
 }
 
 /// The structure of a draft (ADR `skills-consolidate-before-accept`).
@@ -55,6 +58,8 @@ pub struct DraftShape<'a> {
     pub variant_of: &'a str,
     /// The name that the assistant gave a variant, or empty.
     pub proposed_name: &'a str,
+    /// For a merge, the kept skills that it absorbs as JSON, or empty.
+    pub merge_of: &'a str,
 }
 
 impl DraftShape<'static> {
@@ -64,6 +69,7 @@ impl DraftShape<'static> {
         trace: "[]",
         variant_of: "",
         proposed_name: "",
+        merge_of: "",
     };
 }
 
@@ -80,7 +86,7 @@ pub struct KeptRecord {
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
 const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
-                             record, trace, variant_of, proposed_name";
+                             record, trace, variant_of, proposed_name, merge_of";
 
 /// Reads a draft from a row of [`DRAFT_COLUMNS`].
 fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
@@ -96,6 +102,7 @@ fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
         trace: row.get(8)?,
         variant_of: row.get(9)?,
         proposed_name: row.get(10)?,
+        merge_of: row.get(11)?,
     })
 }
 
@@ -210,7 +217,7 @@ impl SqliteStores {
                 tx.execute(
                     "UPDATE skill_drafts SET description = ?1, body = ?2, created_ms = ?3, \
                      key = ?4, null_hypothesis = ?6, evals = ?7, record = ?8, trace = ?9, \
-                     variant_of = ?10, proposed_name = ?11 WHERE id = ?5",
+                     variant_of = ?10, proposed_name = ?11, merge_of = ?12 WHERE id = ?5",
                     params![
                         description,
                         body,
@@ -222,7 +229,8 @@ impl SqliteStores {
                         shape.record,
                         shape.trace,
                         shape.variant_of,
-                        shape.proposed_name
+                        shape.proposed_name,
+                        shape.merge_of
                     ],
                 )?;
                 crate::skill_evals::queue_draft_run(tx, id, name, evals.evals, now_ms)?;
@@ -249,8 +257,8 @@ impl SqliteStores {
             tx.execute(
                 "INSERT INTO skill_drafts \
                  (name, description, body, created_ms, key, null_hypothesis, evals, \
-                 record, trace, variant_of, proposed_name) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 record, trace, variant_of, proposed_name, merge_of) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     name,
                     description,
@@ -262,7 +270,8 @@ impl SqliteStores {
                     shape.record,
                     shape.trace,
                     shape.variant_of,
-                    shape.proposed_name
+                    shape.proposed_name,
+                    shape.merge_of
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -301,7 +310,7 @@ impl SqliteStores {
                          WHERE id = ?1 AND status IN ('draft', 'no_gain')"
                     ),
                     params![id],
-                    |row| Ok((draft_of(row)?, row.get(11)?)),
+                    |row| Ok((draft_of(row)?, row.get(12)?)),
                 )
                 .optional()?)
         })
@@ -428,6 +437,42 @@ impl SqliteStores {
         })
     }
 
+    /// Records that the owner declined a merge of the cluster `digest`,
+    /// with its `members`, so it is not proposed again until it changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn decline_skill_merge(
+        &self,
+        digest: &str,
+        members: &str,
+        now_ms: i64,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO skill_merge_declines (digest, members, declined_ms) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (digest) DO NOTHING",
+                params![digest, members, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The digests of the clusters whose merge the owner declined.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn declined_skill_merges(&self) -> Result<Vec<String>, AgentError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT digest FROM skill_merge_declines ORDER BY digest")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The owner keeps the variant `id` as a new skill: it takes back the
     /// name that the assistant gave it, waits again, and its evals run
     /// again. A variant that found no gain as a revision may still gain as
@@ -508,6 +553,7 @@ mod tests {
             trace: "[\"fetch\"]",
             variant_of,
             proposed_name: proposed,
+            merge_of: "",
         }
     }
 

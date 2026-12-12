@@ -464,6 +464,13 @@ pub enum Request {
         /// The draft.
         draft: i64,
     },
+    /// Keep the kept skills of the cluster `digest` apart: no merge of them
+    /// is proposed again until one of them changes (ADR
+    /// `skills-consolidate-before-accept`). Only the owner may.
+    DeclineSkillMerge {
+        /// The digest of the cluster, from `skill_consolidation`.
+        digest: String,
+    },
     /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
     /// owner may.
@@ -847,6 +854,65 @@ pub struct SkillConsolidation {
     /// The kept skills with no record, which no cluster can count yet.
     #[serde(default)]
     pub unrecorded: Vec<String>,
+    /// Each merge draft that waits, with its evidence.
+    #[serde(default)]
+    pub merges: Vec<PendingMerge>,
+}
+
+/// Where a cluster stands with its merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeState {
+    /// Fewer than `cluster_min` kept skills: no merge is due.
+    #[default]
+    Short,
+    /// A merge of its kept skills is due.
+    Due,
+    /// A merge draft of its kept skills waits.
+    Waiting,
+    /// The owner declined a merge of these kept skills as they are now.
+    Declined,
+}
+
+/// A merge draft that waits, as the owner reviews it: one row per source
+/// (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    /// The draft.
+    pub draft: i64,
+    /// The name of the merged skill.
+    pub name: String,
+    /// The state of its eval run, such as `running` or `gain`.
+    pub evals: String,
+    /// When the merged skill applies.
+    pub trigger: String,
+    /// When not to use the merged skill.
+    pub boundary: String,
+    /// One row per absorbed skill.
+    pub rows: Vec<MergeRow>,
+}
+
+/// One absorbed skill of a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRow {
+    /// The kept skill.
+    pub name: String,
+    /// When it applies.
+    pub trigger: String,
+    /// When not to use it.
+    pub boundary: String,
+    /// The mean of its own kept run, the floor of its cases.
+    pub kept_mean: Option<u32>,
+    /// How many of the merge's eval cases are its own.
+    pub cases: u32,
+    /// The mean of the merged skill's trials on its cases.
+    pub merged_mean: Option<u32>,
+    /// The lowest of those trials.
+    pub merged_low: Option<u32>,
+    /// Whether a trial fell more than the margin below its kept mean.
+    pub regressed: bool,
+    /// The sections of the merged text that replace its sections.
+    pub sections: Vec<String>,
 }
 
 /// Skills that link through an overlap at or above `cluster_at`.
@@ -856,8 +922,15 @@ pub struct SkillCluster {
     pub members: Vec<ClusterMember>,
     /// Each pair of members that links, with its overlap.
     pub links: Vec<ClusterLink>,
-    /// Whether the cluster has `cluster_min` members, so a merge is due.
+    /// Whether the cluster has `cluster_min` members.
     pub mergeable: bool,
+    /// Where its merge stands. Only kept skills merge.
+    #[serde(default)]
+    pub merge: MergeState,
+    /// The digest of its kept skills and their records. A decline names
+    /// it.
+    #[serde(default)]
+    pub digest: String,
 }
 
 /// One member of a cluster.
@@ -2386,6 +2459,15 @@ mod tests {
         };
         let text = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), answer);
+        let decline = Request::DeclineSkillMerge {
+            digest: String::from("ab12"),
+        };
+        let json = serde_json::to_value(&decline).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "decline_skill_merge", "digest": "ab12"})
+        );
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
     }
 
     #[test]

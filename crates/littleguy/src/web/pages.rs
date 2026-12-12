@@ -1445,7 +1445,7 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
                             @if !member.kept { " (draft)" }
                         }
                     }
-                    @if cluster.mergeable { p { span.tag.active { "merge due" } } }
+                    (merge_state(cluster))
                     table.cluster-links {
                         thead { tr { th { "Skill" } th { "Skill" } th { "Overlap" } } }
                         tbody {
@@ -1455,6 +1455,10 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
                         }
                     }
                 }
+            }
+            @if !found.merges.is_empty() {
+                h3 { "Merges that wait" }
+                @for merge in &found.merges { (merge_matrix(merge)) }
             }
             @if !found.over_cap.is_empty() {
                 h3 { "Over the cap" }
@@ -1468,6 +1472,64 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
                 h3 { "No record yet" }
                 p.note { "These skills have no record of their steps, so no cluster counts them." }
                 ul { @for name in &found.unrecorded { li { (name) } } }
+            }
+        }
+    }
+}
+
+/// Where the merge of `cluster` stands, with Keep apart while it is due.
+fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
+    use crate::protocol::MergeState;
+    html! {
+        @match cluster.merge {
+            MergeState::Short => {}
+            MergeState::Due => p {
+                span.tag.active { "merge due" }
+                " littleguy drafts the merge at its next turn. "
+                (skill_button("keep-merge-apart", &cluster.digest, "Keep apart"))
+            },
+            MergeState::Waiting => p { span.tag { "merge drafted" } " It waits below." },
+            MergeState::Declined => p {
+                span.tag { "kept apart" }
+                " No merge is proposed until one of these skills changes."
+            },
+        }
+    }
+}
+
+/// The review of a waiting merge: one row per source, its record beside
+/// the merged one, and the trials of the merged skill on its cases. A row
+/// whose trials fell below its kept mean shows red.
+fn merge_matrix(merge: &crate::protocol::PendingMerge) -> Markup {
+    let id = merge.draft.to_string();
+    let score = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    html! {
+        section.merge {
+            h4 {
+                a href=(format!("{}&id={id}", Tab::Skills.url(None))) { (merge.name) }
+                " · evals " (merge.evals)
+            }
+            table.merge-matrix {
+                thead {
+                    tr {
+                        th { "Source" } th { "Trigger" } th { "Boundary" } th { "Sections" }
+                        th { "Kept mean" } th { "Cases" } th { "Merged mean" } th { "Merged low" }
+                    }
+                }
+                tbody {
+                    @for row in &merge.rows {
+                        tr.regressed[row.regressed] {
+                            td { (row.name) } td { (row.trigger) } td { (row.boundary) }
+                            td { (row.sections.join(", ")) }
+                            td { (score(row.kept_mean)) } td { (row.cases) }
+                            td { (score(row.merged_mean)) } td { (score(row.merged_low)) }
+                        }
+                    }
+                    tr.merged {
+                        td { (merge.name) } td { (merge.trigger) } td { (merge.boundary) }
+                        td colspan="5" { "the merged skill" }
+                    }
+                }
             }
         }
     }
@@ -1913,6 +1975,9 @@ async fn decide_skill(
         },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
         ("keep-apart", Ok(draft)) => Request::KeepSkillApart { draft },
+        ("keep-merge-apart", _) => Request::DeclineSkillMerge {
+            digest: target.clone(),
+        },
         ("rerun-draft", Ok(draft)) => Request::RerunDraftEvals {
             draft,
             reason: String::from("owner"),

@@ -209,6 +209,7 @@ pub fn consolidation(
         clusters,
         over_cap,
         unrecorded,
+        merges: Vec::new(),
     }
 }
 
@@ -244,6 +245,8 @@ fn cluster_of(
             })
             .collect(),
         links,
+        merge: crate::protocol::MergeState::Short,
+        digest: String::new(),
     }
 }
 
@@ -251,7 +254,7 @@ fn cluster_of(
 /// the text before the first heading is the section with no heading. A
 /// section is named by its heading path, such as `Deploy / Check`, so a
 /// heading that repeats under two parents names two sections.
-fn sections(body: &str) -> Vec<(String, String)> {
+pub fn sections(body: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = vec![(String::new(), String::new())];
     let mut parents: Vec<(usize, String)> = Vec::new();
     for line in body.lines() {

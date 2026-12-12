@@ -637,6 +637,26 @@ fn distinct(
     Ok(distinct)
 }
 
+/// The answer of `propose_skill` to a retried call, from the draft that
+/// the first call stored.
+#[cfg(feature = "skills")]
+fn stored_answer(stored: &littleguy_stores::skill_drafts::SkillDraft) -> Value {
+    if stored.variant_of.is_empty() {
+        return json!({
+            "skill_draft": stored.id,
+            "status": "the harness measures it with and without the skill; the owner sees it with the result",
+        });
+    }
+    json!({
+        "skill_draft": stored.id,
+        "variant_of": stored.variant_of,
+        "status": format!(
+            "this draft does what the kept skill `{0}` does, so it waits as a revision of `{0}`",
+            stored.variant_of
+        ),
+    })
+}
+
 /// The answer of `propose_skill` for the stored draft `id`.
 #[cfg(feature = "skills")]
 fn draft_answer(id: i64, distinct: crate::skill_consolidate::Distinct) -> Value {
@@ -706,6 +726,11 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
             async move {
                 let name = text(&input, "name")?.trim();
                 near_name(&stores, &shelf, name, &input["not_a_duplicate_of"])?;
+                // A retried call answers with the draft that it stored,
+                // before any check that depends on the drafts that wait now.
+                if let Some(stored) = stores.skill_draft_by_key(&call_key(&ctx))? {
+                    return Ok(stored_answer(&stored));
+                }
                 let hypothesis = text(&input, "null_hypothesis")?;
                 let evals = parsed_evals(hypothesis, &input["evals"])?;
                 let record = parsed_record(&input["record"])?;
@@ -1138,6 +1163,64 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("no skill draft"), "{error}");
+    }
+
+    // Regression (#312): a retried call that the first call stored as a
+    // variant answers with that draft. The waiting variant scores higher
+    // than the kept skill, so the gate alone would refuse the retry.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_retried_variant_returns_its_stored_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let kept = stores
+            .add_shaped_skill_draft(
+                "k0",
+                "fix-ci",
+                "Fix a red run.",
+                "1. Fetch.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                littleguy_stores::skill_drafts::DraftShape {
+                    record: r#"{"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}, {"verb": "v", "tools": ["b"]}], "check": "c", "boundary": "b"}"#,
+                    trace: "[]",
+                    variant_of: "",
+                    proposed_name: "",
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(kept, 2).unwrap());
+        crate::skills::write(
+            dir.path(),
+            "fix-ci",
+            "Fix a red run.",
+            "1. Fetch.",
+            "assistant",
+        )
+        .unwrap();
+        let shelf = SkillsDir::default();
+        shelf.set(Some(dir.path().to_path_buf()));
+        let propose = propose_skill(&stores, &shelf);
+        let input = json!({
+            "name": "repair-ci",
+            "description": "Repair a red run.",
+            "body": "1. Fetch.\n2. Grep.\n3. Fix.",
+            "null_hypothesis": "I did it by hand.",
+            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+            "record": {"trigger": "t", "steps": [
+                {"verb": "v", "tools": ["a"]},
+                {"verb": "v", "tools": ["b"]},
+                {"verb": "v", "tools": ["c"]}
+            ], "check": "c", "boundary": "b"},
+        });
+        let first = propose
+            .execute(input.clone(), &bare("call_7"))
+            .await
+            .unwrap();
+        assert_eq!(first["variant_of"], "fix-ci");
+        let again = propose.execute(input, &bare("call_7")).await.unwrap();
+        assert_eq!(again["skill_draft"], first["skill_draft"]);
+        assert_eq!(again["variant_of"], "fix-ci");
     }
 
     #[test]

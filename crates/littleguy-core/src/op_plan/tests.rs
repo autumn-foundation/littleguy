@@ -128,3 +128,11 @@ fn before_tail_drops_only_a_trailing_block() {
     let early = [tail, user];
     assert_eq!(before_tail(&early), &early[..]);
 }
+
+#[test]
+fn without_blocks_drops_every_block() {
+    let user = ChatMessage::text(ChatRole::User, "hi");
+    let tail = ChatMessage::text(ChatRole::User, block(None));
+    let both = [tail.clone(), user.clone(), tail];
+    assert_eq!(without_blocks(&both), vec![user]);
+}

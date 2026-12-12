@@ -124,15 +124,18 @@ littleguy today:
 Built 2026-12-12, after the design merged.
 
 - The feature is named `op-plan`, as the other features are.
-- The plan block is its own user message at the tail. A tool message
-  carries no text on the OpenAI wire, so the block cannot join it. The
-  Claude adapter marks the message before the block in place of the
-  top-level mark, so the block costs no cache write. The OpenRouter route
-  keeps its top-level mark, so it writes the last round again once per
-  request.
+- The plan block is its own user message. A tool message carries no
+  text on the OpenAI wire, so the block cannot join it.
+- The block never enters the history, but each request keeps the earlier
+  blocks of the op, each before the answer that followed it. The wrapper
+  builds each one again from the messages before it. So each request
+  starts with the exact bytes of the one before: the cache holds, and a
+  signed Claude turn replays after the bytes it was signed after. Each
+  block stays in the window of the op. A plan is at most 4 KiB, and most
+  are a few hundred bytes.
 - The wrapper keeps no state. It reads the newest valid `update_plan`
-  call of the op, or the plan section of the restored notes, from the
-  request itself.
+  call (also one sent through `execute_tool` of the catalog), or the plan
+  section of the restored notes.
 - `harness-ablation` runs the tasks with `harbor run`, because Harbor
   owns the task containers and the verifiers. The owner gives the prices
   with `--price-in` and `--price-out`. xtask has no HTTP client to read a

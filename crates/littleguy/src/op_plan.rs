@@ -1,21 +1,24 @@
-//! The plan of an op (ADR `the-harness-fits-the-model`). Feature `op_plan`.
+//! The plan of an op (ADR `the-harness-fits-the-model`). Feature `op-plan`.
 //!
 //! arXiv 2609.20804 found that a plan tool keeps a weak model working past
 //! its first look, and saves cost on a strong one. So an op keeps one plan:
 //!
 //! - The `update_plan` tool takes the whole plan. It changes nothing, so a
 //!   tick may call it.
-//! - A model wrapper finds the newest plan of the op in the request and
-//!   shows it in a user message at the tail. The block never enters the
-//!   history of the engine, and the Claude adapter keeps it out of the
-//!   cached prefix.
-//! - Once the op called a tool and has no plan, the tail asks for one in
-//!   one line. An op that calls no tool sees no block.
+//! - A model wrapper shows the newest plan of the op in a user message at
+//!   the tail of each request. Once the op called a tool and has no plan,
+//!   the block asks for one in one line. An op that calls no tool sees no
+//!   block.
+//! - The block never enters the history of the engine. So the wrapper puts
+//!   each earlier block back in front of the answer that followed it. Each
+//!   request then starts with the exact bytes of the one before. The
+//!   provider cache holds, and a signed Claude turn replays after the bytes
+//!   that it was signed after.
 //! - The save turn of a context reset asks the model to end its notes with
 //!   the plan. After the reset, the wrapper reads it back from the notes.
 //!
-//! The wrapper keeps no state. The engine records each call, so a replay
-//! and a retry show the same block.
+//! The wrapper keeps no state. Each block comes from the messages before
+//! it, so a replay and a retry show the same blocks.
 
 use std::sync::Arc;
 
@@ -25,8 +28,9 @@ use autumn_harvest_agent::{
     ContentPart, ErrorKind, FnTool, TokenUsage, Tool, ToolEffect,
 };
 use littleguy_core::PlanOps;
+use littleguy_core::catalog::EXECUTE_TOOL;
 use littleguy_core::op_plan::{self, MAX_PLAN_BYTES, Plan, UPDATE_PLAN_TOOL};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The prefix of each project tool name (ADR `coding-in-a-project`).
 const PROJECT_TOOL_PREFIX: &str = "project_";
@@ -70,7 +74,7 @@ pub fn tool() -> Arc<dyn Tool> {
     .shared()
 }
 
-/// What the wrapper reads from the current op of a request.
+/// What the wrapper knows of the op so far.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Op {
     /// The newest plan: from an `update_plan` call or from restored notes.
@@ -81,6 +85,71 @@ struct Op {
     project: bool,
     /// Whether the op is a tick.
     tick: bool,
+}
+
+impl Op {
+    /// The op that `opening` opens.
+    fn opened_by(opening: &ChatMessage) -> Self {
+        Self {
+            tick: first_text(opening).is_some_and(crate::wake::is_tick),
+            ..Self::default()
+        }
+    }
+
+    /// Learns the calls of `message`.
+    fn see(&mut self, message: &ChatMessage) {
+        for part in &message.content {
+            let ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } = part
+            else {
+                continue;
+            };
+            if id == RESTORED_CALL_ID && name == SAVE_PROGRESS_TOOL {
+                if let Some(plan) = arguments
+                    .get("notes")
+                    .and_then(Value::as_str)
+                    .and_then(Plan::from_notes)
+                {
+                    self.plan = Some(plan);
+                }
+                continue;
+            }
+            // The tool catalog sends a call of a tool behind it as
+            // `execute_tool`, with the name of the tool in its arguments.
+            let (name, arguments) = if name == EXECUTE_TOOL {
+                (
+                    arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(name),
+                    arguments.get("arguments").unwrap_or(arguments),
+                )
+            } else {
+                (name.as_str(), arguments)
+            };
+            self.called = true;
+            self.project |= name.starts_with(PROJECT_TOOL_PREFIX);
+            if name == UPDATE_PLAN_TOOL
+                && let Ok(plan) = Plan::from_input(arguments)
+            {
+                self.plan = Some(plan);
+            }
+        }
+    }
+
+    /// The block that goes before the next answer, when `ops` covers the
+    /// op and the op called a tool.
+    fn block(&self, ops: PlanOps) -> Option<ChatMessage> {
+        let covered = match ops {
+            PlanOps::All => true,
+            PlanOps::Project => self.tick || self.project,
+        };
+        (self.called && covered)
+            .then(|| ChatMessage::text(ChatRole::User, op_plan::block(self.plan.as_ref())))
+    }
 }
 
 /// The index of the message that opens the current op: the first user
@@ -112,48 +181,6 @@ fn first_text(message: &ChatMessage) -> Option<&str> {
     })
 }
 
-/// What the current op of `messages` holds.
-fn read_op(messages: &[ChatMessage]) -> Op {
-    let Some(start) = opening(messages) else {
-        return Op::default();
-    };
-    let mut op = Op {
-        tick: first_text(&messages[start]).is_some_and(crate::wake::is_tick),
-        ..Op::default()
-    };
-    for part in messages[start..]
-        .iter()
-        .flat_map(|message| &message.content)
-    {
-        let ContentPart::ToolCall {
-            id,
-            name,
-            arguments,
-        } = part
-        else {
-            continue;
-        };
-        if id == RESTORED_CALL_ID && name == SAVE_PROGRESS_TOOL {
-            if let Some(plan) = arguments
-                .get("notes")
-                .and_then(serde_json::Value::as_str)
-                .and_then(Plan::from_notes)
-            {
-                op.plan = Some(plan);
-            }
-            continue;
-        }
-        op.called = true;
-        op.project |= name.starts_with(PROJECT_TOOL_PREFIX);
-        if name == UPDATE_PLAN_TOOL
-            && let Ok(plan) = Plan::from_input(arguments)
-        {
-            op.plan = Some(plan);
-        }
-    }
-    op
-}
-
 /// Whether `message` is the save turn notice of the engine.
 fn is_notice(message: &ChatMessage) -> bool {
     message.role == ChatRole::User
@@ -163,11 +190,23 @@ fn is_notice(message: &ChatMessage) -> bool {
             .is_some_and(|part| matches!(part, ContentPart::Text(text) if text == RESET_NOTICE))
 }
 
-/// `request` with the plan of its op, or `None` when it stays as it is.
+/// Whether `message` is the restored notes call of a context reset. The
+/// engine writes it, so no request came before it.
+fn is_restored(message: &ChatMessage) -> bool {
+    message
+        .content
+        .iter()
+        .any(|part| matches!(part, ContentPart::ToolCall { id, .. } if id == RESTORED_CALL_ID))
+}
+
+/// `request` with the plan blocks of its op, or `None` when it stays as it
+/// is.
 ///
-/// A request that does not offer `update_plan` stays. A save turn gets the
-/// hint to keep the plan in the notes. Another request gets the plan block
-/// once its op called a tool, when `ops` covers the op.
+/// A request that does not offer `update_plan` stays. In the current op,
+/// each answer after the first tool call gets the block that its request
+/// ended with, built from the messages before it. Each save turn notice
+/// gets the hint to keep the plan in the notes. The request then ends with
+/// the block of the next answer, unless it ends with a notice.
 #[must_use]
 pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
     if !request
@@ -177,30 +216,41 @@ pub fn planned(request: &ChatRequest, ops: PlanOps) -> Option<ChatRequest> {
     {
         return None;
     }
-    let op = read_op(&request.messages);
-    if request.messages.last().is_some_and(is_notice) {
-        let plan = op.plan?;
-        let mut copy = request.clone();
-        if let Some(notice) = copy.messages.last_mut() {
-            notice
-                .content
-                .push(ContentPart::Text(op_plan::save_hint(&plan)));
+    let start = opening(&request.messages)?;
+    let mut op = Op::opened_by(&request.messages[start]);
+    let mut messages = Vec::with_capacity(request.messages.len() + 8);
+    messages.extend_from_slice(&request.messages[..start]);
+    let mut changed = false;
+    for message in &request.messages[start..] {
+        let mut message = message.clone();
+        if message.role == ChatRole::Assistant
+            && !is_restored(&message)
+            && let Some(block) = op.block(ops)
+        {
+            messages.push(block);
+            changed = true;
         }
-        return Some(copy);
+        if is_notice(&message)
+            && let Some(plan) = &op.plan
+        {
+            message
+                .content
+                .push(ContentPart::Text(op_plan::save_hint(plan)));
+            changed = true;
+        }
+        op.see(&message);
+        messages.push(message);
     }
-    let covered = match ops {
-        PlanOps::All => true,
-        PlanOps::Project => op.tick || op.project,
-    };
-    if !op.called || !covered {
-        return None;
+    if !request.messages.last().is_some_and(is_notice)
+        && let Some(block) = op.block(ops)
+    {
+        messages.push(block);
+        changed = true;
     }
-    let mut copy = request.clone();
-    copy.messages.push(ChatMessage::text(
-        ChatRole::User,
-        op_plan::block(op.plan.as_ref()),
-    ));
-    Some(copy)
+    changed.then(|| ChatRequest {
+        messages,
+        ..request.clone()
+    })
 }
 
 /// `model` with the plan of each op at the tail of its requests.

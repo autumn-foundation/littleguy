@@ -203,3 +203,57 @@ async fn the_tool_checks_the_plan() {
     assert!(refused.is_err());
     assert_eq!(tool.effect(), ToolEffect::ReadOnly);
 }
+
+#[test]
+fn each_earlier_block_stands_before_its_answer() {
+    // The first request after a tool call ends with the ask.
+    let mut history = vec![
+        ChatMessage::text(ChatRole::User, "fix the bug"),
+        call("c1", "read_file", json!({})),
+        result("c1"),
+    ];
+    let first = planned(&request(history.clone()), PlanOps::All).unwrap();
+    // The model answers with a plan; the engine keeps only the call.
+    history.push(call("c2", UPDATE_PLAN_TOOL, steps("fix", "doing")));
+    history.push(result("c2"));
+    let second = planned(&request(history.clone()), PlanOps::All).unwrap();
+    // The second request starts with the exact messages of the first.
+    assert_eq!(second.messages[..first.messages.len()], first.messages[..]);
+    assert!(tail(&second).ends_with("- [doing] fix"));
+    // A third round keeps both earlier blocks in place.
+    history.push(call("c3", "read_file", json!({})));
+    history.push(result("c3"));
+    let third = planned(&request(history), PlanOps::All).unwrap();
+    assert_eq!(third.messages[..second.messages.len()], second.messages[..]);
+    let blocks = third
+        .messages
+        .iter()
+        .filter(|message| op_plan::is_block_message(message))
+        .count();
+    assert_eq!(blocks, 3);
+}
+
+#[test]
+fn a_catalog_call_counts_by_the_name_of_its_tool() {
+    let coding = request(vec![
+        ChatMessage::text(ChatRole::User, "fix it"),
+        call(
+            "c1",
+            EXECUTE_TOOL,
+            json!({"name": "project_read", "arguments": {"project": "app", "path": "a.rs"}}),
+        ),
+        result("c1"),
+    ]);
+    assert!(planned(&coding, PlanOps::Project).is_some());
+    let planning = request(vec![
+        ChatMessage::text(ChatRole::User, "fix it"),
+        call(
+            "c1",
+            EXECUTE_TOOL,
+            json!({"name": UPDATE_PLAN_TOOL, "arguments": steps("via catalog", "doing")}),
+        ),
+        result("c1"),
+    ]);
+    let out = planned(&planning, PlanOps::All).unwrap();
+    assert!(tail(&out).ends_with("- [doing] via catalog"));
+}

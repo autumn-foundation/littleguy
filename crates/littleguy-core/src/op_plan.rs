@@ -1,10 +1,11 @@
 //! The plan of an op (ADR `the-harness-fits-the-model`).
 //!
 //! The `update_plan` tool takes the whole plan of the op: a list of steps,
-//! each `todo`, `doing` or `done`. A model wrapper shows the newest plan as
-//! the last block of each request. The plan never enters the history of the
-//! engine. The engine records each `update_plan` call, so the wrapper finds
-//! the plan again in the request itself, and a replay sees the same plan.
+//! each `todo`, `doing` or `done`. A model wrapper shows the plan as a block
+//! before each answer of the op. The block never enters the history of the
+//! engine. The engine records each `update_plan` call, so the wrapper builds
+//! each block again from the request itself, and a replay sees the same
+//! blocks.
 //!
 //! A context reset drops the calls of the op. So the save turn asks the
 //! model to end its notes with the plan, under [`PLAN_MARK`], and the
@@ -17,10 +18,6 @@ use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart};
 use serde_json::Value;
 
 /// The mark that starts the plan block, and the plan section of the notes.
-///
-/// The Claude adapter knows a request that ends in a user message with
-/// this mark. It caches the request up to the message before it, so the
-/// block at the tail costs no cache write.
 pub const PLAN_MARK: &str = "[littleguy plan]";
 
 /// The name of the tool.
@@ -246,8 +243,7 @@ pub fn save_hint(plan: &Plan) -> String {
     )
 }
 
-/// Whether `text` is a plan block, so a provider can leave it out of the
-/// cached prefix.
+/// Whether `text` is a plan block.
 #[must_use]
 pub fn is_block(text: &str) -> bool {
     text.starts_with(PLAN_MARK)
@@ -269,6 +265,17 @@ pub fn before_tail(messages: &[ChatMessage]) -> &[ChatMessage] {
         Some((last, rest)) if is_block_message(last) => rest,
         _ => messages,
     }
+}
+
+/// `messages` without any plan block: the conversation as the engine
+/// holds it.
+#[must_use]
+pub fn without_blocks(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .filter(|message| !is_block_message(message))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]

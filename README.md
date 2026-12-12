@@ -1981,9 +1981,10 @@ explains why.
 An op keeps a plan. The assistant has an `update_plan` tool that takes
 the whole plan: short steps, each `todo`, `doing` or `done`, at most
 4 KiB. Once an op has called a tool, each request ends with the plan, or
-with a one-line ask for one. The plan is not in the history, and the
-Claude adapter caches each request up to the message before it, so the
-cache holds. The save turn of a reset asks the assistant to end its notes
+with a one-line ask for one. The block is not in the history. lg puts
+each earlier block back before the answer that followed it, so each
+request starts with the bytes of the one before, the cache holds, and a
+signed Claude turn replays. The save turn of a reset asks the assistant to end its notes
 with the plan, and the plan comes back from the notes. `[plan] ops =
 "project"` keeps it for ticks and for ops that touch a project, and
 `enabled = false` turns it off. The `op-plan` feature builds it.

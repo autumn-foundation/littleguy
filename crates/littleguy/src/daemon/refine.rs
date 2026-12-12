@@ -56,7 +56,24 @@ impl Daemon {
     ) -> impl Future<Output = Result<Response>> + Send + '_ {
         let query = sqlite::state(&self.rt, self.routing.assistant());
         let owner = self.routing.assistant().name().to_owned();
-        answer(self.refine.as_deref(), owner, query, request)
+        let moves = matches!(
+            request,
+            Request::OverlayActivate { .. } | Request::OverlayRollback
+        );
+        let stores = self.kit.stores.clone();
+        let refine = self.refine.clone();
+        async move {
+            let response = Box::pin(answer(refine.as_deref(), owner, query, request)).await?;
+            // A moved pointer answers the alert of a prompt edit that no
+            // longer helps (ADR `a-prompt-edit-proves-itself`).
+            if moves
+                && matches!(response, Response::OverlayActive { .. })
+                && let Some(stores) = stores
+            {
+                stores.clear_prompt_alert()?;
+            }
+            Ok(response)
+        }
     }
 }
 

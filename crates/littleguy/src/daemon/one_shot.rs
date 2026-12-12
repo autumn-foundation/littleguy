@@ -97,6 +97,18 @@ impl Daemon {
         Ok(())
     }
 
+    /// The refine state that `lg run --overlay` puts its overlay in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the config has no `[refine]`.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn trial_refine(&self) -> Result<std::sync::Arc<crate::refine::Refine>> {
+        self.refine
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("--overlay needs a [refine] section in the config"))
+    }
+
     /// Settles the op of the assistant `id` after its first drive, which
     /// returned `run`, for `requester`. Returns the request number of a
     /// call that waits for an approval. A daemon that finishes its ops

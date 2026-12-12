@@ -84,6 +84,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `projects` | no | `[projects]`: checkouts that littleguy codes in. The daemon clones and pushes through the git proxy of zerg, the model reads and edits the files, pushes `lg/<agent>/` branches and opens draft PRs (ADR `coding-in-a-project`). Needs `patches` for its edit kernel. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
+| `prompt-optimizer` | yes | `[refine.optimize]` and `lg refine optimize`: prompt cases with a fixed train or held-out side, and runs that diagnose failed trials, write one overlay per cause and judge it on held-out cases (ADR `a-prompt-edit-proves-itself`). | `sha2` |
 | `refine` | yes | `[refine]` and `lg refine`: profile overlays that the model proposes and the owner activates. It adds no crate. | none |
 | `reflection` | yes | The reflection after a memory consolidation pass: the assistant files ideas and drafts skills from what the pass learned. | none |
 | `research` | yes | `[research]`: the `sweep` tool reads many sources in read-only `research` runs and returns one short row per source (ADR 0044). The first call of a wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It adds `sha2` for the key of the prefix. | `sha2` |
@@ -140,6 +141,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |
+| `prompts` | no | The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR `a-prompt-edit-proves-itself`). | none |
 | `scripts` | no | The saved scripts that the assistant proposes and the owner accepts, and their run log (`scripts`, ADR 0046). | none |
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |

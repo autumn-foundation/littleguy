@@ -1271,6 +1271,74 @@
       },
       "type": "object"
     },
+    "RawOptimize": {
+      "additionalProperties": false,
+      "description": "`[refine.optimize]`: the prompt optimizer (ADR\n`a-prompt-edit-proves-itself`).",
+      "properties": {
+        "k": {
+          "description": "The candidate overlays that one run writes, one per diagnosed cause,\nfrom 1 to 5. 3 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "margin_percent": {
+          "description": "How far a case mean must move to count as fixed or broken, in\npercent of a full score, from 0 to 100. 10 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_steps": {
+          "description": "The tool rounds of one trial. 20 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_trials": {
+          "description": "The most trials of one run. No bound by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether runs may start. On by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The cap of one trial, in seconds. 300 by default.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trials": {
+          "description": "Trials per arm per case, from 5 to 20. 5 by default.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawOwnership": {
       "additionalProperties": false,
       "description": "The slot ownership store in zerg (ADR 0053).",
@@ -1424,6 +1492,17 @@
             "integer",
             "null"
           ]
+        },
+        "optimize": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawOptimize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The prompt optimizer: runs that diagnose failed trials, write one\noverlay per cause and judge it on held-out cases."
         }
       },
       "type": "object"

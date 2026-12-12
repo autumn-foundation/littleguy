@@ -47,9 +47,15 @@ taints the run.
 
   | Tool | Input | Output |
   |---|---|---|
-  | `discover_tools` | `query`, `limit` | The name, summary and effect of each match. No query lists all. |
+  | `discover_tools` | `query`, `limit`, `offset` | The name, summary and effect of each match, a page at a time. |
   | `describe_tool` | `name` | The description, the input schema, the effect and the labels. |
   | `execute_tool` | `name`, `arguments` | The result of the inner tool. |
+
+  A call with no query lists the whole catalog, up to 100 tools. A call
+  with a query lists 20 matches by default. Each result gives `offset`
+  and `more`. When `more` is above 0, `next` names the offset of the next
+  page. The kernel `catalog::page` proves that the pages list each match
+  once, in order. `discover_skills` pages the same way.
 
   The `execute_tool` tool runs no tool itself. The lens unwraps each
   valid call first. The engine runs `execute_tool` only for a call that the lens

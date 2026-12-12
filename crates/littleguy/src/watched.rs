@@ -6,12 +6,15 @@
 //! [`ToolPiece`] to the live taps before and after the call. The taps give
 //! it only to a reader that asked for tool pieces, and only for the op of
 //! the message that it watches. Nothing here is durable.
+//!
+//! When the owner stops the op in the editor, each later call fails here
+//! without running.
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
 
-use crate::daemon::live::Live;
+use crate::daemon::live::{Live, STOPPED};
 use crate::protocol::{MAX_TOOL_PIECE_CHARS, ToolPhase, ToolPiece};
 
 /// `text`, cut to [`MAX_TOOL_PIECE_CHARS`] characters, with a mark when it
@@ -88,7 +91,12 @@ impl Tool for Watched {
             let mut start = piece(&ctx.call_id, name, effect, ToolPhase::Start);
             start.input = Some(cut(&input.to_string()));
             self.live.tool(run, start);
-            let result = self.inner.execute(input, ctx).await;
+            // A stopped op runs no more tools. The model reads why.
+            let result = if self.live.stopped(run) {
+                Err(AgentError::new(ErrorKind::Tool, STOPPED))
+            } else {
+                self.inner.execute(input, ctx).await
+            };
             let (phase, output) = match &result {
                 Ok(value) => (ToolPhase::Done, shown(value)),
                 Err(error) => (ToolPhase::Failed, error.to_string()),

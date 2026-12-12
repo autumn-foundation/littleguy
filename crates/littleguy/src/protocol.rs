@@ -130,6 +130,16 @@ pub enum Request {
         /// What the editor did.
         answer: EditorAnswer,
     },
+    /// The owner cancelled the editor message `message_id`, so its op
+    /// stops. Each editor call of the op that waits ends at once, and each
+    /// later tool call of the op fails without running. A call of the op
+    /// that waits for a decision ends with an interrupt. The model may
+    /// still finish its turn. It answers at once, beside the loop. Only
+    /// the owner may.
+    EditorStop {
+        /// The id of the editor message or decision whose op stops.
+        message_id: String,
+    },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
     /// reply of the text that `lg` prints. Only the owner may.
@@ -1783,6 +1793,11 @@ pub enum Response {
     Seen,
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorStop`].
+    Stopped {
+        /// Whether the op of the message ran and now stops.
+        stopped: bool,
+    },
     /// The files of the assistant workspace, by path.
     Workspace {
         /// The files.

@@ -1620,3 +1620,80 @@ async fn a_file_that_a_camel_route_brings_marks_outside_text() {
         "the owner reads the call: {approvals:?}"
     );
 }
+
+/// Stops the op of `s-1` as its first model turn starts, as an owner who
+/// cancels in an editor does, then answers as [`MemoryModel`] does.
+#[cfg(feature = "acp")]
+#[derive(Debug, Default)]
+struct StopsFirst {
+    live: std::sync::OnceLock<Arc<live::Live>>,
+    stopped: std::sync::atomic::AtomicBool,
+    inner: MemoryModel,
+}
+
+#[cfg(feature = "acp")]
+impl AgentModel for StopsFirst {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        if let Some(live) = self.live.get() {
+            let stopped = live.stop("s-1");
+            self.stopped.fetch_or(stopped, Ordering::SeqCst);
+        }
+        self.inner.chat(request)
+    }
+}
+
+/// A stop during the op ends a call that then waits for a decision: the
+/// run gets an interrupt, so no approval is left for the owner.
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_op_that_waits_for_a_decision_ends_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let config = sandbox_config(None, 3600);
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let model = Arc::new(StopsFirst::default());
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    model.live.set(daemon.live()).unwrap();
+
+    let stopped = daemon
+        .handle_request(UID, request("s-1", "run echo hi"))
+        .await;
+    assert!(model.stopped.load(Ordering::SeqCst));
+    // The messages name no response: a response can carry secrets.
+    assert!(
+        !matches!(stopped, Response::Waiting { .. }),
+        "the op still waits"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+    let approvals = daemon.handle_request(UID, Request::Approvals).await;
+    assert!(approval_entries(&approvals).is_empty(), "an approval waits");
+
+    // The next op runs, and no stale interrupt stops it.
+    let next = daemon.handle_request(UID, request("s-2", "hello")).await;
+    assert!(
+        matches!(next, Response::Reply { .. }),
+        "the next op did not reply"
+    );
+}

@@ -1576,6 +1576,37 @@ impl Daemon {
         async move { Ok(query.await?) }
     }
 
+    /// Drives the op of a message or a decision on the assistant run `id`.
+    ///
+    /// The owner can stop the op in an editor while it runs. Its later
+    /// tool calls fail then, but a call that waits for a decision still
+    /// waits. So a stop during the drive sends the run an interrupt, and
+    /// the drive goes on: the wait ends, and the op stops at its next step
+    /// (ADR `the-assistant-in-an-editor`). An interrupt that comes when no
+    /// op runs is stale, and the next op drops it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
+        let run = sqlite::drive(&mut self.rt, id).await?;
+        #[cfg(feature = "acp")]
+        if self.live.take_stop()
+            && let Some(exec) = sqlite::current_run(&self.rt, id)?
+        {
+            let interrupt = serde_json::to_value(autumn_harvest_agent::Interrupt::default())?;
+            let key = format!("{}:stop:{exec}", autumn_harvest_agent::INTERRUPT_SIGNAL);
+            self.rt.send_signal_idempotent(
+                exec,
+                autumn_harvest_agent::INTERRUPT_SIGNAL,
+                interrupt,
+                Some(&key),
+            )?;
+            return Ok(sqlite::drive(&mut self.rt, id).await?);
+        }
+        Ok(run)
+    }
+
     /// Handles a chat from the local socket. The pieces of its op go to the
     /// reader of its message id.
     async fn chat_request(
@@ -1664,6 +1695,12 @@ impl Daemon {
                 self.live.answer(&call, answer),
                 &call,
             )),
+            // The socket server stops an op at once, because the op holds
+            // the loop. Here no drive runs, so no op stops.
+            #[cfg(feature = "acp")]
+            Request::EditorStop { message_id } => Ok(Response::Stopped {
+                stopped: self.live.stop(&message_id),
+            }),
             #[cfg(feature = "acp")]
             Request::EditorCommand { line } => {
                 match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
@@ -1678,7 +1715,8 @@ impl Daemon {
             Request::EditorChat { .. }
             | Request::EditorCommand { .. }
             | Request::EditorDecide { .. }
-            | Request::EditorAnswer { .. } => Ok(Response::Error {
+            | Request::EditorAnswer { .. }
+            | Request::EditorStop { .. } => Ok(Response::Error {
                 message: String::from("this lg was built without editor support (feature acp)"),
             }),
             Request::Approve { id } => {
@@ -2031,10 +2069,7 @@ impl Daemon {
                 // Only an op that the engine took runs. A duplicate names no
                 // run, or the next tick would take its name.
                 self.attend(attend);
-                sqlite::drive(&mut self.rt, &id)
-                    .await
-                    .map(|run| (mark, Some(run)))
-                    .map_err(anyhow::Error::from)
+                self.drive_op(&id).await.map(|run| (mark, Some(run)))
             }
             Ok((mark, false)) => Ok((mark, None)),
             Err(error) => Err(error),
@@ -3663,6 +3698,16 @@ impl Handle {
         crate::editor::answered(given, call)
     }
 
+    /// Stops the op of the editor message `message_id` at once, beside the
+    /// loop: the op holds the loop while it runs.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_stop(&self, message_id: &str) -> Response {
+        Response::Stopped {
+            stopped: self.live.as_ref().is_some_and(|live| live.stop(message_id)),
+        }
+    }
+
     /// The status that the reads keep beside the loop. A hook that answers
     /// beside the loop, such as an editor answer, sends it.
     #[cfg(feature = "acp")]
@@ -4409,6 +4454,19 @@ pub const fn in_our_user_namespace(_pid: Option<i32>) -> bool {
     true
 }
 
+/// `answer` when `uid` is the owner, for a request that answers beside the
+/// loop. Anyone else gets an error.
+#[cfg(feature = "acp")]
+fn owner_only(uid: u32, reads: &Reads, answer: impl FnOnce() -> Response) -> Response {
+    if reads.owner_uid() == Some(uid) {
+        answer()
+    } else {
+        Response::Error {
+            message: String::from("only the owner of the daemon may do that"),
+        }
+    }
+}
+
 async fn serve_connection(
     stream: UnixStream,
     tx: mpsc::Sender<Sent>,
@@ -4484,14 +4542,15 @@ async fn serve_connection(
             }
             // The loop waits for this answer, so it never queues there.
             #[cfg(feature = "acp")]
-            Ok(Request::EditorAnswer { call, answer }) => {
-                if reads.owner_uid() == Some(uid) {
-                    crate::editor::answered(taps.answer(&call, answer), &call)
-                } else {
-                    Response::Error {
-                        message: String::from("only the owner of the daemon may do that"),
-                    }
-                }
+            Ok(Request::EditorAnswer { call, answer }) => owner_only(uid, reads, || {
+                crate::editor::answered(taps.answer(&call, answer), &call)
+            }),
+            // The op holds the loop, so a stop never queues there.
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorStop { message_id }) => {
+                owner_only(uid, reads, || Response::Stopped {
+                    stopped: taps.stop(&message_id),
+                })
             }
             // A command answers at once when its request is a read.
             #[cfg(feature = "acp")]

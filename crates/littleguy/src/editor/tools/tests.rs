@@ -494,3 +494,23 @@ fn a_folder_without_read_reads() {
         serde_json::from_value(json!({"cwd": "/w", "write": false})).unwrap();
     assert!(folder.read);
 }
+
+/// A tool that asks the editor after a stop, past the check of the
+/// watcher, gets the stop at once and waits for no editor.
+#[tokio::test]
+async fn a_call_after_a_stop_waits_for_no_editor() {
+    let (live, _rx) = attached(Some(folder(true)));
+    assert!(live.stop("m-1"));
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tool(&live, "editor_read").execute(json!({"path": "a.rs"}), &ctx()),
+    )
+    .await
+    .expect("the read ends at once");
+    let error = read.unwrap_err();
+    assert!(
+        error.to_string().contains(crate::daemon::live::STOPPED),
+        "{error}"
+    );
+    live.forget("m-1");
+}

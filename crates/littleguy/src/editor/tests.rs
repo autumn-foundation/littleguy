@@ -157,6 +157,14 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
                 line: String::from("/new"),
             },
         ),
+        (
+            Wire::EditorStop {
+                message_id: String::from("m-d1"),
+            },
+            Request::EditorStop {
+                message_id: String::from("m-d1"),
+            },
+        ),
         (Wire::Approvals, Request::Approvals),
         (Wire::Approve { id: 3 }, Request::Approve { id: 3 }),
         (
@@ -229,6 +237,10 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
         WireResponse::Busy { approval: 2 }
     );
     assert_eq!(read(&Response::Cleared), WireResponse::Cleared);
+    assert_eq!(
+        read(&Response::Stopped { stopped: true }),
+        WireResponse::Stopped { stopped: true }
+    );
     assert_eq!(
         read(&Response::Error {
             message: String::from("e")

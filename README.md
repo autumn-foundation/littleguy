@@ -1305,8 +1305,11 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   request open, so another channel can still decide it.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
-- **Cancel.** A cancel ends the prompt in the editor at once. The op runs
-  on in the assistant, and its answer stays in the conversation.
+- **Cancel.** A cancel ends the prompt in the editor at once, and the
+  bridge sends `editor_stop`. An editor call that waits ends, the op
+  runs no more tools, and a call of the op that waits for an approval
+  ends too. The model may still finish the turn that it writes. Its last
+  words stay in the conversation.
 - **Files.** In the op of a message from the editor, `editor_read` reads
   a file of the folder of the session, with the text that you have not
   saved, and `editor_edit` changes files, all or none, with the same

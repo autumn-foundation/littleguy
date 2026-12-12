@@ -18,6 +18,8 @@ struct Script {
     calls: Arc<Mutex<VecDeque<Response>>>,
     /// A stream that never ends, for a cancel.
     hang: bool,
+    /// A call that never answers, for an assistant that stalls.
+    stall: bool,
     /// The senders of the streams that hang, kept open.
     open: Held,
 }
@@ -42,6 +44,9 @@ impl Daemon for Script {
     async fn call(&self, request: Request) -> Result<Response, DaemonError> {
         self.seen.lock().unwrap().push(request);
         tokio::task::yield_now().await;
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
         self.calls
             .lock()
             .unwrap()
@@ -379,14 +384,23 @@ async fn a_busy_assistant_asks_about_the_call_that_holds_it_then_sends_again() {
 }
 
 #[tokio::test]
-async fn a_cancel_ends_the_prompt_at_once() {
+async fn a_cancel_ends_the_prompt_at_once_and_stops_its_op() {
     let script = Script {
         hang: true,
         ..Script::default()
-    };
-    let mut editor = start(script);
+    }
+    .call(Response::Stopped { stopped: true });
+    let mut editor = start(script.clone());
     let session = editor.session().await;
     let id = editor.prompt(&session, "a long task").await;
+    // The op runs once its stream starts.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.seen().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     editor
         .send(
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
@@ -394,6 +408,16 @@ async fn a_cancel_ends_the_prompt_at_once() {
         .await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "cancelled");
+    let seen = script.seen();
+    let Request::EditorChat { message_id, .. } = &seen[0] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        seen[1..],
+        [Request::EditorStop {
+            message_id: message_id.clone()
+        }]
+    );
 }
 
 #[tokio::test]
@@ -1174,4 +1198,32 @@ async fn a_cancel_while_the_terminal_is_made_kills_it_when_it_comes() {
     assert_eq!(kill["params"]["terminalId"], "term-late");
     let release = editor.asked("terminal/release").await;
     assert_eq!(release["params"]["terminalId"], "term-late");
+}
+
+/// An assistant that stalls on the stop does not hold the cancel.
+#[tokio::test]
+async fn a_stalled_stop_does_not_hold_the_cancel() {
+    let script = Script {
+        hang: true,
+        stall: true,
+        ..Script::default()
+    };
+    let mut editor = start(script.clone());
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "a long task").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.seen().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }

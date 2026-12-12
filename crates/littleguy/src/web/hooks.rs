@@ -186,6 +186,13 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
             let answer = owner.handle.editor_answer(&call, answer);
             return with_status(json(&answer), owner.handle.side_status());
         }
+        // The op holds the loop while it runs, so a stop never goes
+        // through the loop.
+        #[cfg(feature = "acp")]
+        Request::EditorStop { message_id } => {
+            let answer = owner.handle.editor_stop(&message_id);
+            return with_status(json(&answer), owner.handle.side_status());
+        }
         request => request,
     };
     // A request can book or end a timer, or decide a proposal, so the

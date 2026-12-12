@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -58,6 +58,11 @@ pub const STREAM_LINES: usize = 256;
 /// The reason of a denial from the editor.
 pub const DENY_REASON: &str = "the owner denied this call in the editor";
 
+/// How long a cancel waits for the assistant to take its stop and its
+/// refusal. The cancel of the editor ends after it, also when the
+/// assistant stalls.
+pub const STOP_WAIT: Duration = Duration::from_secs(3);
+
 /// One session of the editor.
 #[derive(Debug)]
 struct Session {
@@ -70,6 +75,8 @@ struct Session {
     cwd: String,
     /// The mode of the session.
     mode: Mutex<Mode>,
+    /// The message id of the stream that runs now, for a stop.
+    streaming: Mutex<Option<String>>,
     /// The editor call that the bridge does now, for a cancel.
     calling: Mutex<Option<String>>,
 }
@@ -280,6 +287,7 @@ impl<D: Daemon> Bridge<D> {
             prompts: AtomicU64::new(0),
             cwd: request.cwd.clone(),
             mode: Mutex::new(Mode::Ask),
+            streaming: Mutex::new(None),
             calling: Mutex::new(None),
         };
         self.sessions().insert(id.clone(), Arc::new(session));
@@ -332,10 +340,25 @@ impl<D: Daemon> Bridge<D> {
         let session = self.session(&id)?;
         let mut cancel = session.cancel.subscribe();
         let text = text::prompt_text(&request.prompt);
-        let stop = tokio::select! {
+        let ran = tokio::select! {
             biased;
-            _ = cancel.wait_for(|last| *last > place) => StopReason::Cancelled,
-            stop = self.run(peer, &id, &session, text) => stop?,
+            _ = cancel.wait_for(|last| *last > place) => None,
+            stop = self.run(peer, &id, &session, text) => Some(stop),
+        };
+        let streaming = session
+            .streaming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let stop = if let Some(stop) = ran {
+            stop?
+        } else {
+            // A cancel stops the op of the stream that ran, so it calls no
+            // more tools and waits for no editor.
+            if let Some(message_id) = streaming {
+                self.stop(message_id).await;
+            }
+            StopReason::Cancelled
         };
         // A cancel drops the editor call that the bridge did. The op waits
         // for its answer, so it gets a refusal now.
@@ -346,8 +369,15 @@ impl<D: Daemon> Bridge<D> {
             .take();
         if let Some(call) = calling {
             let answer = EditorAnswer::Refused;
-            if let Err(error) = self.call(Request::EditorAnswer { call, answer }).await {
-                tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+            let refused =
+                tokio::time::timeout(STOP_WAIT, self.call(Request::EditorAnswer { call, answer }))
+                    .await;
+            match refused {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(message = %error.message, "a cancelled editor call got no refusal");
+                }
+                Err(_) => tracing::warn!("the assistant did not take the refusal in time"),
             }
         }
         Reply::of(PromptResponse { stop_reason: stop })
@@ -445,6 +475,24 @@ impl<D: Daemon> Bridge<D> {
     }
 
     /// Streams `request`, and returns the response that ends it.
+    /// Stops the op of `message_id`. An assistant that cannot stop it
+    /// leaves it running, as before, so a failure only logs.
+    async fn stop(&self, message_id: String) {
+        // A stop is best effort. A stalled assistant must not hold the
+        // cancel of the editor.
+        let sent = tokio::time::timeout(
+            STOP_WAIT,
+            self.daemon.call(Request::EditorStop { message_id }),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Response::Stopped { stopped })) => tracing::debug!(stopped, "the op stops"),
+            Ok(Ok(other)) => tracing::warn!(?other, "the assistant did not stop the op"),
+            Ok(Err(error)) => tracing::warn!(%error, "the stop did not reach the assistant"),
+            Err(_) => tracing::warn!("the assistant did not answer the stop in time"),
+        }
+    }
+
     async fn streamed(
         &self,
         peer: &Peer,
@@ -452,6 +500,14 @@ impl<D: Daemon> Bridge<D> {
         session: &Session,
         request: Request,
     ) -> Result<Response, RpcError> {
+        if let Request::EditorChat { message_id, .. } | Request::EditorDecide { message_id, .. } =
+            &request
+        {
+            *session
+                .streaming
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(message_id.clone());
+        }
         let lines = self
             .daemon
             .stream(request)
@@ -561,7 +617,9 @@ impl<D: Daemon> Bridge<D> {
                 approval,
                 retry: true,
             },
-            Response::Approvals { .. } | Response::Answered => Next::Stop(StopReason::EndTurn),
+            Response::Approvals { .. } | Response::Answered | Response::Stopped { .. } => {
+                Next::Stop(StopReason::EndTurn)
+            }
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",

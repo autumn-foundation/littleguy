@@ -863,6 +863,32 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// The model calls of the trials since `since_ms` in slots of
+    /// `slot_ms`, the oldest first, as `(start_ms, calls, cost_usd_micros,
+    /// unpriced)`. The diary adds them to the days of the owner (ADR
+    /// `the-owner-reads-the-diary`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_trial_slots(
+        &self,
+        since_ms: i64,
+        slot_ms: i64,
+    ) -> Result<Vec<(i64, u64, u64, u64)>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT at_ms / ?2 * ?2, SUM(calls), SUM(cost_usd_micros), SUM(unpriced) \
+                 FROM skill_trial_usage WHERE at_ms >= ?1 GROUP BY 1 ORDER BY 1",
+            )?;
+            let rows = statement.query_map(params![since_ms, slot_ms.max(1)], |row| {
+                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
+                Ok((row.get(0)?, n(1)?, n(2)?, n(3)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1168,6 +1194,15 @@ mod tests {
         assert_eq!(spend[0].calls, 4);
         assert_eq!(spend[0].cost_usd_micros, 600);
         assert_eq!(stores.skill_trial_spend(150).unwrap()[0].calls, 2);
+        // The diary reads the same rows in slots.
+        assert_eq!(
+            stores.skill_trial_slots(0, 100).unwrap(),
+            [(100, 2, 300, 0), (200, 2, 300, 0)]
+        );
+        assert_eq!(
+            stores.skill_trial_slots(150, 100).unwrap(),
+            [(200, 2, 300, 0)]
+        );
     }
 
     #[test]

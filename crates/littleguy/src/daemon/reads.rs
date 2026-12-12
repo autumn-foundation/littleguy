@@ -206,6 +206,45 @@ impl View {
         })
     }
 
+    /// The diary of the last `days` local days (ADR
+    /// `the-owner-reads-the-diary`).
+    #[cfg(feature = "diary")]
+    async fn diary(&self, days: Option<u32>) -> Result<Response> {
+        super::diary::answer(
+            &self.runtime,
+            self.stores.as_deref(),
+            &self.config.memory.timezone,
+            days,
+            jiff::Timestamp::now(),
+        )
+        .await
+    }
+
+    /// The diary is off in a build without it.
+    #[cfg(not(feature = "diary"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the diary reads the ledger and the stores of the view"
+    )]
+    fn diary(&self, _days: Option<u32>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the diary", "diary"),
+        }))
+    }
+
+    /// The spend or the diary, the two reads of the cost ledger.
+    async fn ledger(&self, request: &Request) -> Result<Response> {
+        match request {
+            Request::Diary { days } => self.diary(*days).await,
+            Request::Spend { since_ms } => {
+                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+            }
+            _ => Ok(Response::Error {
+                message: String::from("this read cannot be answered"),
+            }),
+        }
+    }
+
     /// The turns of the owner that hold `words` (ADR
     /// `the-owner-finds-a-past-conversation`).
     #[cfg(feature = "history-find")]
@@ -306,9 +345,7 @@ impl View {
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
             Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
-            Request::Spend { since_ms } => {
-                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
-            }
+            Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)

@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod code_text;
 pub mod colleague;
 pub mod compaction;
+pub mod diary;
 pub mod fact_key;
 pub mod find;
 pub mod gate;

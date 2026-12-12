@@ -332,6 +332,12 @@ pub fn render(response: &Response) -> (String, bool) {
             render_lately(*now_ms, *hours, *partial, tallies, ticks),
             true,
         ),
+        Response::Diary {
+            zone,
+            partial,
+            days,
+            ..
+        } => (render_diary(zone, *partial, days), true),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -591,6 +597,31 @@ fn render_lately(
             tick.kind,
             tick.minutes(),
             tick.outcome
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The diary (ADR `the-owner-reads-the-diary`): one line for each day,
+/// today first, with a bar of up to ten blocks for its share of the
+/// busiest day.
+fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) -> String {
+    let mut lines = vec![format!("days in {zone}, today first")];
+    for day in days {
+        let blocks = usize::try_from(day.bar.div_ceil(10)).unwrap_or(10);
+        lines.push(format!(
+            "{}  {:<10} {:>4} calls  {:>9}  {} ticks, {} with a model call",
+            day.label,
+            "#".repeat(blocks),
+            day.calls,
+            day.cost(),
+            day.ticks,
+            day.spent_ticks()
+        ));
+    }
+    if partial {
+        lines.push(String::from(
+            "the tick log keeps its newest rows only, so older ticks are gone",
         ));
     }
     lines.join("\n")
@@ -978,6 +1009,29 @@ mod tests {
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
+
+    #[test]
+    fn the_diary_shows_each_day_with_its_bar() {
+        use littleguy_core::diary::Day;
+        let mut today = Day::new(String::from("Thu 2026-12-10"), 0, 1);
+        today.calls = 12;
+        today.cost_usd_micros = 42_000;
+        today.unpriced_calls = 1;
+        today.ticks = 24;
+        today.quiet_ticks = 20;
+        today.bar = 100;
+        let mut yesterday = Day::new(String::from("Wed 2026-12-09"), 0, 1);
+        yesterday.calls = 1;
+        yesterday.cost_usd_micros = 1;
+        yesterday.bar = 1;
+        assert_eq!(
+            render_diary("UTC", true, &[today, yesterday]),
+            "days in UTC, today first\n\
+             Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
+             Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
+             the tick log keeps its newest rows only, so older ticks are gone"
         );
     }
 

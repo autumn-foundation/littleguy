@@ -237,12 +237,19 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
     out
 }
 
+/// Holds while a support pass runs. Each op that keeps research starts a
+/// pass. Two passes at once would read the same ungraded findings and ask
+/// the judge twice. A pass that waits here reads after the first one, so
+/// it finds only what is still ungraded.
+static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Runs the support pass over the ungraded findings of `scope`: one
 /// contradiction request per sweep call with two or more quoted findings,
 /// then one grade per finding. A failure logs and the next op tries again.
 /// A grade ends the wait of a finding, so a call whose contradiction
 /// request fails keeps its findings ungraded for the next pass.
 pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn AgentModel) {
+    let _one_at_a_time = RUNNING.lock().await;
     let waiting = match stores.unchecked_findings(scope).await {
         Ok(waiting) => waiting,
         Err(error) => {

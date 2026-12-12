@@ -33,7 +33,8 @@ pub const RESEARCH_SYSTEM: &str = "You read one source and answer the instructio
      Read the source with your tools. Answer with one short claim in plain sentences, with no \
      preamble. Then copy the words of the source that back the claim, exactly as the source \
      writes them, on a new line that starts with `> `: at least 3 words and at most 240 \
-     characters. Quote only words that the source holds; never reword them. Claim only what \
+     characters. Keep the whole answer under 500 bytes, so quote fewer characters of a \
+     script that takes several bytes a character. Quote only words that the source holds; never reword them. Claim only what \
      the quote says, and leave out any detail that it does not hold. When the source does not \
      answer the instruction, answer `Not in the source.` with no quote. When you cannot read \
      the source, say why in one sentence.";

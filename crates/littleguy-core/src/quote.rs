@@ -14,6 +14,11 @@ pub const NOT_IN_SOURCE: &str = "not in the source";
 /// so a claim and a quote of this size fit.
 pub const MAX_QUOTE_CHARS: usize = 240;
 
+/// The most bytes of a whole answer, claim and quote together. The engine
+/// keeps 512 bytes of a row. A longer answer reaches the store cut, so the
+/// judge would grade other words than the ones that passed this check.
+pub const MAX_ANSWER_BYTES: usize = 512;
+
 /// The fewest words of a quote. A shorter quote occurs in almost any text,
 /// so it proves no copy.
 pub const MIN_QUOTE_WORDS: usize = 3;
@@ -113,6 +118,8 @@ pub enum Refusal {
     TooLong,
     /// No text that the run read holds the quote.
     NotInSources,
+    /// The whole answer has more than [`MAX_ANSWER_BYTES`] bytes.
+    AnswerTooLong,
 }
 
 impl Refusal {
@@ -124,6 +131,7 @@ impl Refusal {
             Self::TooShort => "the quote has fewer than 3 words",
             Self::TooLong => "the quote is longer than 240 characters",
             Self::NotInSources => "the quote does not occur in what the run read",
+            Self::AnswerTooLong => "the answer is longer than 512 bytes",
         }
     }
 }
@@ -139,9 +147,12 @@ pub fn occurs(quote: &str, sources: &[&str]) -> bool {
 ///
 /// # Errors
 ///
-/// Returns why the answer fails: no quote, a quote of the wrong size, or a
-/// quote that no source holds.
+/// Returns why the answer fails: an answer over the byte budget, no quote,
+/// a quote of the wrong size, or a quote that no source holds.
 pub fn check(answer: &str, sources: &[&str]) -> Result<(), Refusal> {
+    if answer.trim().len() > MAX_ANSWER_BYTES {
+        return Err(Refusal::AnswerTooLong);
+    }
     let quoted = split(answer);
     let Some(quote) = quoted.quote else {
         return if says_not_in_source(answer) {
@@ -259,5 +270,22 @@ mod tests {
             let once = fold(&text);
             prop_assert_eq!(fold(&once), once);
         }
+    }
+
+    /// A quote within the character bound can still overflow the row in
+    /// bytes, so the whole answer has a byte bound too.
+    #[test]
+    fn a_multibyte_answer_over_the_row_is_refused() {
+        let phrase = "\u{6f6e}\u{6c50}\u{5728}\u{4e2d}\u{5348}\u{5230}\u{6765}\u{4e86}";
+        let source = vec![phrase; 20].join(" ");
+        let quote: String = source.chars().take(MAX_QUOTE_CHARS).collect();
+        let quote = quote.trim().to_owned();
+        assert!(quote.chars().count() <= MAX_QUOTE_CHARS);
+        let answer = format!("The tide comes at noon.\n> {quote}");
+        assert!(answer.len() > MAX_ANSWER_BYTES);
+        assert_eq!(check(&answer, &[&source]), Err(Refusal::AnswerTooLong));
+        let short: String = source.chars().take(60).collect();
+        let fits = format!("The tide comes at noon.\n> {}", short.trim());
+        assert_eq!(check(&fits, &[&source]), Ok(()));
     }
 }

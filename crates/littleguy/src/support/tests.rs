@@ -326,3 +326,27 @@ async fn a_failed_contradiction_request_is_tried_again() {
     assert_eq!(judge.calls(), 3);
     assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
 }
+
+/// Two passes at once ask the judge once per finding: the second waits
+/// for the first, then finds nothing ungraded.
+#[tokio::test]
+async fn two_passes_at_once_ask_the_judge_once() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    stores
+        .keep_research(
+            &scope(),
+            vec![finding(
+                "cove",
+                "Noon.\n> High tide at the cove is at noon.",
+            )],
+        )
+        .await
+        .unwrap();
+    let judge = Judge::new(&["{\"support\": \"full\"}"]);
+    let scope = scope();
+    tokio::join!(pass(&stores, &scope, &judge), pass(&stores, &scope, &judge));
+    assert_eq!(judge.calls(), 1);
+    assert_eq!(stores.unchecked_findings(&scope).await.unwrap(), []);
+}

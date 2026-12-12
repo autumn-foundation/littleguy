@@ -113,13 +113,21 @@ pub fn check(
 }
 
 /// The sections of a markdown `body`: each heading line starts one, and
-/// the text before the first heading is the section with no heading.
+/// the text before the first heading is the section with no heading. A
+/// section is named by its heading path, such as `Deploy / Check`, so a
+/// heading that repeats under two parents names two sections.
 fn sections(body: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = vec![(String::new(), String::new())];
+    let mut parents: Vec<(usize, String)> = Vec::new();
     for line in body.lines() {
-        if line.trim_start().starts_with('#') {
-            let heading = line.trim().trim_start_matches('#').trim().to_owned();
-            found.push((heading, String::new()));
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            let level = trimmed.chars().take_while(|c| *c == '#').count();
+            let heading = trimmed.trim_start_matches('#').trim().to_owned();
+            parents.retain(|(parent, _)| *parent < level);
+            parents.push((level, heading));
+            let path: Vec<&str> = parents.iter().map(|(_, name)| name.as_str()).collect();
+            found.push((path.join(" / "), String::new()));
         } else if let Some((_, text)) = found.last_mut() {
             text.push_str(line);
             text.push('\n');
@@ -133,8 +141,9 @@ fn sections(body: &str) -> Vec<(String, String)> {
 }
 
 /// How the sections of `new` differ from those of `old`, matched by
-/// heading. The sections of `new` come first, in its order, then each
-/// section that only `old` has.
+/// heading path and, for a path that repeats, by its occurrence. The
+/// sections of `new` come first, in its order, then each section of `old`
+/// that no section of `new` matched.
 #[must_use]
 pub fn section_diff(old: &str, new: &str) -> Vec<crate::protocol::SectionChange> {
     let (old, new) = (sections(old), sections(new));
@@ -144,20 +153,28 @@ pub fn section_diff(old: &str, new: &str) -> Vec<crate::protocol::SectionChange>
         old: old.to_owned(),
         new: new.to_owned(),
     };
-    let mut changes: Vec<_> = new
-        .iter()
-        .map(
-            |(heading, text)| match old.iter().find(|(name, _)| name == heading) {
-                Some((_, before)) if before == text => change(heading, "same", before, text),
-                Some((_, before)) => change(heading, "changed", before, text),
-                None => change(heading, "added", "", text),
+    let mut matched = vec![false; old.len()];
+    let mut changes = Vec::with_capacity(new.len());
+    for (heading, text) in &new {
+        let found = old
+            .iter()
+            .enumerate()
+            .position(|(at, (name, _))| name == heading && !matched[at]);
+        changes.push(found.map_or_else(
+            || change(heading, "added", "", text),
+            |at| {
+                matched[at] = true;
+                let before = &old[at].1;
+                let kind = if before == text { "same" } else { "changed" };
+                change(heading, kind, before, text)
             },
-        )
-        .collect();
+        ));
+    }
     changes.extend(
         old.iter()
-            .filter(|(heading, _)| !new.iter().any(|(name, _)| name == heading))
-            .map(|(heading, text)| change(heading, "removed", text, "")),
+            .zip(matched)
+            .filter(|(_, taken)| !taken)
+            .map(|((heading, text), _)| change(heading, "removed", text, "")),
     );
     changes
 }
@@ -265,6 +282,24 @@ mod tests {
             check("y", &record(&["fetch"]), &[], &rivals, off),
             Distinct::New
         );
+    }
+
+    // Regression: a heading that repeats under two parents, or twice under
+    // one, names its own sections, and a deleted one shows as removed.
+    #[test]
+    fn a_repeated_heading_keeps_each_section_and_its_removal() {
+        let old = "# Deploy\n## Check\nGreen.\n# Roll back\n## Check\nOld.\n## Check\nGone.";
+        let new = "# Deploy\n## Check\nGreen.\n# Roll back\n## Check\nOld.";
+        let diff = section_diff(old, new);
+        let row = |heading: &str, kind: &str| {
+            diff.iter()
+                .filter(|change| change.heading == heading && change.change == kind)
+                .count()
+        };
+        assert_eq!(row("Deploy / Check", "same"), 1);
+        assert_eq!(row("Roll back / Check", "same"), 1);
+        assert_eq!(row("Roll back / Check", "removed"), 1);
+        assert_eq!(diff.iter().filter(|c| c.change == "removed").count(), 1);
     }
 
     #[test]

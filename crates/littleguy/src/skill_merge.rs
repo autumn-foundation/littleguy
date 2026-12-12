@@ -34,6 +34,9 @@ use crate::skill_consolidate::Rival;
 /// the assistant's own.
 pub const MAX_MERGE_CASES: usize = 15;
 
+/// The most merges closed as `no_gain` that the review shows.
+const FAILED_SHOWN: i64 = 5;
+
 /// The sources of a merge draft and its evidence, as the draft keeps them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOf {
@@ -391,17 +394,23 @@ pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Resu
         .map(|skill| skill.name)
         .collect();
     let rivals = crate::skill_consolidate::rivals(stores, &present)?;
-    let sources: Vec<&Rival> = rivals
-        .iter()
-        .filter(|rival| rival.kept && merge.sources.iter().any(|source| source.name == rival.name))
-        .collect();
-    if sources.len() != merge.sources.len() || cluster_digest(&sources) != merge.cluster {
+    if !stands(&rivals, merge) {
         return Ok(Some(String::from(
             "a skill that this merge absorbs changed or is gone since the merge was \
              drafted. Decline it, and littleguy drafts a new merge when one is due",
         )));
     }
     Ok(None)
+}
+
+/// Whether the sources of `merge` are kept among `rivals` with the
+/// records that the merge saw.
+fn stands(rivals: &[Rival], merge: &MergeOf) -> bool {
+    let sources: Vec<&Rival> = rivals
+        .iter()
+        .filter(|rival| rival.kept && merge.sources.iter().any(|source| source.name == rival.name))
+        .collect();
+    sources.len() == merge.sources.len() && cluster_digest(&sources) == merge.cluster
 }
 
 /// Retires every source of `merge` from `dir` into `.retired/` with a line
@@ -538,6 +547,18 @@ pub fn standing(
         consolidation
             .merges
             .push(pending(stores, &rivals, draft, merge)?);
+    }
+    // A merge that the gate closed keeps its evidence in view while its
+    // sources stand as they were, since the owner may accept it anyway.
+    for draft in stores.failed_skill_merges(FAILED_SHOWN)? {
+        let Some(merge) = of(&draft) else {
+            continue;
+        };
+        if stands(&rivals, &merge) {
+            consolidation
+                .merges
+                .push(pending(stores, &rivals, &draft, &merge)?);
+        }
     }
     Ok(consolidation)
 }

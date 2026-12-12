@@ -316,6 +316,24 @@ impl SqliteStores {
         })
     }
 
+    /// The merge drafts that the gate closed as `no_gain`, newest first, at
+    /// most `limit`. The owner may still accept one, so its evidence stays
+    /// in view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn failed_skill_merges(&self, limit: i64) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'no_gain' AND merge_of <> '' ORDER BY id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map(params![limit], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The id of the draft that the tool call `key` stored, whatever its
     /// status. A retried call reads it before any check that depends on
     /// the drafts that wait now.

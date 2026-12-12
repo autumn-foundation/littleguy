@@ -335,3 +335,90 @@ fn a_source_with_no_kept_mean_and_the_own_cases_have_no_floor() {
     let low = scores(&[&[1000], &[0], &[0]]);
     assert_eq!(regression(&low, &merge_of(), 0), None);
 }
+
+#[test]
+fn a_merge_that_found_no_gain_keeps_its_evidence_while_its_sources_stand() {
+    use littleguy_stores::skill_drafts::{DraftEvals, DraftShape};
+    let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    let names = ["fix-ci", "heal-ci", "mend-ci"];
+    for (n, name) in names.iter().enumerate() {
+        let record =
+            serde_json::to_string(&record(name, &["ci_logs", "edit_file", "run_tests"])).unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                &format!("k{n}"),
+                name,
+                "Fix CI.",
+                "1. Fix.",
+                DraftEvals::NONE,
+                DraftShape {
+                    record: &record,
+                    ..DraftShape::NONE
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+    }
+    let kept: Vec<(String, Option<String>)> = names
+        .iter()
+        .map(|name| ((*name).to_owned(), None))
+        .collect();
+    let digest = super::standing(&stores, &kept, config()).unwrap().clusters[0]
+        .digest
+        .clone();
+    let merge = serde_json::to_string(&MergeOf {
+        cluster: digest,
+        sources: names
+            .iter()
+            .map(|name| MergeSource {
+                name: (*name).to_owned(),
+                kept_mean: None,
+            })
+            .collect(),
+        case_sources: vec![None],
+        sections: Vec::new(),
+    })
+    .unwrap();
+    let draft = stores
+        .add_shaped_skill_draft(
+            "m",
+            "ci-repair",
+            "Fix CI.",
+            "## Fix\n\n1. Fix.",
+            DraftEvals {
+                null_hypothesis: "One skill.",
+                evals: r#"[{"task":"Fix it.","checks":[{"contains":"done"}]}]"#,
+            },
+            DraftShape {
+                merge_of: &merge,
+                ..DraftShape::NONE
+            },
+            3,
+        )
+        .unwrap();
+    let run = stores.next_eval_run().unwrap().unwrap();
+    assert!(stores.start_eval_run(run.id, 5, 100).unwrap());
+    let ending = littleguy_stores::skill_evals::Ending {
+        state: "no_gain",
+        with_mean: Some(10),
+        without_mean: Some(900),
+        note: Some("fell"),
+    };
+    assert!(stores.finish_eval_run(run.id, ending, 4).unwrap());
+    let found = super::standing(&stores, &kept, config()).unwrap();
+    assert_eq!(found.merges.len(), 1, "the failed merge stays in view");
+    assert_eq!(found.merges[0].draft, draft);
+    assert_eq!(found.merges[0].evals, "no_gain");
+    assert_eq!(
+        found.clusters[0].merge,
+        MergeState::Due,
+        "a new merge may come"
+    );
+    // Once a source is gone, the old evidence no longer applies.
+    let fewer = &kept[..2];
+    assert_eq!(
+        super::standing(&stores, fewer, config()).unwrap().merges,
+        []
+    );
+}

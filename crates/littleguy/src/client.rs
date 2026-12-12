@@ -298,6 +298,8 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::Stopped { stopped: true } => (String::from("the op stops"), true),
+        Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,

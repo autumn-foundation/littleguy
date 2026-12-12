@@ -10,7 +10,8 @@ a fresh local agent (`lg acp --run`) comes after.
 Mark merged the design and said to build it (2026-12-11). Built: step 1
 (#291), step 2 (#295), step 3 (the owner hook streams the editor kinds,
 `lg-acp` reaches zerg, and the release ships it; zerg#167), step 4
-(`editor_run` behind `[editor] run`).
+(`editor_run` behind `[editor] run`), step 5 (`editor_stop`; see "Stop"
+below).
 
 ## Context
 
@@ -165,7 +166,7 @@ a new agent.
 | `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call id, the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
 | `session/request_permission` | A `busy` answer: another call holds the assistant. The bridge asks about that call, then sends the message again with the same id, up to three times. The answer after an approval comes whole, not as a stream. |
 | `session/request_permission` | A `waiting` answer. The bridge reads the call from `approvals`, and offers `allow_once` and `reject_once`. A choice sends `approve` or `deny`. `cancelled` leaves the wait open for the other channels. |
-| `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The op runs on in the daemon, and its answer stays in the conversation. A `stop` request is a later step. |
+| `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The bridge then sends `editor_stop` for the stream that ran, so the op stops (see "Stop"). |
 | `available_commands_update` | `/new` (`new_conversation`), `/approvals`, `/ahead`, `/lately`, `/spend` and `/recall`, sent after `session/new`. A prompt that is one of them goes as an `editor_command`. The daemon runs the owner request that it names and answers with the text that `lg` prints. |
 | `session/set_mode` (step 2, with `editor_edit`) | Two modes: `ask` (each `editor_edit` waits for a permission) and `edit` (edits go without asking; Zed still shows each one for review). `ask` is the default. |
 | stop reasons | `end_turn` for a reply. `cancelled` for a cancel. `refusal` for `no_answer` and `dropped`. |
@@ -275,8 +276,30 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
 - Each editor call goes from the daemon to the bridge and back. Over zerg
   that is two hops each way. A read of a file takes a fraction of a
   second, not milliseconds.
-- A cancel in Zed does not stop the op. The text after a cancel lands in
-  the conversation only.
+- A cancel in Zed stops the op at its next tool call, not in the middle
+  of a model turn (see "Stop").
+
+## Stop
+
+`editor_stop {message_id}` names the message or decision of the stream
+that the editor cancelled. It answers at once, beside the loop, because
+the op holds the loop. It stops the op only while that message drives,
+and answers `stopped {stopped}`. A stop of a message whose op ended
+stops nothing.
+
+- Each editor call that waits ends with a failure, because the editor no
+  longer listens.
+- Each later tool call of the op fails before it runs. The model reads
+  why, and that it should end the turn.
+- After the drive, a stopped op gets an engine interrupt, and the drive
+  goes on. A call that waits for an approval ends, so no approval is
+  left for the owner. An interrupt that comes when no op runs is stale,
+  and the engine drops it at the next op.
+
+The SQLite engine takes a signal only between drives, so the interrupt
+cannot reach a model turn that runs. The model may still write one more
+turn. An engine handle that stages a signal during a drive would stop the
+op before that turn. That is an engine ask (autumn-harvest#3102). lg adopts it at an upgrade.
 
 ## Build order
 

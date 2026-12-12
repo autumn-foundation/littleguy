@@ -812,7 +812,7 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
 /// hook (ADR `the-assistant-in-an-editor`).
 #[cfg(feature = "acp")]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_at_once() {
+async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_and_a_stop_at_once() {
     let rig = rig(&owner_hooked()).await;
     let call = r#"{"owner":"mark","request":{"kind":"editor_chat","message_id":"zed-s","text":"hi","editor":{"cwd":"/w","write":false}}}"#;
     let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
@@ -837,6 +837,16 @@ async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_at_onc
         matches!(answer_of(&answered), Response::Error { message } if message.contains("e-9")),
         "{}",
         answered.text()
+    );
+    // The op of the message ended, so a stop stops nothing.
+    let stop = r#"{"owner":"mark","request":{"kind":"editor_stop","message_id":"zed-s"}}"#;
+    let stopped = owner_call(&rig.client, Some(OWNER_TOKEN), stop).await;
+    stopped.assert_status(200);
+    assert_eq!(
+        answer_of(&stopped),
+        Response::Stopped { stopped: false },
+        "{}",
+        stopped.text()
     );
 }
 

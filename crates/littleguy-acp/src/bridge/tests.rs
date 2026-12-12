@@ -379,14 +379,23 @@ async fn a_busy_assistant_asks_about_the_call_that_holds_it_then_sends_again() {
 }
 
 #[tokio::test]
-async fn a_cancel_ends_the_prompt_at_once() {
+async fn a_cancel_ends_the_prompt_at_once_and_stops_its_op() {
     let script = Script {
         hang: true,
         ..Script::default()
-    };
-    let mut editor = start(script);
+    }
+    .call(Response::Stopped { stopped: true });
+    let mut editor = start(script.clone());
     let session = editor.session().await;
     let id = editor.prompt(&session, "a long task").await;
+    // The op runs once its stream starts.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.seen().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     editor
         .send(
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
@@ -394,6 +403,16 @@ async fn a_cancel_ends_the_prompt_at_once() {
         .await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "cancelled");
+    let seen = script.seen();
+    let Request::EditorChat { message_id, .. } = &seen[0] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        seen[1..],
+        [Request::EditorStop {
+            message_id: message_id.clone()
+        }]
+    );
 }
 
 #[tokio::test]

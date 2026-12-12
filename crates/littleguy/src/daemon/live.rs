@@ -21,6 +21,12 @@ use crate::protocol::Response;
 /// dropped, and the final answer puts the whole text back.
 pub const LIVE_PIECES: usize = 256;
 
+/// Why a tool call of a stopped op fails, and why each of its editor calls
+/// ends. The model reads it, so it says what to do next.
+#[cfg(feature = "acp")]
+pub const STOPPED: &str = "The owner stopped this op in the editor. Call no more tools. \
+                           End the turn with one short line.";
+
 /// One piece of a live answer, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
@@ -78,6 +84,9 @@ struct Taps {
     current: Option<String>,
     /// Which run is the op of that message.
     run: Run,
+    /// The owner stopped the op of that message.
+    #[cfg(feature = "acp")]
+    stopped: bool,
 }
 
 /// Which run is the op of the current message.
@@ -207,6 +216,42 @@ impl Live {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Stops the op of `message_id`, when it is the message of the drive
+    /// that runs now. Each editor call that waits ends at once, because
+    /// the editor of the op no longer listens. Returns whether the op ran.
+    #[cfg(feature = "acp")]
+    pub fn stop(&self, message_id: &str) -> bool {
+        {
+            let mut taps = self.taps();
+            if taps.current.as_deref() != Some(message_id) {
+                return false;
+            }
+            taps.stopped = true;
+        }
+        // Only the op of the drive makes editor calls, so each one is its.
+        let waiting: Vec<_> = self.calls().drain().collect();
+        for (_, call) in waiting {
+            let _ = call.send(crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED),
+            });
+        }
+        true
+    }
+
+    /// Whether `run_id` is the op of a message that the owner stopped.
+    #[cfg(feature = "acp")]
+    pub fn stopped(&self, run_id: &str) -> bool {
+        let taps = self.taps();
+        taps.stopped && taps.run == Run::Id(run_id.to_owned())
+    }
+
+    /// Whether the owner stopped the op of the current message. The mark
+    /// goes, so one stop interrupts the run once.
+    #[cfg(feature = "acp")]
+    pub(crate) fn take_stop(&self) -> bool {
+        std::mem::take(&mut self.taps().stopped)
+    }
+
     /// A tool call of `run_id` starts or ends. Only the reader of the op of
     /// the current message gets it, and only when it asked for tool pieces.
     #[cfg(feature = "acp")]
@@ -227,6 +272,10 @@ impl Live {
         let mut taps = self.taps();
         taps.current = Some(message_id.to_owned());
         taps.run = Run::Unknown;
+        #[cfg(feature = "acp")]
+        {
+            taps.stopped = false;
+        }
     }
 
     /// Names `run_id` as the run of the op of the current message.
@@ -253,6 +302,10 @@ impl Live {
         let mut taps = self.taps();
         taps.current = None;
         taps.run = Run::Unknown;
+        #[cfg(feature = "acp")]
+        {
+            taps.stopped = false;
+        }
     }
 }
 
@@ -322,6 +375,34 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Piece::Restart));
         assert_eq!(rx.try_recv(), Ok(Piece::Text(String::from("hello"))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn a_stop_marks_only_the_op_of_the_drive_and_ends_its_editor_calls() {
+        let live = Live::default();
+        assert!(!live.stop("m-1"), "no drive runs");
+        live.begin("m-1");
+        live.expect("r");
+        let (_, waiting) = live.ask();
+        assert!(!live.stop("m-2"), "another message");
+        assert!(!live.stopped("r"));
+        assert!(live.stop("m-1"));
+        assert_eq!(
+            waiting.await.unwrap(),
+            crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED)
+            }
+        );
+        assert!(live.stopped("r"));
+        assert!(!live.stopped("tick"), "a tick of the same drive runs on");
+        assert!(live.take_stop());
+        assert!(!live.take_stop(), "one stop interrupts once");
+        assert!(live.stop("m-1"));
+        live.end();
+        assert!(!live.stopped("r"));
+        live.begin("m-1");
+        assert!(!live.take_stop(), "a new drive starts clean");
     }
 
     #[test]

@@ -44,6 +44,11 @@ pub enum Request {
         /// What the editor did.
         answer: EditorAnswer,
     },
+    /// The owner cancelled the prompt of `message_id`, so its op stops.
+    EditorStop {
+        /// The id of the editor message or decision.
+        message_id: String,
+    },
     /// A slash command of the owner, such as `/ahead 12`.
     EditorCommand {
         /// The line, with its slash.
@@ -195,12 +200,14 @@ enum Known {
     Approvals { entries: Vec<ApprovalEntry> },
     Cleared,
     Answered,
+    Stopped { stopped: bool },
     Error { message: String },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
-const KNOWN: [&str; 10] = [
+const KNOWN: [&str; 11] = [
     "answered",
+    "stopped",
     "reply",
     "duplicate",
     "no_answer",
@@ -251,6 +258,11 @@ pub enum Response {
     Cleared,
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorStop`].
+    Stopped {
+        /// Whether the op of the message ran and now stops.
+        stopped: bool,
+    },
     /// The request failed.
     Error {
         /// What went wrong.
@@ -275,6 +287,7 @@ impl From<Known> for Response {
             Known::Approvals { entries } => Self::Approvals { entries },
             Known::Cleared => Self::Cleared,
             Known::Answered => Self::Answered,
+            Known::Stopped { stopped } => Self::Stopped { stopped },
             Known::Error { message } => Self::Error { message },
         }
     }

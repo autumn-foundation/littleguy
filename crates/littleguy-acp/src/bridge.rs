@@ -68,6 +68,8 @@ struct Session {
     cwd: String,
     /// The mode of the session.
     mode: Mutex<Mode>,
+    /// The message id of the stream that runs now, for a stop.
+    streaming: Mutex<Option<String>>,
 }
 
 impl Session {
@@ -276,6 +278,7 @@ impl<D: Daemon> Bridge<D> {
             prompts: AtomicU64::new(0),
             cwd: request.cwd.clone(),
             mode: Mutex::new(Mode::Ask),
+            streaming: Mutex::new(None),
         };
         self.sessions().insert(id.clone(), Arc::new(session));
         let mut reply = Reply::of(NewSessionResponse {
@@ -323,10 +326,25 @@ impl<D: Daemon> Bridge<D> {
         let session = self.session(&id)?;
         let mut cancel = session.cancel.subscribe();
         let text = text::prompt_text(&request.prompt);
-        let stop = tokio::select! {
+        let ran = tokio::select! {
             biased;
-            _ = cancel.wait_for(|last| *last > place) => StopReason::Cancelled,
-            stop = self.run(peer, &id, &session, text) => stop?,
+            _ = cancel.wait_for(|last| *last > place) => None,
+            stop = self.run(peer, &id, &session, text) => Some(stop),
+        };
+        let streaming = session
+            .streaming
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let stop = if let Some(stop) = ran {
+            stop?
+        } else {
+            // A cancel stops the op of the stream that ran, so it calls no
+            // more tools and waits for no editor.
+            if let Some(message_id) = streaming {
+                self.stop(message_id).await;
+            }
+            StopReason::Cancelled
         };
         Reply::of(PromptResponse { stop_reason: stop })
     }
@@ -423,6 +441,16 @@ impl<D: Daemon> Bridge<D> {
     }
 
     /// Streams `request`, and returns the response that ends it.
+    /// Stops the op of `message_id`. An assistant that cannot stop it
+    /// leaves it running, as before, so a failure only logs.
+    async fn stop(&self, message_id: String) {
+        match self.daemon.call(Request::EditorStop { message_id }).await {
+            Ok(Response::Stopped { stopped }) => tracing::debug!(stopped, "the op stops"),
+            Ok(other) => tracing::warn!(?other, "the assistant did not stop the op"),
+            Err(error) => tracing::warn!(%error, "the stop did not reach the assistant"),
+        }
+    }
+
     async fn streamed(
         &self,
         peer: &Peer,
@@ -430,6 +458,14 @@ impl<D: Daemon> Bridge<D> {
         session: &Session,
         request: Request,
     ) -> Result<Response, RpcError> {
+        if let Request::EditorChat { message_id, .. } | Request::EditorDecide { message_id, .. } =
+            &request
+        {
+            *session
+                .streaming
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(message_id.clone());
+        }
         let lines = self
             .daemon
             .stream(request)
@@ -531,7 +567,9 @@ impl<D: Daemon> Bridge<D> {
                 approval,
                 retry: true,
             },
-            Response::Approvals { .. } | Response::Answered => Next::Stop(StopReason::EndTurn),
+            Response::Approvals { .. } | Response::Answered | Response::Stopped { .. } => {
+                Next::Stop(StopReason::EndTurn)
+            }
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",

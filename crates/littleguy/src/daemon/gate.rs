@@ -187,7 +187,8 @@ impl Daemon {
         };
         match self.decide(record.id, &choice)? {
             Ok(_) => {
-                let run = sqlite::drive(&mut self.rt, self.routing.assistant()).await?;
+                let id = self.routing.assistant().clone();
+                let run = self.drive_op(&id).await?;
                 Ok(Some(wait_of(run.as_ref())))
             }
             Err(text) => {
@@ -303,7 +304,7 @@ impl Daemon {
         // and the colleague rule.
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
-        let run = sqlite::drive(&mut self.rt, &id).await?;
+        let run = self.drive_op(&id).await?;
         let requester = Requester::decode(record.requester.as_deref());
         if let Some(next) = self.settle(run.as_ref(), requester.as_ref()).await? {
             return Ok(Response::Waiting { approval: next });

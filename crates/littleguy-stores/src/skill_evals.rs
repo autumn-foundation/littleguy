@@ -993,7 +993,7 @@ mod tests {
             Some("ship-site")
         );
         assert_eq!(
-            stores.keep_skill_variant_apart(draft, 13).unwrap(),
+            stores.keep_skill_variant_apart(draft, &[], 13).unwrap(),
             crate::skill_drafts::KeepApart::Kept("ship-site".to_owned())
         );
         let waiting = stores.skill_drafts().unwrap();

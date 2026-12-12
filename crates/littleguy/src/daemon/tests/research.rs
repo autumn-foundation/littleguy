@@ -25,6 +25,8 @@ struct Researcher {
     offered: Mutex<Vec<bool>>,
     /// The result of each `sweep` call, as the assistant saw it.
     results: Mutex<Vec<serde_json::Value>>,
+    /// Whether a source run answers with a claim and no quote.
+    unquoted: std::sync::atomic::AtomicBool,
 }
 
 fn text_of(message: &ChatMessage) -> String {
@@ -79,8 +81,16 @@ impl Researcher {
         if is_item(request) {
             let text: String = request.messages.iter().map(text_of).collect();
             let source = text.rsplit("Source: ").next().unwrap_or_default().trim();
+            // A source run of this model reads no tool, so it has nothing
+            // to quote. The `grounded` scorer then takes only "not in the
+            // source" (ADR `a-finding-quotes-its-source`).
+            let answer = if self.unquoted.load(std::sync::atomic::Ordering::Relaxed) {
+                format!("read {source}")
+            } else {
+                format!("read {source}. Not in the source.")
+            };
             return respond(
-                vec![ContentPart::Text(format!("read {source}"))],
+                vec![ContentPart::Text(answer)],
                 TokenUsage::new(ITEM_IN, ITEM_OUT),
             );
         }
@@ -165,6 +175,23 @@ async fn one_sweep_call_reads_each_source_and_names_its_spend() {
     assert!(text.contains("read https://b.example"), "{text}");
     assert_eq!(result["spent"]["ceiling"], 100_000);
     assert_eq!(result["spent"]["total_tokens"], 2 * (ITEM_IN + ITEM_OUT));
+}
+
+/// ADR `a-finding-quotes-its-source`: a source answer with a claim and no
+/// quote fails the `grounded` scorer, so its row is not `ok`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_answer_with_no_quote_is_not_ok() {
+    let (_dir, model, mut daemon) = open("[research]\nconcurrency = 2");
+    model
+        .unquoted
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    daemon
+        .handle_request(UID, request("m-1", "read both"))
+        .await;
+    let results = model.results.lock().unwrap().clone();
+    let rows = results[0]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["ok"] == false), "{results:?}");
 }
 
 /// The usage of a reply. A message names the variant only, so a test log

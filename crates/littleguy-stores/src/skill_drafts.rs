@@ -307,6 +307,25 @@ impl SqliteStores {
         })
     }
 
+    /// The id of the draft that the tool call `key` stored, whatever its
+    /// status. A retried call reads it before any check that depends on
+    /// the drafts that wait now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_draft_by_key(&self, key: &str) -> Result<Option<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {DRAFT_COLUMNS} FROM skill_drafts WHERE key = ?1"),
+                    params![key],
+                    draft_of,
+                )
+                .optional()?)
+        })
+    }
+
     /// The draft `id`, if it waits.
     ///
     /// # Errors
@@ -417,7 +436,12 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn keep_skill_variant_apart(&self, id: i64, now_ms: i64) -> Result<KeepApart, AgentError> {
+    pub fn keep_skill_variant_apart(
+        &self,
+        id: i64,
+        kept: &[&str],
+        now_ms: i64,
+    ) -> Result<KeepApart, AgentError> {
         self.write(|tx| {
             let Some((name, proposed, evals)) = tx
                 .query_row(
@@ -442,7 +466,10 @@ impl SqliteStores {
                 params![proposed, id],
                 |row| row.get(0),
             )?;
-            if proposed.is_empty() || proposed == name || taken {
+            // A kept skill with that name would make the draft its revision,
+            // and accepting it would replace that skill.
+            if proposed.is_empty() || proposed == name || taken || kept.contains(&proposed.as_str())
+            {
                 return Ok(KeepApart::NameTaken(proposed));
             }
             tx.execute(
@@ -535,14 +562,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            stores.keep_skill_variant_apart(id, 2).unwrap(),
+            stores.keep_skill_variant_apart(id, &[], 2).unwrap(),
             KeepApart::Kept("ship-site".to_owned())
         );
         let draft = stores.skill_draft(id).unwrap().unwrap();
         assert_eq!(draft.name, "ship-site");
         assert_eq!(draft.variant_of, "");
         assert_eq!(
-            stores.keep_skill_variant_apart(id, 3).unwrap(),
+            stores.keep_skill_variant_apart(id, &[], 3).unwrap(),
             KeepApart::NotAVariant
         );
     }
@@ -567,6 +594,31 @@ mod tests {
         assert_eq!(stores.skill_drafts().unwrap().len(), 0);
     }
 
+    // Regression (#312): a kept skill with the proposed name would make the
+    // draft its revision, so the variant keeps waiting as it is.
+    #[test]
+    fn a_variant_stays_when_a_kept_skill_has_its_own_name() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "ship-site"),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            stores
+                .keep_skill_variant_apart(id, &["deploy", "ship-site"], 2)
+                .unwrap(),
+            KeepApart::NameTaken("ship-site".to_owned())
+        );
+        assert_eq!(stores.skill_draft(id).unwrap().unwrap().name, "deploy");
+    }
+
     #[test]
     fn a_variant_stays_when_its_own_name_waits() {
         let stores = SqliteStores::open_in_memory().unwrap();
@@ -585,7 +637,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            stores.keep_skill_variant_apart(id, 3).unwrap(),
+            stores.keep_skill_variant_apart(id, &[], 3).unwrap(),
             KeepApart::NameTaken("ship-site".to_owned())
         );
         assert_eq!(stores.skill_draft(id).unwrap().unwrap().name, "deploy");

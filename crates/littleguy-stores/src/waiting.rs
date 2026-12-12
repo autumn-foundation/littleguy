@@ -43,23 +43,38 @@ pub struct Waiting {
     /// A prompt edit that a check found no longer helps on the model
     /// (ADR `a-prompt-edit-proves-itself`): 0 or 1.
     pub prompts: u32,
+    /// Memory edits from outside text (ADR `outside-text-is-held-apart`).
+    /// The council never decides one.
+    pub memory: u32,
 }
 
 impl Waiting {
     /// The counts as a header value:
-    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0;prompts=0`.
+    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0;prompts=0;memory=0`.
     #[must_use]
     pub fn header(&self) -> String {
         format!(
-            "approvals={};goals={};skills={};scripts={};patches={};prompts={}",
-            self.approvals, self.goals, self.skills, self.scripts, self.patches, self.prompts
+            "approvals={};goals={};skills={};scripts={};patches={};prompts={};memory={}",
+            self.approvals,
+            self.goals,
+            self.skills,
+            self.scripts,
+            self.patches,
+            self.prompts,
+            self.memory
         )
     }
 
     /// The sum of every count.
     #[must_use]
     pub const fn total(&self) -> u32 {
-        self.approvals + self.goals + self.skills + self.scripts + self.patches + self.prompts
+        self.approvals
+            + self.goals
+            + self.skills
+            + self.scripts
+            + self.patches
+            + self.prompts
+            + self.memory
     }
 }
 
@@ -171,6 +186,11 @@ impl SqliteStores {
                 [],
                 |row| row.get(0),
             )?;
+            let memory = conn.query_row(
+                "SELECT COUNT(*) FROM held_entries WHERE state = 'waiting'",
+                [],
+                |row| row.get(0),
+            )?;
             Ok(Waiting {
                 approvals,
                 goals,
@@ -178,6 +198,7 @@ impl SqliteStores {
                 scripts: drafts(conn, "script_drafts", "script", council.scripts)?,
                 patches,
                 prompts: prompt_alert(conn)?,
+                memory,
             })
         })
     }
@@ -196,12 +217,43 @@ mod tests {
             scripts: 0,
             patches: 3,
             prompts: 1,
+            memory: 4,
         };
         assert_eq!(
             waiting.header(),
-            "approvals=1;goals=0;skills=2;scripts=0;patches=3;prompts=1"
+            "approvals=1;goals=0;skills=2;scripts=0;patches=3;prompts=1;memory=4"
         );
-        assert_eq!(waiting.total(), 7);
+        assert_eq!(waiting.total(), 11);
+    }
+
+    /// A held memory edit waits for the owner, and the council never
+    /// decides one (ADR `outside-text-is-held-apart`).
+    #[test]
+    fn a_held_memory_edit_waits_for_the_owner() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let held = crate::held::NewHeld {
+            scope: String::from("agent:assistant/mark"),
+            block: String::from("memory"),
+            edit: crate::held::HeldEdit::Add {
+                text: String::from("cc x on mail"),
+            },
+            labels: Vec::new(),
+            source: crate::held::HeldSource::Tool,
+            key: String::from("k1"),
+            at_ms: 1,
+        };
+        let id = stores.hold(&held).unwrap();
+        let all = CouncilKinds {
+            goals: true,
+            skills: true,
+            scripts: true,
+            tainted_goals: true,
+        };
+        assert_eq!(stores.waiting(all).unwrap().memory, 1);
+        stores
+            .decide_held(id, crate::held::HeldState::Dropped, 2)
+            .unwrap();
+        assert_eq!(stores.waiting(all).unwrap().memory, 0);
     }
 
     /// Ends the open eval run of the only draft as `state`.

@@ -48,6 +48,8 @@ mod client_prompts;
 mod clock;
 #[cfg(feature = "self-debug")]
 mod config_view;
+#[cfg(feature = "fact-conflicts")]
+mod conflicts;
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod daemon;
@@ -66,6 +68,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "held-memory")]
+mod held;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
@@ -119,6 +123,8 @@ mod sprite_task;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;
+#[cfg(all(feature = "research", feature = "aletheia"))]
+mod support;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
@@ -306,6 +312,10 @@ enum Command {
         /// The most nodes of a list.
         #[arg(long)]
         limit: Option<u64>,
+        /// List, keep or drop the memory writes that wait for you, or list
+        /// and restore the entries that a newer fact ended.
+        #[command(subcommand)]
+        held: Option<HeldCommand>,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -585,6 +595,68 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
             ask(socket, &Request::DeclinePatch { id, reason }).await
         }
     }
+}
+
+/// The memory writes from outside text that wait for the owner (ADR
+/// `outside-text-is-held-apart`), and the entries that a newer fact ended
+/// (ADR `a-fact-ends-what-it-makes-false`).
+#[derive(Debug, Subcommand)]
+enum HeldCommand {
+    /// List the writes that wait, oldest first.
+    Held,
+    /// Print the write, ask, and keep it: it goes into the block, clean.
+    Keep {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// Drop the write. The block stays as it is.
+    Drop {
+        /// The held id, from `lg memory held`.
+        id: i64,
+    },
+    /// List the entries that a newer fact ended in the last 30 days.
+    Ended,
+    /// Write an ended entry into its block again.
+    Restore {
+        /// The end id, from `lg memory ended`.
+        id: i64,
+    },
+}
+
+/// Runs one `lg memory held` command. A keep prints the write and keeps it
+/// only on a `y`, with the digest of the write that it printed.
+async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
+    let id = match command {
+        HeldCommand::Held => return ask(socket, &Request::MemoryHeld).await,
+        HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
+        HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
+        HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Keep { id } => id,
+    };
+    let listing = client::send(socket, &Request::MemoryHeld).await?;
+    let Response::MemoryHeld { entries } = &listing else {
+        let (text, _) = client::render(&listing);
+        println!("{text}");
+        return Ok(false);
+    };
+    let Some(found) = entries.iter().find(|entry| entry.id == id) else {
+        println!("error: no held write {id} waits. Run `lg memory held`");
+        return Ok(false);
+    };
+    println!("{}", client::render_held_item(found));
+    print!("Keep held write {id} in memory? [y/N] ");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") {
+        println!("held write {id} still waits");
+        return Ok(false);
+    }
+    let request = Request::MemoryKeep {
+        id,
+        digest: found.digest.clone(),
+    };
+    ask(socket, &request).await
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -970,7 +1042,11 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 
 /// The model `name`, when set: the provider of the assistant with another
 /// model name. `flag` names the setting in an error.
-#[cfg(any(feature = "auto-approve", feature = "council"))]
+#[cfg(any(
+    feature = "auto-approve",
+    feature = "council",
+    all(feature = "research", feature = "aletheia")
+))]
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
@@ -1941,7 +2017,11 @@ async fn shared_extras(
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
     let window = model_window(config, args, db).await;
-    #[cfg(not(any(feature = "auto-approve", feature = "council")))]
+    #[cfg(not(any(
+        feature = "auto-approve",
+        feature = "council",
+        all(feature = "research", feature = "aletheia")
+    )))]
     let _ = (args, db);
     Ok(daemon::Extras {
         window,
@@ -1955,6 +2035,17 @@ async fn shared_extras(
         reviewer: build_reviewer(args, db, secret)?,
         #[cfg(feature = "council")]
         council: build_council(args, db, secret)?,
+        #[cfg(all(feature = "research", feature = "aletheia"))]
+        judge: build_side_model(
+            args,
+            config
+                .research
+                .as_ref()
+                .and_then(|research| research.judge.as_ref()),
+            "[research] judge",
+            db,
+            secret,
+        )?,
         #[cfg(feature = "batch")]
         batch: build_batch(args, config, secret)?,
         keys: Arc::clone(keys),
@@ -2315,6 +2406,26 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     Ok(ok)
 }
 
+/// `lg memory`: the held writes, one node, the nodes of a label, or the
+/// health of the memory.
+async fn memory(
+    socket: &Path,
+    label: Option<String>,
+    node: Option<u64>,
+    limit: Option<u64>,
+    held: Option<HeldCommand>,
+) -> Result<bool> {
+    if let Some(command) = held {
+        return self::held(socket, command).await;
+    }
+    let request = match (label, node) {
+        (_, Some(id)) => Request::MemoryNode { id },
+        (Some(label), None) => Request::MemoryNodes { label, limit },
+        (None, None) => Request::MemoryHealth,
+    };
+    ask(socket, &request).await
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
@@ -2391,14 +2502,12 @@ async fn run(cli: Cli) -> Result<bool> {
             };
             ask(&socket, &request).await
         }
-        Command::Memory { label, node, limit } => {
-            let request = match (label, node) {
-                (_, Some(id)) => Request::MemoryNode { id },
-                (Some(label), None) => Request::MemoryNodes { label, limit },
-                (None, None) => Request::MemoryHealth,
-            };
-            ask(&socket, &request).await
-        }
+        Command::Memory {
+            label,
+            node,
+            limit,
+            held,
+        } => memory(&socket, label, node, limit, held).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,

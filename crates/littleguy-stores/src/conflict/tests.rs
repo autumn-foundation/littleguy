@@ -1,0 +1,58 @@
+use crate::SqliteStores;
+
+const SCOPE: &str = "agent:assistant/mark";
+
+#[test]
+fn the_backlog_keeps_each_fact_once_oldest_first() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    assert_eq!(stores.newest_check(SCOPE).unwrap(), None);
+    stores
+        .enqueue_check(SCOPE, "memory", "a | b | c", 1)
+        .unwrap();
+    stores
+        .enqueue_check(SCOPE, "memory", "a | b | c", 2)
+        .unwrap();
+    stores
+        .enqueue_check(SCOPE, "memory", "d | e | f", 3)
+        .unwrap();
+    stores
+        .enqueue_check("other", "memory", "g | h | i", 4)
+        .unwrap();
+    let due = stores.checks_due(SCOPE, 10).unwrap();
+    assert_eq!(due.len(), 2);
+    assert_eq!(due[0].fact, "a | b | c");
+    assert_eq!(due[0].at_ms, 1, "a second enqueue keeps the first");
+    assert_eq!(stores.checks_due(SCOPE, 1).unwrap().len(), 1);
+    assert_eq!(stores.newest_check(SCOPE).unwrap(), Some(3));
+    assert_eq!(
+        stores.checks_after(SCOPE, due[0].id).unwrap(),
+        vec![(String::from("memory"), String::from("d | e | f"))],
+        "only the newer fact of the same scope"
+    );
+    assert_eq!(stores.checks_after(SCOPE, due[1].id).unwrap(), Vec::new());
+    assert_eq!(stores.check_failed(due[0].id).unwrap(), 1);
+    assert_eq!(stores.check_failed(due[0].id).unwrap(), 2);
+    stores.check_done(due[0].id).unwrap();
+    assert_eq!(
+        stores.check_failed(due[0].id).unwrap(),
+        0,
+        "a done fact counts nothing"
+    );
+    assert_eq!(stores.checks_due(SCOPE, 10).unwrap()[0].fact, "d | e | f");
+}
+
+#[test]
+fn an_end_restores_once() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = stores
+        .record_end(SCOPE, "memory", "gym in Paris", "lives in Rome", 10)
+        .unwrap();
+    stores.record_end(SCOPE, "memory", "old", "new", 5).unwrap();
+    let ends = stores.ends_since(6).unwrap();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].ended_by, "lives in Rome");
+    assert!(stores.restore_end(id, 20).unwrap());
+    assert!(!stores.restore_end(id, 21).unwrap());
+    assert_eq!(stores.fact_end(id).unwrap().unwrap().restored_ms, Some(20));
+    assert_eq!(stores.fact_end(99).unwrap(), None);
+}

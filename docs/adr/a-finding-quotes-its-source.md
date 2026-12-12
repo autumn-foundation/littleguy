@@ -2,7 +2,12 @@
 
 ## Status
 
-Proposed, 2026-12-12. Mark's research littleguys sent Pillar 14 (RAG,
+Accepted, 2026-12-12, and built. The house prompt gains one bullet, not
+a paragraph. A quote has at least 3 words, so a quote of one common word
+proves no copy. A finding with no quote, such as "not in the source" or
+one kept before this change, is `unchecked` with no judge call.
+
+Proposed 2026-12-12. Mark's research littleguys sent Pillar 14 (RAG,
 noisy retrieval, knowledge conflicts, citations). This ADR takes the
 citation half. ADR `recall-drops-what-does-not-fit` takes the retrieval
 half. The checked claims are in the project file

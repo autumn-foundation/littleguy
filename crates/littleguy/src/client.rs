@@ -162,12 +162,88 @@ fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
         .join("\n")
 }
 
-/// What `lg recall` prints: one line per hit, best first.
-fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
-    if hits.is_empty() {
-        return String::from("nothing found");
+/// What `lg memory held` prints: each write that waits, oldest first.
+/// The text is outside text, so each line says so.
+fn render_held(entries: &[crate::protocol::HeldItem]) -> String {
+    if entries.is_empty() {
+        return String::from("no memory write waits for you");
     }
-    hits.iter()
+    entries
+        .iter()
+        .map(render_held_item)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One held entry: its id, block, edit and text.
+#[must_use]
+pub fn render_held_item(item: &crate::protocol::HeldItem) -> String {
+    let at = jiff::Timestamp::from_millisecond(item.at_ms)
+        .map(|at| at.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let mut line = format!(
+        "held {} ({}, {} from a {}, {at}): ",
+        item.id, item.block, item.edit, item.source
+    );
+    match (item.edit.as_str(), &item.old) {
+        ("remove", Some(old)) => line.push_str(old),
+        (_, Some(old)) => {
+            let _ = write!(line, "{old} -> {}", item.text);
+        }
+        _ => line.push_str(&item.text),
+    }
+    if !item.labels.is_empty() {
+        let _ = write!(line, " (labels: {})", item.labels.join(", "));
+    }
+    line
+}
+
+/// What `lg memory ended` prints: each end, newest first.
+fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
+    if ends.is_empty() {
+        return String::from("no fact ended in the last 30 days");
+    }
+    ends.iter()
+        .map(|end| {
+            let at = jiff::Timestamp::from_millisecond(end.at_ms)
+                .map(|at| at.strftime("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let restored = if end.restored { ", restored" } else { "" };
+            format!(
+                "end {} ({}, {at}{restored}): {} -- ended by: {}",
+                end.id, end.block, end.entry, end.ended_by
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What `lg recall` prints: one line per hit, best first.
+fn render_recalled(
+    hits: &[crate::protocol::RecallHit],
+    dropped: Option<&crate::protocol::RecallDropped>,
+) -> String {
+    let note = dropped
+        .filter(|dropped| dropped.floor + dropped.gate > 0 || dropped.skipped)
+        .map(|dropped| {
+            let skipped = if dropped.skipped {
+                "; the gate did not answer"
+            } else {
+                ""
+            };
+            format!(
+                "(dropped {} under the floor, {} that did not fit{skipped})",
+                dropped.floor, dropped.gate
+            )
+        });
+    if hits.is_empty() {
+        return note.map_or_else(
+            || String::from("nothing found"),
+            |note| format!("nothing found {note}"),
+        );
+    }
+    let rows = hits
+        .iter()
         .map(|hit| {
             let old = if hit.current { "" } else { " (not current)" };
             // An undated fact was added at or before its time.
@@ -179,7 +255,8 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
             format!("[{}{at}{old}] {}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    note.map_or_else(|| rows.clone(), |note| format!("{rows}\n{note}"))
 }
 
 /// The text that `lg chat` prints, and whether the command succeeded.
@@ -371,7 +448,9 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::MemoryLeft { entries } => (render_left(entries), true),
-        Response::Recalled { hits } => (render_recalled(hits), true),
+        Response::MemoryHeld { entries } => (render_held(entries), true),
+        Response::MemoryEnded { ends } => (render_ended(ends), true),
+        Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
@@ -989,7 +1068,7 @@ mod tests {
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
         let hit = |text: &str, current| crate::protocol::RecallHit {
             kind: String::from("fact"),
             text: text.to_owned(),
@@ -1001,7 +1080,7 @@ mod tests {
             undated: false,
         };
         assert_eq!(
-            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
+            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)], None),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
         );
@@ -1305,6 +1384,7 @@ mod tests {
         };
         let (text, ok) = render(&Response::Recalled {
             hits: vec![moved.clone()],
+            dropped: None,
         });
         assert!(ok);
         assert_eq!(
@@ -1317,10 +1397,34 @@ mod tests {
             ..moved
         };
         assert_eq!(
-            render_recalled(&[dated]),
+            render_recalled(std::slice::from_ref(&dated), None),
             "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea"
         );
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
+        // ADR `recall-drops-what-does-not-fit`: the owner sees what dropped.
+        let dropped = crate::protocol::RecallDropped {
+            floor: 2,
+            gate: 1,
+            skipped: false,
+        };
+        assert_eq!(
+            render_recalled(&[dated], Some(&dropped)),
+            "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea\n\
+             (dropped 2 under the floor, 1 that did not fit)"
+        );
+        let skipped = crate::protocol::RecallDropped {
+            skipped: true,
+            ..crate::protocol::RecallDropped::default()
+        };
+        assert_eq!(
+            render_recalled(&[], Some(&skipped)),
+            "nothing found (dropped 0 under the floor, 0 that did not fit; the gate did not answer)"
+        );
+        assert_eq!(
+            render_recalled(&[], Some(&crate::protocol::RecallDropped::default())),
+            "nothing found",
+            "a filter that dropped nothing adds no note"
+        );
     }
 
     /// Issue 119: `lg script show` and `lg script accept` mark each code

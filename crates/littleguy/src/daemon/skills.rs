@@ -313,20 +313,10 @@ impl Daemon {
         let refused = |message: String| Ok(Response::Error { message });
         match request {
             Request::AcceptSkill { draft, anyway } => {
-                let Some(stores) = self.kit.stores.as_ref() else {
-                    return refused(format!("{draft} is not a draft that waits"));
-                };
-                let Some((found, status)) = stores.skill_draft_any(draft)? else {
-                    return refused(format!("{draft} is not a draft that waits"));
-                };
-                if !anyway
-                    && let Some(reason) =
-                        accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
+                if let Some(reason) = accept_draft(self.kit.stores.as_deref(), &dir, draft, anyway)?
                 {
                     return refused(reason);
                 }
-                write_draft(&dir, stores, &found, ASSISTANT_AUTHOR)?;
-                tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
             }
             Request::RerunSkillEvals { skill, reason } => {
                 let Some(stores) = self.kit.stores.as_ref() else {
@@ -398,9 +388,42 @@ impl Daemon {
     }
 }
 
+/// Accepts the draft `draft` for the owner, into `dir`. Returns the reason
+/// when it cannot.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn accept_draft(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    draft: i64,
+    anyway: bool,
+) -> Result<Option<String>> {
+    let waits = || Ok(Some(format!("{draft} is not a draft that waits")));
+    let Some(stores) = stores else {
+        return waits();
+    };
+    let Some((found, status)) = stores.skill_draft_any(draft)? else {
+        return waits();
+    };
+    if !anyway
+        && let Some(reason) = accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
+    {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = write_draft(dir, stores, &found, ASSISTANT_AUTHOR)? {
+        return Ok(Some(reason));
+    }
+    tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
+    Ok(None)
+}
+
 /// Writes the draft `found` into `dir` as the skill of `author`, and
 /// keeps its evals and its record. A merge first retires every skill that
-/// it absorbs (ADR `skills-consolidate-before-accept`).
+/// it absorbs (ADR `skills-consolidate-before-accept`). A merge whose
+/// sources changed since it was drafted is refused, with the reason, and
+/// nothing is written.
 ///
 /// # Errors
 ///
@@ -410,13 +433,16 @@ pub(super) fn write_draft(
     stores: &littleguy_stores::SqliteStores,
     found: &littleguy_stores::skill_drafts::SkillDraft,
     author: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if let Some(merge) = crate::skill_merge::of(found) {
+        if let Some(reason) = crate::skill_merge::changed_since(stores, dir, &merge)? {
+            return Ok(Some(reason));
+        }
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
     skills::write(dir, &found.name, &found.description, &found.body, author)?;
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
-    Ok(())
+    Ok(None)
 }
 
 /// Keeps the kept skills of the cluster `digest` apart, so no merge of

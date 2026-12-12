@@ -303,8 +303,10 @@ fn check_sections(ask: &MergeAsk, body: &str) -> Result<(), String> {
 }
 
 /// The eval cases of a merge: the kept cases of `sources`, one of each in
-/// turn, then `own`, up to [`MAX_MERGE_CASES`]. Each source gets a fair
-/// share when they do not all fit.
+/// turn, then `own`, up to [`MAX_MERGE_CASES`]. The first case of each
+/// source comes before any case of the assistant, so no measured source
+/// goes unchecked. Later cases leave room for the assistant's own, and
+/// each source gets a fair share when they do not all fit.
 fn cases_of(
     sources: &[String],
     own: &[EvalCase],
@@ -326,7 +328,8 @@ fn cases_of(
     let deepest = kept.iter().map(|cases| cases.len()).max().unwrap_or(0);
     'rounds: for round in 0..deepest {
         for (at, source_cases) in kept.iter().enumerate() {
-            if cases.len() >= room {
+            let limit = if round == 0 { MAX_MERGE_CASES } else { room };
+            if cases.len() >= limit {
                 break 'rounds;
             }
             if let Some(case) = source_cases.get(round) {
@@ -371,6 +374,34 @@ pub fn of(draft: &SkillDraft) -> Option<MergeOf> {
         return None;
     }
     serde_json::from_str(&draft.merge_of).ok()
+}
+
+/// Why the merge `merge` no longer fits the skills of `dir`, if it does
+/// not: a source is gone, or its record changed since the merge was
+/// drafted. Its text and its evals then cover skills that no longer
+/// exist, so it must be drafted and measured again.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Result<Option<String>> {
+    let present: Vec<String> = crate::skills::load(dir)?
+        .skills
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
+    let sources: Vec<&Rival> = rivals
+        .iter()
+        .filter(|rival| rival.kept && merge.sources.iter().any(|source| source.name == rival.name))
+        .collect();
+    if sources.len() != merge.sources.len() || cluster_digest(&sources) != merge.cluster {
+        return Ok(Some(String::from(
+            "a skill that this merge absorbs changed or is gone since the merge was \
+             drafted. Decline it, and littleguy drafts a new merge when one is due",
+        )));
+    }
+    Ok(None)
 }
 
 /// Retires every source of `merge` from `dir` into `.retired/` with a line

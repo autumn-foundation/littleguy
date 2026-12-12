@@ -6574,6 +6574,44 @@ mod tests {
 
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_whose_source_changed_is_refused_at_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        // The owner rewrites a source after the merge was drafted.
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("fix-ci"),
+                    description: String::from("Fix a red run, the new way."),
+                    body: String::from("1. Ask first."),
+                    replace: true,
+                },
+            )
+            .await;
+        let answer = daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+        assert!(matches!(answer, Response::Error { .. }), "a stale merge");
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let fix = shelf.skills.iter().find(|s| s.name == "fix-ci").unwrap();
+        assert_eq!(fix.body.trim(), "1. Ask first.", "the new text stays");
+        assert!(!shelf.skills.iter().any(|s| s.name == "ci-repair"));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_declined_merge_keeps_its_cluster_apart_until_it_changes() {
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = consolidating_daemon(dir.path());

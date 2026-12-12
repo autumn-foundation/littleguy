@@ -376,8 +376,16 @@ impl Daemon {
                     // The skill keeps its evals for a later re-run (ADR
                     // `a-skill-proves-its-gain`), and a merge retires its
                     // sources.
-                    super::skills::write_draft(dir, stores, &draft, COUNCIL_AUTHOR)?;
-                    self.sync_skills().await;
+                    if let Some(reason) =
+                        super::skills::write_draft(dir, stores, &draft, COUNCIL_AUTHOR)?
+                    {
+                        // A stale merge is closed, not declined: its
+                        // cluster may merge again as it is now.
+                        tracing::info!(skill = %draft.name, reason, "the council found a stale merge");
+                        stores.close_skill_draft(proposal.id, false)?;
+                    } else {
+                        self.sync_skills().await;
+                    }
                 }
             }
             (ProposalKind::Skill, Outcome::Declined) => {

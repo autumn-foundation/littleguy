@@ -203,6 +203,25 @@ fn the_cases_of_a_merge_stop_at_the_cap_with_a_share_for_each_source() {
 }
 
 #[test]
+fn each_source_keeps_its_first_case_before_the_own_cases() {
+    let sources: Vec<String> = (0..11).map(|n| format!("s{n}")).collect();
+    let context = MergeContext {
+        kept_cases: sources
+            .iter()
+            .map(|name| (name.clone(), vec![case(name)]))
+            .collect(),
+        ..MergeContext::default()
+    };
+    let own: Vec<EvalCase> = (0..5).map(|n| case(&format!("o{n}"))).collect();
+    let (cases, from) = super::cases_of(&sources, &own, &context);
+    assert_eq!(cases.len(), MAX_MERGE_CASES);
+    for at in 0..sources.len() {
+        assert!(from.contains(&Some(at)), "source {at} has no case");
+    }
+    assert_eq!(from.iter().filter(|s| s.is_none()).count(), 4);
+}
+
+#[test]
 fn a_merge_must_name_every_kept_skill_of_one_cluster() {
     let (rivals, mut found) = three();
     mark(&mut found, &rivals, &[], &[]);

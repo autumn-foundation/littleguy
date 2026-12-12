@@ -116,8 +116,10 @@ job under a Sprite task hold, like the skill evals.
    guidance. The store checks each overlay under the refine ceilings, as
    today.
 5. **Screen.** Each candidate runs the train cases `trials` times. A
-   candidate whose train mean is not above the base drops out. At most
-   two go on, the highest first.
+   candidate goes on when its train mean is above the base. A candidate
+   also goes on when its train mean equals the base and its prompt text
+   is at most 90% of the base's length. So a trim can reach the `trim`
+   verdict. At most two go on, the highest mean first, then the shorter.
 6. **Hold out.** The survivors and the base run each held-out case
    `trials` times, with arms in turn. A new kernel decides on the
    held-out scores only.
@@ -149,8 +151,11 @@ calls its `metaskill_gate` rule rather than a copy.
 **The owner adopts.** No run activates a version. The owner reads the
 report and taps Activate, as with every overlay today (ADR 0013). A
 `no_gain` run stores no version, but the report stays in a log with its
-hypotheses. The next diagnose call reads the five newest reports, so it
-does not repeat a rejected edit.
+hypotheses. The next diagnose call reads a train-only view of the five
+newest reports: the hypotheses, the edits and the train scores. It
+never reads a held-out score, a verdict or an owner choice. Each of
+those comes from the held-out side, so reading them would fit the next
+edit to the held-out cases.
 
 **A model change measures the active edit again.** The skill evals queue
 re-runs on a model change. The same hook queues a prompt check: the

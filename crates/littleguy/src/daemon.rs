@@ -406,9 +406,21 @@ pub fn harness(
     profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
-    let notes = compaction_of(config)
-        .as_ref()
-        .map(littleguy_core::CompactionConfig::context_reset);
+    // A small window leaves less room for the notes, so they shrink to fit
+    // the cap that runs.
+    let effective = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let notes = compaction_of(config).and_then(|section| {
+        let fitted = section.fitted(effective);
+        if fitted.is_none() {
+            tracing::warn!(
+                cap = effective,
+                "the request cap has no room for a save turn, so compaction is off"
+            );
+        }
+        fitted
+            .as_ref()
+            .map(littleguy_core::CompactionConfig::context_reset)
+    });
     let writes = config.tools.tick_writes.workspace();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {

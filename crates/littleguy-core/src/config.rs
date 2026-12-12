@@ -2044,6 +2044,10 @@ fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig
 /// The default percent of the request cap at which a reset is due.
 pub const DEFAULT_COMPACTION_PERCENT: u8 = 80;
 
+/// The fewest bytes of notes that a fitted compaction keeps. Under it, a
+/// save turn holds too little to be worth the reset.
+pub const MIN_FITTED_NOTES_BYTES: u32 = 1024;
+
 /// The default soft mark: the percent of the request cap at which the mask
 /// moves inside an op.
 ///
@@ -2072,6 +2076,28 @@ pub struct CompactionConfig {
 }
 
 impl CompactionConfig {
+    /// These settings under the request cap `cap`, or `None` when no save
+    /// turn fits.
+    ///
+    /// A derived cap of a small window can leave less room than the notes
+    /// ask for. The engine then resets with no save turn, and the op loses
+    /// its notes. So the notes shrink to the room that is left, down to
+    /// [`MIN_FITTED_NOTES_BYTES`]. With less room, compaction is off.
+    #[must_use]
+    pub fn fitted(self, cap: u64) -> Option<Self> {
+        let notice = crate::compaction::notice_bytes();
+        if crate::compaction::save_turn_fits(cap, self.at_percent, self.notes_bytes, notice) {
+            return Some(self);
+        }
+        let due = crate::compaction::due_bytes(cap, self.at_percent);
+        let room = cap.saturating_sub(due).saturating_sub(u64::from(notice));
+        let notes_bytes = u32::try_from(room).unwrap_or(u32::MAX);
+        (notes_bytes >= MIN_FITTED_NOTES_BYTES).then_some(Self {
+            notes_bytes,
+            ..self
+        })
+    }
+
     /// The engine setting of this section.
     #[must_use]
     pub const fn context_reset(&self) -> autumn_harvest_agent::ContextReset {
@@ -6201,6 +6227,25 @@ mod tests {
             Some(500_000),
             "the owner wins"
         );
+    }
+
+    #[test]
+    fn the_notes_shrink_to_fit_a_small_window() {
+        let defaults = CompactionConfig::default();
+        let big = crate::compaction::window_cap(200_000, crate::compaction::DEFAULT_REQUEST_CAP);
+        assert_eq!(defaults.fitted(big), Some(defaults), "room enough");
+        // An 8k window: a 24 576 byte cap, due at 19 661 bytes.
+        let small = crate::compaction::window_cap(8_192, crate::compaction::DEFAULT_REQUEST_CAP);
+        let fitted = defaults.fitted(small).unwrap();
+        assert!(fitted.notes_bytes < defaults.notes_bytes);
+        assert!(crate::compaction::save_turn_fits(
+            small,
+            fitted.at_percent,
+            fitted.notes_bytes,
+            crate::compaction::notice_bytes()
+        ));
+        // A cap with no room for the least notes turns compaction off.
+        assert_eq!(defaults.fitted(2_000), None);
     }
 
     #[test]

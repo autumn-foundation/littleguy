@@ -926,7 +926,7 @@
         },
         "url": {
           "default": "https://api.typesafe.ai/v1/systemone",
-          "description": "Where to send the Jev request. The default is `TypeSafe`,\n`https://api.typesafe.ai/v1/systemone`. To go through `OpenRouter`\ninstead, use `https://openrouter.ai/api/alpha/decisions`, with the\nmodel `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.",
+          "description": "Where to send the Jev request. The default is `TypeSafe`,\n`https://api.typesafe.ai/v1/systemone`. To go through `OpenRouter`\ninstead, use `https://openrouter.ai/api/alpha/decisions`, with the\nkey `OPENROUTER_API_KEY`. The model then becomes\n`~typesafe/jev-latest` unless you name another.",
           "type": [
             "string",
             "null"

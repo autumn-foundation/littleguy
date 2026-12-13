@@ -18,6 +18,31 @@ pub const DEFAULT_JEV_URL: &str = "https://api.typesafe.ai/v1/systemone";
 /// The default model of the `jev` gate.
 pub const DEFAULT_JEV_MODEL: &str = "jev-latest";
 
+/// The `OpenRouter` id of the newest Jev. `OpenRouter` names an alias
+/// with a leading `~`, so it refuses `typesafe/jev-latest` and the bare
+/// `TypeSafe` name `jev-latest`.
+pub const OPENROUTER_JEV_LATEST: &str = "~typesafe/jev-latest";
+
+/// The model id to send to `url` for the configured `model`.
+///
+/// The default model is the `TypeSafe` name. Through `OpenRouter`, that
+/// name, and the id without its `~`, become [`OPENROUTER_JEV_LATEST`].
+/// Every other id goes as written.
+#[must_use]
+pub fn jev_model_for(url: &str, model: &str) -> String {
+    let openrouter = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .is_some_and(|host| host.eq_ignore_ascii_case("openrouter.ai"));
+    if openrouter && matches!(model, DEFAULT_JEV_MODEL | "typesafe/jev-latest") {
+        OPENROUTER_JEV_LATEST.to_owned()
+    } else {
+        model.to_owned()
+    }
+}
+
 /// The default house key of the `jev` gate.
 pub const DEFAULT_JEV_KEY_ENV: &str = "TYPESAFE_API_KEY";
 
@@ -120,7 +145,8 @@ pub(super) struct RawGate {
     /// Where to send the Jev request. The default is `TypeSafe`,
     /// `https://api.typesafe.ai/v1/systemone`. To go through `OpenRouter`
     /// instead, use `https://openrouter.ai/api/alpha/decisions`, with the
-    /// model `typesafe/jev-latest` and the key `OPENROUTER_API_KEY`.
+    /// key `OPENROUTER_API_KEY`. The model then becomes
+    /// `~typesafe/jev-latest` unless you name another.
     url: Option<String>,
     /// Which Jev model to ask. The default is `jev-latest`.
     model: Option<String>,
@@ -178,6 +204,7 @@ pub(super) fn gate(raw: RawGate) -> Result<GateConfig, ConfigError> {
             if model.is_empty() {
                 return Err(bad("model must not be empty"));
             }
+            let model = jev_model_for(&url, &model);
             let key_env = raw
                 .key_env
                 .unwrap_or_else(|| DEFAULT_JEV_KEY_ENV.to_owned());
@@ -246,6 +273,26 @@ mod tests {
 
     fn parse(text: &str) -> Result<GateConfig, ConfigError> {
         gate(toml::from_str(text).map_err(|e| ConfigError::Gate(e.to_string()))?)
+    }
+
+    #[test]
+    fn openrouter_gets_the_alias_of_the_newest_jev() {
+        let router = "https://openrouter.ai/api/alpha/decisions";
+        for model in [DEFAULT_JEV_MODEL, "typesafe/jev-latest"] {
+            assert_eq!(jev_model_for(router, model), OPENROUTER_JEV_LATEST);
+        }
+        assert_eq!(
+            jev_model_for(router, "typesafe/jev-1.14"),
+            "typesafe/jev-1.14"
+        );
+        assert_eq!(
+            jev_model_for(DEFAULT_JEV_URL, DEFAULT_JEV_MODEL),
+            DEFAULT_JEV_MODEL
+        );
+        assert_eq!(
+            jev_model_for("https://notopenrouter.ai/x", DEFAULT_JEV_MODEL),
+            DEFAULT_JEV_MODEL
+        );
     }
 
     #[test]

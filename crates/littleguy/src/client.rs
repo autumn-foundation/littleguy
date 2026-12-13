@@ -470,8 +470,9 @@ pub fn render(response: &Response) -> (String, bool) {
             skills,
             invalid,
             drafts,
+            gate,
             ..
-        } => (render_skills(skills, invalid, drafts), true),
+        } => (render_skills(skills, invalid, drafts, gate.as_ref()), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -570,14 +571,25 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
 }
 
 /// One line per skill, per file that does not load, and per draft.
+/// With the gate, each skill says the model that it is validated on.
 fn render_skills(
     skills: &[SkillEntry],
     invalid: &[InvalidSkill],
     drafts: &[SkillDraftEntry],
+    gate: Option<&crate::protocol::EvalGate>,
 ) -> String {
     let mut lines: Vec<String> = skills
         .iter()
-        .map(|skill| format!("{}: {}", skill.name, skill.description))
+        .map(|skill| {
+            let validated = gate.map_or_else(String::new, |gate| {
+                let (note, _) = crate::protocol::SkillValidation::note(
+                    skill.validated.as_ref(),
+                    gate.model.as_deref(),
+                );
+                format!(" ({note})")
+            });
+            format!("{}: {}{validated}", skill.name, skill.description)
+        })
         .collect();
     lines.extend(
         invalid
@@ -1529,6 +1541,43 @@ mod tests {
             "{shown}"
         );
         assert!(shown.ends_with("print(1)\n"), "{shown}");
+    }
+
+    /// With the gate, `lg skills` names the model that each skill is
+    /// validated on. Without it, the line stays as it was.
+    #[test]
+    fn the_skills_listing_names_the_model_of_each_validation() {
+        let skill = SkillEntry {
+            name: String::from("deploy"),
+            description: String::from("Ship."),
+            body: String::new(),
+            author: None,
+            path: String::from("/s/deploy/SKILL.md"),
+            validated: Some(crate::protocol::SkillValidation {
+                model: String::from("m1"),
+                at_ms: 1,
+                cases_changed: false,
+                text_changed: false,
+            }),
+        };
+        let gate = crate::protocol::EvalGate {
+            on: true,
+            trials: 5,
+            margin: 200,
+            trials_today: 0,
+            daily_trials: 60,
+            fired: 0,
+            finished: 0,
+            model: Some(String::from("m2")),
+        };
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], Some(&gate)),
+            "deploy: Ship. (not validated on m2: last validated on m1)"
+        );
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], None),
+            "deploy: Ship."
+        );
     }
 
     /// The preview shows the interface that an accept enforces, so two

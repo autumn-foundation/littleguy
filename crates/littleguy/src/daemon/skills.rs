@@ -16,7 +16,9 @@ use anyhow::Result;
 use littleguy_core::config::SkillsConfig;
 
 use super::Daemon;
-use crate::protocol::{InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry};
+use crate::protocol::{
+    InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry, SkillValidation,
+};
 use crate::skills;
 
 /// The author of a skill that the assistant drafted.
@@ -665,9 +667,11 @@ fn add_owner_skill(
         return Ok(Some(reason));
     }
     skills::write(dir, name, description, body, OWNER_AUTHOR)?;
-    // The record of the old text no longer says what the skill does.
+    // The record and the validation of the old text no longer hold for
+    // the new one.
     if let Some(stores) = stores {
         stores.forget_skill_record(name)?;
+        stores.forget_skill_validation(name)?;
     }
     tracing::info!(skill = %name, replace, "the owner added a skill");
     Ok(None)
@@ -778,28 +782,12 @@ fn listing(
     }
     let (gate, eval_runs, kept_evals) = match stores {
         Some(stores) => {
-            let day_ago = jiff::Timestamp::now()
-                .as_millisecond()
-                .saturating_sub(littleguy_core::tick_calls::DAY_MS);
-            let (fired, finished) = stores.eval_gate_counts()?;
-            let gate = crate::protocol::EvalGate {
-                on: evals.on,
-                trials: evals.trials,
-                margin: evals.margin(),
-                trials_today: stores.skill_trials_since(day_ago)?,
-                daily_trials: evals.daily_trials,
-                fired,
-                finished,
-            };
+            let gate = eval_gate(stores, evals)?;
             let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
                 .into_iter()
                 .map(run_entry)
                 .collect::<Result<Vec<_>>>()?;
-            let kept = stores
-                .kept_skill_evals()?
-                .into_iter()
-                .map(|kept| kept.name)
-                .collect();
+            let kept = stores.kept_skill_evals()?;
             (Some(gate), runs, kept)
         }
         None => (None, Vec::new(), Vec::new()),
@@ -815,6 +803,7 @@ fn listing(
             .skills
             .into_iter()
             .map(|skill| SkillEntry {
+                validated: validation_of(&kept_evals, &skill),
                 path: path(&skill.path),
                 name: skill.name,
                 description: skill.description,
@@ -832,7 +821,46 @@ fn listing(
             .collect(),
         gate,
         eval_runs,
-        kept_evals,
+        kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
+    })
+}
+
+/// How the gate stands: its config, its counts, and the model that the
+/// trials run on now.
+fn eval_gate(
+    stores: &littleguy_stores::SqliteStores,
+    evals: &littleguy_core::config::SkillEvalsConfig,
+) -> Result<crate::protocol::EvalGate> {
+    let day_ago = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(littleguy_core::tick_calls::DAY_MS);
+    let (fired, finished) = stores.eval_gate_counts()?;
+    Ok(crate::protocol::EvalGate {
+        on: evals.on,
+        trials: evals.trials,
+        margin: evals.margin(),
+        trials_today: stores.skill_trials_since(day_ago)?,
+        daily_trials: evals.daily_trials,
+        fired,
+        finished,
+        model: stores.skill_evals_meta(crate::skill_evals::MODEL_KEY)?,
+    })
+}
+
+/// The validation of the kept `skill` among `kept`, if a run showed its
+/// gain (ADR `skills-consolidate-before-accept`). The validation holds for
+/// the text that the run measured only.
+fn validation_of(
+    kept: &[littleguy_stores::skill_evals::KeptEvals],
+    skill: &skills::Skill,
+) -> Option<SkillValidation> {
+    let kept = kept.iter().find(|kept| kept.name == skill.name)?;
+    kept.validated.as_ref().map(|validated| SkillValidation {
+        model: validated.model.clone(),
+        at_ms: validated.at_ms,
+        cases_changed: validated.evals != kept.evals,
+        text_changed: validated.text
+            != crate::skill_evals::text_digest(&skill.description, &skill.body),
     })
 }
 
@@ -935,6 +963,7 @@ mod tests {
             finished_ms: None,
             draft_status: Some(String::from("draft")),
             keeps_apart_as: None,
+            model: None,
         }
     }
 
@@ -969,6 +998,73 @@ mod tests {
             );
         }
         assert!(accept_refusal(7, "draft", None).is_some());
+    }
+
+    /// A new text of the owner was never measured, so it drops the
+    /// validation of the text that it replaces.
+    #[test]
+    fn an_owner_replace_drops_the_validation() -> Result<()> {
+        use anyhow::Context as _;
+        let stores = littleguy_stores::SqliteStores::open_in_memory()?;
+        let evals = littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: "I shipped by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        let draft = stores.add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)?;
+        let run = stores.next_eval_run()?.context("a draft queues a run")?;
+        assert!(stores.start_eval_run(run.id, 5, 200)?);
+        stores.set_eval_run_model(run.id, "m1", "t1")?;
+        let gain = littleguy_stores::skill_evals::Ending {
+            state: "gain",
+            with_mean: Some(1000),
+            without_mean: Some(500),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, gain, 11)?);
+        assert!(stores.accept_skill_draft(draft, 12)?);
+        let validated =
+            || -> Result<bool> { Ok(stores.kept_skill_evals()?[0].validated.is_some()) };
+        assert!(validated()?);
+
+        let dir = tempfile::tempdir()?;
+        let refused = add_owner_skill(
+            Some(&stores),
+            dir.path(),
+            "deploy",
+            "Ship.",
+            "1. Ship.",
+            false,
+        )?;
+        assert_eq!(refused, None);
+        assert!(!validated()?);
+        assert_eq!(stores.kept_skill_evals()?.len(), 1, "the evals stay");
+        Ok(())
+    }
+
+    /// A validation holds for the text that its run measured: an edit of
+    /// the owner or a refresh of its script sections ends it.
+    #[test]
+    fn a_validation_holds_for_the_measured_text_only() {
+        let kept = vec![littleguy_stores::skill_evals::KeptEvals {
+            name: String::from("s0"),
+            null_hypothesis: String::new(),
+            evals: String::from("[]"),
+            kept_ms: 1,
+            validated: Some(littleguy_stores::skill_evals::Validated {
+                model: String::from("m1"),
+                evals: String::from("[]"),
+                at_ms: 2,
+                text: crate::skill_evals::text_digest("d", "1. Build."),
+            }),
+        }];
+        let mut skill = shelf(1).skills.remove(0);
+        skill.body = String::from("1. Build.");
+        let same = validation_of(&kept, &skill).unwrap();
+        assert!(!same.text_changed && !same.cases_changed);
+        skill.body = String::from("1. Build. 2. Ship.");
+        assert!(validation_of(&kept, &skill).unwrap().text_changed);
+        skill.name = String::from("other");
+        assert_eq!(validation_of(&kept, &skill), None);
     }
 
     #[test]

@@ -598,6 +598,66 @@ pub struct SkillEntry {
     pub author: Option<String>,
     /// The `SKILL.md` file.
     pub path: String,
+    /// The model and the cases that last showed its gain, if a run did.
+    /// An older daemon sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated: Option<SkillValidation>,
+}
+
+/// The run that last showed the gain of a kept skill (ADR
+/// `skills-consolidate-before-accept`). The owner sees it, the model does
+/// not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillValidation {
+    /// The model of its trials.
+    pub model: String,
+    /// When it ended, in epoch milliseconds.
+    pub at_ms: i64,
+    /// Whether the kept cases differ from the cases of that run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cases_changed: bool,
+    /// Whether the text of the skill differs from the text that the run
+    /// measured, such as after an edit of the owner or a script refresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_changed: bool,
+}
+
+impl SkillValidation {
+    /// What the owner reads of `validated` when the trials run on
+    /// `current`, and whether it holds: a skill is validated only on the
+    /// model of its last gain.
+    #[must_use]
+    pub fn note(validated: Option<&Self>, current: Option<&str>) -> (String, bool) {
+        match (validated, current) {
+            (Some(validated), Some(current)) if validated.model != current => (
+                format!(
+                    "not validated on {current}: last validated on {}",
+                    validated.model
+                ),
+                false,
+            ),
+            (Some(validated), _) if validated.text_changed => (
+                format!(
+                    "not validated: its text changed since it was validated on {}",
+                    validated.model
+                ),
+                false,
+            ),
+            (Some(validated), _) => {
+                let changed = if validated.cases_changed {
+                    ", before its cases changed"
+                } else {
+                    ""
+                };
+                (
+                    format!("validated on {}{changed}", validated.model),
+                    !validated.cases_changed,
+                )
+            }
+            (None, Some(current)) => (format!("not validated on {current}"), false),
+            (None, None) => (String::from("not validated"), false),
+        }
+    }
 }
 
 /// A `SKILL.md` that does not load, and why.
@@ -792,6 +852,11 @@ pub struct EvalGate {
     pub fired: u32,
     /// The finished runs of drafts.
     pub finished: u32,
+    /// The model that the trials run on now. A kept skill whose
+    /// validation names another model is not validated on it. An older
+    /// daemon sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A skill that the assistant drafted, which waits for the owner.
@@ -2493,6 +2558,63 @@ mod tests {
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
         );
+    }
+
+    /// ADR `skills-consolidate-before-accept`, step 4: a kept skill is
+    /// validated only on the model of its last gain, and an older daemon
+    /// sends no validation.
+    #[test]
+    fn a_skill_is_validated_on_the_model_of_its_last_gain() {
+        let on = |model: &str, cases_changed| SkillValidation {
+            model: model.to_owned(),
+            at_ms: 1,
+            cases_changed,
+            text_changed: false,
+        };
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", false)), Some("m1")),
+            (String::from("validated on m1"), true)
+        );
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", false)), Some("m2")),
+            (
+                String::from("not validated on m2: last validated on m1"),
+                false
+            )
+        );
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", true)), Some("m1")),
+            (
+                String::from("validated on m1, before its cases changed"),
+                false
+            )
+        );
+        let edited = SkillValidation {
+            text_changed: true,
+            ..on("m1", false)
+        };
+        assert_eq!(
+            SkillValidation::note(Some(&edited), Some("m1")),
+            (
+                String::from("not validated: its text changed since it was validated on m1"),
+                false
+            )
+        );
+        assert_eq!(
+            SkillValidation::note(None, Some("m2")),
+            (String::from("not validated on m2"), false)
+        );
+        assert_eq!(
+            SkillValidation::note(None, None),
+            (String::from("not validated"), false)
+        );
+        let older: SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "a", "description": "b", "body": "c", "author": null, "path": "p"
+        }))
+        .unwrap();
+        assert_eq!(older.validated, None);
+        let json = serde_json::to_value(on("m1", false)).unwrap();
+        assert_eq!(json, serde_json::json!({"model": "m1", "at_ms": 1}));
     }
 
     #[test]

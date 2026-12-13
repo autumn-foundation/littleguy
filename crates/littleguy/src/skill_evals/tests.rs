@@ -109,6 +109,19 @@ async fn a_skill_that_helps_gains_and_waits_for_the_owner() {
         "the agent's folder is untouched"
     );
     assert_eq!(pass_again(&stores, dir.path()).await, Pass::Idle);
+    // The run names its model, and an accept validates the kept skill on
+    // it (ADR `skills-consolidate-before-accept`, step 4).
+    assert_eq!(run.model.as_deref(), Some("offline:littleguy-offline-1"));
+    assert!(stores.accept_skill_draft(draft, 2).unwrap());
+    let kept = stores.kept_skill_evals().unwrap();
+    let validated = kept[0].validated.as_ref().unwrap();
+    assert_eq!(validated.model, "offline:littleguy-offline-1");
+    assert_eq!(validated.evals, kept[0].evals);
+    // It validates the text that the `with` arm measured.
+    assert_eq!(
+        validated.text,
+        crate::skill_evals::text_digest("Ship the site.", "1. Build.")
+    );
 }
 
 async fn pass_again(stores: &SqliteStores, dir: &Path) -> Pass {

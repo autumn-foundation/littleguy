@@ -72,6 +72,8 @@ pub struct EvalRun {
     /// For a run of a variant, the name that it takes when the owner keeps
     /// it apart.
     pub keeps_apart_as: Option<String>,
+    /// The model that its trials measured, once it ended with a verdict.
+    pub model: Option<String>,
 }
 
 impl EvalRun {
@@ -159,6 +161,25 @@ pub struct KeptEvals {
     pub evals: String,
     /// When the accept kept them.
     pub kept_ms: i64,
+    /// The model and the cases of the last run that showed the gain of
+    /// the skill, if one did.
+    pub validated: Option<Validated>,
+}
+
+/// The run that last showed the gain of a kept skill (ADR
+/// `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Validated {
+    /// The model of its trials.
+    pub model: String,
+    /// Its eval cases, as JSON.
+    pub evals: String,
+    /// When it ended.
+    pub at_ms: i64,
+    /// The digest of the skill text that its trials measured, or empty
+    /// when the run did not say. A skill whose text has another digest now
+    /// is not validated.
+    pub text: String,
 }
 
 /// The end of a run.
@@ -179,7 +200,8 @@ const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trial
                            (SELECT d.status FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft), \
                            (SELECT NULLIF(d.proposed_name, '') FROM skill_drafts d \
-                            WHERE d.id = skill_eval_runs.draft AND d.variant_of <> '')";
+                            WHERE d.id = skill_eval_runs.draft AND d.variant_of <> ''), \
+                           model";
 
 /// The id of the newest run of each skill that keeps evals. A skill with
 /// no run of its own counts the run of its accepted draft. One run per
@@ -215,6 +237,7 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         finished_ms: row.get(13)?,
         draft_status: row.get(14)?,
         keeps_apart_as: row.get(15)?,
+        model: row.get(16)?,
     })
 }
 
@@ -624,6 +647,20 @@ impl SqliteStores {
             if !ended {
                 return Ok(false);
             }
+            // A gain of a kept skill validates it on the model of the run.
+            if ending.state == "gain" {
+                tx.execute(
+                    "UPDATE skill_evals SET \
+                     validated_model = (SELECT model FROM skill_eval_runs WHERE id = ?1), \
+                     validated_evals = (SELECT evals FROM skill_eval_runs WHERE id = ?1), \
+                     validated_text = COALESCE((SELECT text_digest FROM skill_eval_runs \
+                                                WHERE id = ?1), ''), \
+                     validated_ms = ?3 \
+                     WHERE name = (SELECT name FROM skill_eval_runs \
+                                   WHERE id = ?1 AND subject = ?2 AND model IS NOT NULL)",
+                    params![id, SKILL, now_ms],
+                )?;
+            }
             if ending.state == "no_gain" {
                 tx.execute(
                     "UPDATE skill_drafts SET status = 'no_gain' WHERE status = 'draft' \
@@ -786,6 +823,28 @@ impl SqliteStores {
         })
     }
 
+    /// Records the model that the trials of the running run `id` measure,
+    /// and the digest of the skill text of its `with` arm. A gain of the
+    /// run validates that text on that model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_eval_run_model(
+        &self,
+        id: i64,
+        model: &str,
+        text_digest: &str,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE skill_eval_runs SET model = ?2, text_digest = ?3 WHERE id = ?1",
+                params![id, model, text_digest],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The evals that the accepted skills keep, by name.
     ///
     /// # Errors
@@ -794,14 +853,23 @@ impl SqliteStores {
     pub fn kept_skill_evals(&self) -> Result<Vec<KeptEvals>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT name, null_hypothesis, evals, kept_ms FROM skill_evals ORDER BY name",
+                "SELECT name, null_hypothesis, evals, kept_ms, validated_model, validated_evals, \
+                 validated_ms, validated_text FROM skill_evals ORDER BY name",
             )?;
             let rows = statement.query_map([], |row| {
+                let model: String = row.get(4)?;
+                let at_ms: Option<i64> = row.get(6)?;
                 Ok(KeptEvals {
                     name: row.get(0)?,
                     null_hypothesis: row.get(1)?,
                     evals: row.get(2)?,
                     kept_ms: row.get(3)?,
+                    validated: at_ms.filter(|_| !model.is_empty()).map(|at_ms| Validated {
+                        model,
+                        evals: row.get(5).unwrap_or_default(),
+                        at_ms,
+                        text: row.get(7).unwrap_or_default(),
+                    }),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1110,6 +1178,127 @@ mod tests {
         assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
         assert_eq!(stores.requeue_running_eval_runs().unwrap(), 1);
         assert_eq!(stores.eval_run_trials(run.id).unwrap().len(), 1);
+    }
+
+    /// ADR `skills-consolidate-before-accept`, step 4: a kept skill names
+    /// the model and the cases that last showed its gain.
+    #[test]
+    fn a_gain_validates_the_kept_skill_on_its_model() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let finish = |model: &str, ending: Ending<'_>, at: i64| {
+            let run = stores.next_eval_run().unwrap().unwrap();
+            assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+            stores.set_eval_run_model(run.id, model, "t1").unwrap();
+            assert!(stores.finish_eval_run(run.id, ending, at).unwrap());
+        };
+        let validated = || {
+            stores.kept_skill_evals().unwrap()[0]
+                .validated
+                .as_ref()
+                .map(|validated| (validated.model.clone(), validated.at_ms))
+        };
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        finish("m1", gain(), 11);
+        assert!(stores.accept_skill_draft(draft, 12).unwrap());
+        assert_eq!(validated(), Some((String::from("m1"), 11)));
+        let kept = &stores.kept_skill_evals().unwrap()[0];
+        assert_eq!(kept.validated.as_ref().unwrap().evals, kept.evals);
+        assert_eq!(kept.validated.as_ref().unwrap().text, "t1");
+
+        // A re-run on a new model that shows the gain validates it there.
+        stores
+            .queue_skill_reruns(Some("deploy"), "model changed", 20)
+            .unwrap();
+        finish("m2", gain(), 21);
+        assert_eq!(validated(), Some((String::from("m2"), 21)));
+        // One that does not keeps the old validation, so the skill reads
+        // as not validated on the new model.
+        stores
+            .queue_skill_reruns(Some("deploy"), "model changed", 30)
+            .unwrap();
+        let no_gain = Ending {
+            state: "no_gain",
+            ..gain()
+        };
+        finish("m3", no_gain, 31);
+        assert_eq!(validated(), Some((String::from("m2"), 21)));
+
+        // A revision accepted with no gain of its own drops the validation
+        // of the text that it replaces.
+        let revision = stores
+            .add_skill_draft("r", "deploy", "Ship.", "1. Build. 2. Test.", evals(), 40)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        assert!(stores.finish_eval_run(run.id, gain(), 41).unwrap());
+        assert!(stores.accept_skill_draft(revision, 42).unwrap());
+        assert_eq!(validated(), None, "a gain with no model validates nothing");
+
+        // A new text of the owner drops the validation and keeps the evals.
+        stores
+            .queue_skill_reruns(Some("deploy"), "model changed", 50)
+            .unwrap();
+        finish("m4", gain(), 51);
+        assert_eq!(validated(), Some((String::from("m4"), 51)));
+        assert!(stores.forget_skill_validation("deploy").unwrap());
+        assert_eq!(validated(), None);
+        assert!(!stores.forget_skill_validation("deploy").unwrap());
+        assert_eq!(stores.kept_skill_evals().unwrap().len(), 1);
+    }
+
+    /// A gain of an older revision of a draft, or one that a later no-gain
+    /// follows, never validates the text that the owner accepts.
+    #[test]
+    fn only_the_last_verdict_of_the_current_text_validates() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let finish = |model: &str, ending: Ending<'_>, at: i64| {
+            let run = stores.next_eval_run().unwrap().unwrap();
+            assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+            stores.set_eval_run_model(run.id, model, "t1").unwrap();
+            assert!(stores.finish_eval_run(run.id, ending, at).unwrap());
+        };
+        let validated = || {
+            stores.kept_skill_evals().unwrap()[0]
+                .validated
+                .as_ref()
+                .map(|validated| validated.model.clone())
+        };
+        let no_gain = || Ending {
+            state: "no_gain",
+            ..gain()
+        };
+        let draft = stores
+            .add_skill_draft("k1", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        finish("m1", gain(), 11);
+        // The revision keeps the id of the draft, and its run shows no gain.
+        let revised = stores
+            .add_skill_draft("k2", "deploy", "Ship.", "1. Build. 2. Ship.", evals(), 20)
+            .unwrap();
+        assert_eq!(revised, draft);
+        finish("m1", no_gain(), 21);
+        assert!(stores.accept_skill_draft(draft, 22).unwrap());
+        assert_eq!(validated(), None);
+
+        // A revision whose run has not ended yet is not validated by the
+        // gain of the text before it.
+        let other = stores
+            .add_skill_draft("k3", "digest", "Sum.", "1. Read.", evals(), 30)
+            .unwrap();
+        finish("m1", gain(), 31);
+        stores
+            .add_skill_draft("k4", "digest", "Sum.", "1. Read. 2. Sum.", evals(), 40)
+            .unwrap();
+        assert!(stores.accept_skill_draft(other, 41).unwrap());
+        let digest = stores
+            .kept_skill_evals()
+            .unwrap()
+            .into_iter()
+            .find(|kept| kept.name == "digest")
+            .unwrap();
+        assert!(digest.validated.is_none());
     }
 
     #[test]

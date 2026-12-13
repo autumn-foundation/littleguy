@@ -612,6 +612,8 @@ impl Kit {
             stores: self.stores()?,
             runtime,
             dir: self.scripts_dir.clone(),
+            #[cfg(feature = "skills")]
+            skills: self.skills_dir.clone(),
         })))
     }
 

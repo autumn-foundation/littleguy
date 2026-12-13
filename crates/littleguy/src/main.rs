@@ -111,6 +111,8 @@ mod research;
 mod runlog;
 mod same_tools;
 mod sandbox;
+#[cfg(all(feature = "skills", feature = "scripts"))]
+mod script_docs;
 #[cfg(feature = "scripts")]
 mod scripts;
 #[cfg(feature = "skill-catalog")]

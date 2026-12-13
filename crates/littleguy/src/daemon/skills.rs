@@ -440,7 +440,15 @@ pub(super) fn write_draft(
         }
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
-    skills::write(dir, &found.name, &found.description, &found.body, author)?;
+    // A script may have changed since the draft: its sections say what
+    // run_script enforces at the accept.
+    #[cfg(feature = "scripts")]
+    let body = crate::script_docs::fill(&found.body, &|name| {
+        crate::script_docs::doc_of(stores, name)
+    });
+    #[cfg(not(feature = "scripts"))]
+    let body = found.body.clone();
+    skills::write(dir, &found.name, &found.description, &body, author)?;
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
 }

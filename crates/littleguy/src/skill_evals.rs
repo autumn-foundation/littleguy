@@ -1163,12 +1163,17 @@ impl Drop for Arms {
     }
 }
 
-/// A new private folder `<prefix>-<pid>-<nanos>` under the temp folder.
+/// A new private folder `<prefix>-<pid>-<nanos>-<count>` under the temp
+/// folder.
 fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+    // Two passes in one process can read the same clock tick, as parallel
+    // tests on a coarse clock do. The count keeps their folders apart.
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{made}", std::process::id()));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

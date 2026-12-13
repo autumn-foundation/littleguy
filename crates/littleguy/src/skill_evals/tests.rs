@@ -1038,3 +1038,16 @@ async fn a_pass_vets_script_drafts_and_added_texts_once() {
         .unwrap();
     assert!(stores.next_queued_vet().unwrap().is_some());
 }
+
+/// Two arms made at once never share a folder, even on one clock tick.
+#[test]
+fn two_fresh_folders_never_collide() {
+    let dirs: Vec<std::path::PathBuf> = (0..64)
+        .map(|_| super::fresh_dir("lg-evals-test").unwrap())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
+    assert_eq!(unique.len(), dirs.len());
+    for dir in dirs {
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

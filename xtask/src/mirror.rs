@@ -1,12 +1,13 @@
 //! `cargo xtask mirror`: check that each Verus mirror body matches the Rust
 //! kernel that it claims to mirror.
 //!
-//! `formal/verus/src/<name>.rs` mirrors `crates/littleguy-core/src/<name>.rs`.
-//! A body that the two files share sits between `// mirror-begin <key>` and
-//! `// mirror-end <key>`. Verus proves the mirror, and the doc comment of each
-//! kernel says the mirror is the kernel -- but until this command nothing
-//! compared the two. A change to a kernel left the proof true of a body that
-//! no longer ships, and `cargo xtask verus` still passed.
+//! Each `// mirror: <path> <key>` line names the kernel file that holds the
+//! body; the mirror file need not have the same name. A body that the two
+//! files share sits between `// mirror-begin <key>` and `// mirror-end <key>`.
+//! Verus proves the mirror, and the doc comment of each kernel says the
+//! mirror is the kernel -- but until this command nothing compared the two.
+//! A change to a kernel left the proof true of a body that no longer ships,
+//! and `cargo xtask verus` still passed.
 //!
 //! A block with no key after `mirror-begin` is keyed by the empty string, so
 //! an unkeyed pair matches its own counterpart.
@@ -67,6 +68,15 @@ pub fn bodies(text: &str) -> BTreeMap<String, String> {
     bodies
 }
 
+/// The kernel path named by the mirror's `// mirror:` lines.
+fn kernel_of(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("// mirror:")
+            .and_then(|rest| rest.split_whitespace().next())
+    })
+}
+
 /// The `.rs` files of `dir`, in order, or `None` when it cannot be read.
 fn rust_files(dir: &Path) -> Option<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -107,9 +117,16 @@ pub fn check(root: &Path) -> Result<()> {
         if mirrored.is_empty() {
             continue;
         }
-        let kernel = kernels.join(file_name);
+        let Some(kernel) = kernel_of(&mirror_text) else {
+            bail!("{} names no kernel in a // mirror: line", mirror.display());
+        };
+        let kernel = root.join(kernel);
         let Some(kernel_text) = text_of(&kernel) else {
-            bail!("{} mirrors {}, which is missing", mirror.display(), kernel.display());
+            bail!(
+                "{} mirrors {}, which is missing",
+                mirror.display(),
+                kernel.display()
+            );
         };
         let shipped = bodies(&kernel_text);
         for (key, want) in &mirrored {
@@ -163,6 +180,19 @@ mod tests {
     fn an_unkeyed_block_is_keyed_by_the_empty_string() {
         let text = "// mirror-begin\nif !enabled {\n// mirror-end\n";
         assert_eq!(bodies(text).get("").map(String::as_str), Some("if !enabled {"));
+    }
+
+    #[test]
+    fn a_mirror_can_live_under_another_name() {
+        let text = "// mirror: crates/littleguy-core/src/conflict.rs needs_call\n";
+        assert_eq!(kernel_of(text), Some("crates/littleguy-core/src/conflict.rs"));
+    }
+
+    #[test]
+    fn the_repository_mirrors_match() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let result = check(&root);
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

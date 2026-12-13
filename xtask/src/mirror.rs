@@ -37,22 +37,40 @@ fn words_of(line: &str) -> impl Iterator<Item = &str> {
 /// space.
 ///
 /// Two bodies match when their words match, so indentation, a comment and a
-/// line break make no difference. A block that is opened and never closed is
-/// not a body, so it cannot match.
-#[must_use]
-pub fn bodies(text: &str) -> BTreeMap<String, String> {
+/// line break make no difference.
+///
+/// # Errors
+///
+/// A block that opens inside another, a block that is never closed, an end
+/// with no open block, an end that names another key and a key used twice
+/// are each an error. Dropped silently, such a block would leave its kernel
+/// out of the check.
+pub fn bodies(text: &str) -> Result<BTreeMap<String, String>> {
     let mut bodies = BTreeMap::new();
     let mut open: Option<(String, Vec<&str>)> = None;
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix(BEGIN) {
             let key = rest.split_whitespace().next().unwrap_or("");
+            if let Some((outer, _)) = &open {
+                bail!(
+                    "line {number}: mirror-begin {key} opens inside mirror-begin {outer}, which has no mirror-end"
+                );
+            }
             open = Some((key.to_string(), Vec::new()));
             continue;
         }
-        if trimmed.starts_with(END) {
-            if let Some((key, body)) = open.take() {
-                bodies.insert(key, body.join(" "));
+        if let Some(rest) = trimmed.strip_prefix(END) {
+            let key = rest.split_whitespace().next().unwrap_or("");
+            let Some((opened, body)) = open.take() else {
+                bail!("line {number}: mirror-end {key} closes no block");
+            };
+            if key != opened {
+                bail!("line {number}: mirror-end {key} closes mirror-begin {opened}");
+            }
+            if bodies.insert(opened.clone(), body.join(" ")).is_some() {
+                bail!("line {number}: mirror-begin {opened} comes twice");
             }
             continue;
         }
@@ -60,7 +78,10 @@ pub fn bodies(text: &str) -> BTreeMap<String, String> {
             body.extend(words_of(line));
         }
     }
-    bodies
+    if let Some((key, _)) = open {
+        bail!("mirror-begin {key} has no mirror-end");
+    }
+    Ok(bodies)
 }
 
 /// The kernel path named by the mirror's `// mirror:` lines.
@@ -107,7 +128,8 @@ pub fn check(root: &Path) -> Result<()> {
         let Some(mirror_text) = text_of(&mirror) else {
             bail!("cannot read {}", mirror.display());
         };
-        let mirrored = bodies(&mirror_text);
+        let mirrored =
+            bodies(&mirror_text).map_err(|error| anyhow!("{}: {error}", mirror.display()))?;
         if mirrored.is_empty() {
             continue;
         }
@@ -122,7 +144,8 @@ pub fn check(root: &Path) -> Result<()> {
                 kernel.display()
             );
         };
-        let shipped = bodies(&kernel_text);
+        let shipped =
+            bodies(&kernel_text).map_err(|error| anyhow!("{}: {error}", kernel.display()))?;
         for (key, want) in &mirrored {
             let shown = if key.is_empty() { "(unkeyed)" } else { key };
             if !shipped.contains_key(key) {
@@ -156,28 +179,31 @@ mod tests {
     #[test]
     fn a_body_is_the_words_between_its_markers() {
         let text = "fn f() {\n    // mirror-begin g\n    a  ||  b\n    // mirror-end g\n}\n";
-        assert_eq!(bodies(text).get("g").map(String::as_str), Some("a || b"));
+        assert_eq!(
+            bodies(text).unwrap().get("g").map(String::as_str),
+            Some("a || b")
+        );
     }
 
     #[test]
     fn indentation_and_a_comment_do_not_change_a_body() {
         let left = "// mirror-begin g\n  (97 <= b && b <= 122) || b == 45\n// mirror-end g\n";
         let right = "    // mirror-begin g\n        (97 <= b && b <= 122) || b == 45 // the letters\n    // mirror-end g\n";
-        assert_eq!(bodies(left), bodies(right));
+        assert_eq!(bodies(left).unwrap(), bodies(right).unwrap());
     }
 
     #[test]
     fn a_changed_body_is_a_different_body() {
         let left = "// mirror-begin g\nb == 45\n// mirror-end g\n";
         let right = "// mirror-begin g\nb == 46\n// mirror-end g\n";
-        assert_ne!(bodies(left), bodies(right));
+        assert_ne!(bodies(left).unwrap(), bodies(right).unwrap());
     }
 
     #[test]
     fn an_unkeyed_block_is_keyed_by_the_empty_string() {
         let text = "// mirror-begin\nif !enabled {\n// mirror-end\n";
         assert_eq!(
-            bodies(text).get("").map(String::as_str),
+            bodies(text).unwrap().get("").map(String::as_str),
             Some("if !enabled {")
         );
     }
@@ -216,7 +242,28 @@ mod tests {
     }
 
     #[test]
-    fn an_unclosed_block_is_not_a_body() {
-        assert!(bodies("// mirror-begin g\nb == 45\n").is_empty());
+    fn a_broken_block_fails_the_check() {
+        // A missing mirror-end once dropped its block, and its kernel
+        // escaped the check.
+        let cases = [
+            ("// mirror-begin g\nb == 45\n", "has no mirror-end"),
+            (
+                "// mirror-begin g\na\n// mirror-begin h\nb\n// mirror-end h\n",
+                "opens inside",
+            ),
+            ("a\n// mirror-end g\n", "closes no block"),
+            (
+                "// mirror-begin g\na\n// mirror-end h\n",
+                "closes mirror-begin g",
+            ),
+            (
+                "// mirror-begin g\na\n// mirror-end g\n// mirror-begin g\nb\n// mirror-end g\n",
+                "comes twice",
+            ),
+        ];
+        for (text, why) in cases {
+            let error = bodies(text).expect_err(why).to_string();
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
 }

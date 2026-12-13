@@ -221,10 +221,9 @@
 //! the mask of old tool results also moves inside a long op. 0 turns that
 //! off.
 //!
-//! `[model] window` gives the window of the main model in tokens. With no
-//! `max_request_bytes`, the request cap is three bytes for each token of
-//! the window. With no key, lg finds the window in the model list of
-//! OpenRouter or in its own table.
+//! With no `max_request_bytes`, the request cap is three bytes for each
+//! token of the window of the main model. lg finds the window in the model
+//! list of OpenRouter or in its own table. No key sets it.
 //!
 //! The `[research]` section gives the assistant the `sweep` tool (ADR
 //! 0044). One call reads many sources, each in its own read-only `research`
@@ -384,9 +383,6 @@ pub enum ConfigError {
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
     ModelName(&'static str),
-    /// The window of the model is zero tokens.
-    #[error("model.window must be at least 1 token. Remove the key to look the window up")]
-    ModelWindow,
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
@@ -1416,12 +1412,11 @@ pub struct ModelConfig {
     /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
     /// OpenRouter, only.
     pub prefix_cache_ttl: Option<ModelCacheTtl>,
-    /// The context window of the main model, in tokens. With no
-    /// `max_request_bytes`, the request cap is three bytes for each token
-    /// (ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model
-    /// list of OpenRouter, then the table of lg. A model with no known
-    /// window keeps the engine cap of 2 MiB.
-    #[schemars(range(min = 1))]
+    /// A retired key. It once set the window of the main model. A wrong
+    /// value turned compaction off, and the window is a fact of the model.
+    /// lg still reads it, so an old config starts, but only warns. The
+    /// schema leaves it out, so no form shows it.
+    #[schemars(skip)]
     pub window: Option<u64>,
 }
 
@@ -1474,9 +1469,6 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         && !(1..=crate::batch_wait::MAX_WAIT_MINUTES).contains(&minutes)
     {
         return Err(ConfigError::BatchWait(minutes));
-    }
-    if raw.window == Some(0) {
-        return Err(ConfigError::ModelWindow);
     }
     Ok(ModelConfig {
         name: raw.name.map(|name| name.trim().to_owned()),
@@ -6774,13 +6766,17 @@ mod tests {
     }
 
     #[test]
-    fn the_window_of_the_model_is_read() {
-        let set = Config::parse("owner = \"mark\"\n[model]\nwindow = 128000").unwrap();
-        assert_eq!(set.model.window, Some(128_000));
-        assert!(matches!(
-            Config::parse("owner = \"mark\"\n[model]\nwindow = 0"),
-            Err(ConfigError::ModelWindow)
-        ));
+    fn a_retired_model_window_still_parses() {
+        // An old config with the key, even a wrong value, still starts.
+        for value in [0, 1, 128_000] {
+            let set = Config::parse(&format!("owner = \"mark\"\n[model]\nwindow = {value}"));
+            assert_eq!(set.unwrap().model.window, Some(value));
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(ModelConfig)).unwrap();
+        assert!(
+            schema["properties"].get("window").is_none(),
+            "no form shows it"
+        );
     }
 
     #[test]

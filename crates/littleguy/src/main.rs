@@ -2089,8 +2089,9 @@ async fn shared_extras(
 }
 
 /// The window of the main model of `args` (ADR
-/// `the-window-of-the-model-bounds-the-op`): `[model] window`, the model
-/// list of OpenRouter, kept beside `db`, or the table of lg.
+/// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
+/// kept beside `db`, the table of lg, or the default window. A retired
+/// `[model] window` key only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(
@@ -2109,8 +2110,15 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
         ),
         _ => args.model_name.as_deref(),
     };
+    if let Some(key) = config.model.window {
+        tracing::warn!(
+            window = key,
+            "[model] window is retired and lg ignores it. The window comes from the model. \
+             Remove the key"
+        );
+    }
     #[cfg(feature = "openai")]
-    let listed = if config.model.window.is_none() && args.model == ModelChoice::OpenRouter {
+    let listed = if args.model == ModelChoice::OpenRouter {
         window::openrouter_list(db.parent()).await
     } else {
         None
@@ -2119,18 +2127,13 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
     let listed: Option<std::collections::HashMap<String, u64>> = None;
     #[cfg(not(feature = "openai"))]
     let _ = db;
-    let found = window::resolve(config.model.window, name, listed.as_ref());
+    // The offline model has no name and no window. Any named model has one.
+    let found = name.map(|_| window::resolve_or_default(name, listed.as_ref()));
     if let Some(found) = found {
         tracing::info!(
             tokens = found.tokens,
             source = found.source.name(),
             "the window of the model"
-        );
-    } else {
-        tracing::warn!(
-            model = name.unwrap_or("none"),
-            "the window of the model is not known, so the engine cap of 2 MiB stays. \
-             Set [model] window"
         );
     }
     found

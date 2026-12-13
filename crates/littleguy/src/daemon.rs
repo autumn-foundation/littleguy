@@ -758,7 +758,12 @@ fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
         AgentStop::TokensExhausted | AgentStop::BudgetExceeded => {
             String::from("I ran out of my token budget")
         }
-        AgentStop::TranscriptFull => String::from("the conversation got too long"),
+        // With compaction on, a reset makes room first. So this stop means
+        // that compaction is off, or that no reset frees enough room.
+        AgentStop::TranscriptFull => String::from(
+            "the conversation got too long, and I could not make room for it. \
+             Check that compaction is on, or start a new conversation",
+        ),
         AgentStop::LoopDetected => String::from("I kept making the same tool calls"),
         AgentStop::OutputCapped => String::from("my answer hit the output limit"),
         AgentStop::ReplyTooLarge => String::from("my answer was too large to send"),

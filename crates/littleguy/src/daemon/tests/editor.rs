@@ -373,9 +373,13 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
 }
 
 /// Reads a file of the editor twice, whatever the first read gives, then
-/// answers. It keeps each tool result that it reads.
+/// answers. It keeps the roles of each request it reads, and the tool
+/// results of the request that ends the op.
 #[derive(Debug, Default)]
 struct Stubborn {
+    /// The roles of each request, in order. A failure prints them.
+    seen: std::sync::Mutex<Vec<Vec<ChatRole>>>,
+    /// Each tool result of the last request, wherever it stands in it.
     results: std::sync::Mutex<Vec<String>>,
 }
 
@@ -389,10 +393,23 @@ impl AgentModel for Stubborn {
             .iter()
             .filter(|message| message.role == ChatRole::Tool)
             .count();
-        if let Some(last) = request.messages.last()
-            && last.role == ChatRole::Tool
-        {
-            self.results.lock().unwrap().push(format!("{last:?}"));
+        self.seen.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|message| message.role)
+                .collect(),
+        );
+        // The window can hold a message after the tool results, so the
+        // results come from the whole request that ends the op, not from
+        // its last message.
+        if tools >= 2 {
+            *self.results.lock().unwrap() = request
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Tool)
+                .map(|message| format!("{message:?}"))
+                .collect();
         }
         let (content, stop_reason) = if tools >= 2 {
             (
@@ -488,8 +505,9 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
         matches!(&answer, Response::Reply { text, .. } if text == "Stopped."),
         "{answer:?}"
     );
+    let seen = model.seen.lock().unwrap().clone();
     let results = model.results.lock().unwrap().clone();
-    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
     for result in &results {
         assert!(result.contains("stopped this op"), "{result}");
     }

@@ -11,7 +11,7 @@ Mark merged the design and said to build it (2026-12-11). Built: step 1
 (#291), step 2 (#295), step 3 (the owner hook streams the editor kinds,
 `lg-acp` reaches zerg, and the release ships it; zerg#167), step 4
 (`editor_run` behind `[editor] run`), step 5 (`editor_stop`; see "Stop"
-below).
+below), step 6 (`lg acp --run`; see "A fresh assistant").
 
 ## Context
 
@@ -300,6 +300,21 @@ The SQLite engine takes a signal only between drives, so the interrupt
 cannot reach a model turn that runs. The model may still write one more
 turn. An engine handle that stages a signal during a drive would stop the
 op before that turn. That is an engine ask (autumn-harvest#3102). lg adopts it at an upgrade.
+
+## A fresh assistant
+
+`lg acp --run` gives each session a fresh assistant at its first prompt.
+The bridge takes an opener (`Bridge::fresh`), and each session keeps
+what it opened. A session opens the daemon as `lg run` does, on a fresh
+database in a private temp folder, and runs its loop on a socket in that
+folder. The bridge reaches it as it reaches `lg serve`. So an editor
+call still takes the `editor_answer` hop, over a local socket, and
+streams, approvals and stops work as they do with `lg serve`. This
+reuses the whole daemon instead of a second path for the editor tools.
+The setup reads and checks the config once, at the start, so a bad
+config fails the start and not the first prompt. `--db` is refused, and
+`LG_DB` does not apply. The folder and the loop go with the session when
+the bridge ends.
 
 ## Build order
 

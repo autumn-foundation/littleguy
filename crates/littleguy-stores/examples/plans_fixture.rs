@@ -21,7 +21,7 @@
 use std::process::ExitCode;
 
 use littleguy_stores::SqliteStores;
-use littleguy_stores::plans::MAX_OPEN_IDEAS;
+use littleguy_stores::plans::{MAX_ACTIVE_GOALS, MAX_OPEN_IDEAS, MAX_PROPOSED_GOALS};
 
 /// The research notes of each idea, in a fixed cycle.
 const IDEA_NOTES: [u32; 12] = [1, 2, 3, 1, 8, 2, 1, 25, 4, 1, 2, 12];
@@ -104,6 +104,11 @@ fn goals(
     open_ideas: &[i64],
     clock: &mut Clock,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The store keeps at most `MAX_PROPOSED_GOALS` waiting and
+    // `MAX_ACTIVE_GOALS` active, the next one included. Short of each cap, a
+    // long history declines or finishes the goal, so the next one fits.
+    let mut waiting = 0;
+    let mut active = 0;
     for n in 0..count {
         let every = (n % 5 != 0).then_some(86_400);
         // A goal promotes its idea, so each open idea seeds one goal at most.
@@ -119,9 +124,14 @@ fn goals(
             idea,
             clock.tick(),
         )?;
+        let wait = n % 8 == 3 && waiting + 1 < MAX_PROPOSED_GOALS;
+        let stay = matches!(n % 8, 0..=2) && active + 1 < MAX_ACTIVE_GOALS;
         match n % 8 {
-            3 => continue,
-            6 => {
+            3 if wait => {
+                waiting += 1;
+                continue;
+            }
+            3 | 6 => {
                 stores.decline_goal(id)?;
                 continue;
             }
@@ -139,7 +149,8 @@ fn goals(
             )?;
         }
         match n % 8 {
-            4 | 5 => stores.goal_progress(
+            0..=2 if stay => active += 1,
+            0..=2 | 4 | 5 => stores.goal_progress(
                 &format!("goal-{n}-end"),
                 id,
                 &format!("Goal {n} is done."),

@@ -194,8 +194,10 @@ Step 2 for scripts and adds (2026-12-13):
 - The eval task vets each waiting script draft that has no vet of its
   current text, at the start of each pass. Scripts have no evals, so this
   is the only work of a pass for them.
-- The council takes a script draft only after a vet of its newest text that
-  does not flag, when the vet is on. A flagged script draft counts for the
+- The council takes a script draft only after a vet of its current text that
+  does not flag, when the vet is on. The pass records the verdict on the
+  draft (`script_drafts.vet_verdict`) only while the draft holds the text
+  that it vetted, and a revision clears it. A flagged script draft counts for the
   owner. Its plain Accept is hidden, and the only accept is the form that
   names each flag (`AcceptScript.clear_flags`). `lg script accept` asks for
   `accept flagged`.

@@ -588,7 +588,12 @@ fn render_skills(
                 );
                 format!(" ({note})")
             });
-            format!("{}: {}{validated}", skill.name, skill.description)
+            format!(
+                "{}: {}{validated}{}",
+                skill.name,
+                skill.description,
+                vet_words(skill.vet.as_ref())
+            )
         })
         .collect();
     lines.extend(
@@ -1492,6 +1497,16 @@ mod tests {
         );
         assert_eq!(vet_words(Some(&vet("note", &[]))), " · vet note");
         assert_eq!(vet_words(None), "");
+        // A kept skill shows its vet too: an add is never refused.
+        let skill: SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "deploy", "description": "Ship.", "body": "b", "path": "p",
+            "vet": {"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            render_skills(&[skill], &[], &[], None),
+            "deploy: Ship. · vet flag: reads_secret@3"
+        );
     }
 
     #[test]

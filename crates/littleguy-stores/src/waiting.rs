@@ -26,8 +26,8 @@ pub struct CouncilKinds {
     /// Goals from a run that read outside text, too.
     pub tainted_goals: bool,
     /// Whether a script draft waits for its vet: the council then takes
-    /// it only after a vet of its newest text that does not flag (ADR
-    /// `a-skill-is-vetted-for-its-use`).
+    /// it only after a vet of its current text that does not flag (ADR
+    /// `a-skill-is-vetted-for-its-use`). A revision clears the vet.
     pub vetted_scripts: bool,
 }
 
@@ -85,7 +85,7 @@ impl Waiting {
 /// The drafts of `table` and `kind` that wait for the owner. With `council`,
 /// a draft with no mark or a clean undecided one is the council's.
 /// The script drafts that wait for the owner. With `vetted`, a draft
-/// whose newest text the vet flagged waits for the owner, since the
+/// whose current text the vet flagged waits for the owner, since the
 /// council never takes it (ADR `a-skill-is-vetted-for-its-use`).
 fn script_drafts(
     conn: &rusqlite::Connection,
@@ -97,9 +97,7 @@ fn script_drafts(
          LEFT JOIN council_marks m ON m.kind = 'script' AND m.item = d.id \
          WHERE d.status = 'draft' \
          AND NOT (?1 AND (m.item IS NULL OR (m.tainted = 0 AND m.decided = 0)) \
-           AND NOT (?2 AND COALESCE((SELECT v.verdict FROM skill_vets v \
-             WHERE v.subject = 'script' AND v.draft = d.id AND v.at_ms >= d.created_ms \
-             ORDER BY v.id DESC LIMIT 1), '') = 'flag'))",
+           AND NOT (?2 AND COALESCE(d.vet_verdict, '') = 'flag'))",
         params![council, vetted],
         |row| row.get(0),
     )

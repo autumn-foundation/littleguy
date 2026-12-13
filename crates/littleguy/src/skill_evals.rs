@@ -831,7 +831,7 @@ async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i6
     #[cfg(feature = "scripts")]
     for draft in stores.script_drafts()? {
         let subject = crate::skill_vet::Subject::of_script_draft(&draft);
-        vet_kept_or_new(
+        let (verdict, _) = vet_kept_or_new(
             stores,
             settings,
             littleguy_stores::skill_vets::SCRIPT,
@@ -841,6 +841,10 @@ async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i6
             now,
         )
         .await?;
+        // The council reads this verdict. A revision during the call
+        // cleared it, and the text no longer matches, so nothing is
+        // recorded and the next pass vets the new text.
+        stores.set_script_vet(&draft, &verdict)?;
     }
     while let Some(queued) = stores.next_queued_vet()? {
         let subject = crate::skill_vet::Subject {

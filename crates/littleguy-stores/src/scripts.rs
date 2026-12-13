@@ -189,7 +189,8 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE script_drafts SET runtime = ?1, description = ?2, code = ?3, \
-                     created_ms = ?4, key = ?5, usage = ?7, purpose = ?8 WHERE id = ?6",
+                     created_ms = ?4, key = ?5, usage = ?7, purpose = ?8, vet_verdict = NULL \
+                     WHERE id = ?6",
                     params![runtime, description, code, now_ms, key, id, usage, purpose],
                 )?;
                 // New code needs a new mark, as for a skill draft: the op
@@ -227,6 +228,33 @@ impl SqliteStores {
             )?;
             Ok(Ok(tx.last_insert_rowid()))
         })?
+    }
+
+    /// Records `verdict` as the vet of the waiting draft `draft`, only
+    /// while the draft still holds the text that was vetted (ADR
+    /// `a-skill-is-vetted-for-its-use`). A revision clears the verdict, so
+    /// a vet that ends after a revision records nothing. The council reads
+    /// this verdict. Returns whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_script_vet(&self, draft: &ScriptDraft, verdict: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE script_drafts SET vet_verdict = ?1 WHERE id = ?2 AND status = 'draft' \
+                 AND name = ?3 AND description = ?4 AND code = ?5 AND purpose = ?6 \
+                 AND vet_verdict IS NOT ?1",
+                params![
+                    verdict,
+                    draft.id,
+                    draft.name,
+                    draft.description,
+                    draft.code,
+                    draft.purpose
+                ],
+            )? == 1)
+        })
     }
 
     /// The drafts that wait, oldest first.
@@ -662,5 +690,47 @@ mod tests {
         let runs = stores.script_runs(u32::MAX).unwrap();
         assert_eq!(i64::try_from(runs.len()).unwrap(), MAX_RUNS);
         assert_eq!(runs[0].at_ms, MAX_RUNS);
+    }
+
+    /// The vet verdict holds only for the text that was vetted. A
+    /// revision clears it, and a vet of the old text records nothing (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_revision_clears_the_vet_and_a_late_vet_records_nothing() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        let vetted = ScriptDraft {
+            id,
+            ..draft("walk", "echo 1")
+        };
+        let kinds = crate::waiting::CouncilKinds {
+            scripts: true,
+            vetted_scripts: true,
+            ..crate::waiting::CouncilKinds::default()
+        };
+        assert!(stores.set_script_vet(&vetted, "flag").unwrap());
+        assert!(
+            !stores.set_script_vet(&vetted, "flag").unwrap(),
+            "no change"
+        );
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            1,
+            "a flag waits for the owner"
+        );
+        stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 2)
+            .unwrap();
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            0,
+            "the revision waits for its vet"
+        );
+        assert!(
+            !stores.set_script_vet(&vetted, "clear").unwrap(),
+            "a vet of the old text records nothing"
+        );
     }
 }

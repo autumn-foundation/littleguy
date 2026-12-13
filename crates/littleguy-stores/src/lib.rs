@@ -416,7 +416,8 @@ CREATE TABLE IF NOT EXISTS script_drafts (
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
     usage       TEXT NOT NULL DEFAULT '',
-    purpose     TEXT NOT NULL DEFAULT ''
+    purpose     TEXT NOT NULL DEFAULT '',
+    vet_verdict TEXT
 );
 CREATE TABLE IF NOT EXISTS scripts (
     name        TEXT PRIMARY KEY,
@@ -1263,6 +1264,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 26 (ADR `a-skill-is-vetted-for-its-use`): the task that a
     // script draft serves.
     ("script_drafts", "purpose", "TEXT NOT NULL DEFAULT ''"),
+    ("script_drafts", "vet_verdict", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

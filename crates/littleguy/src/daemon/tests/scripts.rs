@@ -377,9 +377,10 @@ async fn a_flagged_script_waits_for_the_owner_who_names_each_flag() {
             prompt: crate::skill_vet::PROMPT,
             model: "m",
             usage: None,
-            at_ms: i64::MAX,
+            at_ms: 2,
         })
         .unwrap();
+    assert!(stores.set_script_vet(&draft, "flag").unwrap());
     assert_eq!(
         daemon.waiting().unwrap().scripts,
         1,

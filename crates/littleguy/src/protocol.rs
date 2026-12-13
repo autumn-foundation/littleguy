@@ -458,6 +458,11 @@ pub enum Request {
         /// Accept it without a gain.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         anyway: bool,
+        /// The flags of the vet that the owner clears, by label, such as
+        /// `reads_secret@3` (ADR `a-skill-is-vetted-for-its-use`). A
+        /// flagged draft is accepted only when this names each flag.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clear_flags: Vec<String>,
     },
     /// Run the kept evals of the accepted skill `skill` again, or of every
     /// skill that keeps evals when it is `None`, for `reason`, such as
@@ -908,6 +913,60 @@ pub struct SkillDraftEntry {
     /// section.
     #[serde(default)]
     pub variant_diff: Vec<SectionChange>,
+    /// The vet of the draft as it reads now (ADR
+    /// `a-skill-is-vetted-for-its-use`). `None` before it ran, and from
+    /// an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
+}
+
+/// The vet of a draft (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetEntry {
+    /// `clear`, `note` or `flag`.
+    pub verdict: String,
+    /// Each operation that the rules listed, then each that the model
+    /// added, with the answer of the model.
+    #[serde(default)]
+    pub ops: Vec<VetOpEntry>,
+    /// The label of each operation that flags. An accept names each one.
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Why the vet flagged with no usable answer, such as a failed call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The model of the vet call, or empty when no call ran.
+    #[serde(default)]
+    pub model: String,
+    /// When the vet ran, in epoch milliseconds.
+    pub at_ms: i64,
+}
+
+/// One operation of a vet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetOpEntry {
+    /// The kind, such as `reads_secret`.
+    pub kind: String,
+    /// The line of the vetted text: its description, then its body.
+    pub line: usize,
+    /// The words that the rule matched, or that the model named.
+    pub matched: String,
+    /// Whether the model added it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
+    /// `low`, `medium` or `high`, or `None` when the model gave no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Why the declared use needs it, in the words of the model.
+    #[serde(default)]
+    pub justification: String,
+    /// Whether the justification names the declared task.
+    #[serde(default)]
+    pub specific: bool,
+    /// Whether it flags: no answer, a committed high, or no specific
+    /// justification.
+    #[serde(default)]
+    pub flags: bool,
 }
 
 /// One section of a skill, compared with the same section of another.
@@ -2518,6 +2577,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: 2,
                     anyway: false,
+                    clear_flags: Vec::new(),
                 },
                 serde_json::json!({"kind": "accept_skill", "draft": 2}),
             ),
@@ -2525,6 +2585,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: 2,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
                 serde_json::json!({"kind": "accept_skill", "draft": 2, "anyway": true}),
             ),

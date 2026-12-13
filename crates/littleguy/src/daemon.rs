@@ -1105,6 +1105,11 @@ pub struct Extras {
     /// `a-finding-quotes-its-source`).
     #[cfg(all(feature = "research", feature = "aletheia"))]
     pub judge: Option<Arc<dyn AgentModel>>,
+    /// The model of the vet of skill drafts, from `[skills.vet] model`.
+    /// `None` takes the model of the assistant (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[cfg(feature = "skills")]
+    pub vet: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1356,6 +1361,8 @@ impl Daemon {
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(all(feature = "research", feature = "aletheia"))]
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -6736,6 +6743,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await;
@@ -6838,6 +6846,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6893,6 +6902,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6996,6 +7006,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -10535,6 +10546,7 @@ mod tests {
         let accept = |anyway| Request::AcceptSkill {
             draft: drafts[0].id,
             anyway,
+            clear_flags: Vec::new(),
         };
         assert!(matches!(
             daemon.handle_request(UID, accept(false)).await,
@@ -10639,6 +10651,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: drafts[0].id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,
@@ -10653,6 +10666,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await
@@ -10796,6 +10810,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: 1,
                         anyway: false,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,

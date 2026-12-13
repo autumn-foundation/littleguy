@@ -2516,7 +2516,8 @@ struct RawResearch {
     /// Each new finding costs one judge call. When unset, it is on.
     support: Option<bool>,
     /// The model of that judge, such as a small model of the provider.
-    /// When unset, it is the model of the assistant.
+    /// When unset, it is the model of the assistant. A change applies at
+    /// the next start.
     judge: Option<String>,
 }
 
@@ -2587,6 +2588,27 @@ pub struct SkillsConfig {
     /// The gates that keep a library from variants (ADR
     /// `skills-consolidate-before-accept`).
     pub consolidate: SkillConsolidateConfig,
+    /// The vet of each draft for its declared use (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    pub vet: SkillVetConfig,
+}
+
+/// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillVetConfig {
+    /// Whether the daemon vets each draft before its evals run.
+    pub on: bool,
+    /// The model of the vet call. `None` takes the model of the assistant.
+    pub model: Option<String>,
+}
+
+impl Default for SkillVetConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            model: None,
+        }
+    }
 }
 
 /// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
@@ -2688,6 +2710,23 @@ struct RawSkills {
     /// that does what a kept skill does becomes a revision of it.
     #[serde(default)]
     consolidate: RawSkillConsolidate,
+    /// The vet of each draft: its sensitive operations, judged against the
+    /// use that it declares.
+    #[serde(default)]
+    vet: RawSkillVet,
+}
+
+/// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillVet {
+    /// Whether the daemon vets each draft before its evals run. A flagged
+    /// draft waits for the owner. It is on by default.
+    on: Option<bool>,
+    /// The model of the vet call, such as `vendor/model`, on the provider
+    /// of the assistant. It is the model of the assistant by default. A
+    /// change applies at the next start.
+    model: Option<String>,
 }
 
 /// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
@@ -2718,6 +2757,14 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
         catalog: raw.catalog,
         evals: skill_evals(&raw.evals)?,
         consolidate: skill_consolidate(&raw.consolidate)?,
+        vet: SkillVetConfig {
+            on: raw.vet.on.unwrap_or(true),
+            model: raw
+                .vet
+                .model
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty()),
+        },
         dir: raw.dir.map(std::path::PathBuf::from),
     })
 }
@@ -5064,6 +5111,27 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn the_skill_vet_is_on_with_the_model_of_the_assistant() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.vet, SkillVetConfig::default());
+        assert!(none.skills.vet.on);
+        assert_eq!(none.skills.vet.model, None);
+        let set =
+            Config::parse("owner = \"mark\"\n[skills.vet]\non = false\nmodel = \" vendor/small \"")
+                .unwrap();
+        assert_eq!(
+            set.skills.vet,
+            SkillVetConfig {
+                on: false,
+                model: Some(String::from("vendor/small")),
+            }
+        );
+        let blank = Config::parse("owner = \"mark\"\n[skills.vet]\nmodel = \"\"").unwrap();
+        assert_eq!(blank.skills.vet.model, None);
+        assert!(Config::parse("owner = \"mark\"\n[skills.vet]\nsure = true").is_err());
     }
 
     #[test]

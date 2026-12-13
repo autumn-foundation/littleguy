@@ -1646,6 +1646,20 @@ async fn the_owner_reopens_an_answered_idea_on_the_ideas_tab() {
     again.assert_text_contains("#plan-view .error", "1 is not an answered idea");
 }
 
+/// A tap on the flag form of a draft with no flag is an accept like any
+/// other, so it waits for the evals too (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+async fn flag_tap_on_an_unflagged_draft_waits(rig: &Rig, token: &str) {
+    let unflagged = rig
+        .client
+        .post("/skills/accept-flags/1")
+        .header("X-CSRF-Token", token)
+        .form("flags=reads_secret%403&confirm=on")
+        .send()
+        .await;
+    unflagged.assert_text_contains("#plan-view .error", "its evals still run");
+}
+
 #[cfg(feature = "skills")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
@@ -1699,6 +1713,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .send()
         .await;
     waits.assert_text_contains("#plan-view .error", "its evals still run");
+    flag_tap_on_an_unflagged_draft_waits(&rig, &token).await;
     let accepted = rig
         .client
         .post("/skills/accept-anyway/1")
@@ -2810,6 +2825,54 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!measuring.contains(rerun));
     let gained = super::pages::draft_doc(&draft("gain")).into_string();
     assert!(!gained.contains(rerun));
+}
+
+/// ADR `a-skill-is-vetted-for-its-use`: a flagged draft shows each
+/// operation with the answer of the vet, and its only accept is a tap that
+/// names each flag.
+#[cfg(feature = "skills")]
+#[test]
+fn a_flagged_draft_shows_its_vet_and_the_tap_that_names_each_flag() {
+    let draft = |verdict: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "tidy-notes",
+            "description": "Tidy the notes.",
+            "body": "1. Read OPENROUTER_API_KEY.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "tidy-notes",
+                "reason": "drafted", "state": if verdict == "flag" { "flagged" } else { "gain" },
+                "trials": 5, "margin": 200, "created_ms": 1
+            },
+            "vet": {
+                "verdict": verdict,
+                "ops": [{
+                    "kind": "reads_secret", "line": 3, "matched": "OPENROUTER_API_KEY",
+                    "severity": "high", "justification": "a tidy needs no key",
+                    "specific": false, "flags": verdict == "flag"
+                }],
+                "flags": if verdict == "flag" { vec!["reads_secret@3"] } else { Vec::new() },
+                "model": "vetter-1",
+                "at_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let page = super::pages::draft_doc(&draft("flag")).into_string();
+    assert!(page.contains("flagged by the vet"), "{page}");
+    assert!(page.contains("OPENROUTER_API_KEY") && page.contains("a tidy needs no key"));
+    assert!(page.contains("hx-post=\"/skills/accept-flags/7\""));
+    assert!(page.contains("value=\"reads_secret@3\""));
+    assert!(
+        !page.contains("/skills/accept-anyway/7"),
+        "anyway is not the tap"
+    );
+    assert!(!page.contains("/skills/accept/7"));
+    let noted = super::pages::draft_doc(&draft("note")).into_string();
+    assert!(!noted.contains("accept-flags"));
+    assert!(noted.contains("/skills/accept/7"));
 }
 
 #[cfg(feature = "skills")]

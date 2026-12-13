@@ -69,7 +69,58 @@ pub struct Settings {
     /// A run pins it with its skills folder, so no run mixes trials of two
     /// configs.
     pub config: String,
+    /// The vet of each draft before its evals (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    pub vet: VetSettings,
 }
+
+/// The state of a run that the vet flagged. The draft waits for the owner,
+/// and no trial runs.
+pub const FLAGGED: &str = "flagged";
+
+/// The vet settings of the eval task.
+#[derive(Clone)]
+pub struct VetSettings {
+    /// `[skills.vet] on`.
+    pub on: bool,
+    /// The model of the vet call. `None` flags every draft that has a
+    /// sensitive operation.
+    pub model: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
+}
+
+impl Default for VetSettings {
+    fn default() -> Self {
+        Self {
+            on: true,
+            model: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for VetSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VetSettings")
+            .field("on", &self.on)
+            .field(
+                "model",
+                &self.model.as_ref().and_then(|model| model.model_id()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for VetSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.on == other.on
+            && match (&self.model, &other.model) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for VetSettings {}
 
 /// The copy of the running config that the trials read. A reload writes
 /// it again: the text that the reload accepted, with each section that
@@ -316,6 +367,7 @@ impl Link {
             skills_dir: None,
             model: String::new(),
             config: String::new(),
+            vet: VetSettings::default(),
         });
         Self {
             launch,
@@ -350,19 +402,24 @@ impl Link {
     }
 
     /// Writes the config copy from `accepted`, the text that the last
-    /// reload accepted, and sends the settings of `config` and the skills
-    /// folder `dir`, when they changed.
+    /// reload accepted, and sends the settings of `config`, the skills
+    /// folder `dir` and the model of the vet, when they changed.
     pub fn update(
         &self,
         config: &littleguy_core::Config,
         accepted: Option<&str>,
         dir: Option<PathBuf>,
+        vet: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
     ) {
         let settings = Settings {
             evals: config.skills.evals,
             skills_dir: dir,
             model: (self.label)(&config.model),
             config: self.config_digest(accepted),
+            vet: VetSettings {
+                on: config.skills.vet.on,
+                model: vet,
+            },
         };
         #[cfg(feature = "prompt-optimizer")]
         {
@@ -513,6 +570,9 @@ pub async fn pass(
     let Some(run) = stores.next_eval_run()? else {
         return Ok(Pass::Idle);
     };
+    if let Some(stop) = vet_draft(stores, &run, settings, now).await? {
+        return Ok(stop);
+    }
     if !settings.evals.on {
         stores.skip_eval_run(run.id, now())?;
         return Ok(Pass::Ended);
@@ -633,6 +693,77 @@ fn verdict_of(
         judged.verdict
     };
     Ok((judged, verdict, fell))
+}
+
+/// Vets the draft of `run` before its trials (ADR
+/// `a-skill-is-vetted-for-its-use`). A vet of the same use and text is
+/// kept, so a run that starts again makes no second call. A flag ends the
+/// run as [`FLAGGED`] with no trial, and the draft waits for the owner.
+/// Returns the end of the pass, or `None` when the trials go on.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_draft(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<Pass>> {
+    use littleguy_stores::skill_vets::{FLAG, NewVet, SKILL};
+    let Some(draft) = run.draft.filter(|_| settings.vet.on) else {
+        return Ok(None);
+    };
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(None);
+    };
+    let subject = crate::skill_vet::Subject::of_draft(&found);
+    let digest = subject.digest();
+    let kept = stores
+        .draft_vet(SKILL, draft)?
+        .filter(|vet| vet.digest == digest);
+    let (verdict, flags) = if let Some(vet) = kept {
+        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
+        (vet.verdict, flags)
+    } else {
+        let vetted = crate::skill_vet::vet(
+            settings.vet.model.as_deref(),
+            &subject.declared_use,
+            &subject.text,
+        )
+        .await;
+        let ops = serde_json::to_string(&vetted.ops)?;
+        stores.add_vet(&NewVet {
+            subject: SKILL,
+            name: &found.name,
+            draft: Some(draft),
+            digest: &digest,
+            verdict: vetted.verdict.label(),
+            ops: &ops,
+            note: vetted.note.as_deref(),
+            prompt: crate::skill_vet::PROMPT,
+            model: &vetted.model,
+            usage: vetted.usage,
+            at_ms: now(),
+        })?;
+        tracing::info!(skill = %found.name, verdict = vetted.verdict.label(), "the vet judged a draft");
+        (vetted.verdict.label().to_owned(), vetted.flag_labels())
+    };
+    if verdict != FLAG {
+        return Ok(None);
+    }
+    if !stores.start_eval_run(run.id, settings.evals.trials, settings.evals.margin())? {
+        return Ok(Some(Pass::Superseded));
+    }
+    let note = format!("the vet flagged {}", flags.join(", "));
+    let ending = Ending {
+        state: FLAGGED,
+        with_mean: None,
+        without_mean: None,
+        note: Some(&note),
+    };
+    stores.finish_eval_run(run.id, ending, now())?;
+    Ok(Some(Pass::Ended))
 }
 
 /// For the run of a merge draft, why the merge fell below one of its

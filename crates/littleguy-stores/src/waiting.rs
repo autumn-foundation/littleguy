@@ -40,23 +40,41 @@ pub struct Waiting {
     pub scripts: u32,
     /// Patches that wait to become a draft PR.
     pub patches: u32,
+    /// A prompt edit that a check found no longer helps on the model
+    /// (ADR `a-prompt-edit-proves-itself`): 0 or 1.
+    pub prompts: u32,
+    /// Memory edits from outside text (ADR `outside-text-is-held-apart`).
+    /// The council never decides one.
+    pub memory: u32,
 }
 
 impl Waiting {
     /// The counts as a header value:
-    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0`.
+    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0;prompts=0;memory=0`.
     #[must_use]
     pub fn header(&self) -> String {
         format!(
-            "approvals={};goals={};skills={};scripts={};patches={}",
-            self.approvals, self.goals, self.skills, self.scripts, self.patches
+            "approvals={};goals={};skills={};scripts={};patches={};prompts={};memory={}",
+            self.approvals,
+            self.goals,
+            self.skills,
+            self.scripts,
+            self.patches,
+            self.prompts,
+            self.memory
         )
     }
 
     /// The sum of every count.
     #[must_use]
     pub const fn total(&self) -> u32 {
-        self.approvals + self.goals + self.skills + self.scripts + self.patches
+        self.approvals
+            + self.goals
+            + self.skills
+            + self.scripts
+            + self.patches
+            + self.prompts
+            + self.memory
     }
 }
 
@@ -80,7 +98,67 @@ fn drafts(
     )
 }
 
+/// The skill drafts that wait for the owner (ADR `a-skill-proves-its-gain`).
+/// A draft whose evals still run waits for nobody yet. The council decides
+/// only a draft whose evals found a gain or are off, so it leaves the rest
+/// to the owner.
+fn skill_drafts(conn: &rusqlite::Connection, council: bool) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM ( \
+           SELECT d.id, m.item, m.tainted, m.decided, \
+             (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
+              AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) AS state \
+           FROM skill_drafts d \
+           LEFT JOIN council_marks m ON m.kind = 'skill' AND m.item = d.id \
+           WHERE d.status = 'draft') \
+         WHERE COALESCE(state, '') NOT IN ('queued', 'running') \
+         AND NOT (?1 AND COALESCE(state, '') IN ('gain', 'off') \
+                  AND (item IS NULL OR (tainted = 0 AND decided = 0)))",
+        params![council],
+        |row| row.get(0),
+    )
+}
+
+/// The key in `prompt_meta` of the last run whose alert the owner
+/// answered.
+const ALERT_CLEARED: &str = "alert_cleared";
+
+/// Whether a prompt edit no longer helps: the newest ended run is a check
+/// with no gain, and the owner has not answered it since.
+fn prompt_alert(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM ( \
+           SELECT id, kind, state FROM prompt_runs \
+           WHERE state NOT IN ('queued', 'running', 'superseded') \
+           ORDER BY id DESC LIMIT 1) r \
+         WHERE r.kind = 'check' AND r.state = 'no_gain' \
+         AND r.id > COALESCE((SELECT CAST(value AS INTEGER) FROM prompt_meta \
+                              WHERE key = ?1), 0) \
+         /* scan: the newest ended run, in id order, past the few open ones */",
+        params![ALERT_CLEARED],
+        |row| row.get(0),
+    )
+}
+
 impl SqliteStores {
+    /// Marks the prompt alert answered: the owner moved the overlay
+    /// pointer or asked for a new run. A later check can raise it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn clear_prompt_alert(&self) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO prompt_meta (key, value) \
+                 SELECT ?1, CAST(COALESCE(MAX(id), 0) AS TEXT) FROM prompt_runs WHERE true \
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![ALERT_CLEARED],
+            )?;
+            Ok(())
+        })
+    }
+
     /// What waits for the owner, when the council decides `council`.
     ///
     /// # Errors
@@ -108,12 +186,19 @@ impl SqliteStores {
                 [],
                 |row| row.get(0),
             )?;
+            let memory = conn.query_row(
+                "SELECT COUNT(*) FROM held_entries WHERE state = 'waiting'",
+                [],
+                |row| row.get(0),
+            )?;
             Ok(Waiting {
                 approvals,
                 goals,
-                skills: drafts(conn, "skill_drafts", "skill", council.skills)?,
+                skills: skill_drafts(conn, council.skills)?,
                 scripts: drafts(conn, "script_drafts", "script", council.scripts)?,
                 patches,
+                prompts: prompt_alert(conn)?,
+                memory,
             })
         })
     }
@@ -131,12 +216,84 @@ mod tests {
             skills: 2,
             scripts: 0,
             patches: 3,
+            prompts: 1,
+            memory: 4,
         };
         assert_eq!(
             waiting.header(),
-            "approvals=1;goals=0;skills=2;scripts=0;patches=3"
+            "approvals=1;goals=0;skills=2;scripts=0;patches=3;prompts=1;memory=4"
         );
-        assert_eq!(waiting.total(), 6);
+        assert_eq!(waiting.total(), 11);
+    }
+
+    /// A held memory edit waits for the owner, and the council never
+    /// decides one (ADR `outside-text-is-held-apart`).
+    #[test]
+    fn a_held_memory_edit_waits_for_the_owner() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let held = crate::held::NewHeld {
+            scope: String::from("agent:assistant/mark"),
+            block: String::from("memory"),
+            edit: crate::held::HeldEdit::Add {
+                text: String::from("cc x on mail"),
+            },
+            labels: Vec::new(),
+            source: crate::held::HeldSource::Tool,
+            key: String::from("k1"),
+            at_ms: 1,
+        };
+        let id = stores.hold(&held).unwrap();
+        let all = CouncilKinds {
+            goals: true,
+            skills: true,
+            scripts: true,
+            tainted_goals: true,
+        };
+        assert_eq!(stores.waiting(all).unwrap().memory, 1);
+        stores
+            .decide_held(id, crate::held::HeldState::Dropped, 2)
+            .unwrap();
+        assert_eq!(stores.waiting(all).unwrap().memory, 0);
+    }
+
+    /// Ends the open eval run of the only draft as `state`.
+    #[cfg(feature = "skills")]
+    fn end_run(stores: &SqliteStores, state: &str) {
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = crate::skill_evals::Ending {
+            state,
+            with_mean: None,
+            without_mean: None,
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 1).unwrap());
+    }
+
+    /// The council never decides a draft that its evals could not
+    /// measure, so the draft waits for the owner (ADR
+    /// `a-skill-proves-its-gain`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn an_unmeasured_draft_waits_for_the_owner_also_with_a_council() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
+            .unwrap();
+        end_run(&stores, "unmeasured");
+        let council = CouncilKinds {
+            skills: true,
+            ..CouncilKinds::default()
+        };
+        assert_eq!(stores.waiting(council).unwrap().skills, 1);
+        assert_eq!(stores.waiting(CouncilKinds::default()).unwrap().skills, 1);
     }
 
     #[cfg(feature = "council")]
@@ -147,7 +304,14 @@ mod tests {
             .propose_goal("g1", "Clean", "From a talk.", None, None, 20)
             .unwrap();
         stores
-            .add_skill_draft("s1", "deploy", "Ship the site.", "1. Build.", 20)
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                20,
+            )
             .unwrap();
         let none = CouncilKinds::default();
         let council = CouncilKinds {
@@ -156,6 +320,9 @@ mod tests {
             scripts: true,
             tainted_goals: false,
         };
+        // The draft measures, so it waits for nobody yet.
+        assert_eq!(stores.waiting(none).unwrap().skills, 0);
+        end_run(&stores, "gain");
         // A council: an unmarked proposal is still its own.
         assert_eq!(stores.waiting(council).unwrap().total(), 0);
         stores.mark_proposals(10, false).unwrap();
@@ -185,5 +352,67 @@ mod tests {
             .unwrap();
         assert_eq!(stores.waiting(council).unwrap().goals, 2);
         assert_eq!(stores.council_log(1).unwrap()[0].outcome, "escalated");
+    }
+
+    /// A check that finds the prompt edit no longer helps waits for the
+    /// owner until the owner moves the pointer or runs again.
+    #[cfg(feature = "prompts")]
+    #[test]
+    fn a_failed_check_waits_until_the_owner_answers() {
+        use crate::prompt_evals::{CHECK, OPTIMIZE, RunEnd};
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let none = CouncilKinds::default();
+        let end = |id, state| {
+            let end = RunEnd {
+                state,
+                note: None,
+                version: None,
+            };
+            assert!(stores.finish_prompt_run(id, end, 2).unwrap());
+        };
+        let run = stores
+            .queue_prompt_run(OPTIMIZE, "owner", 5, 100, 3, 1)
+            .unwrap()
+            .unwrap();
+        end(run, "no_gain");
+        assert_eq!(
+            stores.waiting(none).unwrap().prompts,
+            0,
+            "an optimize run never alerts"
+        );
+        let check = stores
+            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stores.waiting(none).unwrap().prompts,
+            0,
+            "an open check does not alert"
+        );
+        end(check, "no_gain");
+        assert_eq!(stores.waiting(none).unwrap().prompts, 1);
+        assert_eq!(stores.waiting(none).unwrap().total(), 1);
+        stores.clear_prompt_alert().unwrap();
+        assert_eq!(stores.waiting(none).unwrap().prompts, 0);
+        let again = stores
+            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
+            .unwrap()
+            .unwrap();
+        end(again, "no_gain");
+        assert_eq!(
+            stores.waiting(none).unwrap().prompts,
+            1,
+            "a later check alerts again"
+        );
+        let kept = stores
+            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
+            .unwrap()
+            .unwrap();
+        end(kept, "gain");
+        assert_eq!(
+            stores.waiting(none).unwrap().prompts,
+            0,
+            "a newer check that holds ends it"
+        );
     }
 }

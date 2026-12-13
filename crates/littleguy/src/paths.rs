@@ -66,7 +66,7 @@ impl Env {
         }
         littleguy_core::Config::parse(text)
             .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
-        let dir = self.base(self.data_home.as_ref(), ".local/share")?;
+        let dir = self.data()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let file = dir.join(ENV_CONFIG_FILE);
         // A rename replaces the file whole, so a reader never sees half.
@@ -86,6 +86,16 @@ impl Env {
         Ok(home.join(fallback).join("littleguy"))
     }
 
+    /// `<data home>/littleguy`: the folder of the database, and of the
+    /// file that the text of [`CONFIG_TEXT_VAR`] goes to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when neither `XDG_DATA_HOME` nor `HOME` is set.
+    pub fn data(&self) -> Result<PathBuf> {
+        self.base(self.data_home.as_ref(), ".local/share")
+    }
+
     /// `<config home>/littleguy/lg.toml`.
     ///
     /// # Errors
@@ -103,9 +113,7 @@ impl Env {
     ///
     /// Returns an error when neither `XDG_DATA_HOME` nor `HOME` is set.
     pub fn db(&self) -> Result<PathBuf> {
-        Ok(self
-            .base(self.data_home.as_ref(), ".local/share")?
-            .join("lg.db"))
+        Ok(self.data()?.join("lg.db"))
     }
 
     /// `<data home>/littleguy/lg.sock`.
@@ -114,9 +122,7 @@ impl Env {
     ///
     /// Returns an error when neither `XDG_DATA_HOME` nor `HOME` is set.
     pub fn socket(&self) -> Result<PathBuf> {
-        Ok(self
-            .base(self.data_home.as_ref(), ".local/share")?
-            .join("lg.sock"))
+        Ok(self.data()?.join("lg.sock"))
     }
 }
 

@@ -33,6 +33,9 @@ struct Scripted {
     stop_after: usize,
     /// The first call waits for this, when it is set.
     gate: Option<Arc<tokio::sync::Notify>>,
+    /// A call with a text that holds this fails with `Provider`, as a
+    /// provider refuses a text that it cannot embed.
+    poison: Option<&'static str>,
 }
 
 impl Scripted {
@@ -45,6 +48,7 @@ impl Scripted {
             kind: ErrorKind::Authentication,
             stop_after: usize::MAX,
             gate: None,
+            poison: None,
         }
     }
 
@@ -68,6 +72,12 @@ impl Embedder for Scripted {
         self.sizes.lock().unwrap().push(texts.len());
         if call < self.fail || call >= self.stop_after {
             let error = AgentError::new(self.kind, "scripted failure");
+            return Box::pin(std::future::ready(Err(error)));
+        }
+        if let Some(poison) = self.poison
+            && texts.iter().any(|text| text.contains(poison))
+        {
+            let error = AgentError::new(ErrorKind::Provider, "the endpoint answered 400");
             return Box::pin(std::future::ready(Err(error)));
         }
         if call == 0
@@ -319,6 +329,54 @@ async fn a_rate_limit_that_never_ends_stops_the_pass_and_keeps_serving() {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_text_that_the_provider_refuses_waits_and_the_rest_fill() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, _) = seeded(root.path()).await;
+    moved(&path).await;
+    let mut picky = Scripted::new();
+    picky.poison = Some("fact 3 about");
+    let picky = Arc::new(picky);
+    let store = AletheiaStores::open(&path, picky.clone(), 0).await.unwrap();
+    // Eleven of the twelve fill. The pass splits the batch down to the one
+    // text that the provider refuses, and that text waits.
+    assert_eq!(store.fill(&quick(8)).await.unwrap(), 11);
+    let fill = store.health().await.unwrap().embedding;
+    assert_eq!((fill.waiting, fill.done, fill.skipped), (12, 11, 1));
+    assert_eq!(fill.last_error, None);
+    assert!(
+        fill.skip_error
+            .as_deref()
+            .is_some_and(|error| error.contains("400"))
+    );
+    // The next pass tries the refused text again, and only it.
+    assert_eq!(store.fill(&quick(8)).await.unwrap(), 0);
+    let fill = store.health().await.unwrap().embedding;
+    assert_eq!((fill.waiting, fill.skipped), (1, 1));
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_every_text_stops_the_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, _) = seeded(root.path()).await;
+    moved(&path).await;
+    let mut refuses = Scripted::new();
+    refuses.fail = usize::MAX;
+    refuses.kind = ErrorKind::Provider;
+    let refuses = Arc::new(refuses);
+    let store = AletheiaStores::open(&path, refuses.clone(), 0)
+        .await
+        .unwrap();
+    // A wrong model or URL refuses each text. The pass stops after a few
+    // single texts fail in a row, so the health shows the error and the
+    // pass does not call the provider once for each node.
+    let error = store.fill(&quick(8)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Provider);
+    assert!(refuses.calls() < 12, "{} calls", refuses.calls());
+    let fill = store.health().await.unwrap().embedding;
+    assert!(fill.last_error.is_some());
 }
 
 #[tokio::test]

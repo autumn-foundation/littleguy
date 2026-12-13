@@ -98,6 +98,7 @@ fn rig(ticks: bool) -> Rig {
     let config = ProjectsConfig {
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
+        tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
             integration: String::from("github"),
@@ -552,6 +553,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     let config = ProjectsConfig {
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
             integration: String::from("github"),
@@ -656,4 +658,39 @@ fn an_edit_batch_writes_all_or_none() {
         "old\n"
     );
     assert!(!root.join("fresh").exists());
+}
+
+#[test]
+fn the_shell_mode_hides_the_typed_file_tools() {
+    let config = |tools| ProjectsConfig {
+        dir: None,
+        git_url: String::from("https://zerg.example.com/git"),
+        tools,
+        projects: Vec::new(),
+    };
+    let names = |tools| {
+        let projects = Projects::new(
+            config(tools),
+            super::Dir::new(PathBuf::from("projects")),
+            String::from(TOKEN),
+            Arc::new(Remote::default()) as Arc<dyn ProviderApi>,
+            Vec::new(),
+        )
+        .unwrap();
+        super::tools(&Arc::new(projects))
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let typed = names(littleguy_core::ProjectTools::Typed);
+    assert!(typed.iter().any(|name| name == "project_read"));
+    assert!(typed.iter().any(|name| name == "project_edit"));
+    let shell = names(littleguy_core::ProjectTools::Shell);
+    assert!(!shell.iter().any(|name| name == "project_read"));
+    assert!(!shell.iter().any(|name| name == "project_edit"));
+    assert_eq!(
+        shell.len(),
+        typed.len() - 2,
+        "git, branch and PR tools stay"
+    );
 }

@@ -1,0 +1,1160 @@
+//! The evals of skill drafts (ADR `a-skill-proves-its-gain`).
+//!
+//! A task beside the daemon loop takes the oldest eval run that waits. It
+//! runs each case of the run in fresh trials, with the skill and without
+//! it, and records each trial. Then `littleguy_core::skill_gate` decides
+//! the verdict from the scores alone.
+//!
+//! A trial is a child process, `lg run --trial`, on a fresh database in a
+//! temp folder of its own. It reads the config file of the agent with the
+//! same model flags, and a skills folder of its arm. Every run of a trial
+//! may only read, so a trial changes nothing outside its folder. The
+//! sealed house keys are copied beside its database, so it reaches the
+//! same model.
+//!
+//! The arms of a draft: `with` is the skills folder of the agent with the
+//! draft written in it, and `without` is the folder as it is. A draft that
+//! revises a skill so runs against the old text. The arms of an accepted
+//! skill: `with` is the folder as it is, and `without` is the folder with
+//! the skill retired.
+//!
+//! A run that stops, at the daily cap or with the daemon, keeps its trials.
+//! The next pass runs only the trials that it lacks.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use autumn_harvest_agent::BoxFuture;
+use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
+use littleguy_stores::SqliteStores;
+use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use tokio::sync::watch;
+
+/// How often the task looks for a run that waits.
+pub const POLL: Duration = Duration::from_secs(20);
+
+/// The meta key of the model that the last runs used.
+pub const MODEL_KEY: &str = "model";
+
+/// The reason of the re-runs that a change of the model queues.
+pub const MODEL_CHANGED: &str = "model changed";
+
+/// The meta key of the routing fingerprint of the context gate.
+#[cfg(feature = "gate")]
+const ROUTING_KEY: &str = "routing";
+
+/// The reason of the re-runs that a change of the routing queues.
+#[cfg(feature = "gate")]
+pub const ROUTING_CHANGED: &str = "routing changed";
+
+/// The note of a run that waits for the daily cap.
+pub const AT_THE_CAP: &str = "waits for the daily trial cap";
+
+/// What the task needs to run the evals. The daemon sends a new one at
+/// each reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// `[skills.evals]`.
+    pub evals: SkillEvalsConfig,
+    /// The skills folder of the agent.
+    pub skills_dir: Option<PathBuf>,
+    /// The model of the agent, as `<provider>:<name>`. A change queues a
+    /// re-run of each kept skill.
+    pub model: String,
+    /// The digest of the config that the trials read, or empty with none.
+    /// A run pins it with its skills folder, so no run mixes trials of two
+    /// configs.
+    pub config: String,
+}
+
+/// The copy of the running config that the trials read. A reload writes
+/// it again: the text that the reload accepted, with each section that
+/// waits for a restart taken from the file that the daemon started with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigCopy {
+    /// The copy that the trials read.
+    pub to: PathBuf,
+    /// The text of the config file when the daemon started.
+    pub started: String,
+}
+
+impl ConfigCopy {
+    /// Writes the copy from `accepted`, the text of the last reload, and
+    /// returns the digest of the copy. With no reload yet, or a text that
+    /// does not parse, the copy keeps its text. It never reads the config
+    /// file again, which may have changed since the reload.
+    fn refresh(&self, accepted: Option<&str>) -> String {
+        let running =
+            accepted.map(|reloaded| littleguy_core::reload::running_text(&self.started, reloaded));
+        match running {
+            None => {}
+            Some(Ok(text)) => {
+                // A trial may read the copy now, so the new text moves in
+                // whole.
+                let next = self.to.with_extension("toml.next");
+                let written =
+                    std::fs::write(&next, &text).and_then(|()| std::fs::rename(&next, &self.to));
+                if let Err(error) = written {
+                    tracing::warn!(%error, "the config copy of the skill evals did not update");
+                }
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, "the config copy of the skill evals keeps its text");
+            }
+        }
+        std::fs::read(&self.to).map_or_else(|_| String::new(), |bytes| digest([bytes.as_slice()]))
+    }
+}
+
+/// The SHA-256 of `parts`, each with its length first, in hex.
+pub fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let mut hash = sha2::Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The digest of the text of one skill: its description and its body. A
+/// gain validates the text that its trials measured, so a later edit of
+/// the skill, by the owner or by a script refresh, ends the validation.
+#[must_use]
+pub fn text_digest(description: &str, body: &str) -> String {
+    digest([description.as_bytes(), body.as_bytes()])
+}
+
+/// The text digest of the skill `name` in `dir`, or empty when it does not
+/// load.
+fn measured_text(dir: &Path, name: &str) -> String {
+    crate::skills::load(dir)
+        .ok()
+        .and_then(|shelf| shelf.skills.into_iter().find(|skill| skill.name == name))
+        .map(|skill| text_digest(&skill.description, &skill.body))
+        .unwrap_or_default()
+}
+
+/// The digest of the skills in `dir`, by name: each name, description,
+/// category and body. A prompt run pins it, so a skill that changes during
+/// the run ends the run rather than counts as a prompt edit (littleguy ADR
+/// `a-prompt-edit-proves-itself`). A missing folder has no skills.
+///
+/// # Errors
+///
+/// Returns an error when the folder does not read.
+#[cfg(feature = "prompt-optimizer")]
+pub fn skills_digest(dir: Option<&Path>) -> Result<String> {
+    let Some(dir) = dir.filter(|dir| dir.exists()) else {
+        return Ok(digest([]));
+    };
+    let mut skills = crate::skills::load(dir)?.skills;
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(digest(skills.iter().flat_map(|skill| {
+        [
+            skill.name.as_bytes(),
+            skill.description.as_bytes(),
+            skill.category.as_deref().unwrap_or_default().as_bytes(),
+            skill.body.as_bytes(),
+        ]
+    })))
+}
+
+/// The basis of a run: the digest of the config of `settings` and of the
+/// skills in each folder of `dirs`, by name. The folders are the arms that
+/// the trials read, not the folder of the agent, which may change while
+/// they are made. A trial reads the config and its arm, so a change of
+/// either changes what a run measures. The category counts too, since the
+/// context gate groups the skills by it.
+fn basis(settings: &Settings, dirs: &[&Path]) -> Result<String> {
+    let mut folders = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let mut skills = crate::skills::load(dir)?.skills;
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        folders.push(skills);
+    }
+    let counts: Vec<[u8; 8]> = folders
+        .iter()
+        .map(|skills| (skills.len() as u64).to_le_bytes())
+        .collect();
+    let mut parts: Vec<&[u8]> = vec![settings.config.as_bytes()];
+    for (skills, count) in folders.iter().zip(&counts) {
+        // The count of each folder marks where it ends.
+        parts.push(count);
+        for skill in skills {
+            parts.extend([
+                skill.name.as_bytes(),
+                skill.description.as_bytes(),
+                skill.category.as_deref().unwrap_or_default().as_bytes(),
+                skill.body.as_bytes(),
+            ]);
+        }
+    }
+    Ok(digest(parts))
+}
+
+/// The note of a run that a reload of the config paused between trials.
+pub const CONFIG_CHANGED: &str = "the config changed";
+
+/// The reason of the re-run of a run whose skills folder or config
+/// changed between its trials.
+pub const BASIS_CHANGED: &str = "skills or config changed";
+
+/// How to start `lg run` as the agent: its program, the model flags and
+/// the config file of `lg serve`, and the database whose house keys a
+/// trial copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    /// The `lg` program.
+    pub exe: PathBuf,
+    /// The flags of `lg serve` that `lg run` takes too.
+    pub args: Vec<OsString>,
+    /// The database of the agent.
+    pub db: PathBuf,
+    /// The copy of the running config. Each trial reads its own copy of
+    /// it, and checks it against the config of its run.
+    pub config: Option<PathBuf>,
+}
+
+/// One trial to run.
+#[derive(Debug, Clone)]
+pub struct TrialSpec<'a> {
+    /// The task, as one message.
+    pub task: &'a str,
+    /// The skills folder of the arm.
+    pub skills: &'a Path,
+    /// The message id of the task.
+    pub message_id: String,
+    /// The cap of the trial, in seconds.
+    pub timeout_secs: u64,
+    /// The tool rounds of the trial.
+    pub max_steps: u32,
+    /// The digest of the config that the run pinned.
+    pub config: &'a str,
+    /// The overlay JSON that the trial runs under, for a trial of the
+    /// prompt optimizer. `None` runs the config profile.
+    pub overlay: Option<&'a str>,
+    /// Whether the trial keeps its trajectory, in ATIF.
+    pub trajectory: bool,
+}
+
+/// What one trial left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrialResult {
+    /// The answer on stdout.
+    pub answer: String,
+    /// The exit status, or -1 when the process did not start or end.
+    pub status: i32,
+    /// The tool rounds, when the last line of stderr says.
+    pub rounds: Option<u64>,
+    /// The tokens, when it says.
+    pub tokens: Option<u64>,
+    /// The model calls, from the cost ledger of the trial.
+    pub usage: Vec<TrialUsage>,
+    /// The config copy no longer matched the run, so the trial did not
+    /// start.
+    pub stale: bool,
+    /// The trajectory of the trial in ATIF JSON, when the spec asked for
+    /// it and `lg run` wrote it.
+    pub trajectory: Option<String>,
+}
+
+/// Runs a trial. The process runner starts `lg run`. A test gives its own.
+pub trait Trials: Send + Sync {
+    /// Runs `spec` to its end.
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult>;
+}
+
+/// The model of a config, as a label, from the flags of `lg serve`.
+pub type ModelLabel = Arc<dyn Fn(&littleguy_core::ModelConfig) -> String + Send + Sync>;
+
+/// The link of the daemon to its eval task: how to start a trial, and the
+/// settings that the daemon sends at each reload.
+pub struct Link {
+    launch: Launch,
+    label: ModelLabel,
+    copy: Option<ConfigCopy>,
+    tx: watch::Sender<Settings>,
+    rx: Option<watch::Receiver<Settings>>,
+    /// The settings of the prompt optimizer, which runs its trials the
+    /// same way (ADR `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    prompts: watch::Sender<crate::prompt_evals::Settings>,
+    /// The refine state of the prompt optimizer.
+    #[cfg(feature = "prompt-optimizer")]
+    brain: crate::prompt_evals::SharedBrain,
+    /// Whether the prompt optimizer started.
+    #[cfg(feature = "prompt-optimizer")]
+    prompts_started: bool,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("launch", &self.launch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Link {
+    /// A link that starts trials with `launch` and names the model with
+    /// `label`.
+    #[must_use]
+    pub fn new(launch: Launch, label: ModelLabel) -> Self {
+        let (tx, rx) = watch::channel(Settings {
+            evals: SkillEvalsConfig::default(),
+            skills_dir: None,
+            model: String::new(),
+            config: String::new(),
+        });
+        Self {
+            launch,
+            label,
+            copy: None,
+            tx,
+            rx: Some(rx),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts: watch::channel(crate::prompt_evals::Settings::default()).0,
+            #[cfg(feature = "prompt-optimizer")]
+            brain: Arc::default(),
+            #[cfg(feature = "prompt-optimizer")]
+            prompts_started: false,
+        }
+    }
+
+    /// The link with the copy of the config that its trials read.
+    #[must_use]
+    pub fn with_config_copy(mut self, copy: Option<ConfigCopy>) -> Self {
+        self.copy = copy;
+        self
+    }
+
+    /// Writes the config copy from `accepted`, the text of the last
+    /// reload, and returns its digest, or an empty one with no copy.
+    #[must_use]
+    pub fn config_digest(&self, accepted: Option<&str>) -> String {
+        self.copy
+            .as_ref()
+            .map(|copy| copy.refresh(accepted))
+            .unwrap_or_default()
+    }
+
+    /// Writes the config copy from `accepted`, the text that the last
+    /// reload accepted, and sends the settings of `config` and the skills
+    /// folder `dir`, when they changed.
+    pub fn update(
+        &self,
+        config: &littleguy_core::Config,
+        accepted: Option<&str>,
+        dir: Option<PathBuf>,
+    ) {
+        let settings = Settings {
+            evals: config.skills.evals,
+            skills_dir: dir,
+            model: (self.label)(&config.model),
+            config: self.config_digest(accepted),
+        };
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            let prompts = crate::prompt_evals::Settings {
+                optimize: config
+                    .refine
+                    .as_ref()
+                    .map(littleguy_core::RefineConfig::optimize),
+                skills_dir: settings.skills_dir.clone(),
+                model: settings.model.clone(),
+                config: settings.config.clone(),
+            };
+            self.prompts.send_if_modified(|current| {
+                let changed = *current != prompts;
+                if changed {
+                    *current = prompts;
+                }
+                changed
+            });
+        }
+        self.tx.send_if_modified(|current| {
+            let changed = *current != settings;
+            if changed {
+                *current = settings;
+            }
+            changed
+        });
+    }
+
+    /// Sets the refine state that the prompt optimizer reads, after each
+    /// open or reload of the `[refine]` section.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn set_brain(&self, brain: Option<Arc<dyn crate::prompt_evals::Brain>>) {
+        if let Ok(mut slot) = self.brain.write() {
+            *slot = brain;
+        }
+    }
+
+    /// Starts the prompt optimizer on `stores`, once.
+    #[cfg(feature = "prompt-optimizer")]
+    pub fn start_prompts(
+        &mut self,
+        stores: Arc<SqliteStores>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.prompts_started {
+            return None;
+        }
+        self.prompts_started = true;
+        let task = crate::prompt_evals::Task {
+            stores,
+            brain: Arc::clone(&self.brain),
+            trials: Arc::new(Process::new(self.launch.clone())),
+        };
+        Some(tokio::spawn(crate::prompt_evals::run_forever(
+            task,
+            self.prompts.subscribe(),
+        )))
+    }
+
+    /// Starts the eval task on `stores`, once.
+    pub fn start(&mut self, stores: Arc<SqliteStores>) -> Option<tokio::task::JoinHandle<()>> {
+        let rx = self.rx.take()?;
+        let trials: Arc<dyn Trials> = Arc::new(Process::new(self.launch.clone()));
+        Some(tokio::spawn(run_forever(stores, rx, trials)))
+    }
+}
+
+/// What a pass did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    /// No run waits.
+    Idle,
+    /// A run ended, or was skipped. Another may wait.
+    Ended,
+    /// A run waits for the daily cap.
+    AtCap,
+    /// A revision or a close superseded the run mid-way.
+    Superseded,
+}
+
+/// Runs the evals beside the loop, for as long as the daemon runs. A pass
+/// that fails only logs, and the next one tries again.
+pub async fn run_forever(
+    stores: Arc<SqliteStores>,
+    mut settings: watch::Receiver<Settings>,
+    trials: Arc<dyn Trials>,
+) {
+    // A run that the last daemon left mid-way goes on where it stopped.
+    if let Err(error) = stores.requeue_running_eval_runs() {
+        tracing::warn!(%error, "the eval runs that ran were not put back");
+    }
+    loop {
+        let current = settings.borrow_and_update().clone();
+        // A pass reads the eval settings again before each trial, so an
+        // owner who turns the evals off or lowers the cap stops it.
+        let latest = settings.clone();
+        let fresh = move || latest.borrow().clone();
+        // A trial waits on a model, and answers no request. The pass holds
+        // the Sprite until it ends.
+        let pass = crate::sprite_task::while_busy(pass(
+            &stores,
+            &current,
+            &fresh,
+            trials.as_ref(),
+            now_ms,
+        ))
+        .await;
+        let wait = match pass {
+            Ok(Pass::Ended | Pass::Superseded) => continue,
+            Ok(Pass::Idle | Pass::AtCap) => POLL,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "an eval pass failed");
+                POLL
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            changed = settings.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// The note of a run that stopped because the owner turned the evals off.
+const EVALS_OFF: &str = "the evals were turned off";
+
+/// One pass: a re-run of every kept skill when the model changed, then
+/// the oldest run that waits, to its end or to the daily cap.
+///
+/// # Errors
+///
+/// Returns an error when the store or a skills folder fails.
+pub async fn pass(
+    stores: &SqliteStores,
+    settings: &Settings,
+    fresh: &(dyn Fn() -> Settings + Sync),
+    trials: &dyn Trials,
+    now: fn() -> i64,
+) -> Result<Pass> {
+    note_model(stores, &settings.model, now())?;
+    let Some(run) = stores.next_eval_run()? else {
+        return Ok(Pass::Idle);
+    };
+    if !settings.evals.on {
+        stores.skip_eval_run(run.id, now())?;
+        return Ok(Pass::Ended);
+    }
+    let config = settings.evals;
+    if !stores.start_eval_run(run.id, config.trials, config.margin())? {
+        return Ok(Pass::Superseded);
+    }
+    let unmeasured = |note: &str| -> Result<Pass> {
+        let ending = Ending {
+            state: skill_gate::Verdict::Unmeasured.label(),
+            with_mean: None,
+            without_mean: None,
+            note: Some(note),
+        };
+        stores.finish_eval_run(run.id, ending, now())?;
+        Ok(Pass::Ended)
+    };
+    let cases: Vec<EvalCase> = serde_json::from_str(&run.evals).unwrap_or_default();
+    if cases.is_empty() {
+        return unmeasured("it has no eval cases");
+    }
+    let Some(dir) = settings.skills_dir.as_deref() else {
+        return unmeasured("the agent has no skills folder");
+    };
+    let (arms, basis) = match prepare(stores, &run, settings, dir) {
+        Ok(prepared) => prepared,
+        Err(note) => return unmeasured(note),
+    };
+    // A run that resumes after a pause measures the same folder and config
+    // as its first trials, or starts again.
+    if !stores.pin_eval_run_basis(run.id, &basis, BASIS_CHANGED, now())? {
+        tracing::info!(run = run.id, skill = %run.name, "the skills or the config changed: the eval run starts again");
+        return Ok(Pass::Superseded);
+    }
+    let mut done = stores.eval_run_trials(run.id)?;
+    for round in 0..config.trials {
+        for (case_no, case) in (0_u32..).zip(&cases) {
+            // The arms alternate, so a drift of the model over the run
+            // weighs on both alike.
+            let order = if round % 2 == 0 {
+                [Arm::With, Arm::Without]
+            } else {
+                [Arm::Without, Arm::With]
+            };
+            for arm in order {
+                let have = done
+                    .iter()
+                    .filter(|trial| trial.case_no == case_no && trial.arm == arm)
+                    .count();
+                if have > usize::try_from(round).unwrap_or(usize::MAX) {
+                    continue;
+                }
+                if let Some(stop) = stop_before_trial(stores, run.id, settings, fresh, now())? {
+                    return Ok(stop);
+                }
+                let slot = Slot {
+                    run: run.id,
+                    case_no,
+                    case,
+                    arm,
+                    round,
+                };
+                let Some((trial, result)) =
+                    one_trial(trials, &slot, arms.dir(arm), settings, now).await
+                else {
+                    // A reload came after the check before this trial. The
+                    // next pass pins the run again.
+                    stores.pause_eval_run(run.id, CONFIG_CHANGED)?;
+                    return Ok(Pass::Superseded);
+                };
+                if !stores.record_skill_trial(run.id, &trial, &result.usage)? {
+                    return Ok(Pass::Superseded);
+                }
+                done.push(trial);
+            }
+        }
+    }
+    if let Some(note) = silent_side(&done) {
+        return unmeasured(note);
+    }
+    let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
+    // A run restarts on a model change, so its trials ran on this model.
+    // The `with` arm holds the text that they measured.
+    stores.set_eval_run_model(
+        run.id,
+        &settings.model,
+        &measured_text(arms.dir(Arm::With), &run.name),
+    )?;
+    let ending = Ending {
+        state: verdict.label(),
+        with_mean: judged.with_mean,
+        without_mean: judged.without_mean,
+        note: fell.as_deref(),
+    };
+    if stores.finish_eval_run(run.id, ending, now())? {
+        tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
+    }
+    Ok(Pass::Ended)
+}
+
+/// The judgement of the trials `done` of `run` over its `cases`, the
+/// verdict, and why a merge fell below one of its sources. A merge that
+/// fell is no gain, whatever its means say.
+fn verdict_of(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    done: &[Trial],
+    cases: usize,
+    config: SkillEvalsConfig,
+) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
+    let by_case = scores(done, cases);
+    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
+    let fell = merge_regression(stores, run, &by_case, config.margin())?;
+    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
+        skill_gate::Verdict::NoGain
+    } else {
+        judged.verdict
+    };
+    Ok((judged, verdict, fell))
+}
+
+/// For the run of a merge draft, why the merge fell below one of its
+/// sources, if it did (ADR `skills-consolidate-before-accept`).
+fn merge_regression(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    by_case: &[CaseScores],
+    margin: u32,
+) -> Result<Option<String>> {
+    let Some(draft) = run.draft else {
+        return Ok(None);
+    };
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(None);
+    };
+    Ok(crate::skill_merge::of(&found)
+        .and_then(|merge| crate::skill_merge::regression(by_case, &merge, margin)))
+}
+
+/// The place of one trial in its run.
+struct Slot<'a> {
+    run: i64,
+    case_no: u32,
+    case: &'a EvalCase,
+    arm: Arm,
+    round: u32,
+}
+
+/// Runs the trial of `slot` in the skills folder `skills`, and scores it.
+/// `None` when it found a config of another basis and did not start.
+async fn one_trial(
+    trials: &dyn Trials,
+    slot: &Slot<'_>,
+    skills: &Path,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Option<(Trial, TrialResult)> {
+    let config = settings.evals;
+    let started_ms = now();
+    let clock = Instant::now();
+    let spec = TrialSpec {
+        task: &slot.case.task,
+        skills,
+        message_id: format!(
+            "eval-{}-{}-{}-{}",
+            slot.run,
+            slot.case_no,
+            slot.arm.label(),
+            slot.round
+        ),
+        timeout_secs: config.timeout_secs,
+        max_steps: config.max_steps,
+        config: &settings.config,
+        overlay: None,
+        trajectory: false,
+    };
+    let result = trials.run(spec).await;
+    if result.stale {
+        return None;
+    }
+    let trial = Trial {
+        case_no: slot.case_no,
+        arm: slot.arm,
+        score: slot.case.score(&result.answer, result.status == 0),
+        status: result.status,
+        rounds: result.rounds,
+        tokens: result.tokens,
+        ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+        started_ms,
+    };
+    Some((trial, result))
+}
+
+/// The two arms of the run `run` and its basis, or the note of an
+/// unmeasured run when they do not build.
+fn prepare(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    dir: &Path,
+) -> Result<(Arms, String), &'static str> {
+    let arms = build_arms(stores, run, dir)?;
+    match basis(settings, &[&arms.with, &arms.without]) {
+        Ok(basis) => Ok((arms, basis)),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), run = run.id, "the skills folder of an eval run does not read");
+            Err("its skills folder could not be read")
+        }
+    }
+}
+
+/// The two arms of the run `run`, or the note of an unmeasured run when
+/// they do not build.
+fn build_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, &'static str> {
+    match Arms::of(stores, run, dir) {
+        Ok(Some(arms)) => Ok(arms),
+        Ok(None) if run.draft.is_some() => Err("the draft is gone"),
+        Ok(None) => Err("the skill is gone"),
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of an eval run do not build");
+            Err("its skills folders could not be made")
+        }
+    }
+}
+
+/// Why the run `run` stops before its next trial, if it does: the owner
+/// turned the evals off, or the trials of the last day reached the cap.
+/// The settings are read again here, so a change stops a pass mid-way.
+fn stop_before_trial(
+    stores: &SqliteStores,
+    run: i64,
+    settings: &Settings,
+    fresh: &(dyn Fn() -> Settings + Sync),
+    now_ms: i64,
+) -> Result<Option<Pass>> {
+    let now = fresh();
+    if now.config != settings.config {
+        // The next trial would read another config. The next pass pins the
+        // run to its basis again, so it starts again with its trials kept.
+        stores.pause_eval_run(run, CONFIG_CHANGED)?;
+        return Ok(Some(Pass::Superseded));
+    }
+    let latest = now.evals;
+    if !latest.on {
+        // The next pass ends the run as off. Its trials stay.
+        stores.pause_eval_run(run, EVALS_OFF)?;
+        return Ok(Some(Pass::Superseded));
+    }
+    let day_ago = now_ms.saturating_sub(littleguy_core::tick_calls::DAY_MS);
+    if stores.skill_trials_since(day_ago)? >= latest.daily_trials {
+        stores.pause_eval_run(run, AT_THE_CAP)?;
+        return Ok(Some(Pass::AtCap));
+    }
+    Ok(None)
+}
+
+/// Records the model `model` of the trials. When it changed since the last
+/// pass, the evals of every kept skill run again.
+fn note_model(stores: &SqliteStores, model: &str, now_ms: i64) -> Result<()> {
+    let known = stores.skill_evals_meta(MODEL_KEY)?;
+    if known.as_deref() == Some(model) {
+        return Ok(());
+    }
+    if known.is_some() {
+        // A run with trials of the old model starts again, so no verdict
+        // mixes two models.
+        let restarted = stores.restart_open_eval_runs(MODEL_CHANGED, now_ms)?;
+        let queued = stores.queue_skill_reruns(None, MODEL_CHANGED, now_ms)?;
+        tracing::info!(
+            restarted,
+            queued,
+            model,
+            "the model changed: the skill evals run again"
+        );
+    }
+    stores.set_skill_evals_meta(MODEL_KEY, model)?;
+    Ok(())
+}
+
+/// Records the routing fingerprint `fingerprint` of the context gate
+/// (ADR `a-gate-picks-the-context`). When it changed since the last one
+/// that the store keeps, the evals of every kept skill run again, since
+/// the gate may now load another skill for the same task. The first
+/// fingerprint queues nothing. Returns how many runs it queued.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+#[cfg(feature = "gate")]
+pub fn note_routing(stores: &SqliteStores, fingerprint: &str, now_ms: i64) -> Result<u32> {
+    let known = stores.skill_evals_meta(ROUTING_KEY)?;
+    if known.as_deref() == Some(fingerprint) {
+        return Ok(0);
+    }
+    let mut queued = 0;
+    if known.is_some() {
+        // A run with trials under the old routing starts again, so no
+        // verdict mixes two routings.
+        let restarted = stores.restart_open_eval_runs(ROUTING_CHANGED, now_ms)?;
+        queued = stores.queue_skill_reruns(None, ROUTING_CHANGED, now_ms)?;
+        tracing::info!(
+            restarted,
+            queued,
+            fingerprint,
+            "the routing changed: the skill evals run again"
+        );
+    }
+    stores.set_skill_evals_meta(ROUTING_KEY, fingerprint)?;
+    Ok(queued)
+}
+
+/// Why `trials` measured nothing, if they did not: a side where no trial
+/// ended with an answer. Those trials could not start, sign in or finish,
+/// and a tie of zeros must not pass as a gain.
+fn silent_side(trials: &[Trial]) -> Option<&'static str> {
+    let answered = |arm: Arm| {
+        trials
+            .iter()
+            .any(|trial| trial.arm == arm && trial.status == 0)
+    };
+    if !answered(Arm::With) {
+        Some("no trial with the skill ended with an answer")
+    } else if !answered(Arm::Without) {
+        Some("no trial without the skill ended with an answer")
+    } else {
+        None
+    }
+}
+
+/// The scores of `trials`, by case.
+fn scores(trials: &[Trial], cases: usize) -> Vec<CaseScores> {
+    let mut by_case = vec![CaseScores::default(); cases];
+    for trial in trials {
+        let Some(case) = usize::try_from(trial.case_no)
+            .ok()
+            .and_then(|n| by_case.get_mut(n))
+        else {
+            continue;
+        };
+        match trial.arm {
+            Arm::With => case.with.push(trial.score),
+            Arm::Without => case.without.push(trial.score),
+        }
+    }
+    by_case
+}
+
+/// The two skills folders of a run, in a temp folder that goes with it.
+struct Arms {
+    root: PathBuf,
+    with: PathBuf,
+    without: PathBuf,
+}
+
+impl Arms {
+    /// The arms of `run` from the skills folder `dir`, or `None` when the
+    /// draft or the skill of the run is gone.
+    fn of(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Option<Self>> {
+        let root = fresh_dir("lg-evals")?;
+        let arms = Self {
+            with: root.join("with"),
+            without: root.join("without"),
+            root,
+        };
+        copy_dir(dir, &arms.with)?;
+        copy_dir(dir, &arms.without)?;
+        match run.draft {
+            Some(draft) => {
+                let Some((found, _)) = stores.skill_draft_any(draft)? else {
+                    return Ok(None);
+                };
+                // A merge is measured against the folder that it would
+                // leave: its sources go, and the merged skill comes.
+                if let Some(merge) = crate::skill_merge::of(&found) {
+                    for source in &merge.sources {
+                        crate::skills::retire(&arms.with, &source.name)?;
+                    }
+                }
+                crate::skills::write(
+                    &arms.with,
+                    &found.name,
+                    &found.description,
+                    &found.body,
+                    "littleguy",
+                )?;
+            }
+            None => {
+                // A skill that the owner retired has nothing to measure.
+                if !crate::skills::retire(&arms.without, &run.name)? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(arms))
+    }
+
+    fn dir(&self, arm: Arm) -> &Path {
+        match arm {
+            Arm::With => &self.with,
+            Arm::Without => &self.without,
+        }
+    }
+}
+
+impl Drop for Arms {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A new private folder `<prefix>-<pid>-<nanos>` under the temp folder.
+fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// Copies the folder `from` into the new folder `to`. A missing `from`
+/// makes an empty `to`. Links are not followed.
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    // A folder that is not there yet holds no skills. One that is there
+    // and does not read is an error, never an empty arm.
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", from.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)
+                .with_context(|| format!("copying {}", entry.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The process runner: each trial is `lg run --trial`.
+#[derive(Debug, Clone)]
+pub struct Process {
+    launch: Launch,
+}
+
+impl Process {
+    /// A runner that starts `launch`.
+    #[must_use]
+    pub const fn new(launch: Launch) -> Self {
+        Self { launch }
+    }
+
+    async fn trial(&self, spec: TrialSpec<'_>) -> Result<TrialResult> {
+        let place = Place(fresh_dir("lg-trial")?);
+        let db = place.0.join("lg.db");
+        let keys = crate::house_keys::path_for(&self.launch.db);
+        if keys.exists() {
+            std::fs::copy(&keys, crate::house_keys::path_for(&db))
+                .with_context(|| format!("copying {}", keys.display()))?;
+        }
+        let mut command = tokio::process::Command::new(&self.launch.exe);
+        command.arg("run").args(&self.launch.args);
+        if let Some(copy) = &self.launch.config {
+            // A reload may write the shared copy at any time. The trial
+            // reads a private copy, checked against its run, so it never
+            // reads a config of another basis.
+            let text =
+                std::fs::read(copy).with_context(|| format!("reading {}", copy.display()))?;
+            if digest([text.as_slice()]) != spec.config {
+                return Ok(TrialResult {
+                    status: -1,
+                    stale: true,
+                    ..TrialResult::default()
+                });
+            }
+            let own = place.0.join("config.toml");
+            std::fs::write(&own, &text).with_context(|| format!("writing {}", own.display()))?;
+            command.arg("--config").arg(own);
+        }
+        let trajectory = place.0.join("trajectory.json");
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            if let Some(overlay) = spec.overlay {
+                let file = place.0.join("overlay.json");
+                std::fs::write(&file, overlay)
+                    .with_context(|| format!("writing {}", file.display()))?;
+                command.arg("--overlay").arg(file);
+            }
+            if spec.trajectory {
+                command.arg("--trajectory").arg(&trajectory);
+            }
+        }
+        // A build without the optimizer has no `--overlay` flag, so it
+        // refuses an overlay trial rather than run the config profile.
+        #[cfg(not(feature = "prompt-optimizer"))]
+        if spec.overlay.is_some() {
+            anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
+        }
+        command
+            .arg("--trial")
+            .arg("--skills-dir")
+            .arg(spec.skills)
+            .arg("--db")
+            .arg(&db)
+            .arg("--timeout")
+            .arg(spec.timeout_secs.to_string())
+            .arg("--max-steps")
+            .arg(spec.max_steps.to_string())
+            .arg("--message-id")
+            .arg(&spec.message_id)
+            .arg("-")
+            // The config is the file of `--config`. A config text would
+            // win over it, and `LG_DB` is the database of the agent.
+            .env_remove(crate::paths::CONFIG_TEXT_VAR)
+            .env_remove("LG_DB")
+            .current_dir(&place.0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().context("starting lg run")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt as _;
+            stdin.write_all(spec.task.as_bytes()).await?;
+        }
+        // `lg run` keeps its own cap. This one only stops a process that
+        // hangs past it.
+        let cap = Duration::from_secs(spec.timeout_secs.saturating_add(60));
+        let output = match tokio::time::timeout(cap, child.wait_with_output()).await {
+            Ok(output) => output.context("waiting for lg run")?,
+            Err(_) => {
+                return Ok(TrialResult {
+                    status: -1,
+                    ..TrialResult::default()
+                });
+            }
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (rounds, tokens) = spent(&stderr);
+        Ok(TrialResult {
+            answer: String::from_utf8_lossy(&output.stdout).into_owned(),
+            status: output.status.code().unwrap_or(-1),
+            rounds,
+            tokens,
+            usage: usage(db).await,
+            stale: false,
+            trajectory: if spec.trajectory {
+                std::fs::read_to_string(&trajectory).ok()
+            } else {
+                None
+            },
+        })
+    }
+}
+
+impl Trials for Process {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            self.trial(spec).await.unwrap_or_else(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "an eval trial did not run");
+                TrialResult {
+                    status: -1,
+                    ..TrialResult::default()
+                }
+            })
+        })
+    }
+}
+
+/// The temp folder of one trial. It goes at the end.
+struct Place(PathBuf);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The tool rounds and the tokens on the last line of `lg run` that names
+/// them: `lg run: <stop>, <n> rounds, <n> tokens, <t> s`.
+fn spent(stderr: &str) -> (Option<u64>, Option<u64>) {
+    let Some(line) = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("lg run: ") && line.contains(" rounds, "))
+    else {
+        return (None, None);
+    };
+    let number_before = |unit: &str| {
+        line.split(", ")
+            .find_map(|part| part.strip_suffix(unit))
+            .and_then(|n| n.trim().parse().ok())
+    };
+    (number_before(" rounds"), number_before(" tokens"))
+}
+
+/// The model calls in the cost ledger of the trial database `db`.
+#[cfg(feature = "self-debug")]
+async fn usage(db: PathBuf) -> Vec<TrialUsage> {
+    let read =
+        tokio::task::spawn_blocking(move || littleguy_stores::runlog::RunLog::new(&db).usage(0))
+            .await;
+    let unsigned = |n: i64| u64::try_from(n).unwrap_or(0);
+    match read {
+        Ok(Ok(rows)) => rows
+            .into_iter()
+            .map(|row| TrialUsage {
+                model: row.model,
+                calls: unsigned(row.calls),
+                input_tokens: unsigned(row.input_tokens),
+                output_tokens: unsigned(row.output_tokens),
+                cost_usd_micros: unsigned(row.cost_usd_micros),
+                unpriced: unsigned(row.unpriced),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A build without the run log reads no ledger.
+#[cfg(not(feature = "self-debug"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the run log build awaits a blocking read, and the caller awaits both"
+)]
+async fn usage(_db: PathBuf) -> Vec<TrialUsage> {
+    Vec::new()
+}
+
+#[cfg(test)]
+mod tests;

@@ -333,8 +333,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The name in the tick log.
-    #[cfg(feature = "self-debug")]
+    /// The name in the tick log and in the next wake kind of a hook
+    /// answer (ADR `the-next-wake-names-its-kind`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -732,8 +732,8 @@ impl Wake {
     }
 
     /// The wake that the engine timer aims at, once armed. The look-ahead
-    /// list reads it (ADR `the-owner-looks-ahead`).
-    #[cfg(any(test, all(feature = "ahead", feature = "heartbeat")))]
+    /// list reads it (ADR `the-owner-looks-ahead`), and so does the kind
+    /// of the next wake in a hook answer.
     #[must_use]
     pub fn armed_at(&self) -> Option<(Timestamp, Kind)> {
         self.armed.map(|armed| (armed.at, armed.kind))

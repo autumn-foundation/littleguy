@@ -10,7 +10,7 @@
 //! owner's choice from the default. So it only logs.
 
 use anyhow::{Result, bail};
-use littleguy_core::Config;
+use littleguy_core::{Config, RefineConfig};
 
 /// One cargo feature of `lg`, with whether this build has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 43] = [
+pub const ALL: [Feature; 58] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -73,8 +73,16 @@ pub const ALL: [Feature; 43] = [
         on: cfg!(feature = "auto-approve"),
     },
     Feature {
+        name: "host-code",
+        on: cfg!(feature = "host-code"),
+    },
+    Feature {
         name: "history",
         on: cfg!(feature = "history"),
+    },
+    Feature {
+        name: "history-find",
+        on: cfg!(feature = "history-find"),
     },
     Feature {
         name: "aletheia",
@@ -87,6 +95,10 @@ pub const ALL: [Feature; 43] = [
     Feature {
         name: "refine",
         on: cfg!(feature = "refine"),
+    },
+    Feature {
+        name: "prompt-optimizer",
+        on: cfg!(feature = "prompt-optimizer"),
     },
     Feature {
         name: "plans",
@@ -121,12 +133,28 @@ pub const ALL: [Feature; 43] = [
         on: cfg!(feature = "council"),
     },
     Feature {
+        name: "acp",
+        on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "op-plan",
+        on: cfg!(feature = "op-plan"),
+    },
+    Feature {
         name: "ahead",
         on: cfg!(feature = "ahead"),
     },
     Feature {
+        name: "ahead-ics",
+        on: cfg!(feature = "ahead-ics"),
+    },
+    Feature {
         name: "lately",
         on: cfg!(feature = "lately"),
+    },
+    Feature {
+        name: "diary",
+        on: cfg!(feature = "diary"),
     },
     Feature {
         name: "clock",
@@ -135,6 +163,38 @@ pub const ALL: [Feature; 43] = [
     Feature {
         name: "masking",
         on: cfg!(feature = "masking"),
+    },
+    Feature {
+        name: "fact-overwrite",
+        on: cfg!(feature = "fact-overwrite"),
+    },
+    Feature {
+        name: "held-memory",
+        on: cfg!(feature = "held-memory"),
+    },
+    Feature {
+        name: "fact-conflicts",
+        on: cfg!(feature = "fact-conflicts"),
+    },
+    Feature {
+        name: "steady-window",
+        on: cfg!(feature = "steady-window"),
+    },
+    Feature {
+        name: "catalog",
+        on: cfg!(feature = "catalog"),
+    },
+    Feature {
+        name: "skill-catalog",
+        on: cfg!(feature = "skill-catalog"),
+    },
+    Feature {
+        name: "gate",
+        on: cfg!(feature = "gate"),
+    },
+    Feature {
+        name: "trajectory",
+        on: cfg!(feature = "trajectory"),
     },
     Feature {
         name: "otel",
@@ -216,7 +276,25 @@ pub fn missing(what: &str, feature: &str) -> String {
 ///
 /// Returns an error that names each section and its missing feature.
 pub fn check(config: &Config) -> Result<()> {
-    let needs = [
+    let problems: Vec<String> = needs(config)
+        .into_iter()
+        .filter(|(used, _, feature)| *used && !has(feature))
+        .map(|(_, section, feature)| missing(section, feature))
+        .collect();
+    if !problems.is_empty() {
+        bail!(
+            "{}. Build lg with those features, or remove the sections",
+            problems.join("; ")
+        );
+    }
+    log_switched_off(config);
+    Ok(())
+}
+
+/// Each part of `config` that needs a feature: whether `config` uses it,
+/// its name in the config, and the feature.
+fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    [
         (!config.camel.is_empty(), "[[camel.route]]", "camel"),
         (
             config
@@ -233,6 +311,7 @@ pub fn check(config: &Config) -> Result<()> {
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),
         (config.projects.is_some(), "[projects]", "projects"),
+        (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),
@@ -245,19 +324,71 @@ pub fn check(config: &Config) -> Result<()> {
             "approve = \"auto\", or \"local\" with the network",
             "auto-approve",
         ),
+        (
+            config.sandbox.as_ref().is_some_and(|sandbox| {
+                matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. })
+            }),
+            "backend = \"host\"",
+            "host-code",
+        ),
         (config.model.batches(), "[model] batch", "batch"),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
-        (config.compaction.is_some(), "[compaction]", "compaction"),
+        (
+            config.compaction.is_some_and(|section| section.enabled),
+            "[compaction]",
+            "compaction",
+        ),
+        (
+            config.plan.is_some_and(|plan| plan.enabled),
+            "[plan]",
+            "op-plan",
+        ),
         (config.research.is_some(), "[research]", "research"),
+    ]
+    .into_iter()
+    .chain(context_needs(config))
+    .collect()
+}
+
+/// The parts of `config` that shape the context or the memory and need a
+/// feature, as [`needs`] lists them.
+fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
+    vec![
         (config.clock == Some(true), "clock = true", "clock"),
         (
             config.mask_tool_results_over.is_some_and(|over| over > 0),
             "mask_tool_results_over",
             "masking",
         ),
+        (
+            config.steady_window == Some(true),
+            "steady_window = true",
+            "steady-window",
+        ),
+        (
+            config.tools.catalog == Some(true),
+            "[tools] catalog = true",
+            "catalog",
+        ),
+        (
+            !config.tools.catalog_keep.is_empty(),
+            "[tools] catalog_keep",
+            "catalog",
+        ),
+        (
+            config.skills.catalog == Some(true),
+            "[skills] catalog = true",
+            "skill-catalog",
+        ),
+        (
+            !config.skills.catalog_keep.is_empty(),
+            "[skills] catalog_keep",
+            "skill-catalog",
+        ),
+        (config.gate.is_some(), "[gate]", "gate"),
         (config.durability.is_some(), "[durability]", "durability"),
         (config.telemetry.is_some(), "[telemetry]", "otel"),
         (
@@ -275,18 +406,35 @@ pub fn check(config: &Config) -> Result<()> {
             "[memory.embeddings]",
             "openai",
         ),
-    ];
-    let problems: Vec<String> = needs
-        .into_iter()
-        .filter(|(used, _, feature)| *used && !has(feature))
-        .map(|(_, section, feature)| missing(section, feature))
-        .collect();
-    if !problems.is_empty() {
-        bail!(
-            "{}. Build lg with those features, or remove the sections",
-            problems.join("; ")
-        );
-    }
+    ]
+    .into_iter()
+    .chain(memory_needs(config))
+    .collect()
+}
+
+/// The memory keys that need a feature of their own.
+fn memory_needs(config: &Config) -> [(bool, &'static str, &'static str); 3] {
+    let optimize = config
+        .refine
+        .as_ref()
+        .is_some_and(RefineConfig::sets_optimize);
+    [
+        (optimize, "[refine.optimize]", "prompt-optimizer"),
+        (
+            config.memory.outside.is_some(),
+            "[memory] outside",
+            "held-memory",
+        ),
+        (
+            config.memory.conflict_floor.is_some() || config.memory.conflict_checks.is_some(),
+            "[memory] conflict_floor and conflict_checks",
+            "fact-conflicts",
+        ),
+    ]
+}
+
+/// Logs each switch that this build turns off.
+fn log_switched_off(config: &Config) {
     if !has("reflection") && config.memory.enabled && config.memory.reflect {
         tracing::info!(
             "the reflection after consolidation is off: this lg is built without the `reflection` feature"
@@ -308,7 +456,6 @@ pub fn check(config: &Config) -> Result<()> {
     if !has("web") && (config.tools.web_fetch || config.tools.web_search) {
         tracing::info!("the web tools are off: this lg is built without the `web` feature");
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -368,6 +515,11 @@ mod tests {
                 "sandbox",
             ),
             (
+                "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true",
+                "backend = \"host\"",
+                "host-code",
+            ),
+            (
                 "owner = \"mark\"\n[[mcp.server]]\nid = \"m\"\ncommand = \"m\"",
                 "[[mcp.server]]",
                 "mcp",
@@ -390,6 +542,7 @@ mod tests {
                 "[compaction]",
                 "compaction",
             ),
+            ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
             (
                 "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
                 "[research]",
@@ -410,6 +563,31 @@ mod tests {
                 "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",
                 "memory.backend",
                 "aletheia",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog = true",
+                "catalog = true",
+                "catalog",
+            ),
+            (
+                "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
+                "catalog_keep",
+                "catalog",
+            ),
+            (
+                "owner = \"mark\"\n[skills]\ncatalog = true",
+                "[skills] catalog = true",
+                "skill-catalog",
+            ),
+            (
+                "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
+                "[skills] catalog_keep",
+                "skill-catalog",
+            ),
+            (
+                "owner = \"mark\"\n[gate]\nbackend = \"words\"",
+                "[gate]",
+                "gate",
             ),
         ];
         for (text, section, feature) in cases {
@@ -468,6 +646,20 @@ mod tests {
             littleguy_core::MemoryBackend::Sqlite
         };
         assert_eq!(crate::memory::backend(&config), expected);
+    }
+
+    #[test]
+    fn a_steady_window_set_on_needs_its_feature() {
+        let on = check(&parse("owner = \"mark\"\nsteady_window = true"));
+        if has("steady-window") {
+            on.unwrap();
+        } else {
+            let error = on.unwrap_err().to_string();
+            assert!(error.contains("steady_window = true"), "{error}");
+            assert!(error.contains("`steady-window`"), "{error}");
+        }
+        check(&parse("owner = \"mark\"\nsteady_window = false")).unwrap();
+        check(&parse("owner = \"mark\"")).unwrap();
     }
 
     #[test]

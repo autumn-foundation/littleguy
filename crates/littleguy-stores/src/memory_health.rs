@@ -58,6 +58,10 @@ pub struct Health {
     /// The fill of the vectors that wait, in the background.
     #[serde(default)]
     pub embedding: Fill,
+    /// How the held memory writes of the last 30 days went (ADR
+    /// `outside-text-is-held-apart`). zerg reads the share kept.
+    #[serde(default)]
+    pub held: crate::held::HeldStats,
 }
 
 /// The fill of the vectors that wait (ADR
@@ -76,6 +80,13 @@ pub struct Fill {
     /// Why the last pass stopped, when it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The texts that the embedder refused in the last pass. Each one
+    /// waits, and the next pass tries it again.
+    #[serde(default)]
+    pub skipped: u64,
+    /// Why the embedder refused the last text that the pass skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_error: Option<String>,
 }
 
 /// The current nodes of one label.

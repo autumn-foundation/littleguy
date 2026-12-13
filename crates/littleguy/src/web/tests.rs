@@ -808,6 +808,48 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
     assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
+/// A bridge behind a control plane sends the editor kinds to the owner
+/// hook (ADR `the-assistant-in-an-editor`).
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_and_a_stop_at_once() {
+    let rig = rig(&owner_hooked()).await;
+    let call = r#"{"owner":"mark","request":{"kind":"editor_chat","message_id":"zed-s","text":"hi","editor":{"cwd":"/w","write":false}}}"#;
+    let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
+    streamed.assert_status(200);
+    streamed.assert_header_contains("content-type", super::hooks::NDJSON);
+    let body = streamed.text();
+    let kinds: Vec<String> = body
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["reply", "status"], "{body}");
+    // No call waits, and the answer does not wait for the loop.
+    let answer = r#"{"owner":"mark","request":{"kind":"editor_answer","call":"e-9","answer":{"kind":"missing"}}}"#;
+    let answered = owner_call(&rig.client, Some(OWNER_TOKEN), answer).await;
+    answered.assert_status(200);
+    assert!(
+        matches!(answer_of(&answered), Response::Error { message } if message.contains("e-9")),
+        "{}",
+        answered.text()
+    );
+    // The op of the message ended, so a stop stops nothing.
+    let stop = r#"{"owner":"mark","request":{"kind":"editor_stop","message_id":"zed-s"}}"#;
+    let stopped = owner_call(&rig.client, Some(OWNER_TOKEN), stop).await;
+    stopped.assert_status(200);
+    assert_eq!(
+        answer_of(&stopped),
+        Response::Stopped { stopped: false },
+        "{}",
+        stopped.text()
+    );
+}
+
 /// A config with public hooks and an owner hook token.
 fn owner_hooked() -> Config {
     let mut config = hooked("0.0.0.0:0");
@@ -879,7 +921,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0")
     );
     let ticked = rig
         .client
@@ -1123,6 +1165,32 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
 }
 
+#[cfg(feature = "ahead-ics")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ahead_list_leaves_as_a_calendar_file() {
+    let mut config = config(false);
+    config.tools.plans = true;
+    config.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 8 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from(littleguy_core::config::DEFAULT_BRIEF_PROMPT),
+        to: None,
+    });
+    let rig = rig(&config).await;
+    rig.client.get("/ahead.ics").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let page = rig.client.get("/ahead?hours=24").send().await;
+    page.assert_selector_count("a#calendar[href=\"/ahead.ics?hours=24\"][download]", 1);
+    let file = rig.client.get("/ahead.ics?hours=168").send().await;
+    file.assert_status(200);
+    file.assert_header_contains("content-type", "text/calendar");
+    file.assert_header_contains("content-disposition", "littleguy-ahead.ics");
+    let text = file.text();
+    assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
+    assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
+    assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+}
+
 #[cfg(feature = "lately")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
@@ -1137,6 +1205,23 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=168\"]", 1);
     let page = rig.client.get("/lately").send().await;
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
+}
+
+#[cfg(feature = "diary")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_diary_page_shows_each_day() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/diary").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/diary\"]", 1);
+    let page = rig.client.get("/diary?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#diary", 1);
+    page.assert_selector_count("main#diary tbody tr", 14);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/diary?days=14\"]", 1);
+    let page = rig.client.get("/diary").send().await;
+    page.assert_selector_count("main#diary tbody tr", 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1193,7 +1278,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
         Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
     > {
         use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
-        let last = request.messages.last().map(|message| &message.content);
+        let last = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .map(|message| &message.content);
         let answered = last
             .into_iter()
             .flatten()
@@ -1575,30 +1662,46 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week."}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
         .unwrap();
     assert_eq!(reply_text(&drafted), "saved");
 
-    // Every tab counts the draft. The skills tab opens it as a document.
+    // The draft measures, so no tab counts it yet (ADR
+    // `a-skill-proves-its-gain`). The skills tab opens it as a document
+    // with its null hypothesis and its eval case, and no Accept.
     let files = rig.client.get("/workspace").send().await;
-    files.assert_text_contains("#tabs a[href='/workspace?tab=skills'] .count", "1 waiting");
+    files.assert_selector_count("#tabs a[href='/workspace?tab=skills'] .count", 0);
     let skills = rig.client.get("/workspace?tab=skills").send().await;
-    skills.assert_text_contains("#file .doc .tag", "waiting for you");
-    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 1);
+    skills.assert_text_contains("#file .doc .tag", "measuring");
+    skills.assert_text_contains("#file .doc", "I wrote it by hand.");
+    skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
+    skills.assert_selector_count("#file button[hx-post='/skills/rerun-draft/1']", 0);
     skills.assert_selector_count("#file b", 0);
+    // The log of the gate opens from the list.
+    let log = rig.client.get("/workspace?tab=skills&id=0").send().await;
+    log.assert_text_contains("#file .doc h2", "Evals");
+    log.assert_text_contains("#file .doc table.eval-log", "weekly-digest");
 
     rig.client
         .post("/skills/accept/1")
         .send()
         .await
         .assert_status(403);
-    let accepted = rig
+    let waits = rig
         .client
         .post("/skills/accept/1")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    waits.assert_text_contains("#plan-view .error", "its evals still run");
+    let accepted = rig
+        .client
+        .post("/skills/accept-anyway/1")
         .header("X-CSRF-Token", &token)
         .send()
         .await;
@@ -1610,6 +1713,19 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         "#plan-view button[hx-post='/skills/retire/weekly-digest']",
         1,
     );
+    // The accepted skill keeps its evals, so it can run them again.
+    accepted.assert_selector_count(
+        "#plan-view button[hx-post='/skills/rerun/weekly-digest']",
+        1,
+    );
+    let rerun = rig
+        .client
+        .post("/skills/rerun/weekly-digest")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    rerun.assert_status(200);
+    rerun.assert_text_contains("#plan-view #file .doc .evals", "owner");
     accepted.assert_selector_count("#tabs[hx-swap-oob='true']", 1);
     accepted.assert_selector_count("#tabs .count", 0);
 
@@ -1793,7 +1909,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n"}"#,
+        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -1826,6 +1942,9 @@ async fn the_owner_accepts_a_script_with_the_digest_on_the_scripts_tab() {
     page.assert_selector_count(&format!("#file button[hx-post='{accept_url}']"), 1);
     page.assert_selector_count("#file button[hx-post='/scripts/decline/1']", 1);
     page.assert_selector_count("#file b", 0);
+    page.assert_text_contains("#file .doc", "[first] [second]");
+    page.assert_selector_count("#file .doc table.usage-args tbody tr", 2);
+    page.assert_text_contains("#file .doc table.usage-exits", "printed");
     page.assert_text_contains("#plan-view .runs", "No script has run yet");
 
     rig.client.post(&accept_url).send().await.assert_status(403);
@@ -1962,7 +2081,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   "}"#,
+        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2351,7 +2470,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0"),
             "the {kind} read says what waits"
         );
     }
@@ -2412,6 +2531,59 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
 
     let missing = rig.client.get("/history/99999").send().await;
     missing.assert_body_contains("no past conversation has the id 99999");
+}
+
+#[cfg(feature = "history-find")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_finds_the_turns_that_hold_some_words() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong <b>tea</b>")] {
+        rig.handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: String::from(text),
+            })
+            .await
+            .unwrap();
+    }
+    rig.handle.ask(Request::NewConversation).await.unwrap();
+    rig.handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-3-1"),
+            text: String::from("coffee"),
+        })
+        .await
+        .unwrap();
+
+    let listing = rig.client.get("/history").send().await;
+    assert_eq!(listing.selector_count("form.find input[name=find]"), 1);
+    let found = rig.client.get("/history?find=TEA").send().await;
+    found.assert_status(200);
+    assert_eq!(found.selector_count("ul.found li"), 2);
+    assert_eq!(found.selector_count("ul.found mark"), 2);
+    // The text of the owner shows as text, never as markup.
+    found.assert_body_contains("oolong &lt;b&gt;");
+    let links: Vec<String> = found
+        .selector_attr("ul.found a", "href")
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        links.iter().all(|link| link.starts_with("/history/")),
+        "{links:?}"
+    );
+    assert_eq!(
+        found.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box keeps the words"
+    );
+
+    let none = rig.client.get("/history?find=matcha").send().await;
+    none.assert_body_contains("No turn that you wrote holds");
+    // Blank words list the conversations.
+    let blank = rig.client.get("/history?find=+").send().await;
+    assert_eq!(blank.selector_count("ul.conversations li"), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2609,4 +2781,119 @@ async fn a_hook_after_a_failed_start_says_why() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("lg did not start: memory.embeddings.key_env names KEY");
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn an_unmeasured_draft_offers_its_evals_again() {
+    let draft = |state: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "weekly-digest",
+            "description": "Write the Friday digest.",
+            "body": "1. Read the week.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "weekly-digest",
+                "reason": "drafted", "state": state, "trials": 5, "margin": 200,
+                "note": "no trial answered", "created_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let rerun = "hx-post=\"/skills/rerun-draft/7\"";
+    let unmeasured = super::pages::draft_doc(&draft("unmeasured")).into_string();
+    assert!(unmeasured.contains(rerun), "{unmeasured}");
+    assert!(unmeasured.contains("/skills/accept-anyway/7"));
+    let measuring = super::pages::draft_doc(&draft("running")).into_string();
+    assert!(!measuring.contains(rerun));
+    let gained = super::pages::draft_doc(&draft("gain")).into_string();
+    assert!(!gained.contains(rerun));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
+    let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 9,
+        "name": "fix-ci",
+        "description": "Fix a red run.",
+        "body": "## Steps\n1. Fetch.\n2. Grep.",
+        "created_ms": 1,
+        "revises": true,
+        "record": "{\"trigger\":\"a red run\",\"steps\":[{\"verb\":\"fetch\",\"tools\":[\"fetch\"]}],\"check\":\"green\",\"boundary\":\"no forks\"}",
+        "variant_of": "fix-ci",
+        "proposed_name": "repair-ci",
+        "variant_diff": [
+            {"heading": "Steps", "change": "changed", "old": "1. Fetch.", "new": "1. Fetch.\n2. Grep."}
+        ]
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&draft).into_string();
+    assert!(page.contains("/skills/keep-apart/9"), "{page}");
+    assert!(page.contains("Keep as a new skill, repair-ci"));
+    assert!(page.contains("change-changed"));
+    assert!(page.contains("Applies when") && page.contains("no forks"));
+    let plain = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 10, "name": "x", "description": "d", "body": "b", "created_ms": 1, "revises": false
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&plain).into_string();
+    assert!(!page.contains("keep-apart"));
+    assert!(!page.contains("Applies when"));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
+    let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
+        "on": true,
+        "cluster_at": 450,
+        "cluster_min": 3,
+        "per_category": 5,
+        "clusters": [{
+            "members": [
+                {"name": "fix-ci", "kept": true},
+                {"name": "heal-ci", "kept": true},
+                {"name": "mend-ci", "kept": false}
+            ],
+            "links": [{"a": "fix-ci", "b": "heal-ci", "score": 675}],
+            "mergeable": true,
+            "merge": "due",
+            "digest": "d1"
+        }],
+        "over_cap": [{"category": "ci", "kept": 6}],
+        "unrecorded": ["old-one"],
+        "merges": [{
+            "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
+            "trigger": "CI is red", "boundary": "not for flaky tests",
+            "rows": [
+                {"name": "fix-ci", "trigger": "a build fails", "boundary": "b1",
+                 "kept_mean": 800, "cases": 2, "merged_mean": 500, "merged_low": 300,
+                 "regressed": true, "sections": ["Fix"]},
+                {"name": "heal-ci", "trigger": "a test fails", "boundary": "b2",
+                 "kept_mean": null, "cases": 0, "merged_mean": null, "merged_low": null,
+                 "regressed": false, "sections": ["Fix", "Check"]}
+            ]
+        }]
+    }))
+    .unwrap();
+    let page = super::pages::consolidation_doc(&found).into_string();
+    assert!(page.contains("mend-ci (draft)"), "{page}");
+    assert!(page.contains("merge due"));
+    assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("Merges that wait"));
+    assert!(
+        page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
+        "{page}"
+    );
+    assert!(page.contains("<td>Fix, Check</td>"));
+    assert!(page.contains("not for flaky tests"));
+    assert!(page.contains("675"));
+    assert!(page.contains("ci: 6 kept skills"));
+    assert!(page.contains("old-one"));
+    let empty = crate::protocol::SkillConsolidation::default();
+    let page = super::pages::consolidation_doc(&empty).into_string();
+    assert!(page.contains("No two skills overlap enough"));
 }

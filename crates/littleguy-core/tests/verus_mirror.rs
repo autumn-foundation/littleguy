@@ -153,6 +153,14 @@ fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/quiet.rs",
+        "formal/verus/src/quiet.rs",
+    )
+}
+
+#[test]
 fn the_tick_calls_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/tick_calls.rs",
@@ -201,6 +209,14 @@ fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_fact_key_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/fact_key.rs",
+        "formal/verus/src/fact_key.rs",
+    )
+}
+
+#[test]
 fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/run_key.rs",
@@ -241,9 +257,81 @@ fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/find.rs",
+        "formal/verus/src/find.rs",
+    )
+}
+
+#[test]
 fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/lately.rs",
         "formal/verus/src/lately.rs",
+    )
+}
+
+#[test]
+fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/catalog.rs",
+        "formal/verus/src/catalog.rs",
+    )
+}
+
+#[test]
+fn the_skill_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/skill_gate.rs",
+        "formal/verus/src/skill_gate.rs",
+    )
+}
+
+#[test]
+fn the_gate_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/gate.rs",
+        "formal/verus/src/gate.rs",
+    )
+}
+
+#[test]
+fn the_ics_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/ics.rs",
+        "formal/verus/src/ics.rs",
+    )
+}
+
+#[test]
+fn the_hold_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/held.rs",
+        "formal/verus/src/held.rs",
+    )
+}
+
+#[test]
+fn the_conflict_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/conflict.rs",
+        "formal/verus/src/conflict_gate.rs",
+    )
+}
+
+#[test]
+fn the_prompt_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/prompt_gate.rs",
+        "formal/verus/src/prompt_gate.rs",
+    )
+}
+
+#[test]
+fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/diary.rs",
+        "formal/verus/src/diary.rs",
     )
 }

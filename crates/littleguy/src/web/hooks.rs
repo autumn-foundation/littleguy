@@ -51,6 +51,12 @@ pub const TOKEN_HEADER: &str = "x-lg-hook-token";
 /// epoch milliseconds. It is absent when nothing waits.
 pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
 
+/// The header of a hook answer that holds the kind of the next wake:
+/// `heartbeat`, `brief`, `reflection` or `follow-up` (ADR
+/// `the-next-wake-names-its-kind`). It is absent when the next wake is
+/// another timer of the engine, or when nothing waits.
+pub const NEXT_WAKE_KIND_HEADER: &str = "x-lg-next-wake-kind";
+
 /// The header of a hook answer that holds what waits for the owner, as
 /// `approvals=1;goals=0;skills=2;scripts=0;patches=0` (ADR 0057). It is
 /// absent when the daemon has no stores.
@@ -160,12 +166,38 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    if let Request::ChatStream { message_id, text } = call.request {
-        return streamed(&owner.handle, message_id, text);
-    }
+    let request = match call.request {
+        Request::ChatStream { message_id, text } => {
+            let pieces = owner.handle.chat_live_as(message_id, text);
+            return streamed(pieces, owner.handle.clone());
+        }
+        // An editor chat or decision streams its tool and editor calls
+        // too, so a bridge behind a control plane works as on the socket
+        // (ADR `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        request @ (Request::EditorChat { .. } | Request::EditorDecide { .. }) => {
+            let pieces = owner.handle.editor_live(request);
+            return streamed(pieces, owner.handle.clone());
+        }
+        // The op waits for this answer and holds the loop, so it never
+        // goes through the loop.
+        #[cfg(feature = "acp")]
+        Request::EditorAnswer { call, answer } => {
+            let answer = owner.handle.editor_answer(&call, answer);
+            return with_status(json(&answer), owner.handle.side_status());
+        }
+        // The op holds the loop while it runs, so a stop never goes
+        // through the loop.
+        #[cfg(feature = "acp")]
+        Request::EditorStop { message_id } => {
+            let answer = owner.handle.editor_stop(&message_id);
+            return with_status(json(&answer), owner.handle.side_status());
+        }
+        request => request,
+    };
     // A request can book or end a timer, or decide a proposal, so the
     // answer says the next wake and the waiting counts.
-    let Ok((answer, status)) = owner.handle.ask_with_status(call.request).await else {
+    let Ok((answer, status)) = owner.handle.ask_with_status(request).await else {
         return stopping();
     };
     with_status(json(&answer), status)
@@ -182,6 +214,9 @@ pub const NDJSON: &str = "application/x-ndjson";
 pub struct StatusLine {
     /// As [`NEXT_WAKE_HEADER`].
     pub next_wake_ms: Option<i64>,
+    /// As [`NEXT_WAKE_KIND_HEADER`]. An older zerg skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_kind: Option<String>,
     /// As [`WAITING_HEADER`].
     pub waiting: Option<String>,
 }
@@ -190,6 +225,7 @@ impl From<HookStatus> for StatusLine {
     fn from(status: HookStatus) -> Self {
         Self {
             next_wake_ms: status.next_wake_ms,
+            next_wake_kind: status.next_wake_kind.map(str::to_owned),
             waiting: status.waiting.map(|waiting| waiting.header()),
         }
     }
@@ -202,17 +238,20 @@ fn line(value: &impl Serialize) -> String {
     text
 }
 
-/// Streams the answer of a `chat_stream` owner call (ADR 0058).
+/// Streams the answer of a `chat_stream` owner call (ADR 0058), or of an
+/// `editor_chat` or `editor_decide`.
 ///
 /// The body has the lines of the socket protocol: a [`Piece`] line for
-/// each piece of text, then the response line. A [`StatusLine`] ends it.
-/// The call stays open until the answer, so the host stays awake. The
-/// message id of the caller keeps the op idempotent, as with `chat`.
+/// each piece, then the response line. A [`StatusLine`] ends it. The call
+/// stays open until the answer, so the host stays awake. The message id
+/// of the caller keeps the op idempotent, as with `chat`.
 ///
 /// [`Piece`]: crate::protocol::Piece
-fn streamed(handle: &Handle, message_id: String, text: String) -> Response {
-    let pieces = handle.chat_live_as(message_id, text);
-    let lines = stream::unfold(Some((pieces, handle.clone())), |state| async move {
+fn streamed(
+    pieces: tokio::sync::mpsc::Receiver<crate::daemon::live::Piece>,
+    handle: Handle,
+) -> Response {
+    let lines = stream::unfold(Some((pieces, handle)), |state| async move {
         let (mut pieces, handle) = state?;
         let text = match pieces.recv().await {
             Some(Piece::Answer(answer)) => {
@@ -384,6 +423,12 @@ fn with_status(mut response: Response, status: HookStatus) -> Response {
             .headers_mut()
             .insert(NEXT_WAKE_HEADER, header::HeaderValue::from(next));
     }
+    if let Some(kind) = status.next_wake_kind {
+        response.headers_mut().insert(
+            NEXT_WAKE_KIND_HEADER,
+            header::HeaderValue::from_static(kind),
+        );
+    }
     if let Some(waiting) = status
         .waiting
         .and_then(|waiting| header::HeaderValue::from_str(&waiting.header()).ok())
@@ -475,16 +520,33 @@ mod tests {
         assert!(plain.headers().get(WAITING_HEADER).is_none());
         let status = HookStatus {
             next_wake_ms: Some(1_700_000_000_000),
+            next_wake_kind: None,
             waiting: None,
         };
         let next = with_status(StatusCode::OK.into_response(), status);
         assert_eq!(next.headers()[NEXT_WAKE_HEADER], "1700000000000");
+        assert!(next.headers().get(NEXT_WAKE_KIND_HEADER).is_none());
+    }
+
+    #[test]
+    fn the_kind_of_the_next_wake_rides_in_its_header() {
+        let status = HookStatus {
+            next_wake_ms: Some(7),
+            next_wake_kind: Some("heartbeat"),
+            waiting: None,
+        };
+        let next = with_status(StatusCode::OK.into_response(), status);
+        assert_eq!(next.headers()[NEXT_WAKE_KIND_HEADER], "heartbeat");
+        let line: serde_json::Value =
+            serde_json::from_str(&line(&StatusLine::from(status))).unwrap();
+        assert_eq!(line["next_wake_kind"], "heartbeat");
     }
 
     #[test]
     fn the_waiting_counts_ride_in_their_header() {
         let status = HookStatus {
             next_wake_ms: Some(20),
+            next_wake_kind: None,
             waiting: Some(Waiting {
                 approvals: 1,
                 goals: 3,
@@ -496,7 +558,7 @@ mod tests {
         assert_eq!(answer.headers()[NEXT_WAKE_HEADER], "20");
         assert_eq!(
             answer.headers()[WAITING_HEADER],
-            "approvals=1;goals=3;skills=3;scripts=0;patches=0"
+            "approvals=1;goals=3;skills=3;scripts=0;patches=0;prompts=0;memory=0"
         );
     }
 
@@ -504,6 +566,7 @@ mod tests {
     fn the_status_line_says_what_the_headers_say() {
         let status = HookStatus {
             next_wake_ms: Some(42),
+            next_wake_kind: None,
             waiting: None,
         };
         let line: serde_json::Value =

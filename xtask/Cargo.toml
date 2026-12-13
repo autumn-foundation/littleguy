@@ -8,9 +8,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
-smop = { version = "0.3.2", default-features = false, features = ["sh", "fs", "path", "env", "cli", "json"] }
+smop = { version = "0.4.0", default-features = false, features = ["sh", "fs", "path", "env", "cli", "json"] }
 regex = "1"
 serde_json = { workspace = true }
+sha2 = "0.11"
+toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

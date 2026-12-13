@@ -34,6 +34,7 @@ harvest-camel = { version = "0.6", optional = true, default-features = false, fe
 clap = { workspace = true }
 getrandom = "0.4"
 littleguy-channels = { workspace = true }
+littleguy-acp = { workspace = true, optional = true }
 littleguy-core = { workspace = true }
 littleguy-models = { workspace = true }
 littleguy-stores = { workspace = true }
@@ -65,7 +66,15 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "refine", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "otel", "ahead", "lately"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary"]
+# `lg acp`: the assistant as an agent of Zed and other editors over the
+# Agent Client Protocol, with each tool call shown live and the files of
+# the editor through `editor_read` and `editor_edit` (ADR
+# `the-assistant-in-an-editor`).
+acp = ["dep:littleguy-acp", "patches"]
+# `update_plan`: an op keeps one plan, shown at the tail of each request,
+# and a context reset keeps it (ADR `the-harness-fits-the-model`).
+op-plan = []
 # Every integration.
 full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
 # Discord direct messages over the gateway.
@@ -109,6 +118,11 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]
+# `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`,
+# as its user, in a work folder that keeps its files, with the network and
+# no namespace. For a throwaway task container only (ADR
+# `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`.
+host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.
 plans = ["littleguy-stores/plans"]
@@ -127,17 +141,28 @@ reflection = ["plans"]
 memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab.
-skills = ["refine", "littleguy-stores/skills"]
+skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots and the armed
 # heartbeat, and whether that heartbeat spends a model call (ADR
 # `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`.
 ahead = ["plans", "followups"]
+# `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list
+# as an iCalendar file, one event for each wake, so a calendar shows what
+# wakes the assistant beside the day of the owner (ADR
+# `the-owner-adds-ahead-to-a-calendar`). Needs `ahead`.
+ahead-ics = ["ahead"]
 # `lg lately` and the Lately page: what the assistant did on its own in a
 # window, from the tick log. A tally of each kind of tick, how many ended
 # with no model call, and the newest ticks with their outcomes (ADR
 # `the-owner-looks-back`). It reads the tick log of `self-debug`.
 lately = ["self-debug"]
+# `lg diary` and the Diary page: what each local day of the owner cost,
+# from the cost ledger, beside the ticks that ran on their own that day,
+# from the tick log, with a bar for the busiest day (ADR
+# `the-owner-reads-the-diary`). It reads the ledger and the tick log of
+# `self-debug`.
+diary = ["self-debug"]
 # The current time: a clock line at the head of each message and wake, in
 # the `[memory] timezone` of the owner, `clock = false` to turn it off, and
 # the `now` tool (ADR 0065).
@@ -146,6 +171,33 @@ clock = []
 # `mask_tool_results_over` characters becomes a placeholder once the model
 # answered its message (ADR `old-tool-results-are-masked`).
 masking = []
+# The head of the window moves in jumps of about half the window, not one
+# message at a time, so the provider cache of the conversation holds across
+# messages; `steady_window = false` turns it off (ADR
+# `the-window-moves-in-halves`).
+steady-window = ["dep:sha2"]
+# Each model call sends the core tools and three meta tools:
+# `discover_tools`, `describe_tool` and `execute_tool`. A model lens hides
+# the other tools and unwraps each `execute_tool` call before the engine
+# (ADR `tools-behind-a-catalog`).
+catalog = []
+# `[skills] catalog`: only the core skills (`catalog_keep`) stay in the skill
+# listing of the system prompt, and `discover_skills` finds the others. A
+# new skill then leaves the system prompt as it was, and the prompt cache
+# holds (ADR `skills-behind-a-catalog`).
+skill-catalog = ["skills"]
+# `[gate]`: before each message op, a fast decision model (the Jev model of
+# TypeSafe, or a word gate with no network) picks the skills and catalog
+# tools that fit the message, and one line at its head names them.
+# `gate_log` records which pieces the line named and which ones the run
+# loaded (ADR `a-gate-picks-the-context`).
+gate = ["skills", "littleguy-models/jev"]
+# One op as an ATIF trajectory, the `trajectory.json` of Harbor: the
+# system prompt, the message, each model reply with its tool calls and
+# their results, and the tokens and the cost of each call. It reads the
+# engine history of the op from the runtime database (ADR
+# `a-trajectory-for-each-op`). It adds no crate.
+trajectory = []
 # `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or
 # any collector. Each hook, chat and wake is one trace, through the engine
 # and each model and tool call (ADR `opentelemetry`).
@@ -165,6 +217,11 @@ self-debug = ["littleguy-stores/self-debug"]
 # `lg history` and the History page: the past conversations of the web
 # and the CLI, read from the runtime database (ADR 0039).
 history = ["littleguy-stores/history"]
+# `lg history --find` and the find box of the History page: the turns of
+# the owner in the past conversations that hold a phrase, newest first,
+# each with a snippet and a link to its conversation (ADR
+# `the-owner-finds-a-past-conversation`). Needs `history`.
+history-find = ["history", "littleguy-stores/history-find"]
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs
@@ -176,17 +233,40 @@ semantic-reasoning = ["aletheia", "littleguy-stores/semantic-reasoning"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).
 council = ["plans", "skills", "littleguy-stores/council"]
-# `[compaction]`: near the request cap, the assistant saves progress notes,
-# and the engine resets the window to the task and the notes (ADR 0043).
-# The notes keep what failed (ADR `a-recap-keeps-what-failed`). It adds no
-# crate.
+# A newer memory fact replaces the older one of the same subject and
+# relation. The AletheiaDB store keeps the older one as history (ADR
+# `a-newer-fact-replaces-the-older`). It adds no crate.
+fact-overwrite = []
+# A write to the `memory` or the `user` block from a conversation that read
+# outside text waits for the owner, who keeps or drops it (ADR
+# `outside-text-is-held-apart`). It needs the fact keys of `fact-overwrite`.
+held-memory = ["fact-overwrite"]
+# A fact ends what it makes false: each memory entry takes its date, and
+# a check after each consolidation pass ends an older entry that a new
+# fact makes false, with a model call only over a similarity floor (ADR
+# `a-fact-ends-what-it-makes-false`). It needs the fact keys of
+# `fact-overwrite` and the held list of `held-memory`.
+fact-conflicts = ["fact-overwrite", "held-memory"]
+# Compaction, on with its defaults unless `[compaction] enabled = false`:
+# near the request cap, the assistant saves progress notes, and the engine
+# resets the window to the task and the notes (ADR 0043). The notes keep
+# what failed (ADR `a-recap-keeps-what-failed`). At a soft mark the mask of
+# old results also moves inside a long op (ADR
+# `the-window-of-the-model-bounds-the-op`). It adds no crate.
 compaction = []
 # `[research]`: the `sweep` tool reads many sources in read-only `research`
-# runs and returns one short row per source (ADR 0044). It adds no crate.
-research = []
+# runs and returns one short row per source (ADR 0044). The first call of a
+# wave warms the cache for the others (ADR `a-leader-warms-the-cache`). It
+# adds `sha2` for the key of the prefix.
+research = ["dep:sha2"]
 # `[refine]` and `lg refine`: profile overlays that the model proposes and
 # the owner activates. It adds no crate.
 refine = []
+# `[refine.optimize]` and `lg refine optimize`: prompt cases with a fixed
+# train or held-out side, and runs that diagnose failed trials, write one
+# overlay per cause and judge it on held-out cases (ADR
+# `a-prompt-edit-proves-itself`).
+prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).
@@ -248,6 +328,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = "0.7"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 

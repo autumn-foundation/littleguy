@@ -780,6 +780,23 @@ ul.conversations .partial {
   color: var(--muted);
 }
 
+/* The find box of the History page (ADR the-owner-finds-a-past-conversation). */
+form.find {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+}
+
+form.find input[type="search"] {
+  flex: 1;
+}
+
+ul.conversations.found mark {
+  background: var(--mark, #fde68a);
+  color: inherit;
+  border-radius: 0.2em;
+}
+
 main.past .past-head {
   margin: 0.5rem auto;
   max-width: 48rem;
@@ -926,4 +943,79 @@ details.call pre {
 #sql details pre {
   margin: 0.4rem 0 0;
   white-space: pre-wrap;
+}
+
+/* The evals of a skill (ADR `a-skill-proves-its-gain`). */
+.evals .eval-case {
+  margin: 0.75rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.trial-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.trial-row .arm {
+  min-width: 4.5rem;
+  color: var(--muted);
+}
+
+.trial-row .spread {
+  color: var(--muted);
+}
+
+.trials {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.trial {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.trial.full {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.trial.part {
+  background: linear-gradient(90deg, var(--accent) 50%, var(--surface-2) 50%);
+}
+
+.tag.verdict-no_gain {
+  color: var(--error);
+  background: var(--error-bg);
+}
+
+.eval-log {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.eval-log th,
+.eval-log td {
+  padding: 0.3rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+/* A source of a merge whose trials fell below its kept mean. */
+.merge-matrix tr.regressed td {
+  background: var(--error-bg);
+  color: var(--error);
+}
+
+.merge-matrix tr.merged td {
+  font-weight: 600;
 }

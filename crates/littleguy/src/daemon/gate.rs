@@ -187,7 +187,8 @@ impl Daemon {
         };
         match self.decide(record.id, &choice)? {
             Ok(_) => {
-                let run = sqlite::drive(&mut self.rt, self.routing.assistant()).await?;
+                let id = self.routing.assistant().clone();
+                let run = self.drive_op(&id).await?;
                 Ok(Some(wait_of(run.as_ref())))
             }
             Err(text) => {
@@ -303,10 +304,17 @@ impl Daemon {
         // and the colleague rule.
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
-        let run = sqlite::drive(&mut self.rt, &id).await?;
+        let run = self.drive_op(&id).await?;
         let requester = Requester::decode(record.requester.as_deref());
         if let Some(next) = self.settle(run.as_ref(), requester.as_ref()).await? {
             return Ok(Response::Waiting { approval: next });
+        }
+        // The message op that waited has ended, so its loads count now
+        // (ADR `a-gate-picks-the-context`).
+        #[cfg(feature = "gate")]
+        if let Some((routed, asked)) = self.kit.gate_waiting.take() {
+            let state = sqlite::state(&self.rt, &id).await?;
+            self.record_loads(&routed, state.as_ref(), &asked);
         }
         if requester != Some(Requester::Cli) {
             return Ok(Response::Decided {

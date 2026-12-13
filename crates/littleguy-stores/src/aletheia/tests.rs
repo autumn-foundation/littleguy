@@ -258,6 +258,42 @@ async fn set_limits_sizes_new_and_stored_blocks_and_never_drops_an_entry() {
     assert_eq!(limit(&other, "memory"), 100);
 }
 
+/// A scope whose stored blocks do not decode (AletheiaDB#4021 could swap a
+/// stored string) does not stop the resize of the others. The error names it.
+#[tokio::test]
+async fn set_limits_resizes_the_other_scopes_past_one_that_does_not_decode() {
+    let store = store().await;
+    let broken = MemoryScope::new("broken");
+    for scope in [&scope(), &broken] {
+        store
+            .apply(scope, add("a"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+    }
+    store
+        .db
+        .write(|tx| {
+            let node = find_one(tx, SCOPE, "scope", "broken")?.expect("the scope node");
+            tx.update_node(
+                node.id,
+                &patch(vec![("blocks", Value::from("MemoryScope"))]),
+            )
+        })
+        .await
+        .unwrap();
+
+    let error = store.set_limits(&[("memory", 9_000)]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Decode);
+    assert!(error.to_string().contains("\"broken\""), "{error}");
+    let kept = MemoryStore::load(&store, &scope()).await.unwrap();
+    let memory = kept.iter().find(|block| block.label == "memory").unwrap();
+    assert_eq!(memory.limit_chars, 9_000);
+    let health = store.health().await.unwrap();
+    let last = health.last_error.expect("health keeps the error");
+    assert_eq!(last.kind, "write");
+    assert!(last.message.contains("\"broken\""), "{}", last.message);
+}
+
 #[tokio::test]
 async fn the_oldest_edit_keys_are_forgotten() {
     let store = store().await;
@@ -941,6 +977,110 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+/// The log that the store keeps from its last write, checked against a
+/// fresh read of the store. `None` when it keeps none.
+async fn written_matches_the_store(store: &AletheiaStores) -> Option<String> {
+    let writer = store.writer.lock().await;
+    let written = writer.as_ref()?;
+    let scope = written.scope.clone();
+    let read = store.read_log(&scope).await.unwrap();
+    assert_eq!(
+        written.stored, read,
+        "the kept log of {scope} is the stored log"
+    );
+    assert_eq!(
+        Parts::of(&written.log).unwrap(),
+        read.parts,
+        "the kept episode log of {scope} makes the stored parts"
+    );
+    drop(writer);
+    Some(scope)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The log that a change keeps for the next change is always the log
+    /// that a read of the store gives, across two scopes, evictions, marks,
+    /// clears and episodes that come back.
+    #[test]
+    fn the_kept_log_is_the_stored_log(
+        steps in prop::collection::vec((log_step(), any::<bool>()), 1..30),
+    ) {
+        runtime().block_on(async {
+            let ours = store().await;
+            let engine = InMemoryEpisodeStore::default();
+            for (step, other) in steps {
+                let here = if other { MemoryScope::new("other") } else { scope() };
+                match step {
+                    LogStep::Append { key, id, max } => {
+                        let key = EditKey::new(format!("a{key}"));
+                        let item = episode(&format!("e{id}"), &format!("answer {id}"));
+                        let a = ours.append(&here, &key, item.clone(), max).await.unwrap();
+                        let b = engine.append(&here, &key, item, max).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Mark { key, generation, ids, dropped, fact } => {
+                        let mark = PassMark {
+                            key: EditKey::new(format!("p{key}")),
+                            generation,
+                            episodes: ids.iter().map(|id| format!("e{id}")).collect(),
+                            dropped,
+                            facts: vec![format!("fact {fact}")],
+                        };
+                        let a = ours.mark(&here, mark.clone()).await.unwrap();
+                        let b = engine.mark(&here, mark).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Clear { key } => {
+                        let key = EditKey::new(format!("c{key}"));
+                        let a = EpisodeStore::clear(&ours, &here, &key).await.unwrap();
+                        let b = EpisodeStore::clear(&engine, &here, &key).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                }
+                written_matches_the_store(&ours).await;
+                for each in [scope(), MemoryScope::new("other")] {
+                    prop_assert_eq!(
+                        EpisodeStore::load(&ours, &each).await.unwrap(),
+                        EpisodeStore::load(&engine, &each).await.unwrap()
+                    );
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn an_append_keeps_the_log_for_the_next_append() {
+    let store = store().await;
+    for n in 0..3 {
+        store
+            .append(
+                &scope(),
+                &EditKey::new(format!("a{n}")),
+                episode(&format!("e{n}"), "op"),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            written_matches_the_store(&store).await.as_deref(),
+            Some(scope().as_str()),
+            "append {n} keeps its log"
+        );
+    }
+    EpisodeStore::clear(&store, &scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        written_matches_the_store(&store).await,
+        None,
+        "a clear forgets the kept log"
+    );
 }
 
 #[tokio::test]

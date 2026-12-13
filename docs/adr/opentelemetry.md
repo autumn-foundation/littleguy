@@ -63,7 +63,8 @@ exporter must send each batch soon, and never hold the Sprite awake.
 6. **Metrics.** `gen_ai.client.operation.duration` and
    `gen_ai.client.token.usage` for each model call, `lg.tool.duration` and
    `lg.tool.errors` for each tool call, and `lg.job.duration` for each job
-   of the loop. A label is a provider, a model, a tool name or a job kind,
+   of the loop. `lg.model.cache.tokens` holds the cache reads and writes
+   of each model call (ADR `the-cache-is-measured-and-priced`). A label is a provider, a model, a tool name or a job kind,
    never a message or an id.
 7. **Logs.** Each `tracing` event at the `LG_LOG` level goes out as an OTLP
    log record, with the trace and span ids of its span. The lines of the

@@ -195,6 +195,26 @@ async fn the_bearer_token_comes_from_its_variable() {
     assert!(!format!("{:?}", wrong.failed).contains("s3cret"));
 }
 
+/// The test server lists its tools out of name order. The tools come back
+/// in name order, so a server that reorders its list keeps the prompt
+/// cache of the tools at a restart.
+#[tokio::test]
+async fn the_tools_of_a_server_come_back_in_name_order() {
+    let server = testing::serve_http(None).await.unwrap();
+    let tools = connect(&[http(&server.url, None)], &vars(&[])).await;
+    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let mut listed = testing::TOOLS;
+    listed.sort_unstable();
+    assert_ne!(
+        listed,
+        testing::TOOLS,
+        "the server lists its tools in order"
+    );
+    assert_eq!(names, sorted);
+}
+
 #[tokio::test]
 async fn two_servers_never_share_a_tool_name() {
     let server = testing::serve_http(None).await.unwrap();

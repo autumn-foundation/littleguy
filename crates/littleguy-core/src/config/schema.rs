@@ -54,11 +54,18 @@ fn defaults() -> Vec<KeyValue> {
     let mut all: Vec<KeyValue> = vec![
         (&["system"], json!(DEFAULT_SYSTEM)),
         (&["window"], json!(DEFAULT_WINDOW)),
+        (&["compaction", "enabled"], json!(compaction.enabled)),
         (&["compaction", "at_percent"], json!(compaction.at_percent)),
+        (
+            &["compaction", "soft_percent"],
+            json!(crate::config::DEFAULT_SOFT_PERCENT),
+        ),
         (
             &["compaction", "notes_bytes"],
             json!(compaction.notes_bytes),
         ),
+        (&["plan", "enabled"], json!(true)),
+        (&["plan", "ops"], json!("all")),
         (&["research", "concurrency"], json!(1)),
         (&["discord", "pairing"], json!(true)),
         (&["slack", "pairing"], json!(true)),
@@ -92,6 +99,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["tools", "fetch_max_chars"], json!(tools.fetch_max_chars)),
         (&["tools", "tick_writes"], json!(tools.tick_writes)),
         (&["tools", "tick_calls"], json!(tools.tick_calls)),
+        (&["tools", "catalog_keep"], json!(tools.catalog_keep)),
         (&["sandbox", "network"], json!(false)),
         (&["sandbox", "approve"], json!(SandboxApprove::default())),
         (&["jobs", "running"], json!(super::DEFAULT_JOBS_RUNNING)),
@@ -118,6 +126,24 @@ fn defaults() -> Vec<KeyValue> {
         (&["council", "members"], json!(DEFAULT_COUNCIL_MEMBERS)),
         (&["council", "tainted"], json!([])),
         (&["council", "split"], json!(CouncilSplit::default())),
+        (&["gate", "backend"], json!("jev")),
+        (&["gate", "url"], json!(super::gate::DEFAULT_JEV_URL)),
+        (&["gate", "model"], json!(super::gate::DEFAULT_JEV_MODEL)),
+        (
+            &["gate", "key_env"],
+            json!(super::gate::DEFAULT_JEV_KEY_ENV),
+        ),
+        (&["gate", "kinds"], json!(["skills", "tools"])),
+        (
+            &["gate", "threshold"],
+            json!(f64::from(super::gate::DEFAULT_THRESHOLD) / 1000.0),
+        ),
+        (&["gate", "max"], json!(super::gate::DEFAULT_MAX)),
+        (&["gate", "at_least"], json!(0)),
+        (
+            &["gate", "timeout_ms"],
+            json!(super::gate::DEFAULT_TIMEOUT_MS),
+        ),
     ];
     all.extend(host_defaults());
     all
@@ -175,7 +201,10 @@ fn host_defaults() -> Vec<KeyValue> {
 /// The allowed values of a key that the parse reads as a string.
 fn choices() -> Vec<KeyValue> {
     vec![
-        (&["sandbox", "backend"], json!(["process", "firecracker"])),
+        (
+            &["sandbox", "backend"],
+            json!(["process", "firecracker", "host"]),
+        ),
         (&["heartbeat", "deliver"], json!(["web"])),
     ]
 }

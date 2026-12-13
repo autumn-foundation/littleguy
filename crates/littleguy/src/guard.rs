@@ -48,6 +48,11 @@ pub const UNTRUSTED_CODE_REASON: &str =
 /// longer sees still holds them. A clear of the transcript keeps the labels
 /// of the workspace and of the memory notes, so one file that the assistant
 /// wrote after a page would hold them forever.
+///
+/// A call of a tool that this daemon does not know counts as outside text.
+/// A restart can lose a tool: an MCP server that does not answer at start
+/// brings none, and a config or a build can drop or rename one. Its result
+/// is still in the transcript, and the model still reads it.
 #[derive(Debug, Default)]
 pub struct Untrusted {
     seen: AtomicBool,
@@ -58,7 +63,23 @@ pub struct Untrusted {
     /// never removes from it, so a call of a tool that a reload turned off
     /// still counts.
     tools: Mutex<BTreeSet<String>>,
+    /// The tools that bring no outside text. A name in both sets brings
+    /// outside text.
+    clean: Mutex<BTreeSet<String>>,
 }
+
+/// The tools that the engine adds to the harness itself, and `run_code`.
+/// None brings outside text that the mark counts. A sweep returns the
+/// answer of a quarantined run (ADR 0044).
+const ENGINE_TOOLS: [&str; 7] = [
+    autumn_harvest_agent::memory::MEMORY_TOOL,
+    autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+    autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
+    autumn_harvest_agent::sweep_tool::SWEEP_TOOL,
+    autumn_harvest_agent::mesh::DELEGATE_TOOL,
+    autumn_harvest_agent::followup::FOLLOWUP_TOOL,
+    crate::sandbox::TOOL,
+];
 
 impl Untrusted {
     /// Whether the conversation holds untrusted input.
@@ -78,24 +99,49 @@ impl Untrusted {
         &self.colleague
     }
 
-    /// Learns which of `tools` bring outside text.
+    /// Learns which of `tools` bring outside text, and which do not.
     pub fn learn(&self, tools: &[Arc<dyn Tool>]) {
-        let mut names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-        names.extend(
-            tools
-                .iter()
-                .filter(|tool| brings_outside_text(tool.as_ref()))
-                .map(|tool| tool.name().to_owned()),
-        );
+        let (outside, clean): (Vec<_>, Vec<_>) = tools
+            .iter()
+            .partition(|tool| brings_outside_text(tool.as_ref()));
+        self.tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(outside.iter().map(|tool| tool.name().to_owned()));
+        self.clean
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(clean.iter().map(|tool| tool.name().to_owned()));
+    }
+
+    /// Marks the conversation before a call of `name` runs, when the call
+    /// brings outside text. A tool that the daemon does not know counts, as
+    /// in [`Self::reset`].
+    pub fn see_call(&self, name: &str, tool: Option<&dyn Tool>) {
+        let outside = tool.map_or_else(|| self.marks_name(name), brings_outside_text);
+        if outside {
+            self.see();
+        }
+    }
+
+    /// Whether a call of the tool `name` marks the conversation.
+    fn marks_name(&self, name: &str) -> bool {
+        let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
+        let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
+        names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
     }
 
     /// Sets the mark from `transcript`, at the start of an op.
     pub fn reset(&self, transcript: &[ChatMessage]) {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
+        let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
+        let marks = |name: &String| {
+            names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
+        };
         let seen = transcript
             .iter()
             .flat_map(|message| &message.content)
-            .any(|part| matches!(part, ContentPart::ToolCall { name, .. } if names.contains(name)));
+            .any(|part| matches!(part, ContentPart::ToolCall { name, .. } if marks(name)));
         self.seen.store(seen, Ordering::SeqCst);
     }
 }
@@ -192,8 +238,11 @@ pub enum Code {
     /// A call waits once the conversation holds untrusted input. The gate
     /// and the daemon share the mark.
     Untrusted(Arc<Untrusted>),
-    /// No call waits: the code has no network, and the backend hides the
-    /// daemon from it (ADR 0064).
+    /// No call waits. With `approve = "local"`, the code has no network
+    /// and the backend hides the daemon from it (ADR 0064). With `approve =
+    /// "dangerous"`, the owner says that the machine is the boundary (ADR
+    /// `code-runs-unasked-on-a-throwaway-box`). The colleague rule still
+    /// holds.
     Never,
 }
 
@@ -216,9 +265,13 @@ pub struct Guard {
     /// With `approve = "untrusted"`, the mark of untrusted input. `None`
     /// makes each `run_code` call wait (ADR 0033).
     pub untrusted: Option<Arc<Untrusted>>,
-    /// With `approve = "local"` and no network, no `run_code` call waits
-    /// (ADR 0064).
+    /// With `approve = "dangerous"`, or `"local"` and no network, no
+    /// `run_code` call waits (ADR 0064, ADR
+    /// `code-runs-unasked-on-a-throwaway-box`).
     pub code_unasked: bool,
+    /// The work folder of the `host` backend. `run_code` then says that
+    /// it runs there, and returns each stream whole.
+    pub host: Option<std::path::PathBuf>,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
     /// The mark of a message from a colleague. While it holds, each call
@@ -285,7 +338,7 @@ impl Guard {
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox);
+        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
             .with_colleague(self.colleague);
         if !self.flow.is_empty() {
@@ -306,6 +359,9 @@ impl Guard {
 pub struct Holds {
     /// Who watches each run, and the runs that may only read.
     pub runs: crate::ticks::Presence,
+    /// The mark of outside text in the conversation (ADR 0036, ADR
+    /// `outside-text-is-held-apart`).
+    pub mark: Arc<Untrusted>,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
     /// The tools that a tick may call beyond its workspace.
@@ -328,11 +384,19 @@ pub const MAX_HELD_RUNS: usize = 64;
 #[derive(Debug, Default)]
 pub struct Unattended {
     held: Mutex<VecDeque<String>>,
+    /// Every run may only read: an eval trial of a skill (ADR
+    /// `a-skill-proves-its-gain`).
+    all: AtomicBool,
     learning: AtomicBool,
     learned: Mutex<Vec<String>>,
 }
 
 impl Unattended {
+    /// Holds every run read-only, for the life of the process.
+    pub fn hold_all(&self) {
+        self.all.store(true, Ordering::SeqCst);
+    }
+
     /// Holds `run_id` read-only.
     pub fn hold(&self, run_id: &str) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -370,6 +434,9 @@ impl Unattended {
     /// Whether `run_id`, or the run that started it, is read-only. While
     /// learning, it holds the run.
     pub fn holds(&self, run_id: &str) -> bool {
+        if self.all.load(Ordering::SeqCst) {
+            return true;
+        }
         if self.learning.load(Ordering::SeqCst) {
             self.hold(run_id);
             let mut learned = self.learned.lock().unwrap_or_else(PoisonError::into_inner);
@@ -406,6 +473,9 @@ pub struct ReadOnlyRuns {
     /// The colleague mark, when no approval gate can ask the owner. Then
     /// each call that does more than read does not run.
     colleague: Option<Arc<Colleague>>,
+    /// The mark of outside text, set before a call that brings it runs
+    /// (ADR `outside-text-is-held-apart`).
+    marking: Option<Arc<Untrusted>>,
 }
 
 impl ReadOnlyRuns {
@@ -417,6 +487,26 @@ impl ReadOnlyRuns {
             runs,
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
             colleague: None,
+            marking: None,
+        }
+    }
+
+    /// Marks `mark` before each call that brings outside text, with or
+    /// without an approval gate. A memory write later in the same op then
+    /// sees the mark (ADR `outside-text-is-held-apart`).
+    #[must_use]
+    pub fn marking(mut self, mark: Arc<Untrusted>) -> Self {
+        self.marking = Some(mark);
+        self
+    }
+
+    /// [`Self::marking`] with `mark` when `on`, else `self` as it is.
+    #[must_use]
+    pub fn marking_if(self, on: bool, mark: &Arc<Untrusted>) -> Self {
+        if on {
+            self.marking(Arc::clone(mark))
+        } else {
+            self
         }
     }
 
@@ -438,6 +528,9 @@ impl ToolPolicy for ReadOnlyRuns {
         info: &'a RunInfo,
     ) -> BoxFuture<'a, ToolDecision> {
         Box::pin(async move {
+            if let Some(mark) = &self.marking {
+                mark.see_call(call.name.as_str(), tool);
+            }
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {
@@ -841,6 +934,26 @@ mod tests {
         mark.learn(&[tool("note", ToolEffect::Write, &[])]);
         mark.reset(&[call("web")]);
         assert!(mark.seen(), "a call of a tool that is off now still counts");
+    }
+
+    #[test]
+    fn a_call_of_a_tool_that_the_daemon_does_not_know_counts() {
+        let mark = Untrusted::default();
+        mark.learn(&[tool("note", ToolEffect::Write, &[])]);
+        mark.reset(&[call("note"), call(crate::sandbox::TOOL)]);
+        assert!(!mark.seen(), "known clean tools leave no mark");
+        mark.reset(&[call(autumn_harvest_agent::memory::MEMORY_TOOL)]);
+        assert!(!mark.seen(), "an engine tool leaves no mark");
+        mark.reset(&[call("browser__fetch")]);
+        assert!(mark.seen(), "a tool that went away still counts");
+        mark.learn(&[tool(
+            "browser__fetch",
+            ToolEffect::ReadOnly,
+            &[UNTRUSTED_INPUT],
+        )]);
+        mark.learn(&[tool("browser__fetch", ToolEffect::ReadOnly, &[])]);
+        mark.reset(&[call("browser__fetch")]);
+        assert!(mark.seen(), "a name that once brought outside text counts");
     }
 
     #[test]

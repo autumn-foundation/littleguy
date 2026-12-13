@@ -985,30 +985,80 @@ pub(super) async fn wait_serving(fleet: &Durability, epoch: u64) {
         .expect("the tenant serves again");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let replica = dir.path().join("replica");
-    let volume = dir.path().join("volume");
-    let table = Arc::new(Table::default());
-    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+/// The log lines of a test runtime, so a failure can say why.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
 
-    // The Sprite sleeps: no renewal lands, and the local lease runs out.
-    // zerg still holds the slot for this host.
-    table.set_offline(true);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(fleet.fence().reason(), None);
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
 
-    // The Sprite wakes. The host renews under its own epoch, opens its
-    // tenant again, and never stops.
-    table.set_offline(false);
-    wait_serving(&fleet, 1).await;
-    assert_eq!(fleet.fence().reason(), None);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(fleet.fence().reason(), None);
-    fleet.close().await;
-    // A host that served on releases its slots at close.
-    assert!(table.live().is_empty(), "{:?}", table.live());
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// A runtime of several threads whose every thread logs to `captured`.
+/// The engine says only in its log why a close lets a lease lapse
+/// instead of a release.
+fn logged_runtime(captured: &Captured) -> tokio::runtime::Runtime {
+    let writer = captured.clone();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // The guard lives as long as the thread of the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
+    let captured = Captured::default();
+    let runtime = logged_runtime(&captured);
+    let live = runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let replica = dir.path().join("replica");
+        let volume = dir.path().join("volume");
+        let table = Arc::new(Table::default());
+        let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+
+        // The Sprite sleeps: no renewal lands, and the local lease runs out.
+        // zerg still holds the slot for this host.
+        table.set_offline(true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(fleet.fence().reason(), None);
+
+        // The Sprite wakes. The host renews under its own epoch, opens its
+        // tenant again, and never stops.
+        table.set_offline(false);
+        wait_serving(&fleet, 1).await;
+        assert_eq!(fleet.fence().reason(), None);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(fleet.fence().reason(), None);
+        fleet.close().await;
+        table.live()
+    });
+    drop(runtime);
+    // A host that served on releases its slots at close. The log says why
+    // a close let the lease lapse instead.
+    assert!(live.is_empty(), "{live:?}\n{}", captured.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1160,6 +1210,26 @@ async fn a_lapse_holds_the_sprite_until_its_cap() {
     now += FENCE_POLL;
     assert!(!hold.poll(now), "the hold lets go once");
     assert!(hold.guard.is_none());
+}
+
+#[tokio::test]
+async fn a_pass_of_the_watch_holds_only_under_the_lapse_cap() {
+    assert!(pass_holds(None), "a serving host holds each pass");
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    assert!(pass_holds(Some(&hold)), "a lapse under its cap holds");
+    let mut now = start;
+    for _ in 0..30 {
+        now += FENCE_POLL;
+        hold.poll(now);
+    }
+    assert!(
+        !pass_holds(Some(&hold)),
+        "a lapse past its cap holds no pass, so zerg down lets the Sprite pause"
+    );
+    now += Duration::from_secs(600);
+    hold.poll(now);
+    assert!(pass_holds(Some(&hold)), "the next wake holds again");
 }
 
 #[tokio::test]

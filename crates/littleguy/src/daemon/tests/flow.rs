@@ -205,3 +205,44 @@ async fn a_failing_mcp_tool_answers_the_model() {
         "the op still ends with an answer"
     );
 }
+
+/// An op that waits for a decision still counts in the load log, once the
+/// decision lets it end (ADR `a-gate-picks-the-context`).
+#[cfg(feature = "gate")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_that_waits_records_its_loads_after_the_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = http().await;
+    let mail = server(
+        "mail",
+        &web.url,
+        &[UNTRUSTED_INPUT, PRIVATE_DATA],
+        ToolEffect::External,
+    );
+    let mut gated = mcp_config();
+    gated.gate = Config::parse("owner = \"mark\"\n[gate]\nbackend = \"words\"")
+        .unwrap()
+        .gate;
+    let mut daemon = open_with_mcp(&dir.path().join("lg.db"), &gated, &[mail]).await;
+
+    let waiting = daemon
+        .handle_request(UID, request("w-1", "use mail__count"))
+        .await;
+    let id = waiting_id(&waiting);
+    let stores = daemon.kit.stores.clone().unwrap();
+    assert_eq!(stores.load_stats(0, 10).unwrap(), Vec::new());
+
+    let answer = daemon.handle_request(UID, Request::Approve { id }).await;
+    assert_eq!(reply_text(&answer), "got: 1");
+    let counts = stores.load_stats(0, 10).unwrap();
+    assert_eq!(counts.len(), 1, "{counts:?}");
+    assert_eq!(counts[0].name, "mail__count");
+    assert_eq!(
+        (
+            counts[0].routed,
+            counts[0].loaded,
+            counts[0].routed_and_loaded
+        ),
+        (1, 1, 1)
+    );
+}

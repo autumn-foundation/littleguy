@@ -35,6 +35,8 @@ impl Bench {
                 stores: Arc::new(SqliteStores::open_in_memory().unwrap()),
                 runtime,
                 dir: folder,
+                #[cfg(feature = "skills")]
+                skills: crate::plans::SkillsDir::default(),
             }),
             backend,
             dir,
@@ -72,6 +74,7 @@ impl Bench {
                     "runtime": "sh",
                     "description": "Print each argument on a line.",
                     "code": code,
+                    "usage": open_usage(),
                 }),
                 call,
             )
@@ -113,6 +116,22 @@ impl Bench {
 
 const ECHO: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n";
 
+/// A usage that takes up to eight arguments of any text.
+fn open_usage() -> Value {
+    let args: Vec<Value> = (0..8)
+        .map(|n| json!({"name": format!("a{n}"), "pattern": ".*", "required": false}))
+        .collect();
+    json!({"args": args, "exits": [{"code": 0, "meaning": "printed"}]})
+}
+
+/// A usage that takes one `owner/repo` and names exit code 3 only.
+fn repo_usage() -> Value {
+    json!({
+        "args": [{"name": "repo", "pattern": "[a-z0-9-]+/[a-z0-9-]+"}],
+        "exits": [{"code": 3, "meaning": "no such repo"}],
+    })
+}
+
 #[test]
 fn the_tools_are_safe_on_a_tick_and_mark_what_they_read() {
     let bench = Bench::new(false);
@@ -151,7 +170,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
         let error = bench
             .call(
                 "propose_script",
-                json!({"name": name, "runtime": runtime, "description": description, "code": "x"}),
+                json!({"name": name, "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
                 name,
             )
             .await
@@ -193,6 +212,7 @@ async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
         "runtime": "sh",
         "description": "Print each argument on a line.",
         "code": "echo two\n",
+        "usage": open_usage(),
     });
     bench
         .tool("propose_script")
@@ -230,6 +250,106 @@ async fn acceptance_needs_the_digest_that_the_owner_read() {
         bench.scripts.accept(id, &read).is_err(),
         "a draft accepts once"
     );
+}
+
+#[tokio::test]
+async fn a_draft_must_declare_a_valid_usage() {
+    let bench = Bench::new(false);
+    let draft = |usage: Value| json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
+    let missing = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x"}),
+            "u1",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing.message().contains("declare `usage`"),
+        "{}",
+        missing.message()
+    );
+    let broken = bench
+        .call(
+            "propose_script",
+            draft(json!({"args": [{"name": "a", "pattern": "("}], "exits": []})),
+            "u2",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        broken.message().contains("does not compile"),
+        "{}",
+        broken.message()
+    );
+    let unknown = bench
+        .call("propose_script", draft(json!({"argz": []})), "u3")
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.message().contains("`usage` must be"),
+        "{}",
+        unknown.message()
+    );
+    assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
+    bench
+        .call("propose_script", draft(repo_usage()), "u4")
+        .await
+        .unwrap();
+    let (drafts, _, _) = bench.listing();
+    let usage = drafts[0].usage.as_ref().unwrap();
+    assert_eq!(littleguy_core::script_usage::line(usage), "<repo>");
+}
+
+#[tokio::test]
+async fn a_call_that_does_not_fit_the_usage_never_runs() {
+    let bench = Bench::new(false);
+    let answer = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            "p1",
+        )
+        .await
+        .unwrap();
+    let id = answer["script_draft"].as_i64().unwrap();
+    bench.scripts.accept(id, &bench.digest(id)).unwrap();
+    for (call, args) in [
+        ("r1", json!([])),
+        ("r2", json!(["acme/app; rm -rf /"])),
+        ("r3", json!(["a/b", "c"])),
+    ] {
+        let error = bench
+            .call("run_script", json!({"name": "walk", "args": args}), call)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("Usage: <repo>"),
+            "{}",
+            error.message()
+        );
+    }
+    assert_eq!(bench.jobs(), 0, "nothing reached the sandbox");
+    let (_, scripts, runs) = bench.listing();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run.outcome.starts_with("refused: ")));
+    assert_eq!(
+        scripts[0].unnamed_exits,
+        Vec::<i32>::new(),
+        "no run returned a code yet"
+    );
+    bench
+        .call(
+            "run_script",
+            json!({"name": "walk", "args": ["acme/app"]}),
+            "r4",
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench.jobs(), 1);
+    // The run exited 0, which the usage does not name.
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(scripts[0].unnamed_exits, [0]);
 }
 
 #[tokio::test]
@@ -562,6 +682,9 @@ async fn read_and_list_show_the_accepted_code_and_the_drafts() {
         .unwrap();
     assert_eq!(read["accepted"]["code"], ECHO);
     assert_eq!(read["draft"]["code"], "echo next\n");
+    // Both carry the usage, so a revision can keep the interface.
+    assert_eq!(read["draft"]["usage"], open_usage());
+    assert_eq!(listed["scripts"][0]["args"][0]["pattern"], ".*");
     assert!(
         bench
             .call("read_script", json!({"name": "nope"}), "r2")
@@ -602,11 +725,21 @@ fn the_digest_covers_every_field_and_their_bounds() {
         description: String::from("d"),
         code: code.to_owned(),
         created_ms: 0,
+        usage: String::new(),
     };
     assert_eq!(digest(&draft("a", "b")), digest(&draft("a", "b")));
     assert_ne!(digest(&draft("a", "b")), digest(&draft("a", "c")));
     assert_ne!(digest(&draft("ab", "")), digest(&draft("a", "b")));
     assert_eq!(digest(&draft("a", "b")).len(), 64);
+    let declared = ScriptDraft {
+        usage: String::from(r#"{"args":[],"exits":[]}"#),
+        ..draft("a", "b")
+    };
+    assert_ne!(
+        digest(&declared),
+        digest(&draft("a", "b")),
+        "the usage counts"
+    );
 }
 
 #[test]
@@ -774,4 +907,90 @@ async fn a_retire_with_a_hash_keeps_a_script_that_changed() {
     let pinned = sha256(ECHO.as_bytes());
     bench.scripts.retire("echo-args", Some(&pinned)).unwrap();
     assert_eq!(bench.listing().1, []);
+}
+
+/// ADR `skills-consolidate-before-accept`, step 3b: the accept, a run with
+/// a code that the usage does not name and the retire each write the
+/// section of a skill that marks the script. A skill that does not mark
+/// it is not written.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn the_skills_that_mark_a_script_get_its_section() {
+    let bench = Bench::new(false);
+    let shelf = bench.dir.path().join("skills");
+    crate::skills::write(
+        &shelf,
+        "walk-it",
+        "Walk a repo.",
+        "1. Read the repo.\n<!-- lg:script walk -->\n2. Report.",
+        "mark",
+    )
+    .unwrap();
+    crate::skills::write(&shelf, "other", "Other.", "Nothing to run.", "mark").unwrap();
+    let other = std::fs::read_to_string(shelf.join("other").join("SKILL.md")).unwrap();
+    bench.scripts.skills.set(Some(shelf.clone()));
+    let read = || std::fs::read_to_string(shelf.join("walk-it").join("SKILL.md")).unwrap();
+
+    let answer = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            "p1",
+        )
+        .await
+        .unwrap();
+    let id = answer["script_draft"].as_i64().unwrap();
+    assert!(!read().contains("## Script walk"), "a draft writes nothing");
+    bench.scripts.accept(id, &bench.digest(id)).unwrap();
+    let accepted = read();
+    assert!(accepted.contains("## Script walk\n"), "{accepted}");
+    assert!(accepted.contains("Usage: `<repo>`"), "{accepted}");
+    assert!(accepted.contains("| 3 | no such repo |"), "{accepted}");
+    assert!(
+        accepted.contains("<!-- /lg:script walk -->\n2. Report."),
+        "{accepted}"
+    );
+    assert!(!accepted.contains("Warning"), "{accepted}");
+    // The skill still loads, with the section in its body.
+    let loaded = crate::skills::load(&shelf).unwrap();
+    assert_eq!(loaded.skills.len(), 2, "{:?}", loaded.invalid);
+
+    // The run exits 0, which the usage does not name.
+    bench
+        .call(
+            "run_script",
+            json!({"name": "walk", "args": ["acme/app"]}),
+            "r1",
+        )
+        .await
+        .unwrap();
+    let warned = read();
+    assert!(
+        warned.contains("Warning: runs returned exit code 0, which the usage does not name."),
+        "{warned}"
+    );
+    assert_eq!(warned.matches("## Script walk").count(), 1, "{warned}");
+
+    // A skill that its section would push over the body limit of the
+    // engine keeps its old text and stays loaded.
+    let limit = autumn_harvest_agent::skill::MAX_SKILL_BODY_BYTES;
+    let full = format!("<!-- lg:script walk -->\n{}", "x".repeat(limit - 40));
+    crate::skills::write(&shelf, "full", "Full.", &full, "mark").unwrap();
+    let before = std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap();
+    bench.scripts.retire("walk", None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap(),
+        before
+    );
+    assert_eq!(crate::skills::load(&shelf).unwrap().skills.len(), 3);
+    let retired = read();
+    assert!(
+        retired.contains("No accepted script has this name"),
+        "{retired}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shelf.join("other").join("SKILL.md")).unwrap(),
+        other,
+        "a skill that marks no script is not written"
+    );
 }

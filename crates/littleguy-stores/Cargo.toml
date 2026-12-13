@@ -14,6 +14,9 @@ plans = []
 followups = []
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
+# The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR
+# `a-prompt-edit-proves-itself`).
+prompts = []
 # The run log, the tick log and the fetch log that the assistant reads to
 # debug itself (`runlog`, `tick_log`, `fetch_log`).
 self-debug = []
@@ -22,6 +25,9 @@ council = ["plans", "skills"]
 # The past conversations of the assistant, read from the runtime database
 # (`conversations`, ADR 0039).
 history = []
+# Find a phrase in the turns of the past conversations
+# (`conversations::find`, ADR `the-owner-finds-a-past-conversation`).
+history-find = ["history"]
 # The notes of the assistant (`notes`, ADR 0029).
 notes = []
 # The entries that left a memory block (`memory_left`, ADR
@@ -81,6 +87,14 @@ required-features = ["history"]
 
 [[test]]
 name = "conversation_open_statements"
+required-features = ["history"]
+
+[[test]]
+name = "find_stops_at_the_cap"
+required-features = ["history-find"]
+
+[[test]]
+name = "listing_reads_each_op_once"
 required-features = ["history"]
 
 [lints]

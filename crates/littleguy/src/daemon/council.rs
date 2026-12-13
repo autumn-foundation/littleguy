@@ -373,19 +373,23 @@ impl Daemon {
             }
             (ProposalKind::Skill, Outcome::Accepted) => {
                 if let (Some(dir), Some(draft)) = (dir, stores.skill_draft(proposal.id)?) {
-                    crate::skills::write(
-                        dir,
-                        &draft.name,
-                        &draft.description,
-                        &draft.body,
-                        COUNCIL_AUTHOR,
-                    )?;
-                    stores.close_skill_draft(proposal.id, true)?;
-                    self.sync_skills().await;
+                    // The skill keeps its evals for a later re-run (ADR
+                    // `a-skill-proves-its-gain`), and a merge retires its
+                    // sources.
+                    if let Some(reason) =
+                        super::skills::write_draft(dir, stores, &draft, COUNCIL_AUTHOR)?
+                    {
+                        // A stale merge is closed, not declined: its
+                        // cluster may merge again as it is now.
+                        tracing::info!(skill = %draft.name, reason, "the council found a stale merge");
+                        stores.close_skill_draft(proposal.id, false)?;
+                    } else {
+                        self.sync_skills().await;
+                    }
                 }
             }
             (ProposalKind::Skill, Outcome::Declined) => {
-                stores.close_skill_draft(proposal.id, false)?;
+                super::skills::decline_draft(stores, proposal.id)?;
             }
             (ProposalKind::Script, Outcome::Accepted) => {
                 return Ok(self.accept_script(stores, proposal.id));

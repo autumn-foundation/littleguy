@@ -26,6 +26,20 @@ pub const MAX_PROJECTS: usize = 32;
 /// The branch that a project starts from when it names none.
 pub const DEFAULT_PROJECT_BASE: &str = "main";
 
+/// How the model works on the files of a checkout (ADR
+/// `the-harness-fits-the-model`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectTools {
+    /// `project_read` and `project_edit`, with their checks.
+    #[default]
+    Typed,
+    /// `run_code` with the checkout as its work folder, and no typed file
+    /// tools. The config refuses it until `run_code` runs in a project
+    /// (autumn-harvest issue #2952).
+    Shell,
+}
+
 /// The `[projects]` section as the file holds it.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +51,11 @@ pub(super) struct RawProjects {
     /// The default takes the URL of `[san_mateo] remote` and puts `/git`
     /// in place of its last `/sm`.
     git_url: Option<String>,
+    /// How the model works on the files: `typed` (the default) gives
+    /// `project_read` and `project_edit`. `shell` hides them and leaves
+    /// `run_code` in the checkout. `shell` waits for `run_code` in a
+    /// project (autumn-harvest issue #2952), so the config refuses it now.
+    tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
     project: Vec<RawProject>,
@@ -69,6 +88,8 @@ pub struct ProjectsConfig {
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,
+    /// How the model works on the files of a checkout.
+    pub tools: ProjectTools,
     /// The projects, in the order of the file.
     pub projects: Vec<Project>,
 }
@@ -149,6 +170,13 @@ fn projects(
     tick_writes: TickWrites,
 ) -> Result<ProjectsConfig, ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
+    let tools = raw.tools.unwrap_or_default();
+    if tools == ProjectTools::Shell {
+        return Err(bad(String::from(
+            "tools = \"shell\" needs run_code in a project, which waits for \
+             autumn-harvest issue #2952 in the engine that lg uses",
+        )));
+    }
     let remote = san_mateo
         .and_then(|section| section.remote.as_ref())
         .ok_or_else(|| {
@@ -231,6 +259,7 @@ fn projects(
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),
         git_url,
+        tools,
         projects,
     })
 }

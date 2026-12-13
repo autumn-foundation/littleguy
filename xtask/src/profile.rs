@@ -355,22 +355,65 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
 /// The function of the daemon tick in a callgrind summary.
 const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
 
+/// The function of one op, which is one message, in a callgrind summary.
+const OP_FN: &str = "<lg::daemon::Daemon>::handle::{closure#0} ";
+
+/// The memory work of one op, each with its label. The read of the stored
+/// log runs on a blocking thread, so it is not inside the append. The
+/// append is async, and callgrind counts each poll as a call, so the
+/// summary divides its cost by the ops.
+const PER_OP: [(&str, &str); 2] = [
+    (
+        "episode append",
+        "<littleguy_stores::aletheia::AletheiaStores as autumn_harvest_agent::episode::EpisodeStore>::append::{closure#0} ",
+    ),
+    (
+        "episode log read",
+        "littleguy_stores::aletheia::read_log::<autumn_plugin_aletheiadb::tx::ReadTx> ",
+    ),
+];
+
 /// The inclusive cost and the call count of the function `name` in a
-/// `callgrind_annotate --inclusive=yes` summary. A line reads
-/// `1,234 (0.5%)  file:name (7x) [object]`.
-pub fn per_call(summary: &str, name: &str) -> Option<(u64, u64)> {
-    summary.lines().find_map(|line| {
-        let (_, rest) = line.split_once(name)?;
-        let calls = rest.strip_prefix('(')?.split_once("x)")?.0;
-        let calls: u64 = calls.replace(',', "").parse().ok()?;
-        let cost: u64 = line
-            .split_whitespace()
-            .next()?
-            .replace(',', "")
-            .parse()
-            .ok()?;
-        (calls > 0).then_some((cost, calls))
-    })
+/// `callgrind_annotate --inclusive=yes --tree=caller` summary.
+///
+/// The flat summary of valgrind 3.22 prints no call counts. The caller
+/// tree does: each block lists the callers of one function with their
+/// counts, then the function itself on a line marked `*`. The calls are the
+/// sum of the counts of its callers.
+///
+/// ```text
+///  78,746,718 (18.38%)  < file:caller (34x) [object]
+///  78,746,718 (18.38%)  *  file:name [object]
+/// ```
+pub fn per_call(tree: &str, name: &str) -> Option<(u64, u64)> {
+    let mut calls = 0;
+    for line in tree.lines() {
+        let cost = line.split_whitespace().next();
+        let rest = line
+            .split_once("%)")
+            .map_or("", |(_, rest)| rest.trim_start());
+        if let Some(caller) = rest.strip_prefix('<') {
+            calls += count_of(caller).unwrap_or(0);
+        } else if let Some(function) = rest.strip_prefix('*') {
+            // Callgrind may split one function across two lines, one with
+            // the object and one without. Only one of them has callers.
+            let named = function.contains(name) || function.trim_end().ends_with(name.trim_end());
+            if named && calls > 0 {
+                let cost: u64 = cost?.replace(',', "").parse().ok()?;
+                return Some((cost, calls));
+            }
+            calls = 0;
+        } else {
+            calls = 0;
+        }
+    }
+    None
+}
+
+/// The call count `(7x)` at the end of a line of a callgrind tree.
+fn count_of(line: &str) -> Option<u64> {
+    let (_, tail) = line.rsplit_once(" (")?;
+    tail.split_once("x)")?.0.replace(',', "").parse().ok()
 }
 
 /// Prints where the profile is, and for callgrind writes the top functions
@@ -390,13 +433,26 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                 let _ = writeln!(head, "{line}");
             }
             // The tick count follows the wall clock, so the cost of one
-            // tick is the number to compare across runs.
-            if let Some((cost, calls)) = per_call(&summary, TICK_FN) {
+            // tick is the number to compare across runs. Only the caller
+            // tree counts the calls.
+            let tree = sh::cmd("callgrind_annotate")
+                .args(["--inclusive=yes", "--tree=caller", "--threshold=100"])
+                .arg(&profile)
+                .output()?;
+            if let Some((cost, calls)) = per_call(&tree, TICK_FN) {
                 let _ = writeln!(
                     head,
                     "tick: {calls} calls, {} instructions each",
                     cost / calls
                 );
+            }
+            if let Some((cost, ops)) = per_call(&tree, OP_FN) {
+                let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);
+                for (label, name) in PER_OP {
+                    if let Some((cost, _)) = per_call(&tree, name) {
+                        let _ = writeln!(head, "{label}: {} instructions per op", cost / ops);
+                    }
+                }
             }
             println!(
                 "{head}\nprofile: {}\nsummary: {}",
@@ -528,20 +584,40 @@ mod tests {
 
     #[test]
     fn per_call_reads_the_cost_and_the_calls_of_one_function() {
-        let summary = "\
+        // The shape of `callgrind_annotate --tree=caller` in valgrind 3.22.
+        let tree = "\
 355,459,434 (100.0%)  PROGRAM TOTALS
-213,082,439 ( 8.42%)  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} (26x) [/lg]
- 1,350 ( 0.00%)  /src/gate.rs:<lg::daemon::Daemon>::settle::{closure#0} (25x) [/lg]
+
+213,082,500 ( 8.42%)  *  /src/poll_fn.rs:<PollFn<while_busy<Box<<lg::daemon::Daemon>::tick::{closure#0}>>>> as Future>::poll [/lg]
+
+200,000,000 ( 7.90%)  < /src/future.rs:<PollFn<while_busy<..>> as Future>::poll (20x) [/lg]
+ 13,082,439 ( 0.52%)  < /src/serve.rs:serve::{closure#0} (6x) [/lg]
+213,082,439 ( 8.42%)  *  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} [/lg]
+
+  1,350 ( 0.00%)  < /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} (25x) [/lg]
+  1,350 ( 0.00%)  *  /src/gate.rs:<lg::daemon::Daemon>::settle::{closure#0} [/lg]
 ";
-        assert_eq!(per_call(summary, TICK_FN), Some((213_082_439, 26)));
-        assert_eq!(per_call(summary, "nothing::here "), None);
+        assert_eq!(per_call(tree, TICK_FN), Some((213_082_439, 26)));
+        assert_eq!(per_call(tree, "nothing::here "), None);
     }
 
     #[test]
     fn per_call_skips_a_function_without_calls() {
-        let summary =
-            "12 ( 0.00%)  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} (0x) [/lg]\n";
-        assert_eq!(per_call(summary, TICK_FN), None);
+        let tree = "12 ( 0.00%)  *  /src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} [/lg]\n";
+        assert_eq!(per_call(tree, TICK_FN), None);
+    }
+
+    #[test]
+    fn per_call_reads_the_line_of_a_function_that_has_callers() {
+        // One function on two lines: one without the object, with callers,
+        // and one with the object, without callers.
+        let tree = "\
+ 78,722,329 (18.37%)  < /src/future.rs:<PollFn<..> as Future>::poll (34x)
+ 78,722,329 (18.37%)  *  /home/src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0}
+
+ 78,700,101 (18.36%)  *  src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} [/lg]
+";
+        assert_eq!(per_call(tree, TICK_FN), Some((78_722_329, 34)));
     }
 
     #[test]

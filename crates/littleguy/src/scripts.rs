@@ -39,6 +39,7 @@ use autumn_harvest_agent::sandbox::{model_view, tool_error};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
 use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
+use littleguy_core::script_usage::{self, Usage};
 use littleguy_core::{Config, call_key};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::scripts::{NewScriptRun, Script, ScriptDraft};
@@ -82,9 +83,10 @@ impl Dir {
 /// Returns an error when the backend does not start.
 pub fn runtime(config: &Config) -> Result<Option<Arc<SandboxRuntime>>> {
     match (&config.scripts, &config.sandbox) {
-        (Some(scripts), Some(sandbox)) => {
-            Ok(Some(crate::sandbox::runtime(&scripts.sandbox(sandbox))?))
-        }
+        (Some(scripts), Some(sandbox)) => Ok(Some(crate::sandbox::runtime(
+            &scripts.sandbox(sandbox),
+            &config.secret_vars(),
+        )?)),
         _ => Ok(None),
     }
 }
@@ -105,13 +107,18 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The digest of a draft: the SHA-256 of its name, runtime, description
-/// and code, each with its length first. The owner accepts a draft only
+/// and code, and of its usage when it declares one, each with its length
+/// first. The owner accepts a draft only
 /// with the digest of what the owner read. Code in the sandbox can write
 /// `memory.db`, so a draft can change between a read and a press.
 #[must_use]
 pub fn digest(draft: &ScriptDraft) -> String {
     let mut hash = Sha256::new();
-    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code] {
+    let usage = (!draft.usage.is_empty()).then_some(&draft.usage);
+    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code]
+        .into_iter()
+        .chain(usage)
+    {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
@@ -126,6 +133,25 @@ fn outcome_of(status: RunStatus) -> String {
         RunStatus::Signaled { signal } => format!("signal {signal}"),
         RunStatus::TimedOut => String::from("timed out"),
     }
+}
+
+/// The declared usage in `json`, `None` for a script that declares none,
+/// or why it is not valid.
+///
+/// # Errors
+///
+/// Returns the reason when the JSON does not read or the usage is refused.
+pub fn usage_of(json: &str) -> Result<Option<Usage>, String> {
+    if json.is_empty() {
+        return Ok(None);
+    }
+    let usage: Usage = serde_json::from_str(json).map_err(|error| {
+        format!(
+            "`usage` must be {{\"args\": [{{\"name\", \"pattern\", \"required\"}}], \
+             \"exits\": [{{\"code\", \"meaning\"}}]}}: {error}"
+        )
+    })?;
+    script_usage::refusal(&usage).map_or(Ok(Some(usage)), Err)
 }
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -168,9 +194,36 @@ pub struct Scripts {
     pub runtime: Arc<SandboxRuntime>,
     /// The scripts folder.
     pub dir: Dir,
+    /// The skills folder, whose `## Script <name>` sections an accept, a
+    /// retire and a run with an undeclared exit code write again.
+    #[cfg(feature = "skills")]
+    pub skills: crate::plans::SkillsDir,
 }
 
 impl Scripts {
+    /// Writes the `## Script <name>` sections of the skills that mark
+    /// `name` again (ADR `skills-consolidate-before-accept`). A failure
+    /// shows in the log: the script change stands.
+    #[cfg(feature = "skills")]
+    fn refresh_docs(&self, name: &str) {
+        if let Some(dir) = self.skills.get() {
+            match crate::script_docs::refresh(&dir, &self.stores, name) {
+                Ok(changed) if !changed.is_empty() => {
+                    tracing::info!(script = %name, skills = ?changed, "wrote the script sections of skills");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(script = %name, "the script sections of skills did not write: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// A build with no skills has no sections to write.
+    #[cfg(not(feature = "skills"))]
+    #[expect(clippy::unused_self, reason = "this build has no skills to write")]
+    const fn refresh_docs(&self, _name: &str) {}
+
     /// The scripts folder, or why there is none.
     fn folder(&self) -> Result<PathBuf, String> {
         self.dir
@@ -231,6 +284,7 @@ impl Scripts {
                 "say what the script does, and what its arguments and stdin are",
             ));
         }
+        usage_of(&draft.usage).map_err(refuse)?;
         self.stores.add_script_draft(key, draft, now_ms())
     }
 
@@ -259,6 +313,12 @@ impl Scripts {
         if !is_script_name(&draft.name) {
             return Err(format!("`{}` is not a script name", draft.name));
         }
+        if let Err(reason) = usage_of(&draft.usage) {
+            return Err(format!(
+                "the usage of `{}` is not valid: {reason}",
+                draft.name
+            ));
+        }
         let file = self.file_name(&draft.name, &draft.runtime);
         let fail = |error: std::io::Error| folder_failure(&dir, &error);
         std::fs::create_dir_all(&dir).map_err(fail)?;
@@ -274,6 +334,7 @@ impl Scripts {
             file,
             sha256: sha256(draft.code.as_bytes()),
             accepted_ms: now_ms(),
+            usage: draft.usage.clone(),
         };
         let accepted = self
             .stores
@@ -283,6 +344,7 @@ impl Scripts {
             return Err(format!("{id} is not a script draft that waits"));
         }
         tracing::info!(script = %script.name, sha256 = %script.sha256, "the owner accepted a script");
+        self.refresh_docs(&script.name);
         Ok(script.name)
     }
 
@@ -330,6 +392,7 @@ impl Scripts {
             retire_files(&dir, name).map_err(|error| folder_failure(&dir, &error))?;
         }
         tracing::info!(script = %name, "the owner retired a script");
+        self.refresh_docs(name);
         Ok(())
     }
 
@@ -414,11 +477,13 @@ impl Scripts {
             file,
             sha256: sha256(script.code.as_bytes()),
             accepted_ms: now_ms(),
+            usage: String::new(),
         };
         self.stores
             .put_owner_script(&row)
             .map_err(|error| error.message().to_owned())?;
         tracing::info!(script = %row.name, sha256 = %row.sha256, "the owner added a script");
+        self.refresh_docs(&row.name);
         Ok(row.name)
     }
 
@@ -438,6 +503,7 @@ impl Scripts {
             .map(|draft| ScriptDraftEntry {
                 digest: digest(&draft),
                 revises: scripts.iter().any(|script| script.name == draft.name),
+                usage: usage_of(&draft.usage).ok().flatten(),
                 id: draft.id,
                 name: draft.name,
                 runtime: draft.runtime,
@@ -463,7 +529,11 @@ impl Scripts {
                     }
                     None => (None, Some(ScriptFault::NoFolder)),
                 };
+                let usage = usage_of(&script.usage).ok().flatten();
+                let unnamed_exits = self.unnamed_exits(&script, usage.as_ref());
                 ScriptEntry {
+                    usage,
+                    unnamed_exits,
                     drifted: fault.is_some(),
                     fault,
                     path: path.map_or_else(|| script.file.clone(), |p| p.display().to_string()),
@@ -543,6 +613,24 @@ impl Scripts {
                 at_ms: now_ms(),
             })
         };
+        // A call that does not fit the declared usage never reaches the
+        // sandbox (ADR `skills-consolidate-before-accept`).
+        let declared = match usage_of(&script.usage) {
+            Ok(declared) => declared,
+            Err(reason) => {
+                log("refused: usage does not read", 0)?;
+                return Err(refuse(format!(
+                    "`{name}` has a usage that does not read: {reason}. Ask the owner to accept \
+                     it again."
+                )));
+            }
+        };
+        if let Some(usage) = &declared
+            && let Err(reason) = script_usage::check(usage, &args)
+        {
+            log(&format!("refused: {reason}"), 0)?;
+            return Err(refuse(reason));
+        }
         let code = match self.pinned_code(&script) {
             Ok(code) => code,
             Err(fault) => {
@@ -581,6 +669,13 @@ impl Scripts {
             Ok(outcome) => {
                 let duration = i64::try_from(outcome.duration_ms).unwrap_or(i64::MAX);
                 log(&outcome_of(outcome.status), duration)?;
+                // A code that the usage does not name gets a warning in
+                // the sections of the skills that mark the script.
+                if let (Some(usage), RunStatus::Exited { code }) = (&declared, outcome.status)
+                    && !script_usage::names_exit(usage, code)
+                {
+                    self.refresh_docs(name);
+                }
                 let mut view = model_view(&outcome);
                 view["script"] = json!(name);
                 Ok(view)
@@ -590,6 +685,21 @@ impl Scripts {
                 Err(tool_error(&error))
             }
         }
+    }
+
+    /// The exit codes that runs of `script` returned since its accept and
+    /// that `usage` does not name. A script with no usage names none. A
+    /// store that fails shows none: the listing is a help, not a gate.
+    fn unnamed_exits(&self, script: &Script, usage: Option<&Usage>) -> Vec<i32> {
+        let Some(usage) = usage else {
+            return Vec::new();
+        };
+        self.stores
+            .script_exit_codes(&script.name, script.accepted_ms)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|code| !script_usage::names_exit(usage, *code))
+            .collect()
     }
 
     /// The code of `script`, when its file has the recorded hash. The hash
@@ -715,7 +825,10 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
          many ticks, such as a walk of a remote repository. It does nothing until the owner \
          accepts it on the Scripts tab; tell them that it waits. A draft with the name of a \
          waiting draft or of an accepted script revises it. The script gets its arguments as \
-         argv and its input as stdin. Never build a shell command from an argument.",
+         argv and its input as stdin. Never build a shell command from an argument. Declare \
+         its `usage`: each argument in argv order with a pattern that the whole argument \
+         matches, the required ones first, and each exit code with its meaning. run_script \
+         refuses a call that does not fit, and the docs of the script come from it.",
         json!({
             "type": "object",
             "properties": {
@@ -723,8 +836,9 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                 "runtime": {"type": "string", "enum": runtimes, "description": "The sandbox runtime."},
                 "description": {"type": "string", "description": "What it does, its arguments and its stdin, and what it prints."},
                 "code": {"type": "string", "description": "The whole program."},
+                "usage": usage_schema(),
             },
-            "required": ["name", "runtime", "description", "code"],
+            "required": ["name", "runtime", "description", "code", "usage"],
         }),
         move |input, ctx| {
             let scripts = Arc::clone(&propose);
@@ -736,6 +850,7 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     description: text(&input, "description")?.to_owned(),
                     code: text(&input, "code")?.to_owned(),
                     created_ms: 0,
+                    usage: usage_json(&input["usage"])?,
                 };
                 let id = scripts.propose(&call_key(&ctx), &draft)?;
                 Ok(json!({
@@ -748,6 +863,52 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     )
     .effect(ToolEffect::Internal)
     .shared()
+}
+
+/// The schema of the `usage` of `propose_script`.
+fn usage_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "args": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "pattern": {"type": "string", "description": "A regular expression that the whole argument matches, such as [a-z0-9-]+/[a-z0-9-]+."},
+                        "required": {"type": "boolean"},
+                    },
+                    "required": ["name", "pattern"],
+                },
+            },
+            "exits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "integer", "minimum": 0, "maximum": 255},
+                        "meaning": {"type": "string"},
+                    },
+                    "required": ["code", "meaning"],
+                },
+            },
+        },
+        "required": ["args", "exits"],
+    })
+}
+
+/// The `usage` of a `propose_script` call as stored JSON, after its checks.
+fn usage_json(usage: &Value) -> Result<String, AgentError> {
+    if usage.is_null() {
+        return Err(refuse(
+            "declare `usage`: the arguments with their patterns, and the exit codes",
+        ));
+    }
+    let text = usage.to_string();
+    let read = usage_of(&text).map_err(refuse)?.unwrap_or_default();
+    serde_json::to_string(&read)
+        .map_err(|error| refuse(format!("`usage` does not encode: {error}")))
 }
 
 /// `list_scripts`: the accepted scripts and the drafts, without code.
@@ -766,10 +927,17 @@ fn list_scripts(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     .scripts()?
                     .into_iter()
                     .map(|script| {
+                        let usage = usage_of(&script.usage).ok().flatten();
                         json!({
                             "name": script.name,
                             "runtime": script.runtime,
                             "description": script.description,
+                            "usage": usage.as_ref().map_or_else(
+                                || String::from("not declared"),
+                                script_usage::line,
+                            ),
+                            "args": usage.as_ref().map(|usage| usage.args.clone()).unwrap_or_default(),
+                            "exits": usage.map(|usage| usage.exits).unwrap_or_default(),
                         })
                     })
                     .collect();
@@ -798,7 +966,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     FnTool::new(
         "read_script",
         "Read the code of a script by name: the accepted one, and your draft of that name if \
-         one waits. Read it before you revise it, since a draft replaces the whole script.",
+         one waits. Read it, and its `usage`, before you revise it, since a draft replaces the whole script and its usage.",
         json!({
             "type": "object",
             "properties": {"name": {"type": "string"}},
@@ -822,6 +990,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                         "runtime": script.runtime,
                         "description": script.description,
                         "code": scripts.pinned_code(&script).unwrap_or_else(|fault| format!("<{fault}>")),
+                        "usage": usage_of(&script.usage).ok().flatten(),
                     })
                 });
                 let draft = draft.map(|draft| {
@@ -830,6 +999,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                         "runtime": draft.runtime,
                         "description": draft.description,
                         "code": draft.code,
+                        "usage": usage_of(&draft.usage).ok().flatten(),
                     })
                 });
                 Ok(json!({"name": name, "accepted": accepted, "draft": draft}))

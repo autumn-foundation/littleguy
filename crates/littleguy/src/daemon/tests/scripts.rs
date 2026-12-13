@@ -7,7 +7,7 @@ use littleguy_core::{SandboxApprove, SandboxBackend as BackendKind, SandboxConfi
 use super::*;
 use crate::scripts::testing::EchoBackend;
 
-const PROPOSE: &str = r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Print each argument.", "code": "printf '%s\n' \"$@\"\n"}"#;
+const PROPOSE: &str = r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Print each argument.", "code": "printf '%s\n' \"$@\"\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#;
 
 fn scripts_config(dir: &Path) -> Config {
     let mut config = config();
@@ -270,6 +270,10 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
         model.briefs.lock().unwrap()[0].contains("printf"),
         "a member reads the code"
     );
+    assert!(
+        model.briefs.lock().unwrap()[0].contains(r#"usage: {"args":[{"name":"first""#),
+        "a member reads the usage that an accept enforces"
+    );
     let Response::Scripts {
         scripts, drafts, ..
     } = daemon.handle_request(UID, Request::Scripts).await
@@ -279,7 +283,7 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
     assert_eq!(drafts, []);
     assert_eq!(scripts[0].name, "walk-repo");
     model.accept.store(false, Ordering::SeqCst);
-    let second = r#"use propose_script {"name": "wipe", "runtime": "sh", "description": "Remove a folder.", "code": "rm -rf \"$1\"\n"}"#;
+    let second = r#"use propose_script {"name": "wipe", "runtime": "sh", "description": "Remove a folder.", "code": "rm -rf \"$1\"\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#;
     daemon.handle_request(UID, request("p-2", second)).await;
     daemon.tick().await.unwrap();
     let Response::Scripts {
@@ -366,4 +370,56 @@ async fn the_owner_adds_and_retires_a_script_through_the_socket() {
         panic!("not retired");
     };
     assert_eq!(scripts, []);
+}
+
+/// Codex review of step 3b: an accept fills the sections of a draft again,
+/// but a filled body that the engine would refuse falls back to the body
+/// as drafted. So an accept never lands nothing, and a merge never
+/// retires its sources for a skill that does not write.
+#[cfg(feature = "skills")]
+#[test]
+fn a_draft_whose_filled_body_would_not_fit_lands_as_drafted() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    stores
+        .put_owner_script(&littleguy_stores::scripts::Script {
+            name: String::from("walk"),
+            runtime: String::from("sh"),
+            description: String::from("Walk."),
+            file: String::from("walk.sh"),
+            sha256: String::from("0123456789abcdef"),
+            accepted_ms: 1,
+            usage: String::new(),
+        })
+        .unwrap();
+    let limit = autumn_harvest_agent::skill::MAX_SKILL_BODY_BYTES;
+    let add = |key: &str, body: &str| {
+        let id = stores
+            .add_shaped_skill_draft(
+                key,
+                key,
+                "Walk.",
+                body,
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                littleguy_stores::skill_drafts::DraftShape {
+                    record: "{}",
+                    trace: "[]",
+                    variant_of: "",
+                    proposed_name: "",
+                    merge_of: "",
+                },
+                1,
+            )
+            .unwrap();
+        stores.skill_draft_any(id).unwrap().unwrap().0
+    };
+    let roomy = add("roomy", "<!-- lg:script walk -->");
+    let body = super::skills::final_body(dir.path(), &stores, &roomy);
+    assert!(body.contains("## Script walk"), "{body}");
+    let tight_body = format!("<!-- lg:script walk -->\n{}", "x".repeat(limit - 40));
+    let tight = add("tight", &tight_body);
+    assert_eq!(
+        super::skills::final_body(dir.path(), &stores, &tight),
+        tight_body
+    );
 }

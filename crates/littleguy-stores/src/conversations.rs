@@ -23,6 +23,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::sql_profile::{DbName, Profiled};
 
+#[cfg(feature = "history-find")]
+pub mod find;
+
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -122,7 +125,9 @@ fn like(prefix: &str) -> String {
 }
 
 /// The op signals of `agent`, each with its part: the number of clears
-/// before it. `{turn}` is 1 for a turn of the prefix.
+/// before it. `{turn}` is 1 for a turn of the prefix. The reads before the
+/// bounded ones used it, and the tests check them against it.
+#[cfg(test)]
 const MARKED: &str = "\
     WITH ops AS ( \
       SELECT s.signal_seq, s.received_at, s.payload_json, \
@@ -138,6 +143,50 @@ const MARKED: &str = "\
       SELECT *, sum(clear) OVER (ORDER BY signal_seq) AS part FROM ops \
     )";
 
+/// The conversations of `agent`, newest first.
+///
+/// The clears bound the parts, and they are few. The read finds the
+/// clears in one walk by `signal_seq`, and each clear starts a range that
+/// ends before the next one. The range of the live part has no end. Then
+/// it counts the turns of each range by `signal_seq`. A clear belongs to
+/// the part that it starts, so a turn that also clears starts its part.
+/// So the read walks the ops twice and sorts only the clears and the
+/// turns. An earlier read numbered every op of the history with a window
+/// function, so it sorted every op twice: 131 VM steps for each op at
+/// 3,200 turns, against 47 now (ADR sql-profiling).
+///
+/// `+s.name` keeps the range read on `signal_seq`. Without it, the planner
+/// builds an automatic index on `name` for each range. The signals lead
+/// both walks, so the read also passes the signals of other runs, as the
+/// find does. The read follows
+/// `WITH clears AS (SELECT s.signal_seq AS seq {CLEARS})`.
+const LISTING: &str = "\
+    bounds AS ( \
+      SELECT coalesce(lag(seq) OVER (ORDER BY seq), 0) AS lo, seq AS hi FROM clears \
+      UNION ALL \
+      SELECT coalesce(max(seq), 0), NULL FROM clears \
+    ), \
+    parts AS ( \
+      SELECT b.lo, b.hi IS NULL AS live, \
+             min(s.signal_seq) AS id, \
+             min(s.received_at) AS started_ms, \
+             max(s.received_at) AS last_ms, \
+             count(*) AS turns \
+      FROM bounds AS b \
+      CROSS JOIN harvest_signals AS s \
+      CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+      WHERE s.signal_seq >= b.lo AND s.signal_seq < coalesce(b.hi, 9223372036854775807) \
+        AND +s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+        AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+        AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
+      GROUP BY b.lo \
+    ) \
+    SELECT p.id, p.started_ms, p.last_ms, p.turns, \
+           coalesce(json_extract(s.payload_json, '$.op.text'), ''), p.live \
+    FROM parts AS p JOIN harvest_signals AS s ON s.signal_seq = p.id \
+    ORDER BY p.id DESC \
+    /* scan: the listing names every conversation, so it reads each op */";
+
 /// The conversations of `agent` in `db`, newest first. A file with no run
 /// has none.
 ///
@@ -152,23 +201,8 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
         });
     }
     let conn = open(db)?;
-    let sql = format!(
-        "{MARKED}, \
-         parts AS ( \
-           SELECT part, \
-                  min(signal_seq) FILTER (WHERE turn) AS id, \
-                  min(received_at) FILTER (WHERE turn) AS started_ms, \
-                  max(received_at) FILTER (WHERE turn) AS last_ms, \
-                  count(*) FILTER (WHERE turn) AS turns \
-           FROM marked GROUP BY part \
-         ) \
-         SELECT p.id, p.started_ms, p.last_ms, p.turns, \
-                coalesce(json_extract(s.payload_json, '$.op.text'), ''), \
-                p.part = (SELECT max(part) FROM marked) \
-         FROM parts AS p JOIN harvest_signals AS s ON s.signal_seq = p.id \
-         WHERE p.turns > 0 \
-         ORDER BY p.id DESC"
-    );
+    let sql =
+        format!("WITH clears AS MATERIALIZED (SELECT s.signal_seq AS seq {CLEARS}), {LISTING}");
     let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
     let rows = statement
         .query_map(
@@ -446,14 +480,14 @@ mod tests {
 
     use super::*;
 
-    const AGENT: Agent<'static> = Agent {
+    pub(super) const AGENT: Agent<'static> = Agent {
         workflow: "agent",
         id: "assistant/mark",
         key_prefix: "cli-",
         snapshot: "harvest.entity.state",
     };
 
-    fn database(dir: &Path) -> (PathBuf, Connection) {
+    pub(super) fn database(dir: &Path) -> (PathBuf, Connection) {
         let db = dir.join("lg.db");
         drop(autumn_harvest_sqlite::SqliteRuntime::open(&db).unwrap());
         let conn = Connection::open(&db).unwrap();
@@ -467,7 +501,7 @@ mod tests {
     }
 
     /// Adds an op signal with `key` and `op`, at `at` ms.
-    fn op(conn: &Connection, key: &str, op: &serde_json::Value, at: i64) {
+    pub(super) fn op(conn: &Connection, key: &str, op: &serde_json::Value, at: i64) {
         let payload = serde_json::json!({"kind": "op", "op": op});
         conn.execute(
             "INSERT INTO harvest_signals \
@@ -478,7 +512,7 @@ mod tests {
         .unwrap();
     }
 
-    fn say(conn: &Connection, key: &str, text: &str, at: i64) {
+    pub(super) fn say(conn: &Connection, key: &str, text: &str, at: i64) {
         op(
             conn,
             key,
@@ -487,7 +521,7 @@ mod tests {
         );
     }
 
-    fn clear(conn: &Connection, key: &str, at: i64) {
+    pub(super) fn clear(conn: &Connection, key: &str, at: i64) {
         op(
             conn,
             key,
@@ -811,6 +845,103 @@ mod tests {
             ],
         ] {
             same_for_every_id(&kinds);
+        }
+    }
+
+    /// The listing before the read by ranges: it numbered every op of
+    /// the history by the clears before it, and grouped the ops by that
+    /// number. The read by ranges must answer the same.
+    fn listing_reference(conn: &Connection, agent: Agent<'_>) -> Vec<Conversation> {
+        let sql = format!(
+            "{MARKED}, \
+             parts AS ( \
+               SELECT part, \
+                      min(signal_seq) FILTER (WHERE turn) AS id, \
+                      min(received_at) FILTER (WHERE turn) AS started_ms, \
+                      max(received_at) FILTER (WHERE turn) AS last_ms, \
+                      count(*) FILTER (WHERE turn) AS turns \
+               FROM marked GROUP BY part \
+             ) \
+             SELECT p.id, p.started_ms, p.last_ms, p.turns, \
+                    coalesce(json_extract(s.payload_json, '$.op.text'), ''), \
+                    p.part = (SELECT max(part) FROM marked) \
+             FROM parts AS p JOIN harvest_signals AS s ON s.signal_seq = p.id \
+             WHERE p.turns > 0 \
+             ORDER BY p.id DESC"
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        statement
+            .query_map(
+                params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
+                |row| {
+                    Ok(Conversation {
+                        id: row.get(0)?,
+                        started_ms: row.get(1)?,
+                        last_ms: row.get(2)?,
+                        turns: row.get(3)?,
+                        first_text: row.get(4)?,
+                        live: row.get(5)?,
+                    })
+                },
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Checks the listing by ranges against the reference for `kinds`.
+    fn same_listing(kinds: &[Kind]) {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        generated(&conn, kinds);
+        // A time that does not follow `signal_seq`, so the first and the
+        // last time of a part are a minimum and a maximum.
+        conn.execute(
+            "UPDATE harvest_signals SET received_at = (signal_seq * 7) % 11",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conversations(&db, AGENT).unwrap().conversations,
+            listing_reference(&conn, AGENT),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn the_listing_by_ranges_matches_the_numbered_history_at_each_edge() {
+        use Kind::*;
+        // No signal, no clear, only clears, a clear first and last, two
+        // clears in a row, a turn that also clears, a live part with no
+        // turn, the clears of another agent and of another signal name.
+        for kinds in [
+            vec![],
+            vec![Turn, Turn],
+            vec![Clear, Clear],
+            vec![Clear, Turn, OtherSource, Turn, Clear],
+            vec![Turn, Clear, Clear, Turn, NoKey, Turn],
+            vec![Turn, TurnAndClear, Turn, Clear, TurnAndClear],
+            vec![TurnAndClear, TurnAndClear, Clear, TurnAndClear],
+            vec![Turn, Clear, OtherSource, Control],
+            vec![Turn, OtherAgentClear, Turn, OtherName, Turn, OtherAgentTurn],
+            vec![OtherAgentTurn, OtherAgentClear, OtherName, Control],
+        ] {
+            same_listing(&kinds);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_listing_by_ranges_matches_the_numbered_history(
+            picks in proptest::collection::vec(0_u8..9, 0..60)
+        ) {
+            use Kind::*;
+            let all = [
+                Turn, OtherSource, NoKey, Clear, Control, TurnAndClear,
+                OtherAgentTurn, OtherAgentClear, OtherName,
+            ];
+            let kinds: Vec<Kind> = picks.iter().map(|&i| all[usize::from(i)]).collect();
+            same_listing(&kinds);
         }
     }
 

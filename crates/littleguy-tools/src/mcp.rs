@@ -85,7 +85,7 @@ pub enum McpError {
 /// The tools of the servers that answered, and why each other failed.
 #[derive(Debug, Default)]
 pub struct McpTools {
-    /// The tools, in config order.
+    /// The tools, in config order, and in name order within a server.
     pub tools: Vec<Arc<dyn Tool>>,
     /// Each server that gave no tools, and why.
     pub failed: Vec<(String, McpError)>,
@@ -309,10 +309,16 @@ impl Connection {
         names: &mut BTreeSet<String>,
     ) -> Result<(Vec<Arc<dyn Tool>>, Vec<String>), McpError> {
         let client = self.client().await?;
-        let listed = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
+        let mut listed = tokio::time::timeout(CONNECT_TIMEOUT, client.list_all_tools())
             .await
             .map_err(|_| McpError::Timeout(CONNECT_TIMEOUT))?
             .map_err(|e| McpError::List(e.to_string()))?;
+        // A server may list its tools in any order, and a new order at a
+        // restart would change the tools of each request. The tools are the
+        // head of the prompt cache, so one new order would miss it all
+        // (ADR `a-tick-shows-the-chat-tools`). Name order also decides which
+        // of two tools with one name stays.
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
         let id = &self.server.id;
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut skipped = Vec::new();
@@ -353,6 +359,10 @@ impl Connection {
                 skipped.push(format!("{id}: the server has no tool `{wanted}`"));
             }
         }
+        // A tool name replaces each odd character of the server name, so
+        // the two names can sort in different orders. The tools go in the
+        // order of the names that the model sees.
+        tools.sort_by(|a, b| a.name().cmp(b.name()));
         Ok((tools, skipped))
     }
 

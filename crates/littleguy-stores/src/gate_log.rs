@@ -1,0 +1,197 @@
+//! The load log of the context gate (ADR `a-gate-picks-the-context`).
+//!
+//! A skill that sits in the library and a skill that a run reads look the
+//! same from outside. This log tells them apart. After each message op,
+//! the daemon writes one row for each piece that the gate named or that
+//! the run loaded: when, the routing fingerprint, the kind, the name, the
+//! probability of the gate, and whether the gate named it and the run
+//! loaded it. The daemon writes the rows with or without a gate, so the
+//! load rate shows before a gate runs.
+//!
+//! A row holds no message text.
+
+use autumn_harvest_agent::AgentError;
+use rusqlite::params;
+
+use super::SqliteStores;
+
+/// The most rows that the log keeps. Older rows go.
+pub const MAX_ROWS: i64 = 20_000;
+
+/// One piece of one op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Load {
+    /// When the op ended, in epoch milliseconds.
+    pub at_ms: i64,
+    /// The routing fingerprint of the op. `off` with no gate.
+    pub fingerprint: String,
+    /// `skill` or `tool`.
+    pub kind: String,
+    /// The name of the piece.
+    pub name: String,
+    /// The probability of the gate, in thousandths, when it asked.
+    pub p: Option<u16>,
+    /// Whether the gate line named the piece.
+    pub routed: bool,
+    /// Whether the run loaded the piece.
+    pub loaded: bool,
+}
+
+/// The counts of one piece under one fingerprint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadStats {
+    /// The routing fingerprint.
+    pub fingerprint: String,
+    /// `skill` or `tool`.
+    pub kind: String,
+    /// The name of the piece.
+    pub name: String,
+    /// The ops whose gate line named it.
+    pub routed: u64,
+    /// The ops that loaded it.
+    pub loaded: u64,
+    /// The ops whose gate line named it and that loaded it.
+    pub routed_and_loaded: u64,
+}
+
+impl SqliteStores {
+    /// Records the rows of one op, and keeps the newest [`MAX_ROWS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn record_loads(&self, loads: &[Load]) -> Result<(), AgentError> {
+        if loads.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            for load in loads {
+                tx.execute(
+                    "INSERT INTO gate_log (at_ms, fingerprint, kind, name, p, routed, loaded) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        load.at_ms,
+                        load.fingerprint,
+                        load.kind,
+                        load.name,
+                        load.p,
+                        load.routed,
+                        load.loaded
+                    ],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM gate_log WHERE id <= (SELECT MAX(id) FROM gate_log) - ?1",
+                params![MAX_ROWS],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The counts of each piece at or after `since_ms`, newest fingerprint
+    /// first, then the pieces with the most loads. At most `top` rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn load_stats(&self, since_ms: i64, top: u32) -> Result<Vec<LoadStats>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT fingerprint, kind, name, sum(routed), sum(loaded), \
+                 sum(routed AND loaded), max(at_ms) AS last FROM gate_log \
+                 WHERE at_ms >= ?1 GROUP BY fingerprint, kind, name \
+                 ORDER BY max(max(at_ms)) OVER (PARTITION BY fingerprint) DESC, \
+                 fingerprint, sum(loaded) DESC, sum(routed) DESC, kind, name LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![since_ms, top], |row| {
+                Ok(LoadStats {
+                    fingerprint: row.get(0)?,
+                    kind: row.get(1)?,
+                    name: row.get(2)?,
+                    routed: count(row.get(3)?),
+                    loaded: count(row.get(4)?),
+                    routed_and_loaded: count(row.get(5)?),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+}
+
+/// A SQLite count, which is never negative.
+fn count(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(at_ms: i64, fingerprint: &str, name: &str, routed: bool, loaded: bool) -> Load {
+        Load {
+            at_ms,
+            fingerprint: fingerprint.to_owned(),
+            kind: String::from("skill"),
+            name: name.to_owned(),
+            p: routed.then_some(900),
+            routed,
+            loaded,
+        }
+    }
+
+    #[test]
+    fn stats_count_each_piece_per_fingerprint_newest_first() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .record_loads(&[
+                load(5, "old", "triage", true, false),
+                load(10, "off", "triage", false, true),
+                load(11, "jev-a", "triage", true, true),
+                load(12, "jev-a", "triage", true, false),
+                load(12, "jev-a", "refund", false, true),
+                load(13, "jev-b", "triage", true, true),
+            ])
+            .unwrap();
+        let stats = stores.load_stats(10, 10).unwrap();
+        let rows: Vec<(&str, &str, u64, u64, u64)> = stats
+            .iter()
+            .map(|s| {
+                (
+                    s.fingerprint.as_str(),
+                    s.name.as_str(),
+                    s.routed,
+                    s.loaded,
+                    s.routed_and_loaded,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("jev-b", "triage", 1, 1, 1),
+                ("jev-a", "triage", 2, 1, 1),
+                ("jev-a", "refund", 0, 1, 0),
+                ("off", "triage", 0, 1, 0),
+            ]
+        );
+        assert_eq!(stores.load_stats(10, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn no_rows_write_nothing() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores.record_loads(&[]).unwrap();
+        assert_eq!(stores.load_stats(0, 5).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn the_log_keeps_its_size() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let rows: Vec<Load> = (0..=MAX_ROWS)
+            .map(|n| load(n, "f", "a", true, true))
+            .collect();
+        stores.record_loads(&rows).unwrap();
+        let stats = stores.load_stats(0, 5).unwrap();
+        assert_eq!(stats[0].routed, u64::try_from(MAX_ROWS).unwrap());
+    }
+}

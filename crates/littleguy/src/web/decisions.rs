@@ -69,7 +69,7 @@ impl Decisions {
             slots.insert(id, (Instant::now(), Slot::Running));
         }
         let decisions = self.clone();
-        tokio::spawn(
+        crate::sprite_task::spawn(
             async move {
                 let answer = decide.await;
                 decisions

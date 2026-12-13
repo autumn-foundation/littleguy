@@ -10,12 +10,15 @@ use std::process::ExitCode;
 
 use smop::prelude::*;
 
+mod ablation;
 mod container;
 mod features;
 mod mirror;
 mod onramp;
 mod profile;
+mod release;
 mod roadmap;
+mod runner;
 mod sql;
 mod verus;
 
@@ -34,6 +37,9 @@ enum Command {
     Fmt,
     /// Run clippy on every target with warnings denied.
     Clippy,
+    /// Prepare a CI runner host. Each step uses sudo and runs only in CI.
+    #[command(subcommand)]
+    Runner(Runner),
     /// Run every test of the workspace.
     Test,
     /// Measure line coverage and fail under the bound.
@@ -64,6 +70,12 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Build the release `lg-acp` for this machine into `dist/`, with its
+    /// SHA-256. The release workflow runs it on Linux, macOS and Windows.
+    DistAcp,
+    /// Publish `dist/` as a GitHub release: a push to `main` replaces the
+    /// `edge` prerelease, and a `v*` tag makes its release. CI only.
+    Release,
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. CI does not run it.
     Onramp(onramp::OnrampArgs),
@@ -72,6 +84,11 @@ enum Command {
     /// run it.
     #[command(subcommand)]
     Profile(Profile),
+    /// Compare the base config with one variant per `--set` on Harbor
+    /// tasks, and write a table per key to `docs/harness-ablations/`. The
+    /// owner pays for it, so it stops at the cost estimate until `--yes`.
+    /// CI does not run it.
+    HarnessAblation(ablation::AblationArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -84,6 +101,14 @@ enum Profile {
     /// Run `lg serve` with no valgrind, fill a long history, and report
     /// the SQL counters of the owner reads of it.
     Sql(sql::SqlArgs),
+}
+
+/// The steps of `cargo xtask runner`.
+#[derive(Debug, Subcommand)]
+enum Runner {
+    /// Let an unprivileged process make a user namespace, for the private
+    /// files of the sandbox (ADR 0064).
+    AllowUserns,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -222,6 +247,79 @@ fn dist() -> Result<()> {
     Ok(())
 }
 
+/// The name of the release `lg-acp` for `target`, with `.exe` on Windows.
+fn acp_name(target: &str) -> String {
+    let exe = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("lg-acp-{target}{exe}")
+}
+
+/// The target triple of the toolchain on this machine.
+fn host_target() -> Result<String> {
+    let version = sh::cmd("rustc").arg("-vV").output()?;
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_owned())
+        .context("rustc -vV names no host")
+}
+
+/// The SHA-256 line of `bytes` named `name`, as `sha256sum` writes it.
+fn sha256_line(bytes: &[u8], name: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut line = String::with_capacity(digest.len() * 2 + name.len() + 3);
+    for byte in digest {
+        let _ = write!(line, "{byte:02x}");
+    }
+    let _ = writeln!(line, "  {name}");
+    line
+}
+
+/// Builds the release `lg-acp` for this machine into `dist/`, with its
+/// SHA-256 beside it. The bridge runs where the editor runs, so each
+/// runner of the release workflow builds its own (ADR
+/// `the-assistant-in-an-editor`).
+fn dist_acp() -> Result<()> {
+    let root = repo_root();
+    cargo(&[
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "littleguy-acp",
+        "--features",
+        "zerg",
+        "--bin",
+        "lg-acp",
+    ])?;
+    let target = host_target()?;
+    let exe = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let built = root
+        .join("target")
+        .join("release")
+        .join(format!("lg-acp{exe}"));
+    let out = root.join("dist");
+    fs::create_dir_all(&out)?;
+    let name = acp_name(&target);
+    std::fs::copy(&built, out.join(&name))
+        .with_context(|| format!("copying {}", built.display()))?;
+    let bytes = std::fs::read(out.join(&name))?;
+    fs::write_string(
+        out.join(format!("{name}.sha256")),
+        sha256_line(&bytes, &name),
+    )?;
+    Ok(())
+}
+
 /// The committed JSON Schema of `lg.toml`. zerg renders its config form
 /// from it, so the release ships it beside the binary.
 const CONFIG_SCHEMA: &str = "docs/config/lg-config.schema.json";
@@ -254,6 +352,7 @@ fn run(command: &Command) -> Result<()> {
     match command {
         Command::Fmt => fmt(),
         Command::Clippy => clippy(),
+        Command::Runner(Runner::AllowUserns) => runner::allow_userns(),
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
@@ -263,10 +362,13 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::DistAcp => dist_acp(),
+        Command::Release => release::publish(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::HarnessAblation(args) => ablation::run(args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;
@@ -318,6 +420,22 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_bridge_ships_for_each_machine() {
+        assert_eq!(
+            acp_name("x86_64-pc-windows-msvc"),
+            "lg-acp-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            acp_name("aarch64-apple-darwin"),
+            "lg-acp-aarch64-apple-darwin"
+        );
+        assert_eq!(
+            sha256_line(b"abc", "lg-acp"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  lg-acp\n"
+        );
+    }
+
+    #[test]
     fn the_cli_parses_every_command() {
         for name in [
             "fmt",
@@ -333,6 +451,7 @@ mod tests {
             "container",
             "roadmap",
             "onramp",
+            "dist-acp",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }
@@ -359,6 +478,7 @@ mod tests {
                 "--messages",
                 "3",
             ],
+            &["xtask", "runner", "allow-userns"],
         ] {
             assert!(Cli::try_parse_from(words).is_ok(), "{words:?}");
         }

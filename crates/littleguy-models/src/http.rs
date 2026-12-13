@@ -149,6 +149,7 @@ pub const fn error_kind(status: u16) -> ErrorKind {
 /// network chunk can end inside a line, inside a `\r\n` pair or inside a
 /// multi-byte character. So the parser keeps bytes, and it decodes a line
 /// only when the line is whole. The rest waits for the next chunk.
+#[cfg(any(feature = "claude", feature = "openai"))]
 #[derive(Debug, Default)]
 pub struct SseFrames {
     /// The bytes of a line that is not whole yet.
@@ -160,6 +161,7 @@ pub struct SseFrames {
     after_cr: bool,
 }
 
+#[cfg(any(feature = "claude", feature = "openai"))]
 impl SseFrames {
     /// Add `bytes`. Returns the data of each event that they complete.
     pub fn push(&mut self, mut bytes: &[u8]) -> Vec<String> {
@@ -218,7 +220,7 @@ impl SseFrames {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "claude", feature = "openai")))]
 mod tests {
     use super::*;
 

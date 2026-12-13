@@ -312,19 +312,22 @@ impl MemoryStore for Recorded {
 }
 
 /// The context of the model in characters, for `config`: the request cap,
-/// or less when `[model] name` names a model with a known window.
+/// or less when the window of the model is known. `window` is the window
+/// that the daemon found at start. Without one, `[model] name` may name a
+/// model of the table.
 #[must_use]
-pub fn context_of(config: &littleguy_core::Config) -> u64 {
+pub fn context_of(config: &littleguy_core::Config, window: Option<crate::window::Window>) -> u64 {
+    let window = window.map(|window| window.tokens).or_else(|| {
+        config
+            .model
+            .name
+            .as_deref()
+            .and_then(memory_room::window_tokens)
+    });
     let cap = config
-        .max_request_bytes
+        .request_cap(window)
         .unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
-    let window = config
-        .model
-        .name
-        .as_deref()
-        .and_then(memory_room::window_tokens)
-        .unwrap_or(0);
-    memory_room::context_chars(window, cap)
+    memory_room::context_chars(window.unwrap_or(0), cap)
 }
 
 #[cfg(test)]
@@ -715,12 +718,24 @@ mod tests {
     fn the_context_follows_the_cap_and_the_model() {
         let mut config = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(
-            context_of(&config),
+            context_of(&config, None),
             littleguy_core::compaction::DEFAULT_REQUEST_CAP
         );
         config.model.name = Some(String::from("claude-sonnet-4-5"));
-        assert_eq!(context_of(&config), 800_000);
-        config.max_request_bytes = Some(600_000);
-        assert_eq!(context_of(&config), 600_000);
+        // The cap follows the window at three bytes a token, under the four
+        // characters a token of the window.
+        assert_eq!(context_of(&config, None), 600_000);
+        config.max_request_bytes = Some(500_000);
+        assert_eq!(context_of(&config, None), 500_000);
+        config.max_request_bytes = None;
+        let found = crate::window::Window {
+            tokens: 64_000,
+            source: crate::window::Source::OpenRouter,
+        };
+        assert_eq!(
+            context_of(&config, Some(found)),
+            192_000,
+            "the found window wins"
+        );
     }
 }

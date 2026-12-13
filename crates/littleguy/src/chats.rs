@@ -63,7 +63,7 @@ impl Chats {
         let Some(relay) = self.relay.get().cloned() else {
             return;
         };
-        tokio::spawn(async move {
+        crate::sprite_task::spawn(async move {
             if let Err(error) = relay.release().await {
                 tracing::warn!(%error, "the relay did not take the release");
             }

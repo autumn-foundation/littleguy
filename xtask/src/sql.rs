@@ -8,7 +8,8 @@
 //! comes from another source, as a chat service message does, so it is an
 //! op and no turn. Then it reads the listing of the past conversations and
 //! opens four of them: the oldest, the middle one, the newest past one and
-//! the live one. Last it opens the conversation of the most turns alone.
+//! the live one. Then it opens the conversation of the most turns alone,
+//! and finds a phrase of every turn, of one turn and of none.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -18,7 +19,9 @@
 //! statement and the hold of each call site.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
@@ -38,8 +41,9 @@ pub struct SqlArgs {
     /// Write the report to this file too, such as a baseline in `docs/`.
     #[arg(long)]
     pub write: Option<std::path::PathBuf>,
-    /// After the measured reads, open every past conversation and write
-    /// each answer to this file, so a change can show the same answers.
+    /// After the measured reads, list the past conversations, open each
+    /// one, find each phrase of the find phase, and write each answer to
+    /// this file, so a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
 }
@@ -64,6 +68,7 @@ struct Row {
 }
 
 /// Sends one request on the socket and reads its answer.
+#[cfg(unix)]
 fn ask(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket).context("connecting to the daemon")?;
     let mut line = serde_json::to_vec(request)?;
@@ -72,6 +77,14 @@ fn ask(socket: &Path, request: &Value) -> Result<Value> {
     let mut answer = String::new();
     BufReader::new(stream).read_line(&mut answer)?;
     serde_json::from_str(&answer).context("reading the answer of the daemon")
+}
+
+/// `lg` serves its socket on Unix only, so the profile does not run on
+/// another system. The rest of xtask still builds there, for
+/// `cargo xtask dist-acp`.
+#[cfg(not(unix))]
+fn ask(_socket: &Path, _request: &Value) -> Result<Value> {
+    bail!("cargo xtask profile sql needs the Unix socket of lg")
 }
 
 /// The SQL profile of the daemon.
@@ -395,6 +408,66 @@ fn longest(socket: &Path, listing: &Value, report: &mut String) -> Result<()> {
     phase(report, &title, &before, &after)
 }
 
+/// The other owner reads of the web pages and the CLI, each once.
+const PAGES: [&str; 9] = [
+    r#"{"kind": "history"}"#,
+    r#"{"kind": "unread"}"#,
+    r#"{"kind": "approvals"}"#,
+    r#"{"kind": "plans"}"#,
+    r#"{"kind": "notes"}"#,
+    r#"{"kind": "memory_left"}"#,
+    r#"{"kind": "spend", "since_ms": 0}"#,
+    r#"{"kind": "lately", "hours": 168}"#,
+    r#"{"kind": "ahead", "hours": 168}"#,
+];
+
+/// Asks each of [`PAGES`] once, and reports them as one phase.
+fn pages(socket: &Path, report: &mut String) -> Result<()> {
+    let before = snapshot(socket)?;
+    for page in PAGES {
+        let request: Value = serde_json::from_str(page)?;
+        let answer = ask(socket, &request)?;
+        if answer["kind"] == "error" {
+            bail!("{page} failed: {answer}");
+        }
+    }
+    let after = snapshot(socket)?;
+    phase(
+        report,
+        "Read the other owner pages once each",
+        &before,
+        &after,
+    )
+}
+
+/// The finds of the harness: a phrase in every turn, a phrase in one
+/// turn, and a phrase in none.
+const FINDS: [&str; 3] = ["Lisbon trip", "Turn 7:", "dentist"];
+
+/// Asks each of [`FINDS`] once, and reports them as one phase. A find
+/// that fails stops the run.
+fn finds(socket: &Path, report: &mut String) -> Result<()> {
+    let before = snapshot(socket)?;
+    let mut hits = Vec::with_capacity(FINDS.len());
+    for words in FINDS {
+        let answer = ask(
+            socket,
+            &serde_json::json!({"kind": "find_past", "words": words}),
+        )?;
+        let Some(found) = answer["hits"].as_array() else {
+            bail!("the find of {words:?} failed: {answer}");
+        };
+        hits.push(found.len());
+    }
+    let after = snapshot(socket)?;
+    phase(
+        report,
+        &format!("Find in the past conversations ({FINDS:?}, {hits:?} hits)"),
+        &before,
+        &after,
+    )
+}
+
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let lg_bin = build_lg(root)?;
@@ -404,7 +477,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let daemon = serve(&lg_bin, &home, &out.join("sql.stderr"))?;
 
     let started = Instant::now();
+    let before_seed = snapshot(&socket)?;
     let past = seed(&lg_bin, &home, args.turns)?;
+    let after_seed = snapshot(&socket)?;
     println!(
         "{} turns in {past} past conversations after {:.1}s",
         args.turns,
@@ -424,12 +499,30 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         args.turns
     )?;
     let ids = reads(&socket, &mut report)?;
+    finds(&socket, &mut report)?;
+    pages(&socket, &mut report)?;
+    phase(
+        &mut report,
+        &format!(
+            "Send the turns ({} turns, {past} new conversations, the messages from another source)",
+            args.turns
+        ),
+        &before_seed,
+        &after_seed,
+    )?;
     if let Some(path) = &args.answers {
-        let mut all = Vec::with_capacity(ids.len());
+        let mut all = Vec::with_capacity(ids.len() + 1);
+        all.push(ask(&socket, &serde_json::json!({"kind": "conversations"}))?);
         for id in &ids {
             all.push(ask(
                 &socket,
                 &serde_json::json!({"kind": "conversation", "id": id}),
+            )?);
+        }
+        for words in FINDS {
+            all.push(ask(
+                &socket,
+                &serde_json::json!({"kind": "find_past", "words": words}),
             )?);
         }
         fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;

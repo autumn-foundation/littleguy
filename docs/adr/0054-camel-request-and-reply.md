@@ -113,6 +113,10 @@ sequenceDiagram
   than `timeout_secs`, or it stops to wait first.
 - The caller text stays in the transcript of the owner. A later run
   reads it, and the untrusted mark covers only the op itself.
+- A route that feeds the `harvest:` stream, such as a `file:` route,
+  brings outside text too. Amended 2026-12-11: the daemon marks untrusted
+  input before the drive that runs each camel batch, as it does for the
+  op of a reply route.
 - A route with `actions = true` can make the assistant wait for an
   approval. Until the decision, each other message gets `Busy`.
 - Read-only is not private. The run reads the notes and the tools of the

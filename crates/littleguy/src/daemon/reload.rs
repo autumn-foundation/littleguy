@@ -51,6 +51,10 @@ pub(super) struct Kit {
     /// The model of the council (ADR 0057).
     #[cfg(feature = "council")]
     pub(super) council_model: Arc<dyn AgentModel>,
+    /// The model of the support judge of research findings (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub(super) judge: Arc<dyn AgentModel>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.
@@ -115,6 +119,10 @@ pub(super) struct Kit {
     pub(super) memory_down: Option<String>,
     /// The config that runs.
     pub(super) config: Config,
+    /// The window of the main model, found at start (ADR
+    /// `the-window-of-the-model-bounds-the-op`). `[model]` applies at the
+    /// next start, so it never changes in a process.
+    pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
     /// How often the daemon looks at the config file.
@@ -135,6 +143,27 @@ pub(super) struct Kit {
     /// The skills folder that the skill tools read, set at each sync.
     #[cfg(feature = "skills")]
     pub(super) skills_dir: crate::plans::SkillsDir,
+    /// The context gate of `[gate]`, built at each assembly (ADR
+    /// `a-gate-picks-the-context`). `None` asks nothing.
+    #[cfg(feature = "gate")]
+    pub(super) gate: Option<Arc<dyn littleguy_core::gate::Gate>>,
+    /// The name and the summary of each catalog tool, set at each
+    /// assembly. The gate asks about each one.
+    #[cfg(feature = "gate")]
+    pub(super) gate_tools: Vec<(String, String)>,
+    /// The routing fingerprint of the last op. A change starts a new
+    /// measure of the load rate.
+    #[cfg(feature = "gate")]
+    pub(super) gate_print: Option<String>,
+    /// The gate line of the message that the daemon sends next. The send
+    /// takes it.
+    #[cfg(feature = "gate")]
+    pub(super) gate_line: Option<String>,
+    /// The routing and the words of the message op that waits for a
+    /// decision. `resume` records its loads once the op ends. A restart
+    /// loses it, so such an op has no rows.
+    #[cfg(feature = "gate")]
+    pub(super) gate_waiting: Option<(crate::gate::Routed, String)>,
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
@@ -178,11 +207,24 @@ impl Kit {
         });
         #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
         let refresh = None;
-        Some(crate::recall::Recaller::new(
-            aletheia,
-            self.config.owner.as_str(),
-            refresh,
-        ))
+        Some(
+            crate::recall::Recaller::new(aletheia, self.config.owner.as_str(), refresh)
+                .with_filter(self.recall_filter(&self.config)),
+        )
+    }
+
+    /// The filter of each recall (ADR `recall-drops-what-does-not-fit`):
+    /// the floor of `[memory]` and the gate of `[gate]` when it picks
+    /// `recall` hits. Each gated hit writes a `gate_log` row.
+    #[cfg(feature = "aletheia")]
+    pub(super) fn recall_filter(&self, config: &Config) -> crate::recall::Filter {
+        #[cfg(feature = "gate")]
+        let gate = config.gate.as_ref().and_then(|gate| {
+            crate::gate::build(gate, |name| self.keys.get(name)).map(|built| (built, gate.clone()))
+        });
+        #[cfg(not(feature = "gate"))]
+        let gate = None;
+        crate::recall::Filter::new(config.memory.recall_floor, gate).logged(self.stores.clone())
     }
 
     /// The memory store. It opens at the first call.
@@ -228,10 +270,51 @@ impl Kit {
                 .clock_on()
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
+        // The plan of an op (ADR `the-harness-fits-the-model`).
+        #[cfg(feature = "op-plan")]
+        let tools = tools.with(config.plan_settings().is_some().then(crate::op_plan::tool));
         let tools = self.own_tools(config, tools)?;
+        // The files of an editor, in the op of an editor message (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.with(crate::editor::tools::tools(
+            &self.live,
+            config.editor.is_some_and(|editor| editor.run),
+        ));
+        #[cfg(feature = "skill-catalog")]
+        let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
+    }
+
+    /// The `discover_skills` tool, when `config` turns the skill catalog on.
+    /// Skills reach the assistant only through the refine overlay, so it
+    /// needs a `[refine]` section. It finds the skills that the listing
+    /// leaves out (ADR `skills-behind-a-catalog`). The engine offers
+    /// `load_skill` only with a skill, and the skill lens shows
+    /// `discover_skills` only beside it. So the first skill adds both tools
+    /// once, and each later skill that is not core changes no tool.
+    #[cfg(feature = "skill-catalog")]
+    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        (config.skills.catalog_on() && config.refine.is_some())
+            .then(|| crate::skill_catalog::tool(&self.skills_dir))
+    }
+
+    /// Shares with the skill tools the consolidation of `config` and the
+    /// tool calls of the run that drafts (ADR
+    /// `skills-consolidate-before-accept`).
+    #[cfg(feature = "skills")]
+    fn share_skill_context(&self, config: &Config) {
+        self.skills_dir.set_consolidate(config.skills.consolidate);
+        #[cfg(feature = "self-debug")]
+        {
+            let traces = std::sync::Arc::clone(self.live.traces());
+            self.skills_dir
+                .set_run_tools(std::sync::Arc::new(move |run_id: &str| {
+                    traces.tools_of(run_id)
+                }));
+        }
     }
 
     /// `tools` and the assistant's own tools of `config`: its goals, ideas,
@@ -245,6 +328,8 @@ impl Kit {
         config: &Config,
         mut tools: crate::tools::Tools,
     ) -> Result<crate::tools::Tools> {
+        #[cfg(feature = "skills")]
+        self.share_skill_context(config);
         if config.tools.plans {
             tools = tools.with(crate::plans::tools(
                 &self.stores()?,
@@ -315,8 +400,26 @@ impl Kit {
             let mirror = None;
             tools = tools.with(crate::notes::tools(&self.stores()?, mirror));
         }
-        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         #[cfg(feature = "aletheia")]
+        {
+            tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// Adds `recall`, and `connect` where the build has it, when memory is
+    /// on and the AletheiaDB store is open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "aletheia")]
+    fn memory_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         if config.memory.enabled
             && let Some(aletheia) = self.aletheia.clone()
         {
@@ -336,10 +439,12 @@ impl Kit {
             };
             #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
             let refresh = None;
+            self.stores()?;
             tools = tools.with(vec![crate::recall::tool(
                 aletheia,
                 config.owner.as_str(),
                 refresh.clone(),
+                self.recall_filter(config),
             )]);
 
             // `connect` reads the same store through Muse (ADR 0049).
@@ -507,6 +612,8 @@ impl Kit {
             stores: self.stores()?,
             runtime,
             dir: self.scripts_dir.clone(),
+            #[cfg(feature = "skills")]
+            skills: self.skills_dir.clone(),
         })))
     }
 
@@ -593,6 +700,7 @@ impl Kit {
             untrusted: (!crate::sandbox::always_asks(config.sandbox.as_ref()))
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
+            host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
         }
@@ -618,7 +726,38 @@ impl Kit {
         Ok(())
     }
 
+    /// The tools of the assistant as the harness gets them: `tools` with
+    /// the summary and the catalog of `config`, learned by the mark, and
+    /// traced.
+    fn final_tools(&self, tools: crate::tools::Tools, config: &Config) -> crate::tools::Tools {
+        #[cfg(not(any(feature = "self-debug", feature = "catalog")))]
+        let _ = config;
+        // The assistant can read what this load of the config turned on.
+        #[cfg(feature = "self-debug")]
+        let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
+        // Each tool that is not core waits behind the meta tools (ADR
+        // `tools-behind-a-catalog`). The summary joins the catalog too.
+        #[cfg(feature = "catalog")]
+        let tools = tools.catalogued(&config.tools);
+        // The mark counts a call of a tool that it does not know, so it
+        // learns the final list, with the summary and the meta tools.
+        self.untrusted.learn(tools.all());
+        // Each tool call goes in the traces, so the tick log can say what a
+        // tick did (ADR 0028).
+        #[cfg(feature = "self-debug")]
+        let tools = tools.traced(self.live.traces());
+        // An editor shows each tool call as it starts and ends (ADR
+        // `the-assistant-in-an-editor`).
+        #[cfg(feature = "acp")]
+        let tools = tools.watched(&self.live);
+        tools
+    }
+
     /// Builds the assistant and the parts around it from `config`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the assembly wires each part in one order, most behind its own feature"
+    )]
     pub(super) fn assemble(&mut self, config: &Config, chats: &Arc<Chats>) -> Result<Assembled> {
         let wake = Wake::new(
             config.brief.as_ref(),
@@ -634,9 +773,10 @@ impl Kit {
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
-        let models = self
+        let mut models = self
             .batching
             .models(Arc::clone(&self.model), stores.as_ref())?;
+        models.window = self.window;
         self.set_limits(config, stores.as_ref())?;
         let delivery = config
             .brief
@@ -686,13 +826,11 @@ impl Kit {
                 )
             });
         let model = Arc::clone(&self.model);
-        // The assistant can read what this load of the config turned on.
-        #[cfg(feature = "self-debug")]
-        let tools = crate::config_view::with_summary(tools, config, &self.boot);
-        // Each tool call goes in the traces, so the tick log can say what a
-        // tick did (ADR 0028).
-        #[cfg(feature = "self-debug")]
-        let tools = tools.traced(self.live.traces());
+        let tools = self.final_tools(tools, config);
+        // The context gate asks about each catalog tool (ADR
+        // `a-gate-picks-the-context`).
+        #[cfg(feature = "gate")]
+        let armed = arm_gate(config, &tools, &self.keys);
         let assistant = harness(
             config,
             &models,
@@ -703,6 +841,7 @@ impl Kit {
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
+                mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
                 tick_calls: calls,
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),
@@ -716,6 +855,10 @@ impl Kit {
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let assistant = assistant.precheck(Arc::new(precheck));
+        #[cfg(feature = "gate")]
+        {
+            (self.gate, self.gate_tools) = armed;
+        }
         Ok(Assembled {
             harness: assistant,
             wake,
@@ -727,12 +870,55 @@ impl Kit {
     }
 }
 
+/// A context gate and the name and summary of each catalog tool.
+#[cfg(feature = "gate")]
+type Armed = (
+    Option<Arc<dyn littleguy_core::gate::Gate>>,
+    Vec<(String, String)>,
+);
+
+/// The context gate of `config`, and the name and summary of each catalog
+/// tool of `tools` that it asks about (ADR `a-gate-picks-the-context`).
+#[cfg(feature = "gate")]
+fn arm_gate(
+    config: &Config,
+    tools: &crate::tools::Tools,
+    keys: &crate::house_keys::HouseKeys,
+) -> Armed {
+    let gate = config
+        .gate
+        .as_ref()
+        .and_then(|gate| crate::gate::build(gate, |name| keys.get(name)));
+    #[cfg(feature = "catalog")]
+    let listed = tools.catalog().map_or_else(Vec::new, |catalog| {
+        catalog
+            .names()
+            .into_iter()
+            .filter_map(|name| {
+                catalog.get(name).map(|entry| {
+                    (
+                        name.to_owned(),
+                        crate::catalog::summary(&entry.definition.description),
+                    )
+                })
+            })
+            .collect()
+    });
+    #[cfg(not(feature = "catalog"))]
+    let listed = {
+        let _ = tools;
+        Vec::new()
+    };
+    (gate, listed)
+}
+
 /// Whether a load of `config` opens the memory store. The brief keeps its
 /// sent reports there, and the guard keeps its calls that wait, when `asks`.
 /// The tick rule counts the calls of named tools there too. So each opens
 /// the store even when memory is off.
 fn needs_stores(config: &Config, asks: bool) -> bool {
     config.memory.enabled
+        || config.gate.is_some()
         || config.brief.is_some()
         || asks
         || config.tools.plans
@@ -748,7 +934,11 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "research",
         feature = "scripts",
         feature = "clock",
-        feature = "masking"
+        feature = "masking",
+        feature = "steady-window",
+        feature = "catalog",
+        feature = "skill-catalog",
+        feature = "op-plan"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -758,8 +948,12 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
 )]
 fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "compaction"))]
-    if config.compaction.is_some() {
+    if config.compaction.is_some_and(|section| section.enabled) {
         anyhow::bail!(crate::features::missing("[compaction]", "compaction"));
+    }
+    #[cfg(not(feature = "op-plan"))]
+    if config.plan.is_some_and(|section| section.enabled) {
+        anyhow::bail!(crate::features::missing("[plan]", "op-plan"));
     }
     #[cfg(not(feature = "research"))]
     if config.research.is_some() {
@@ -778,6 +972,38 @@ fn refuse_left_out(config: &Config) -> Result<()> {
         anyhow::bail!(crate::features::missing(
             "mask_tool_results_over",
             "masking"
+        ));
+    }
+    #[cfg(not(feature = "steady-window"))]
+    if config.steady_window == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "steady_window = true",
+            "steady-window"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if config.tools.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[tools] catalog = true",
+            "catalog"
+        ));
+    }
+    #[cfg(not(feature = "catalog"))]
+    if !config.tools.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing("[tools] catalog_keep", "catalog"));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if config.skills.catalog == Some(true) {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog = true",
+            "skill-catalog"
+        ));
+    }
+    #[cfg(not(feature = "skill-catalog"))]
+    if !config.skills.catalog_keep.is_empty() {
+        anyhow::bail!(crate::features::missing(
+            "[skills] catalog_keep",
+            "skill-catalog"
         ));
     }
     let _ = config;
@@ -847,8 +1073,19 @@ impl Daemon {
             .file
             .clone()
             .context("this daemon runs without a config file, so it cannot reload one")?;
-        let next = Config::load(&file).with_context(|| format!("reading {}", file.display()))?;
-        self.reload(next)
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        // The eval trials read the text that this reload accepts, never the
+        // file as it is later (ADR `a-skill-proves-its-gain`).
+        #[cfg(feature = "skills")]
+        let previous = self.config_text.replace(text);
+        let merged = self.reload(next);
+        #[cfg(feature = "skills")]
+        if merged.is_err() {
+            self.config_text = previous;
+        }
+        merged
     }
 
     /// Applies `next`. Each live section takes its new value. Each section
@@ -871,6 +1108,8 @@ impl Daemon {
         let table = routing(&config, self.owner_uid, &self.store, &self.kit.services)?;
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
+        // New code can block a run in a new place, so the next tick drives.
+        self.quiet = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out
@@ -907,6 +1146,7 @@ impl Daemon {
         #[cfg(feature = "skills")]
         {
             self.skills_stamp = None;
+            self.send_eval_settings();
         }
         tracing::info!(applied = ?merge.applied, profile = ?merge.profile, restart = ?merge.restart, "the config reloaded");
         Ok(merge)

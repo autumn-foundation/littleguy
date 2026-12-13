@@ -58,6 +58,48 @@ pub(super) async fn ahead_page(
     page(&unread::titled("Ahead", count), Some(csrf.token()), &body).into_response()
 }
 
+/// The Ahead list as an iCalendar file, for a calendar to import (ADR
+/// `the-owner-adds-ahead-to-a-calendar`). It takes the session of the
+/// owner, as each page does, so it serves no calendar app that subscribes.
+#[cfg(feature = "ahead-ics")]
+#[get("/ahead.ics")]
+pub(super) async fn ahead_calendar(
+    State(state): State<AppState>,
+    session: Session,
+    Query(window): Query<Window>,
+) -> Response {
+    use autumn_web::reexports::axum::http::{StatusCode, header};
+
+    use crate::ahead_ics::{FILE_NAME, MEDIA_TYPE, calendar};
+
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let answer = ask(
+        &web,
+        Request::Ahead {
+            hours: window.hours,
+        },
+    )
+    .await;
+    let Answer::Ahead {
+        now_ms, entries, ..
+    } = &answer
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, note(&answer)).into_response();
+    };
+    let disposition = format!("attachment; filename=\"{FILE_NAME}\"");
+    (
+        [
+            (header::CONTENT_TYPE, String::from(MEDIA_TYPE)),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        calendar(*now_ms, entries),
+    )
+        .into_response()
+}
+
 /// The body of the Ahead page.
 fn ahead_body(
     now_ms: i64,
@@ -82,6 +124,11 @@ fn ahead_body(
                         a href={ "/ahead?hours=" (window) }
                             aria-current=[(window == hours).then_some("page")] { (window) " h" }
                         " "
+                    }
+                    @if cfg!(feature = "ahead-ics") {
+                        a #calendar href={ "/ahead.ics?hours=" (hours) } download {
+                            "Add to a calendar"
+                        }
                     }
                 }
             }

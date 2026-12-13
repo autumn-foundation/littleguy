@@ -389,10 +389,19 @@ impl AgentModel for Stubborn {
             .iter()
             .filter(|message| message.role == ChatRole::Tool)
             .count();
-        if let Some(last) = request.messages.last()
-            && last.role == ChatRole::Tool
+        // The plan note may follow a tool result, so the newest result is
+        // the last message of the tool role, not the last message.
+        if let Some(last) = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == ChatRole::Tool)
         {
-            self.results.lock().unwrap().push(format!("{last:?}"));
+            let mut results = self.results.lock().unwrap();
+            if results.len() < tools {
+                results.push(format!("{last:?}"));
+            }
+            drop(results);
         }
         let (content, stop_reason) = if tools >= 2 {
             (

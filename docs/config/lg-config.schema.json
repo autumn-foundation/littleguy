@@ -2149,6 +2149,27 @@
       },
       "type": "object"
     },
+    "RawSkillVet": {
+      "additionalProperties": false,
+      "description": "The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).",
+      "properties": {
+        "model": {
+          "description": "The model of the vet call, such as `vendor/model`, on the provider\nof the assistant. It is the model of the assistant by default.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether the daemon vets each draft before its evals run. A flagged\ndraft waits for the owner. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkills": {
       "additionalProperties": false,
       "description": "Where the skills of the assistant live (ADR 0024).",
@@ -2184,6 +2205,10 @@
         "evals": {
           "$ref": "#/$defs/RawSkillEvals",
           "description": "The evals that a skill draft must pass before the owner sees it as\na gain: each case runs in fresh trials with the skill and without it."
+        },
+        "vet": {
+          "$ref": "#/$defs/RawSkillVet",
+          "description": "The vet of each draft: its sensitive operations, judged against the\nuse that it declares."
         }
       },
       "type": "object"

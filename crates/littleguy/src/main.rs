@@ -126,6 +126,8 @@ mod skill_evals;
 #[cfg(feature = "skills")]
 mod skill_merge;
 #[cfg(feature = "skills")]
+mod skill_vet;
+#[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
 mod stamp;
@@ -1076,6 +1078,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
+    feature = "skills",
     all(feature = "research", feature = "aletheia")
 ))]
 fn build_side_model(
@@ -2032,7 +2035,13 @@ async fn shared_extras(
     keys: &Arc<house_keys::HouseKeys>,
     durable: Option<&HostDurability>,
 ) -> Result<daemon::Extras> {
-    #[cfg(any(feature = "auto-approve", feature = "council", feature = "batch"))]
+    #[cfg(any(
+        feature = "auto-approve",
+        feature = "council",
+        feature = "batch",
+        feature = "skills",
+        all(feature = "research", feature = "aletheia")
+    ))]
     let secret = |var: &str| keys.get(var);
     // The code of the host backend never gets a variable that the config
     // names for a secret.
@@ -2051,6 +2060,7 @@ async fn shared_extras(
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
+        feature = "skills",
         all(feature = "research", feature = "aletheia")
     )))]
     let _ = (args, db);
@@ -2074,6 +2084,14 @@ async fn shared_extras(
                 .as_ref()
                 .and_then(|research| research.judge.as_ref()),
             "[research] judge",
+            db,
+            secret,
+        )?,
+        #[cfg(feature = "skills")]
+        vet: build_side_model(
+            args,
+            config.skills.vet.model.as_ref(),
+            "[skills.vet] model",
             db,
             secret,
         )?,

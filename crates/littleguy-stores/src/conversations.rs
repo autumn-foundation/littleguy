@@ -223,16 +223,9 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
     let conversations = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| read_error(&e))?;
-    Ok(Listing {
-        conversations,
-        partial: purged(&conn, agent)?,
-    })
-}
-
-/// Whether the oldest run of `agent` that the file keeps started with
-/// turns that it does not hold: a purge took the runs before it.
-fn purged(conn: &Profiled, agent: Agent<'_>) -> Result<bool, AgentError> {
-    Ok(conn
+    // The oldest run that the file keeps started with turns that it does
+    // not hold: a purge took the runs before it.
+    let partial: bool = conn
         .query_row(
             "SELECT coalesce(json_array_length(input_json, '$.state.transcript'), 0) > 0 \
              FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 \
@@ -242,7 +235,11 @@ fn purged(conn: &Profiled, agent: Agent<'_>) -> Result<bool, AgentError> {
         )
         .optional()
         .map_err(|e| read_error(&e))?
-        .unwrap_or(false))
+        .unwrap_or(false);
+    Ok(Listing {
+        conversations,
+        partial,
+    })
 }
 
 /// The op signals of `agent` that clear the transcript.

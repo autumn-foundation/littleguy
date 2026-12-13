@@ -10,7 +10,7 @@ use std::path::Path;
 use autumn_harvest_agent::AgentError;
 use rusqlite::params;
 
-use super::{Agent, OP_SIGNAL, like, open, purged, read_error};
+use super::{Agent, OP_SIGNAL, like, open, read_error};
 
 /// The arrival times of the turns of an agent since a moment, oldest
 /// first. The rhythm counts each turn of the window, so the read passes
@@ -37,9 +37,9 @@ const FIRST: &str = "\
 pub struct Times {
     /// When each turn arrived, in epoch milliseconds, oldest first.
     pub at_ms: Vec<i64>,
-    /// Whether a purge took runs of the window, so its oldest turns are
-    /// gone.
-    pub partial: bool,
+    /// When the oldest op that the file keeps for the agent arrived, of
+    /// any kind and before the window too. `None` when it keeps none.
+    pub first_ms: Option<i64>,
 }
 
 /// The arrival times of the turns of `agent` in `db` at or after
@@ -52,7 +52,7 @@ pub fn since(db: &Path, agent: Agent<'_>, since_ms: i64) -> Result<Times, AgentE
     if !db.exists() {
         return Ok(Times {
             at_ms: Vec::new(),
-            partial: false,
+            first_ms: None,
         });
     }
     let conn = open(db)?;
@@ -71,17 +71,15 @@ pub fn since(db: &Path, agent: Agent<'_>, since_ms: i64) -> Result<Times, AgentE
         .map_err(|e| read_error(&e))?
         .collect::<Result<Vec<i64>, _>>()
         .map_err(|e| read_error(&e))?;
-    // A purge took runs. When the first op that is left came after the
-    // start of the window, the window lost turns.
-    let partial = purged(&conn, agent)? && {
-        let first: Option<i64> = conn
-            .query_row(FIRST, params![agent.workflow, agent.id, OP_SIGNAL], |row| {
-                row.get(0)
-            })
-            .map_err(|e| read_error(&e))?;
-        first.is_some_and(|first| first > since_ms)
-    };
-    Ok(Times { at_ms, partial })
+    // The caller compares it with the retention of the runs. A clear of
+    // the transcript leaves no mark of a purge, so the transcript of the
+    // oldest run cannot tell one.
+    let first_ms = conn
+        .query_row(FIRST, params![agent.workflow, agent.id, OP_SIGNAL], |row| {
+            row.get(0)
+        })
+        .map_err(|e| read_error(&e))?;
+    Ok(Times { at_ms, first_ms })
 }
 
 #[cfg(test)]
@@ -106,7 +104,7 @@ mod tests {
         say(&conn, "cli-3", "second", 40);
         let times = since(&db, AGENT, 20).unwrap();
         assert_eq!(times.at_ms, [20, 40]);
-        assert!(!times.partial);
+        assert_eq!(times.first_ms, Some(10), "the oldest op of any kind");
         assert_eq!(since(&db, AGENT, 41).unwrap().at_ms, Vec::<i64>::new());
     }
 
@@ -115,24 +113,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let times = since(&dir.path().join("none.db"), AGENT, 0).unwrap();
         assert_eq!(times.at_ms, Vec::<i64>::new());
-        assert!(!times.partial);
-    }
-
-    #[test]
-    fn a_purge_inside_the_window_marks_it_partial() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db, conn) = database(dir.path());
-        // The oldest run that is left started with a transcript: a purge
-        // took the runs before it.
-        conn.execute(
-            "UPDATE harvest_executions \
-             SET input_json = '{\"state\":{\"transcript\":[{\"role\":\"user\"}]}}'",
-            [],
-        )
-        .unwrap();
-        say(&conn, "cli-1", "kept", 100);
-        assert!(since(&db, AGENT, 50).unwrap().partial);
-        // A window that starts after the purge lost nothing.
-        assert!(!since(&db, AGENT, 100).unwrap().partial);
+        assert_eq!(times.first_ms, None);
     }
 }

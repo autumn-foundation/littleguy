@@ -1887,7 +1887,8 @@ pub enum Response {
         zone: String,
         /// The days of the window.
         days: u32,
-        /// Whether a purge took turns of the window.
+        /// Whether turns of the window may be gone: it starts before the
+        /// kept days of `[runs] keep_days`, and no older op is left.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
         /// The turns on the grid.

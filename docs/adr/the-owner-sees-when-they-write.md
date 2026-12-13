@@ -61,9 +61,13 @@ the owner, with the time it arrived, until the purge of its run (ADR
 - The rhythm reads the turns of the web and the CLI only. An owner who
   writes only on Slack or Discord sees an empty grid. A later change may
   count the messages of the paired chat ids too.
-- A purge of old runs takes their turns. When the oldest op that is left
-  came after the start of the window, the answer sets `partial`. A window
-  longer than `[runs] keep_days` is partial once a purge ran.
+- A purge of old runs takes their turns. The answer sets `partial` when
+  the window starts before the kept days of `[runs] keep_days` and no op
+  older than the window is left. It never asks the transcript of the
+  oldest run: a clear of the transcript leaves no mark of a purge, so an
+  empty transcript cannot tell one. A new install with a window longer
+  than the kept days reads as partial too, and the text says turns "may
+  be gone".
 - Quiet hours are whole local hours. A run that ends at 06:59 reads as
   `07:00`.
 - The advice is a mirror, not a rule: a heartbeat that also runs goal

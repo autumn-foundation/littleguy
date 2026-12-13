@@ -90,7 +90,7 @@ fn rhythm_body(
             }
             @if partial {
                 p.muted #partial {
-                    "The runtime purged old runs, so older turns of the window are gone."
+                    "The runtime keeps the runs of [runs] keep_days only, so older turns may be gone."
                 }
             }
             div.table-wrap {

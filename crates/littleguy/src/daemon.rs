@@ -178,12 +178,14 @@ fn stacked(
     config: &Config,
     tools: &crate::tools::Tools,
     cap: Option<u64>,
+    plan_budget: u64,
 ) -> Arc<dyn AgentModel> {
     let provider = if shows_memory {
         crate::same_tools::wrap(provider)
     } else {
         provider
     };
+    let provider = planned(provider, config, plan_budget);
     skilled(
         recapped(
             masked(
@@ -198,6 +200,48 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `model` with the plan of each op at the tail of its requests, when the
+/// build has the `op-plan` feature and the plan is on (ADR
+/// `the-harness-fits-the-model`). It wraps the provider itself, so each
+/// other wrapper sees the history without the block. The blocks of one
+/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+#[cfg(feature = "op-plan")]
+fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
+    match config.plan_settings() {
+        Some(plan) => crate::op_plan::wrap(model, plan.ops, budget),
+        None => model,
+    }
+}
+
+/// A build without the `op-plan` feature shows no plan.
+#[cfg(not(feature = "op-plan"))]
+fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dyn AgentModel> {
+    model
+}
+
+/// The cap for the engine and the room for the plan blocks, from the cap
+/// `cap` of the model.
+///
+/// The blocks never enter the history, so the engine does not count them.
+/// With the plan on, the engine gets a cap smaller by the share of
+/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
+/// a request with its blocks stays under the cap of the model.
+#[cfg(feature = "op-plan")]
+fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
+    if config.plan_settings().is_none() {
+        return (cap, 0);
+    }
+    let full = cap.unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
+    let budget = littleguy_core::op_plan::budget(full);
+    (Some(full - budget), budget)
+}
+
+/// A build without the `op-plan` feature keeps no room for a plan.
+#[cfg(not(feature = "op-plan"))]
+const fn plan_room(_config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
+    (cap, 0)
 }
 
 /// `model` with the recap of a context reset, when the build has the
@@ -455,6 +499,8 @@ pub fn harness(
     // With no cap in the config, the cap follows the window of the model.
     // With no known window, the engine cap applies.
     let cap = config.request_cap(models.window.map(|window| window.tokens));
+    // The plan blocks take a share of the cap that the engine does not see.
+    let (cap, plan_budget) = plan_room(config, cap);
     profile.max_request_bytes = cap;
     // Near the request cap, the assistant saves its progress notes, and the
     // engine resets the window to the task and the notes (ADR 0043).
@@ -493,14 +539,9 @@ pub fn harness(
     // replaces the older (ADR `a-newer-fact-replaces-the-older`).
     let stores = memory.as_ref().map(|(stores, _)| stores);
     let (held, notes) = notes_of(config, stores, &holds);
+    let stack = |model| stacked(model, memory.is_some(), config, &tools, cap, plan_budget);
     let mut harness = AgentHarness::new(keyed(
-        stacked(
-            warmed(&models.main, config),
-            memory.is_some(),
-            config,
-            &tools,
-            cap,
-        ),
+        stack(warmed(&models.main, config)),
         config,
         stores,
         notes.clone(),
@@ -512,12 +553,7 @@ pub fn harness(
     if let Some(batch) = &models.batch {
         harness = harness.model_named(
             crate::batch::BATCH_MODEL,
-            keyed(
-                stacked(Arc::clone(batch), memory.is_some(), config, &tools, cap),
-                config,
-                stores,
-                notes,
-            ),
+            keyed(stack(Arc::clone(batch)), config, stores, notes),
         );
     }
     let unattended = models.unattended();
@@ -802,7 +838,18 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     if kit.config.memory.enabled
         && let Some(aletheia) = &kit.aletheia
     {
-        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript);
+        // The support pass of the findings (ADR `a-finding-quotes-its-source`)
+        // runs with `[research] support`, on the judge model.
+        #[cfg(feature = "research")]
+        let judge = kit
+            .config
+            .research
+            .as_ref()
+            .filter(|research| research.support)
+            .map(|_| Arc::clone(&kit.judge));
+        #[cfg(not(feature = "research"))]
+        let judge = None;
+        crate::harvest::keep(aletheia, kit.config.owner.as_str(), transcript, judge);
     }
 }
 
@@ -1048,6 +1095,11 @@ pub struct Extras {
     /// model of the assistant (ADR 0037).
     #[cfg(feature = "auto-approve")]
     pub reviewer: Option<Arc<dyn AgentModel>>,
+    /// The model of the support judge of research findings, from
+    /// `[research] judge`. `None` takes the model of the assistant (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub judge: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1284,6 +1336,8 @@ impl Daemon {
             reviewer: extras.reviewer.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "council")]
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(all(feature = "research", feature = "aletheia"))]
+            judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1558,6 +1612,37 @@ impl Daemon {
         async move { Ok(query.await?) }
     }
 
+    /// Drives the op of a message or a decision on the assistant run `id`.
+    ///
+    /// The owner can stop the op in an editor while it runs. Its later
+    /// tool calls fail then, but a call that waits for a decision still
+    /// waits. So a stop during the drive sends the run an interrupt, and
+    /// the drive goes on: the wait ends, and the op stops at its next step
+    /// (ADR `the-assistant-in-an-editor`). An interrupt that comes when no
+    /// op runs is stale, and the next op drops it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
+        let run = sqlite::drive(&mut self.rt, id).await?;
+        #[cfg(feature = "acp")]
+        if self.live.take_stop()
+            && let Some(exec) = sqlite::current_run(&self.rt, id)?
+        {
+            let interrupt = serde_json::to_value(autumn_harvest_agent::Interrupt::default())?;
+            let key = format!("{}:stop:{exec}", autumn_harvest_agent::INTERRUPT_SIGNAL);
+            self.rt.send_signal_idempotent(
+                exec,
+                autumn_harvest_agent::INTERRUPT_SIGNAL,
+                interrupt,
+                Some(&key),
+            )?;
+            return Ok(sqlite::drive(&mut self.rt, id).await?);
+        }
+        Ok(run)
+    }
+
     /// Handles a chat from the local socket. The pieces of its op go to the
     /// reader of its message id.
     async fn chat_request(
@@ -1646,6 +1731,12 @@ impl Daemon {
                 self.live.answer(&call, answer),
                 &call,
             )),
+            // The socket server stops an op at once, because the op holds
+            // the loop. Here no drive runs, so no op stops.
+            #[cfg(feature = "acp")]
+            Request::EditorStop { message_id } => Ok(Response::Stopped {
+                stopped: self.live.stop(&message_id),
+            }),
             #[cfg(feature = "acp")]
             Request::EditorCommand { line } => {
                 match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
@@ -1660,7 +1751,8 @@ impl Daemon {
             Request::EditorChat { .. }
             | Request::EditorCommand { .. }
             | Request::EditorDecide { .. }
-            | Request::EditorAnswer { .. } => Ok(Response::Error {
+            | Request::EditorAnswer { .. }
+            | Request::EditorStop { .. } => Ok(Response::Error {
                 message: String::from("this lg was built without editor support (feature acp)"),
             }),
             Request::Approve { id } => {
@@ -1730,11 +1822,13 @@ impl Daemon {
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
             request @ (Request::Skills
+            | Request::SkillConsolidation
             | Request::AcceptSkill { .. }
             | Request::RerunSkillEvals { .. }
             | Request::RerunDraftEvals { .. }
             | Request::DeclineSkill { .. }
             | Request::KeepSkillApart { .. }
+            | Request::DeclineSkillMerge { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
@@ -2012,10 +2106,7 @@ impl Daemon {
                 // Only an op that the engine took runs. A duplicate names no
                 // run, or the next tick would take its name.
                 self.attend(attend);
-                sqlite::drive(&mut self.rt, &id)
-                    .await
-                    .map(|run| (mark, Some(run)))
-                    .map_err(anyhow::Error::from)
+                self.drive_op(&id).await.map(|run| (mark, Some(run)))
             }
             Ok((mark, false)) => Ok((mark, None)),
             Err(error) => Err(error),
@@ -2644,11 +2735,13 @@ impl Daemon {
     )]
     fn skills_request(&self, request: Request) -> std::future::Ready<Result<Response>> {
         let message = crate::features::missing("skills", "skills");
-        std::future::ready(Ok(if matches!(request, Request::Skills) {
-            Response::Off { message }
-        } else {
-            Response::Error { message }
-        }))
+        std::future::ready(Ok(
+            if matches!(request, Request::Skills | Request::SkillConsolidation) {
+                Response::Off { message }
+            } else {
+                Response::Error { message }
+            },
+        ))
     }
 
     /// Plans one reflection when a consolidation pass completed that no
@@ -3642,6 +3735,16 @@ impl Handle {
         crate::editor::answered(given, call)
     }
 
+    /// Stops the op of the editor message `message_id` at once, beside the
+    /// loop: the op holds the loop while it runs.
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn editor_stop(&self, message_id: &str) -> Response {
+        Response::Stopped {
+            stopped: self.live.as_ref().is_some_and(|live| live.stop(message_id)),
+        }
+    }
+
     /// The status that the reads keep beside the loop. A hook that answers
     /// beside the loop, such as an editor answer, sends it.
     #[cfg(feature = "acp")]
@@ -4388,6 +4491,19 @@ pub const fn in_our_user_namespace(_pid: Option<i32>) -> bool {
     true
 }
 
+/// `answer` when `uid` is the owner, for a request that answers beside the
+/// loop. Anyone else gets an error.
+#[cfg(feature = "acp")]
+fn owner_only(uid: u32, reads: &Reads, answer: impl FnOnce() -> Response) -> Response {
+    if reads.owner_uid() == Some(uid) {
+        answer()
+    } else {
+        Response::Error {
+            message: String::from("only the owner of the daemon may do that"),
+        }
+    }
+}
+
 async fn serve_connection(
     stream: UnixStream,
     tx: mpsc::Sender<Sent>,
@@ -4463,14 +4579,15 @@ async fn serve_connection(
             }
             // The loop waits for this answer, so it never queues there.
             #[cfg(feature = "acp")]
-            Ok(Request::EditorAnswer { call, answer }) => {
-                if reads.owner_uid() == Some(uid) {
-                    crate::editor::answered(taps.answer(&call, answer), &call)
-                } else {
-                    Response::Error {
-                        message: String::from("only the owner of the daemon may do that"),
-                    }
-                }
+            Ok(Request::EditorAnswer { call, answer }) => owner_only(uid, reads, || {
+                crate::editor::answered(taps.answer(&call, answer), &call)
+            }),
+            // The op holds the loop, so a stop never queues there.
+            #[cfg(feature = "acp")]
+            Ok(Request::EditorStop { message_id }) => {
+                owner_only(uid, reads, || Response::Stopped {
+                    stopped: taps.stop(&message_id),
+                })
             }
             // A command answers at once when its request is a read.
             #[cfg(feature = "acp")]
@@ -5138,7 +5255,7 @@ mod tests {
             limit: None,
             as_of: None,
         };
-        let Response::Recalled { hits } = daemon.handle_request(UID, ask.clone()).await else {
+        let Response::Recalled { hits, .. } = daemon.handle_request(UID, ask.clone()).await else {
             panic!("a recall");
         };
         assert_eq!(hits[0].text, "Kestrel owes Marta five coins");
@@ -5147,7 +5264,10 @@ mod tests {
         daemon.publish();
         assert_eq!(
             daemon.reads().answer(UID, &ask).await,
-            Some(Response::Recalled { hits })
+            Some(Response::Recalled {
+                hits,
+                dropped: None
+            })
         );
         let stranger = daemon.handle_request(UID + 1, ask).await;
         assert!(
@@ -6375,6 +6495,287 @@ mod tests {
         drafts
     }
 
+    /// Keeps three skills that do the same thing and one that stands
+    /// alone.
+    #[cfg(feature = "skills")]
+    async fn keep_ci_cluster(daemon: &mut Daemon) {
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        for (key, name, tools) in [
+            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
+            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
+            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            ("k4", "send-mail", r#"["send_mail"]"#),
+        ] {
+            let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
+                .unwrap()
+                .into_iter()
+                .map(|tool| format!(r#"{{"verb": "v", "tools": ["{tool}"]}}"#))
+                .collect();
+            let record = format!(
+                r#"{{"trigger": "t", "steps": [{}], "check": "c", "boundary": "b"}}"#,
+                steps.join(", ")
+            );
+            let id = stores
+                .add_shaped_skill_draft(
+                    key,
+                    name,
+                    "Fix it.",
+                    "1. Do it.",
+                    littleguy_stores::skill_drafts::DraftEvals::NONE,
+                    littleguy_stores::skill_drafts::DraftShape {
+                        record: &record,
+                        trace: "[]",
+                        variant_of: "",
+                        proposed_name: "",
+                        merge_of: "",
+                    },
+                    1,
+                )
+                .unwrap();
+            daemon
+                .handle_request(
+                    UID,
+                    Request::AcceptSkill {
+                        draft: id,
+                        anyway: true,
+                    },
+                )
+                .await;
+        }
+    }
+
+    /// The consolidation of `daemon`.
+    #[cfg(feature = "skills")]
+    async fn consolidation_of(daemon: &mut Daemon) -> crate::protocol::SkillConsolidation {
+        let Response::SkillConsolidation { consolidation } = daemon
+            .handle_request(UID, Request::SkillConsolidation)
+            .await
+        else {
+            panic!("no consolidation");
+        };
+        *consolidation
+    }
+
+    /// A `propose_skill` call that merges the three kept CI skills.
+    #[cfg(feature = "skills")]
+    fn propose_merge(key: &str, name: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+            ),
+        )
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let consolidation = Box::new(consolidation_of(&mut daemon).await);
+        assert_eq!(consolidation.clusters.len(), 1, "send-mail stands alone");
+        let names: Vec<&str> = consolidation.clusters[0]
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(names, ["fix-ci", "heal-ci", "mend-ci"]);
+        assert!(consolidation.clusters[0].mergeable);
+        assert_eq!(
+            consolidation.clusters[0].merge,
+            crate::protocol::MergeState::Due
+        );
+        assert_eq!(consolidation.unrecorded, Vec::<String>::new());
+        // The listing of the tab carries the same consolidation.
+        let Response::Skills {
+            consolidation: Some(listed),
+            ..
+        } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(listed, consolidation);
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accepted_merge_retires_its_sources_and_keeps_its_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        assert_eq!(drafts.len(), 1, "the merge waits as a draft");
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(
+            found.clusters[0].merge,
+            crate::protocol::MergeState::Waiting
+        );
+        assert_eq!(found.merges.len(), 1);
+        let rows: Vec<(&str, Vec<String>)> = found.merges[0]
+            .rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.sections.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("fix-ci", vec![String::from("CI"), String::from("CI / Fix")]),
+                ("heal-ci", vec![String::from("CI / Fix")]),
+                ("mend-ci", vec![String::from("CI / Check")]),
+            ]
+        );
+        assert_eq!(found.merges[0].boundary, "no forks");
+        // A second merge of the same skills under another name is refused.
+        daemon
+            .handle_request(UID, propose_merge("m-2", "other-name"))
+            .await;
+        assert_eq!(waiting_drafts(&mut daemon).await.len(), 1);
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["ci-repair", "send-mail"]);
+        let retired = dir.path().join("skills").join(crate::skills::RETIRED);
+        let notes = std::fs::read_dir(&retired)
+            .unwrap()
+            .filter_map(|entry| {
+                std::fs::read_to_string(entry.unwrap().path().join(crate::skills::MERGED_INTO)).ok()
+            })
+            .filter(|line| line.contains("merged into ci-repair"))
+            .count();
+        assert_eq!(notes, 3, "each source names the merge");
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let records: Vec<String> = stores
+            .skill_records()
+            .unwrap()
+            .into_iter()
+            .map(|kept| kept.name)
+            .collect();
+        assert_eq!(records, ["ci-repair", "send-mail"]);
+        assert_eq!(consolidation_of(&mut daemon).await.clusters, []);
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_whose_source_changed_is_refused_at_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        // The owner rewrites a source after the merge was drafted.
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("fix-ci"),
+                    description: String::from("Fix a red run, the new way."),
+                    body: String::from("1. Ask first."),
+                    replace: true,
+                },
+            )
+            .await;
+        let answer = daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: drafts[0].id,
+                    anyway: true,
+                },
+            )
+            .await;
+        assert!(matches!(answer, Response::Error { .. }), "a stale merge");
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let fix = shelf.skills.iter().find(|s| s.name == "fix-ci").unwrap();
+        assert_eq!(fix.body.trim(), "1. Ask first.", "the new text stays");
+        assert!(!shelf.skills.iter().any(|s| s.name == "ci-repair"));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declined_merge_keeps_its_cluster_apart_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let drafts = waiting_drafts(&mut daemon).await;
+        daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkill {
+                    draft: drafts[0].id,
+                },
+            )
+            .await;
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(
+            found.clusters[0].merge,
+            crate::protocol::MergeState::Declined
+        );
+        assert_eq!(found.merges, []);
+        // The assistant may not merge them again while they stay as they are.
+        daemon
+            .handle_request(UID, propose_merge("m-2", "ci-repair"))
+            .await;
+        assert_eq!(waiting_drafts(&mut daemon).await, []);
+        let refused = daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkillMerge {
+                    digest: found.clusters[0].digest.clone(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Response::Error { .. }),
+            "a declined cluster is no longer due"
+        );
+        let unknown = daemon
+            .handle_request(
+                UID,
+                Request::DeclineSkillMerge {
+                    digest: String::from("nope"),
+                },
+            )
+            .await;
+        assert!(matches!(unknown, Response::Error { .. }));
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_keeps_a_due_cluster_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let digest = consolidation_of(&mut daemon).await.clusters[0]
+            .digest
+            .clone();
+        let answer = daemon
+            .handle_request(UID, Request::DeclineSkillMerge { digest })
+            .await;
+        assert!(matches!(answer, Response::Skills { .. }), "the tab again");
+        assert_eq!(
+            consolidation_of(&mut daemon).await.clusters[0].merge,
+            crate::protocol::MergeState::Declined
+        );
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
@@ -6681,7 +7082,9 @@ mod tests {
                 .filter(|message| message.role == ChatRole::System)
                 .map(Self::text)
                 .unwrap_or_default();
-            let last = request.messages.last();
+            // A real model reads the plan block at the tail too. This
+            // script answers the message before it.
+            let last = littleguy_core::op_plan::before_tail(&request.messages).last();
             let user = last.map(Self::text).unwrap_or_default();
             let user = Self::past_heads(user);
             if system == autumn_harvest_agent::consolidate::PASS_SYSTEM {

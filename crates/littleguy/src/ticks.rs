@@ -549,6 +549,7 @@ mod tests {
         policy.with_projects(ProjectTicks::of(&littleguy_core::ProjectsConfig {
             dir: None,
             git_url: String::from("https://zerg.example/git"),
+            tools: littleguy_core::ProjectTools::Typed,
             projects: vec![project("on", true), project("off", false)],
         }))
     }

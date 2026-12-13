@@ -733,3 +733,116 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
     assert!(stale.stale);
     assert!(!args.exists(), "no process started");
 }
+
+/// A runner for a merge of `ship` into `deploy`: with the merge, the arm
+/// answers "done" alone, half of the checks of the source case.
+/// Without it, "nope". It records whether a `with` arm still held `ship`.
+#[derive(Default)]
+struct MergeRunner {
+    with_held_source: Mutex<bool>,
+}
+
+impl Trials for MergeRunner {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            let merged = spec.skills.join("deploy").join("SKILL.md").exists();
+            if merged && spec.skills.join("ship").join("SKILL.md").exists() {
+                *self.with_held_source.lock().unwrap() = true;
+            }
+            TrialResult {
+                answer: String::from(if merged { "done" } else { "nope" }),
+                status: 0,
+                rounds: Some(1),
+                tokens: Some(10),
+                usage: Vec::new(),
+                stale: false,
+                trajectory: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_merge_that_falls_below_a_source_mean_ends_with_no_gain() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::skills::write(dir.path(), "ship", "Ship.", "1. Ship.", "mark").unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    // Case 0 is the kept case of `ship`, whose kept mean is 1000. The merge
+    // passes one of its two checks, 500: above the arm without it, but
+    // more than the margin below the source.
+    let cases = r#"[{"task":"Ship it.","checks":[{"contains":"done"},{"contains":"shipped"}]},{"task":"Tag it.","checks":[{"contains":"done"}]}]"#;
+    let merge = r#"{"cluster":"d","sources":[{"name":"ship","kept_mean":1000}],"case_sources":[0,null],"sections":[]}"#;
+    let draft = stores
+        .add_shaped_skill_draft(
+            "k",
+            "deploy",
+            "Ship the site.",
+            "## Ship\n\n1. Build.",
+            DraftEvals {
+                null_hypothesis: "One skill, not two.",
+                evals: cases,
+            },
+            littleguy_stores::skill_drafts::DraftShape {
+                merge_of: merge,
+                ..littleguy_stores::skill_drafts::DraftShape::NONE
+            },
+            1,
+        )
+        .unwrap();
+    let runner = MergeRunner::default();
+    let settings = settings(dir.path());
+    pass(&stores, &settings, &fixed(&settings), &runner, clock)
+        .await
+        .unwrap();
+    assert!(
+        !*runner.with_held_source.lock().unwrap(),
+        "the merge is measured without its sources"
+    );
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "no_gain");
+    assert!(
+        run.note
+            .as_deref()
+            .is_some_and(|note| note.contains("`ship`")),
+        "{run:?}"
+    );
+    assert!(
+        dir.path().join("ship").join("SKILL.md").exists(),
+        "the agent's folder keeps the source"
+    );
+}
+
+#[tokio::test]
+async fn a_merge_that_holds_each_source_gains() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::skills::write(dir.path(), "ship", "Ship.", "1. Ship.", "mark").unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let merge = r#"{"cluster":"d","sources":[{"name":"ship","kept_mean":950}],"case_sources":[0,null],"sections":[]}"#;
+    let draft = stores
+        .add_shaped_skill_draft(
+            "k",
+            "deploy",
+            "Ship the site.",
+            "## Ship\n\n1. Build.",
+            evals(),
+            littleguy_stores::skill_drafts::DraftShape {
+                merge_of: merge,
+                ..littleguy_stores::skill_drafts::DraftShape::NONE
+            },
+            1,
+        )
+        .unwrap();
+    let settings = settings(dir.path());
+    pass(
+        &stores,
+        &settings,
+        &fixed(&settings),
+        &MergeRunner::default(),
+        clock,
+    )
+    .await
+    .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "gain", "{run:?}");
+    assert_eq!(run.note, None);
+}

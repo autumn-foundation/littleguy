@@ -2,7 +2,12 @@
 
 ## Status
 
-Proposed, 2026-12-12. Mark's research littleguys sent Pillar 14 (RAG,
+Accepted, 2026-12-12, and built. The `gate_log` keeps one row per gated
+hit: kind `memory`, the hit kind as its name, the fit, and whether the
+gate kept it. So the `loads` view shows the keep rate of each hit kind
+under each recall fingerprint.
+
+Proposed 2026-12-12. Mark's research littleguys sent Pillar 14 (RAG,
 noisy retrieval, knowledge conflicts, citations). This ADR takes the
 retrieval half. ADR `a-finding-quotes-its-source` takes the citation
 half. The checked claims are in the project file

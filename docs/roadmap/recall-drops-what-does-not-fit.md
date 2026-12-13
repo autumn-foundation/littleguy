@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 Recall drops what does not fit: an optional `[memory] recall_floor` and a

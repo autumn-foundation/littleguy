@@ -1255,6 +1255,9 @@ enum SkillItem<'a> {
         &'a crate::protocol::EvalGate,
         &'a [crate::protocol::EvalRunEntry],
     ),
+    /// The clusters and the categories over their cap (ADR
+    /// `skills-consolidate-before-accept`).
+    Consolidation(&'a crate::protocol::SkillConsolidation),
 }
 
 /// What the evals say of an accepted skill: whether it keeps evals, and
@@ -1267,6 +1270,9 @@ struct SkillEvals<'a> {
 
 /// The id that opens the log of the gate. No draft has id 0.
 const GATE_LOG_ID: i64 = 0;
+
+/// The id that opens the consolidation. No draft has a negative id.
+const CONSOLIDATION_ID: i64 = -1;
 
 /// The state of an eval run, in words.
 fn eval_state_words(state: &str) -> &'static str {
@@ -1410,6 +1416,122 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
             }
         },
         SkillItem::Log(gate, runs) => eval_log_doc(gate, runs),
+        SkillItem::Consolidation(found) => consolidation_doc(found),
+    }
+}
+
+/// The document of the consolidation: each cluster with its links, the
+/// categories over their cap, and the skills with no record.
+pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> Markup {
+    html! {
+        article.doc {
+            header { h2 { "Consolidation" } }
+            p.meta {
+                @if found.on { span.tag.active { "on" } } @else { span.tag { "off" } }
+                " · link at " (found.cluster_at) " of 1000 · merge at " (found.cluster_min)
+                " members · " (found.per_category) " skills per category"
+            }
+            p {
+                "Skills that call the same tools in the same order confuse the choice of a skill. "
+                "A cluster links each pair whose overlap is at or above the link."
+            }
+            @if found.clusters.is_empty() { p.note { "No two skills overlap enough to cluster." } }
+            @for cluster in &found.clusters {
+                section.cluster {
+                    h3 {
+                        @for (at, member) in cluster.members.iter().enumerate() {
+                            @if at > 0 { ", " }
+                            (member.name)
+                            @if !member.kept { " (draft)" }
+                        }
+                    }
+                    (merge_state(cluster))
+                    table.cluster-links {
+                        thead { tr { th { "Skill" } th { "Skill" } th { "Overlap" } } }
+                        tbody {
+                            @for link in &cluster.links {
+                                tr { td { (link.a) } td { (link.b) } td { (link.score) } }
+                            }
+                        }
+                    }
+                }
+            }
+            @if !found.merges.is_empty() {
+                h3 { "Merges that wait" }
+                @for merge in &found.merges { (merge_matrix(merge)) }
+            }
+            @if !found.over_cap.is_empty() {
+                h3 { "Over the cap" }
+                ul {
+                    @for count in &found.over_cap {
+                        li { (count.category) ": " (count.kept) " kept skills, over " (found.per_category) }
+                    }
+                }
+            }
+            @if !found.unrecorded.is_empty() {
+                h3 { "No record yet" }
+                p.note { "These skills have no record of their steps, so no cluster counts them." }
+                ul { @for name in &found.unrecorded { li { (name) } } }
+            }
+        }
+    }
+}
+
+/// Where the merge of `cluster` stands, with Keep apart while it is due.
+fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
+    use crate::protocol::MergeState;
+    html! {
+        @match cluster.merge {
+            MergeState::Short => {}
+            MergeState::Due => p {
+                span.tag.active { "merge due" }
+                " littleguy drafts the merge at its next turn. "
+                (skill_button("keep-merge-apart", &cluster.digest, "Keep apart"))
+            },
+            MergeState::Waiting => p { span.tag { "merge drafted" } " It waits below." },
+            MergeState::Declined => p {
+                span.tag { "kept apart" }
+                " No merge is proposed until one of these skills changes."
+            },
+        }
+    }
+}
+
+/// The review of a waiting merge: one row per source, its record beside
+/// the merged one, and the trials of the merged skill on its cases. A row
+/// whose trials fell below its kept mean shows red.
+fn merge_matrix(merge: &crate::protocol::PendingMerge) -> Markup {
+    let id = merge.draft.to_string();
+    let score = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    html! {
+        section.merge {
+            h4 {
+                a href=(format!("{}&id={id}", Tab::Skills.url(None))) { (merge.name) }
+                " · evals " (merge.evals)
+            }
+            table.merge-matrix {
+                thead {
+                    tr {
+                        th { "Source" } th { "Trigger" } th { "Boundary" } th { "Sections" }
+                        th { "Kept mean" } th { "Cases" } th { "Merged mean" } th { "Merged low" }
+                    }
+                }
+                tbody {
+                    @for row in &merge.rows {
+                        tr.regressed[row.regressed] {
+                            td { (row.name) } td { (row.trigger) } td { (row.boundary) }
+                            td { (row.sections.join(", ")) }
+                            td { (score(row.kept_mean)) } td { (row.cases) }
+                            td { (score(row.merged_mean)) } td { (score(row.merged_low)) }
+                        }
+                    }
+                    tr.merged {
+                        td { (merge.name) } td { (merge.trigger) } td { (merge.boundary) }
+                        td colspan="5" { "the merged skill" }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1600,6 +1722,10 @@ fn skill_label(item: &SkillItem<'_>) -> Markup {
                     span.path { "Evals" }
                     span.size { (gate.fired) " no gain" }
                 }
+                SkillItem::Consolidation(found) => {
+                    span.path { "Consolidation" }
+                    span.size { (found.clusters.len()) " clusters" }
+                }
                 SkillItem::Invalid(file) => {
                     span.path { (file.path) }
                     span.size { "does not load" }
@@ -1625,6 +1751,7 @@ fn skills_view(
         gate,
         eval_runs,
         kept_evals,
+        consolidation,
     } = skills
     else {
         return html! {
@@ -1661,10 +1788,17 @@ fn skills_view(
                 SkillItem::Log(gate, eval_runs.as_slice()),
             )
         }))
+        .chain(consolidation.iter().map(|found| {
+            (
+                format!("{}&id={CONSOLIDATION_ID}", Tab::Skills.url(None)),
+                SkillItem::Consolidation(found),
+            )
+        }))
         .collect();
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
         SkillItem::Log(..) => id == Some(GATE_LOG_ID),
+        SkillItem::Consolidation(..) => id == Some(CONSOLIDATION_ID),
         SkillItem::Skill(skill, _) => name == Some(skill.name.as_str()),
         // A file that does not load opens by its path. A skill name holds
         // no `/`, so a path never opens a skill.
@@ -1679,7 +1813,7 @@ fn skills_view(
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
-                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..))) {
+                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..))) {
                     p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {
@@ -1841,6 +1975,9 @@ async fn decide_skill(
         },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
         ("keep-apart", Ok(draft)) => Request::KeepSkillApart { draft },
+        ("keep-merge-apart", _) => Request::DeclineSkillMerge {
+            digest: target.clone(),
+        },
         ("rerun-draft", Ok(draft)) => Request::RerunDraftEvals {
             draft,
             reason: String::from("owner"),

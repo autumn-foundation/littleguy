@@ -219,11 +219,31 @@ fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
 }
 
 /// What `lg recall` prints: one line per hit, best first.
-fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
+fn render_recalled(
+    hits: &[crate::protocol::RecallHit],
+    dropped: Option<&crate::protocol::RecallDropped>,
+) -> String {
+    let note = dropped
+        .filter(|dropped| dropped.floor + dropped.gate > 0 || dropped.skipped)
+        .map(|dropped| {
+            let skipped = if dropped.skipped {
+                "; the gate did not answer"
+            } else {
+                ""
+            };
+            format!(
+                "(dropped {} under the floor, {} that did not fit{skipped})",
+                dropped.floor, dropped.gate
+            )
+        });
     if hits.is_empty() {
-        return String::from("nothing found");
+        return note.map_or_else(
+            || String::from("nothing found"),
+            |note| format!("nothing found {note}"),
+        );
     }
-    hits.iter()
+    let rows = hits
+        .iter()
         .map(|hit| {
             let old = if hit.current { "" } else { " (not current)" };
             // An undated fact was added at or before its time.
@@ -235,7 +255,8 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
             format!("[{}{at}{old}] {}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    note.map_or_else(|| rows.clone(), |note| format!("{rows}\n{note}"))
 }
 
 /// The text that `lg chat` prints, and whether the command succeeded.
@@ -377,6 +398,8 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::Stopped { stopped: true } => (String::from("the op stops"), true),
+        Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,
@@ -427,7 +450,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::MemoryLeft { entries } => (render_left(entries), true),
         Response::MemoryHeld { entries } => (render_held(entries), true),
         Response::MemoryEnded { ends } => (render_ended(ends), true),
-        Response::Recalled { hits } => (render_recalled(hits), true),
+        Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
@@ -443,6 +466,9 @@ pub fn render(response: &Response) -> (String, bool) {
             drafts,
             ..
         } => (render_skills(skills, invalid, drafts), true),
+        Response::SkillConsolidation { consolidation } => {
+            (render_consolidation(consolidation), true)
+        }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
@@ -464,6 +490,77 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Off { message } => (message.clone(), true),
         Response::Error { message } => (format!("error: {message}"), false),
     }
+}
+
+/// Each cluster with its links, then the categories over their cap and the
+/// skills with no record (ADR `skills-consolidate-before-accept`).
+fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "consolidation {}: link at {}, merge at {} members, {} skills per category\n",
+        if found.on { "on" } else { "off" },
+        found.cluster_at,
+        found.cluster_min,
+        found.per_category
+    );
+    if found.clusters.is_empty() {
+        out.push_str("no clusters\n");
+    }
+    for cluster in &found.clusters {
+        let names: Vec<String> = cluster
+            .members
+            .iter()
+            .map(|member| {
+                if member.kept {
+                    member.name.clone()
+                } else {
+                    format!("{} (draft)", member.name)
+                }
+            })
+            .collect();
+        let due = match cluster.merge {
+            crate::protocol::MergeState::Short => "",
+            crate::protocol::MergeState::Due => "  merge due",
+            crate::protocol::MergeState::Waiting => "  merge drafted",
+            crate::protocol::MergeState::Declined => "  kept apart",
+        };
+        let _ = writeln!(out, "cluster: {}{due}", names.join(", "));
+        for link in &cluster.links {
+            let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
+        }
+    }
+    for merge in &found.merges {
+        let _ = writeln!(
+            out,
+            "merge {} (draft {}, evals {}):",
+            merge.name, merge.draft, merge.evals
+        );
+        for row in &merge.rows {
+            let score =
+                |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+            let _ = writeln!(
+                out,
+                "  {}: kept {}, merged {} (low {}) on {} cases{}",
+                row.name,
+                score(row.kept_mean),
+                score(row.merged_mean),
+                score(row.merged_low),
+                row.cases,
+                if row.regressed { ", fell" } else { "" }
+            );
+        }
+    }
+    for count in &found.over_cap {
+        let _ = writeln!(
+            out,
+            "over the cap: {} has {} kept skills",
+            count.category, count.kept
+        );
+    }
+    if !found.unrecorded.is_empty() {
+        let _ = writeln!(out, "no record yet: {}", found.unrecorded.join(", "));
+    }
+    out.trim_end().to_owned()
 }
 
 /// One line per skill, per file that does not load, and per draft.
@@ -1045,7 +1142,7 @@ mod tests {
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
         let hit = |text: &str, current| crate::protocol::RecallHit {
             kind: String::from("fact"),
             text: text.to_owned(),
@@ -1057,7 +1154,7 @@ mod tests {
             undated: false,
         };
         assert_eq!(
-            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
+            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)], None),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
         );
@@ -1361,6 +1458,7 @@ mod tests {
         };
         let (text, ok) = render(&Response::Recalled {
             hits: vec![moved.clone()],
+            dropped: None,
         });
         assert!(ok);
         assert_eq!(
@@ -1373,10 +1471,34 @@ mod tests {
             ..moved
         };
         assert_eq!(
-            render_recalled(&[dated]),
+            render_recalled(std::slice::from_ref(&dated), None),
             "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea"
         );
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
+        // ADR `recall-drops-what-does-not-fit`: the owner sees what dropped.
+        let dropped = crate::protocol::RecallDropped {
+            floor: 2,
+            gate: 1,
+            skipped: false,
+        };
+        assert_eq!(
+            render_recalled(&[dated], Some(&dropped)),
+            "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea\n\
+             (dropped 2 under the floor, 1 that did not fit)"
+        );
+        let skipped = crate::protocol::RecallDropped {
+            skipped: true,
+            ..crate::protocol::RecallDropped::default()
+        };
+        assert_eq!(
+            render_recalled(&[], Some(&skipped)),
+            "nothing found (dropped 0 under the floor, 0 that did not fit; the gate did not answer)"
+        );
+        assert_eq!(
+            render_recalled(&[], Some(&crate::protocol::RecallDropped::default())),
+            "nothing found",
+            "a filter that dropped nothing adds no note"
+        );
     }
 
     /// Issue 119: `lg script show` and `lg script accept` mark each code

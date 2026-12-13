@@ -130,6 +130,16 @@ pub enum Request {
         /// What the editor did.
         answer: EditorAnswer,
     },
+    /// The owner cancelled the editor message `message_id`, so its op
+    /// stops. Each editor call of the op that waits ends at once, and each
+    /// later tool call of the op fails without running. A call of the op
+    /// that waits for a decision ends with an interrupt. The model may
+    /// still finish its turn. It answers at once, beside the loop. Only
+    /// the owner may.
+    EditorStop {
+        /// The id of the editor message or decision whose op stops.
+        message_id: String,
+    },
     /// A command that the owner typed in an editor, such as `/ahead 12`.
     /// The daemon runs the owner request that it names, and answers with a
     /// reply of the text that `lg` prints. Only the owner may.
@@ -414,6 +424,10 @@ pub enum Request {
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
+    /// The clusters of the skills that do the same thing, and the
+    /// categories over their cap. It reads only. Only the owner may (ADR
+    /// `skills-consolidate-before-accept`).
+    SkillConsolidation,
     /// Write the draft `draft` as a `SKILL.md`. Only the owner may.
     ///
     /// A draft whose evals did not find a gain needs `anyway`: one that
@@ -459,6 +473,13 @@ pub enum Request {
     DeclineSkill {
         /// The draft.
         draft: i64,
+    },
+    /// Keep the kept skills of the cluster `digest` apart: no merge of them
+    /// is proposed again until one of them changes (ADR
+    /// `skills-consolidate-before-accept`). Only the owner may.
+    DeclineSkillMerge {
+        /// The digest of the cluster, from `skill_consolidation`.
+        digest: String,
     },
     /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
@@ -821,6 +842,136 @@ pub struct SectionChange {
     pub new: String,
 }
 
+/// The consolidation of the skills (ADR
+/// `skills-consolidate-before-accept`): the clusters of skills that do the
+/// same thing, and the categories over their cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillConsolidation {
+    /// Whether the gates run.
+    pub on: bool,
+    /// The overlap, from 0 to 1000, that links two skills.
+    pub cluster_at: u32,
+    /// The members that a cluster needs before a merge.
+    pub cluster_min: u32,
+    /// The kept skills of one category before it is over its cap.
+    pub per_category: u32,
+    /// Each cluster of two or more, the largest first.
+    #[serde(default)]
+    pub clusters: Vec<SkillCluster>,
+    /// Each category with more kept skills than `per_category`.
+    #[serde(default)]
+    pub over_cap: Vec<CategoryCount>,
+    /// The kept skills with no record, which no cluster can count yet.
+    #[serde(default)]
+    pub unrecorded: Vec<String>,
+    /// Each merge draft that waits, with its evidence.
+    #[serde(default)]
+    pub merges: Vec<PendingMerge>,
+}
+
+/// Where a cluster stands with its merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeState {
+    /// Fewer than `cluster_min` kept skills: no merge is due.
+    #[default]
+    Short,
+    /// A merge of its kept skills is due.
+    Due,
+    /// A merge draft of its kept skills waits.
+    Waiting,
+    /// The owner declined a merge of these kept skills as they are now.
+    Declined,
+}
+
+/// A merge draft that waits, as the owner reviews it: one row per source
+/// (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    /// The draft.
+    pub draft: i64,
+    /// The name of the merged skill.
+    pub name: String,
+    /// The state of its eval run, such as `running` or `gain`.
+    pub evals: String,
+    /// When the merged skill applies.
+    pub trigger: String,
+    /// When not to use the merged skill.
+    pub boundary: String,
+    /// One row per absorbed skill.
+    pub rows: Vec<MergeRow>,
+}
+
+/// One absorbed skill of a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeRow {
+    /// The kept skill.
+    pub name: String,
+    /// When it applies.
+    pub trigger: String,
+    /// When not to use it.
+    pub boundary: String,
+    /// The mean of its own kept run, the floor of its cases.
+    pub kept_mean: Option<u32>,
+    /// How many of the merge's eval cases are its own.
+    pub cases: u32,
+    /// The mean of the merged skill's trials on its cases.
+    pub merged_mean: Option<u32>,
+    /// The lowest of those trials.
+    pub merged_low: Option<u32>,
+    /// Whether a trial fell more than the margin below its kept mean.
+    pub regressed: bool,
+    /// The sections of the merged text that replace its sections.
+    pub sections: Vec<String>,
+}
+
+/// Skills that link through an overlap at or above `cluster_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillCluster {
+    /// The members, in name order.
+    pub members: Vec<ClusterMember>,
+    /// Each pair of members that links, with its overlap.
+    pub links: Vec<ClusterLink>,
+    /// Whether the cluster has `cluster_min` members.
+    pub mergeable: bool,
+    /// Where its merge stands. Only kept skills merge.
+    #[serde(default)]
+    pub merge: MergeState,
+    /// The digest of its kept skills and their records. A decline names
+    /// it.
+    #[serde(default)]
+    pub digest: String,
+}
+
+/// One member of a cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMember {
+    /// The skill or draft name.
+    pub name: String,
+    /// Whether it is a kept skill, not a waiting draft.
+    pub kept: bool,
+}
+
+/// Two members of a cluster and their overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterLink {
+    /// One member.
+    pub a: String,
+    /// The other.
+    pub b: String,
+    /// The overlap, from 0 to 1000.
+    pub score: u32,
+}
+
+/// The kept skills of one category.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryCount {
+    /// The category.
+    pub category: String,
+    /// How many kept skills it has.
+    pub kept: u32,
+}
+
 /// One patch of the assistant (ADR 0042).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEntry {
@@ -1104,6 +1255,19 @@ pub struct RecallHit {
     pub undated: bool,
 }
 
+/// What the filter of a recall dropped (ADR
+/// `recall-drops-what-does-not-fit`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallDropped {
+    /// The hits under `[memory] recall_floor`.
+    pub floor: u32,
+    /// The hits that the gate found did not fit the query.
+    pub gate: u32,
+    /// Whether the gate failed or ran late, so it dropped nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
 /// One open or answered idea.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeaEntry {
@@ -1273,8 +1437,20 @@ pub enum Piece {
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
+    /// Whether the editor reads files. An older bridge lends a folder
+    /// only to an editor that reads, so a missing field means it does.
+    #[serde(default = "reads_by_default")]
+    pub read: bool,
     /// Whether the editor writes files.
     pub write: bool,
+    /// Whether the editor runs commands in its terminals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+}
+
+/// The `read` of an [`EditorFolder`] that does not say.
+const fn reads_by_default() -> bool {
+    true
 }
 
 /// A call of an op on the files of the editor.
@@ -1309,6 +1485,15 @@ pub enum EditorOp {
         /// The files.
         files: Vec<FileWrite>,
     },
+    /// Run a command in a terminal of the editor, in the folder of the
+    /// session. The editor asks the owner first, each time.
+    Run {
+        /// The program.
+        command: String,
+        /// Its arguments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
 }
 
 /// One file that an editor call writes.
@@ -1336,8 +1521,25 @@ pub enum EditorAnswer {
     Missing,
     /// The write is done.
     Done,
-    /// The owner refused the write in the editor.
+    /// The owner refused the write or the command in the editor.
     Refused,
+    /// A command ran to its end, or to its time limit.
+    Ran {
+        /// The output of the terminal, maybe cut at its start.
+        output: String,
+        /// Whether the editor cut the output.
+        #[serde(default)]
+        truncated: bool,
+        /// The exit code, when the command exited.
+        #[serde(default)]
+        exit_code: Option<i64>,
+        /// The signal that ended the command, if any.
+        #[serde(default)]
+        signal: Option<String>,
+        /// Whether the bridge killed the command at its time limit.
+        #[serde(default)]
+        timed_out: bool,
+    },
     /// The call failed.
     Failed {
         /// Why.
@@ -1664,6 +1866,11 @@ pub enum Response {
     Seen,
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorStop`].
+    Stopped {
+        /// Whether the op of the message ran and now stops.
+        stopped: bool,
+    },
     /// The files of the assistant workspace, by path.
     Workspace {
         /// The files.
@@ -1748,6 +1955,10 @@ pub enum Response {
     Recalled {
         /// Each hit.
         hits: Vec<RecallHit>,
+        /// What the floor and the gate dropped (ADR
+        /// `recall-drops-what-does-not-fit`). `None` with no filter.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dropped: Option<RecallDropped>,
     },
     /// The health of the memory store.
     MemoryHealth {
@@ -1795,6 +2006,15 @@ pub enum Response {
         /// The skills that keep evals for a re-run.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kept_evals: Vec<String>,
+        /// The clusters and the categories over their cap. An older daemon
+        /// sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consolidation: Option<Box<SkillConsolidation>>,
+    },
+    /// The consolidation of the skills alone.
+    SkillConsolidation {
+        /// The clusters and the categories over their cap.
+        consolidation: Box<SkillConsolidation>,
     },
     /// The patches of the assistant: the waiting ones and the open PRs
     /// first, then the newest that ended.
@@ -2241,6 +2461,28 @@ mod tests {
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
         );
+    }
+
+    #[test]
+    fn the_consolidation_request_round_trips() {
+        let json = serde_json::to_value(&Request::SkillConsolidation).unwrap();
+        assert_eq!(json, serde_json::json!({"kind": "skill_consolidation"}));
+        let back: Request = serde_json::from_value(json).unwrap();
+        assert_eq!(back, Request::SkillConsolidation);
+        let answer = Response::SkillConsolidation {
+            consolidation: Box::default(),
+        };
+        let text = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&text).unwrap(), answer);
+        let decline = Request::DeclineSkillMerge {
+            digest: String::from("ab12"),
+        };
+        let json = serde_json::to_value(&decline).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "decline_skill_merge", "digest": "ab12"})
+        );
+        assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
     }
 
     #[test]

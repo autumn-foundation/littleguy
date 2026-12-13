@@ -19,8 +19,7 @@ impl AgentModel for Clocky {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let after_tool = request
-            .messages
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let content = if after_tool {
@@ -188,8 +187,7 @@ impl AgentModel for Reader {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let after_tool = request
-            .messages
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let (content, stop_reason) = if after_tool {
@@ -327,7 +325,9 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
             text: String::from("read my notes"),
             editor: Some(crate::protocol::EditorFolder {
                 cwd: String::from("/w"),
+                read: true,
                 write: false,
+                terminal: false,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -370,4 +370,145 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
         "{answer:?}"
     );
     assert!(matches!(late, Response::Error { .. }), "{late:?}");
+}
+
+/// Reads a file of the editor twice, whatever the first read gives, then
+/// answers. It keeps the roles of each request it reads, and the tool
+/// results of the request that ends the op.
+#[derive(Debug, Default)]
+struct Stubborn {
+    /// The roles of each request, in order. A failure prints them.
+    seen: std::sync::Mutex<Vec<Vec<ChatRole>>>,
+    /// Each tool result of the last request, wherever it stands in it.
+    results: std::sync::Mutex<Vec<String>>,
+}
+
+impl AgentModel for Stubborn {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let tools = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::Tool)
+            .count();
+        self.seen.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|message| message.role)
+                .collect(),
+        );
+        // The window can hold a message after the tool results, so the
+        // results come from the whole request that ends the op, not from
+        // its last message.
+        if tools >= 2 {
+            *self.results.lock().unwrap() = request
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Tool)
+                .map(|message| format!("{message:?}"))
+                .collect();
+        }
+        let (content, stop_reason) = if tools >= 2 {
+            (
+                vec![ContentPart::Text(String::from("Stopped."))],
+                StopReason::EndTurn,
+            )
+        } else {
+            (
+                vec![ContentPart::ToolCall {
+                    id: format!("t-{tools}"),
+                    name: String::from("editor_read"),
+                    arguments: serde_json::json!({"path": "notes.txt"}),
+                }],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+/// The owner cancels in the editor while an editor call waits: the call
+/// ends at once, and the next tool call of the op fails without reaching
+/// the editor. A stop of a message whose op does not run stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        let mut calls = Vec::new();
+        let mut stops = Vec::new();
+        let answer = loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match piece {
+                // The editor never answers: its owner cancelled.
+                live::Piece::EditorCall(call) => {
+                    stops.push(handle.editor_stop("zed-other"));
+                    stops.push(handle.editor_stop("zed-1"));
+                    calls.push(call);
+                }
+                live::Piece::Answer(answer) => break answer,
+                _ => {}
+            }
+        };
+        stops.push(handle.editor_stop("zed-1"));
+        stop_tx.send(()).unwrap();
+        (calls, stops, answer)
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (calls, stops, answer) = client.await.unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        stops,
+        [
+            Response::Stopped { stopped: false },
+            Response::Stopped { stopped: true },
+            Response::Stopped { stopped: false },
+        ]
+    );
+    assert!(
+        matches!(&answer, Response::Reply { text, .. } if text == "Stopped."),
+        "{answer:?}"
+    );
+    let seen = model.seen.lock().unwrap().clone();
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
+    for result in &results {
+        assert!(result.contains("stopped this op"), "{result}");
+    }
 }

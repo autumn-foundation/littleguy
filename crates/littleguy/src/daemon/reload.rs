@@ -51,6 +51,10 @@ pub(super) struct Kit {
     /// The model of the council (ADR 0057).
     #[cfg(feature = "council")]
     pub(super) council_model: Arc<dyn AgentModel>,
+    /// The model of the support judge of research findings (ADR
+    /// `a-finding-quotes-its-source`).
+    #[cfg(all(feature = "research", feature = "aletheia"))]
+    pub(super) judge: Arc<dyn AgentModel>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.
@@ -203,11 +207,24 @@ impl Kit {
         });
         #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
         let refresh = None;
-        Some(crate::recall::Recaller::new(
-            aletheia,
-            self.config.owner.as_str(),
-            refresh,
-        ))
+        Some(
+            crate::recall::Recaller::new(aletheia, self.config.owner.as_str(), refresh)
+                .with_filter(self.recall_filter(&self.config)),
+        )
+    }
+
+    /// The filter of each recall (ADR `recall-drops-what-does-not-fit`):
+    /// the floor of `[memory]` and the gate of `[gate]` when it picks
+    /// `recall` hits. Each gated hit writes a `gate_log` row.
+    #[cfg(feature = "aletheia")]
+    pub(super) fn recall_filter(&self, config: &Config) -> crate::recall::Filter {
+        #[cfg(feature = "gate")]
+        let gate = config.gate.as_ref().and_then(|gate| {
+            crate::gate::build(gate, |name| self.keys.get(name)).map(|built| (built, gate.clone()))
+        });
+        #[cfg(not(feature = "gate"))]
+        let gate = None;
+        crate::recall::Filter::new(config.memory.recall_floor, gate).logged(self.stores.clone())
     }
 
     /// The memory store. It opens at the first call.
@@ -253,11 +270,17 @@ impl Kit {
                 .clock_on()
                 .then(|| crate::clock::tool(crate::clock::zone(&config.memory.timezone))),
         );
+        // The plan of an op (ADR `the-harness-fits-the-model`).
+        #[cfg(feature = "op-plan")]
+        let tools = tools.with(config.plan_settings().is_some().then(crate::op_plan::tool));
         let tools = self.own_tools(config, tools)?;
         // The files of an editor, in the op of an editor message (ADR
         // `the-assistant-in-an-editor`).
         #[cfg(feature = "acp")]
-        let tools = tools.with(crate::editor::tools::tools(&self.live));
+        let tools = tools.with(crate::editor::tools::tools(
+            &self.live,
+            config.editor.is_some_and(|editor| editor.run),
+        ));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
         tracing::info!(tools = ?tools.names(), "the assistant tools");
@@ -377,8 +400,26 @@ impl Kit {
             let mirror = None;
             tools = tools.with(crate::notes::tools(&self.stores()?, mirror));
         }
-        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         #[cfg(feature = "aletheia")]
+        {
+            tools = self.memory_tools(config, tools)?;
+        }
+        Ok(tools)
+    }
+
+    /// Adds `recall`, and `connect` where the build has it, when memory is
+    /// on and the AletheiaDB store is open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "aletheia")]
+    fn memory_tools(
+        &mut self,
+        config: &Config,
+        mut tools: crate::tools::Tools,
+    ) -> Result<crate::tools::Tools> {
+        // `recall` searches the AletheiaDB store, so it needs one (ADR 0047).
         if config.memory.enabled
             && let Some(aletheia) = self.aletheia.clone()
         {
@@ -398,10 +439,12 @@ impl Kit {
             };
             #[cfg(not(any(feature = "plans", feature = "skills", feature = "scripts")))]
             let refresh = None;
+            self.stores()?;
             tools = tools.with(vec![crate::recall::tool(
                 aletheia,
                 config.owner.as_str(),
                 refresh.clone(),
+                self.recall_filter(config),
             )]);
 
             // `connect` reads the same store through Muse (ADR 0049).
@@ -892,7 +935,8 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         feature = "masking",
         feature = "steady-window",
         feature = "catalog",
-        feature = "skill-catalog"
+        feature = "skill-catalog",
+        feature = "op-plan"
     ),
     expect(
         clippy::unnecessary_wraps,
@@ -904,6 +948,10 @@ fn refuse_left_out(config: &Config) -> Result<()> {
     #[cfg(not(feature = "compaction"))]
     if config.compaction.is_some_and(|section| section.enabled) {
         anyhow::bail!(crate::features::missing("[compaction]", "compaction"));
+    }
+    #[cfg(not(feature = "op-plan"))]
+    if config.plan.is_some_and(|section| section.enabled) {
+        anyhow::bail!(crate::features::missing("[plan]", "op-plan"));
     }
     #[cfg(not(feature = "research"))]
     if config.research.is_some() {

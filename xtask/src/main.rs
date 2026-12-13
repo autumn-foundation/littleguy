@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use smop::prelude::*;
 
+mod ablation;
 mod container;
 mod features;
 mod onramp;
@@ -78,6 +79,11 @@ enum Command {
     /// run it.
     #[command(subcommand)]
     Profile(Profile),
+    /// Compare the base config with one variant per `--set` on Harbor
+    /// tasks, and write a table per key to `docs/harness-ablations/`. The
+    /// owner pays for it, so it stops at the cost estimate until `--yes`.
+    /// CI does not run it.
+    HarnessAblation(ablation::AblationArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -356,6 +362,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::HarnessAblation(args) => ablation::run(args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;

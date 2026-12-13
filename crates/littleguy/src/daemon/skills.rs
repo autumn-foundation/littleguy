@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::config::SkillsConfig;
 
 use super::Daemon;
 use crate::protocol::{InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry};
@@ -79,12 +79,56 @@ pub(super) fn listing_of(
     dir: Option<&std::path::Path>,
     has_refine: bool,
     stores: Option<&littleguy_stores::SqliteStores>,
-    evals: &SkillEvalsConfig,
+    config: &SkillsConfig,
+    consolidation_only: bool,
 ) -> Result<Response> {
     if let Some(message) = off_for(dir.is_some(), has_refine) {
         return Ok(Response::Off { message });
     }
-    listing(dir, stores, evals)
+    let listed = listing(dir, stores, config)?;
+    Ok(if consolidation_only {
+        only_consolidation(listed)
+    } else {
+        listed
+    })
+}
+
+/// The clusters of the kept skills of `found` and the waiting drafts, and
+/// the categories over their cap.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn consolidation_of(
+    found: &skills::Shelf,
+    stores: &littleguy_stores::SqliteStores,
+    config: &SkillsConfig,
+) -> Result<Box<crate::protocol::SkillConsolidation>> {
+    let kept: Vec<(String, Option<String>)> = found
+        .skills
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.category.clone()))
+        .collect();
+    Ok(Box::new(crate::skill_merge::standing(
+        stores,
+        &kept,
+        config.consolidate,
+    )?))
+}
+
+/// The consolidation of a listing alone. Any other answer, such as off,
+/// stays as it is.
+fn only_consolidation(listed: Response) -> Response {
+    match listed {
+        Response::Skills {
+            consolidation: Some(consolidation),
+            ..
+        } => Response::SkillConsolidation { consolidation },
+        Response::Skills { .. } => Response::Off {
+            message: String::from("the consolidation needs the memory store"),
+        },
+        other => other,
+    }
 }
 
 /// Why the owner may not accept a draft whose newest eval run is `run`
@@ -244,7 +288,7 @@ impl Daemon {
         listing(
             self.skills_dir().as_deref(),
             self.kit.stores.as_deref(),
-            &self.kit.config.skills.evals,
+            &self.kit.config.skills,
         )
     }
 
@@ -252,11 +296,16 @@ impl Daemon {
     /// listing after it, and syncs the overlay at once.
     pub(super) async fn skills_request(&mut self, request: Request) -> Result<Response> {
         if let Some(message) = off_reason(self) {
-            return Ok(if matches!(request, Request::Skills) {
-                Response::Off { message }
-            } else {
-                Response::Error { message }
-            });
+            return Ok(
+                if matches!(request, Request::Skills | Request::SkillConsolidation) {
+                    Response::Off { message }
+                } else {
+                    Response::Error { message }
+                },
+            );
+        }
+        if matches!(request, Request::SkillConsolidation) {
+            return self.skills_listing().map(only_consolidation);
         }
         let Some(dir) = self.skills_dir() else {
             return self.skills_listing();
@@ -264,27 +313,10 @@ impl Daemon {
         let refused = |message: String| Ok(Response::Error { message });
         match request {
             Request::AcceptSkill { draft, anyway } => {
-                let Some(stores) = self.kit.stores.as_ref() else {
-                    return refused(format!("{draft} is not a draft that waits"));
-                };
-                let Some((found, status)) = stores.skill_draft_any(draft)? else {
-                    return refused(format!("{draft} is not a draft that waits"));
-                };
-                if !anyway
-                    && let Some(reason) =
-                        accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
+                if let Some(reason) = accept_draft(self.kit.stores.as_deref(), &dir, draft, anyway)?
                 {
                     return refused(reason);
                 }
-                skills::write(
-                    &dir,
-                    &found.name,
-                    &found.description,
-                    &found.body,
-                    ASSISTANT_AUTHOR,
-                )?;
-                stores.accept_skill_draft(draft, jiff::Timestamp::now().as_millisecond())?;
-                tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
             }
             Request::RerunSkillEvals { skill, reason } => {
                 let Some(stores) = self.kit.stores.as_ref() else {
@@ -309,11 +341,19 @@ impl Daemon {
             }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
-                    Some(stores) => stores.close_skill_draft(draft, false)?,
+                    Some(stores) => decline_draft(stores, draft)?,
                     None => false,
                 };
                 if !closed {
                     return refused(format!("{draft} is not a draft that waits"));
+                }
+            }
+            Request::DeclineSkillMerge { digest } => {
+                let consolidate = self.kit.config.skills.consolidate;
+                if let Some(reason) =
+                    decline_merge(self.kit.stores.as_deref(), &dir, consolidate, &digest)?
+                {
+                    return refused(reason);
                 }
             }
             Request::AddSkill {
@@ -346,6 +386,130 @@ impl Daemon {
         self.sync_skills().await;
         self.skills_listing()
     }
+}
+
+/// Accepts the draft `draft` for the owner, into `dir`. Returns the reason
+/// when it cannot.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn accept_draft(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    draft: i64,
+    anyway: bool,
+) -> Result<Option<String>> {
+    let waits = || Ok(Some(format!("{draft} is not a draft that waits")));
+    let Some(stores) = stores else {
+        return waits();
+    };
+    let Some((found, status)) = stores.skill_draft_any(draft)? else {
+        return waits();
+    };
+    if !anyway
+        && let Some(reason) = accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
+    {
+        return Ok(Some(reason));
+    }
+    if let Some(reason) = write_draft(dir, stores, &found, ASSISTANT_AUTHOR)? {
+        return Ok(Some(reason));
+    }
+    tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
+    Ok(None)
+}
+
+/// Writes the draft `found` into `dir` as the skill of `author`, and
+/// keeps its evals and its record. A merge first retires every skill that
+/// it absorbs (ADR `skills-consolidate-before-accept`). A merge whose
+/// sources changed since it was drafted is refused, with the reason, and
+/// nothing is written.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub(super) fn write_draft(
+    dir: &std::path::Path,
+    stores: &littleguy_stores::SqliteStores,
+    found: &littleguy_stores::skill_drafts::SkillDraft,
+    author: &str,
+) -> Result<Option<String>> {
+    if let Some(merge) = crate::skill_merge::of(found) {
+        if let Some(reason) = crate::skill_merge::changed_since(stores, dir, &merge)? {
+            return Ok(Some(reason));
+        }
+        crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
+    }
+    skills::write(dir, &found.name, &found.description, &found.body, author)?;
+    stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
+    Ok(None)
+}
+
+/// Keeps the kept skills of the cluster `digest` apart, so no merge of
+/// them is due until one changes. Returns the reason when it cannot.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn decline_merge(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    digest: &str,
+) -> Result<Option<String>> {
+    let Some(stores) = stores else {
+        return Ok(Some(String::from(
+            "the consolidation needs the memory store",
+        )));
+    };
+    let kept: Vec<(String, Option<String>)> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, config)?;
+    let Some(cluster) = standing
+        .clusters
+        .iter()
+        .find(|cluster| cluster.digest == digest)
+    else {
+        return Ok(Some(String::from(
+            "no cluster has that digest now. Its skills changed",
+        )));
+    };
+    if cluster.merge != crate::protocol::MergeState::Due {
+        return Ok(Some(String::from("no merge of that cluster is due")));
+    }
+    let members: Vec<&str> = cluster
+        .members
+        .iter()
+        .filter(|member| member.kept)
+        .map(|member| member.name.as_str())
+        .collect();
+    stores.decline_skill_merge(
+        digest,
+        &members.join(","),
+        jiff::Timestamp::now().as_millisecond(),
+    )?;
+    tracing::info!(members = %members.join(","), "the owner kept a cluster of skills apart");
+    Ok(None)
+}
+
+/// Declines the waiting draft `draft`. A declined merge keeps its cluster
+/// apart until it changes. Returns whether it waited.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(super) fn decline_draft(stores: &littleguy_stores::SqliteStores, draft: i64) -> Result<bool> {
+    let found = stores.skill_draft(draft)?;
+    if !stores.close_skill_draft(draft, false)? {
+        return Ok(false);
+    }
+    if let Some(found) = found {
+        crate::skill_merge::note_decline(stores, &found)?;
+    }
+    Ok(true)
 }
 
 /// Queues the evals of the skill `skill`, or of every skill that keeps
@@ -522,8 +686,9 @@ fn variant_diff(
 fn listing(
     dir: Option<&std::path::Path>,
     stores: Option<&littleguy_stores::SqliteStores>,
-    evals: &SkillEvalsConfig,
+    config: &SkillsConfig,
 ) -> Result<Response> {
+    let evals = &config.evals;
     let Some(dir) = dir else {
         return Ok(Response::Off {
             message: String::from("skills need a folder: set `dir` under [skills]"),
@@ -592,7 +757,12 @@ fn listing(
         }
         None => (None, Vec::new(), Vec::new()),
     };
+    let consolidation = match stores {
+        Some(stores) => Some(consolidation_of(&found, stores, config)?),
+        None => None,
+    };
     Ok(Response::Skills {
+        consolidation,
         drafts: entries,
         skills: found
             .skills

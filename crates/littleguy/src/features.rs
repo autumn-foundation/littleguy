@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 56] = [
+pub const ALL: [Feature; 57] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -135,6 +135,10 @@ pub const ALL: [Feature; 56] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "op-plan",
+        on: cfg!(feature = "op-plan"),
     },
     Feature {
         name: "ahead",
@@ -303,6 +307,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),
         (config.projects.is_some(), "[projects]", "projects"),
+        (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),
@@ -331,6 +336,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             config.compaction.is_some_and(|section| section.enabled),
             "[compaction]",
             "compaction",
+        ),
+        (
+            config.plan.is_some_and(|plan| plan.enabled),
+            "[plan]",
+            "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
     ]
@@ -528,6 +538,7 @@ mod tests {
                 "[compaction]",
                 "compaction",
             ),
+            ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
             (
                 "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
                 "[research]",

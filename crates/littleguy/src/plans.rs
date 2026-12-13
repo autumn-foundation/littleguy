@@ -356,6 +356,7 @@ fn list_plans(
                             })
                         })
                         .collect();
+                    listing["merges_due"] = merges_due(&stores, &shelf)?;
                     listing
                 };
                 #[cfg(feature = "followups")]
@@ -401,6 +402,41 @@ fn list_plans(
     .effect(ToolEffect::ReadOnly)
     .label(labels::UNTRUSTED_INPUT)
     .shared()
+}
+
+/// The clusters of kept skills whose merge is due, for `list_plans` (ADR
+/// `skills-consolidate-before-accept`). A folder that does not read has
+/// none.
+#[cfg(feature = "skills")]
+fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentError> {
+    let Some(shelf_now) = shelf.get().and_then(|dir| crate::skills::load(&dir).ok()) else {
+        return Ok(json!([]));
+    };
+    let kept: Vec<(String, Option<String>)> = shelf_now
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
+    Ok(standing
+        .clusters
+        .iter()
+        .filter(|cluster| cluster.merge == crate::protocol::MergeState::Due)
+        .map(|cluster| {
+            let skills: Vec<&str> = cluster
+                .members
+                .iter()
+                .filter(|member| member.kept)
+                .map(|member| member.name.as_str())
+                .collect();
+            json!({
+                "skills": skills,
+                "how": "These kept skills do the same thing. Read each with load_skill, then \
+                        draft one skill that does what each does, with propose_skill and \
+                        its `merge`.",
+            })
+        })
+        .collect())
 }
 
 /// One waiting draft in full, for `list_plans` with a `draft`.
@@ -534,34 +570,7 @@ fn rivals(
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    let parse = |record: &str, trace: &str| {
-        let record = serde_json::from_str(record).ok()?;
-        let trace = serde_json::from_str(trace).unwrap_or_default();
-        Some((record, trace))
-    };
-    let kept = stores
-        .skill_records()?
-        .into_iter()
-        .filter(|kept| present.contains(&kept.name))
-        .filter_map(|kept| {
-            let (record, trace) = parse(&kept.record, &kept.trace)?;
-            Some(crate::skill_consolidate::Rival {
-                name: kept.name,
-                kept: true,
-                record,
-                trace,
-            })
-        });
-    let waiting = stores.skill_drafts()?.into_iter().filter_map(|draft| {
-        let (record, trace) = parse(&draft.record, &draft.trace)?;
-        Some(crate::skill_consolidate::Rival {
-            name: draft.name,
-            kept: false,
-            record,
-            trace,
-        })
-    });
-    Ok(kept.chain(waiting).collect())
+    crate::skill_consolidate::rivals(stores, &present)
 }
 
 /// The eval cases of `evals`, checked and encoded for the store. A case
@@ -637,10 +646,207 @@ fn distinct(
     Ok(distinct)
 }
 
+/// The schema of the `merge` of `propose_skill`.
+#[cfg(feature = "skills")]
+fn merge_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Only to merge the kept skills of one cluster that list_plans lists in `merges_due`.",
+        "properties": {
+            "sources": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Every kept skill of the cluster.",
+            },
+            "sections": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "heading": {"type": "string", "description": "A heading path of your body, such as `Deploy / Check`."},
+                        "from": {"type": "array", "items": {"type": "string"}, "description": "The sources whose sections it replaces."},
+                    },
+                    "required": ["heading", "from"],
+                },
+            },
+        },
+        "required": ["sources", "sections"],
+    })
+}
+
+/// The `merge` of a `propose_skill` call, if it has one.
+#[cfg(feature = "skills")]
+fn merge_ask(merge: &Value) -> Result<Option<crate::skill_merge::MergeAsk>, AgentError> {
+    if merge.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(merge.clone())
+        .map(Some)
+        .map_err(|error| {
+            refuse(format!(
+                "`merge` must be {{\"sources\": [names], \"sections\": [{{\"heading\", \"from\"}}]}}: {error}"
+            ))
+        })
+}
+
+/// The names of `not_a_duplicate_of`, and the sources of a merge: a
+/// merged skill may take a name close to the skills that it absorbs.
+#[cfg(feature = "skills")]
+fn checked_names(input: &Value, merge: Option<&crate::skill_merge::MergeAsk>) -> Value {
+    let mut checked: Vec<Value> = input["not_a_duplicate_of"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(merge) = merge {
+        checked.extend(merge.sources.iter().cloned().map(Value::String));
+    }
+    Value::Array(checked)
+}
+
+/// The parts of a draft of `propose_skill`.
+#[cfg(feature = "skills")]
+struct Drafted<'a> {
+    key: String,
+    name: &'a str,
+    description: &'a str,
+    body: &'a str,
+    hypothesis: &'a str,
+    evals: &'a str,
+    record: &'a littleguy_core::skill_overlap::Record,
+    trace: &'a [String],
+}
+
+/// Encodes `value` as JSON, or refuses with what did not encode.
+#[cfg(feature = "skills")]
+fn encoded(what: &str, value: &impl serde::Serialize) -> Result<String, AgentError> {
+    serde_json::to_string(value)
+        .map_err(|error| refuse(format!("the {what} does not encode: {error}")))
+}
+
+/// Stores `drafted` after the distinctness gate: as a skill of its own, or
+/// as a revision of the kept skill that it does what it does.
+#[cfg(feature = "skills")]
+fn propose_one(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    drafted: &Drafted<'_>,
+) -> Result<Value, AgentError> {
+    let name = drafted.name;
+    let distinct = distinct(stores, shelf, name, drafted.record, drafted.trace)?;
+    let variant_of = match &distinct {
+        crate::skill_consolidate::Distinct::VariantOfKept { of, .. } => of.as_str(),
+        _ => "",
+    };
+    let stored_name = if variant_of.is_empty() {
+        name
+    } else {
+        variant_of
+    };
+    let id = stores.add_shaped_skill_draft(
+        &drafted.key,
+        stored_name,
+        drafted.description,
+        drafted.body,
+        littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: drafted.hypothesis,
+            evals: drafted.evals,
+        },
+        littleguy_stores::skill_drafts::DraftShape {
+            record: &encoded("record", drafted.record)?,
+            trace: &encoded("trace", &drafted.trace)?,
+            variant_of,
+            proposed_name: if variant_of.is_empty() { "" } else { name },
+            merge_of: "",
+        },
+        now_ms(),
+    )?;
+    Ok(draft_answer(id, distinct))
+}
+
+/// Stores the merge `drafted` of the kept skills that `merge` names (ADR
+/// `skills-consolidate-before-accept`). The distinctness gate does not
+/// run: a merge does what its sources do.
+#[cfg(feature = "skills")]
+fn propose_merge(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    drafted: &Drafted<'_>,
+    merge: &crate::skill_merge::MergeAsk,
+) -> Result<Value, AgentError> {
+    let dir = shelf
+        .get()
+        .ok_or_else(|| refuse("the agent has no skills folder, so it has nothing to merge"))?;
+    let kept: Vec<(String, Option<String>)> = crate::skills::load(&dir)
+        .map_err(|error| refuse(format!("the skills folder does not read: {error:#}")))?
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
+    let context = crate::skill_merge::context(
+        stores,
+        kept.into_iter().map(|(name, _)| name).collect(),
+        standing,
+    )?;
+    let own: Vec<littleguy_core::skill_gate::EvalCase> =
+        serde_json::from_str(drafted.evals).unwrap_or_default();
+    let (cases, merge_of) =
+        crate::skill_merge::plan(merge, drafted.name, drafted.body, &own, &context)
+            .map_err(refuse)?;
+    let cases_json = encoded("evals", &cases)?;
+    let id = stores.add_shaped_skill_draft(
+        &drafted.key,
+        drafted.name,
+        drafted.description,
+        drafted.body,
+        littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: drafted.hypothesis,
+            evals: &cases_json,
+        },
+        littleguy_stores::skill_drafts::DraftShape {
+            record: &encoded("record", drafted.record)?,
+            trace: &encoded("trace", &drafted.trace)?,
+            variant_of: "",
+            proposed_name: "",
+            merge_of: &encoded("merge", &merge_of)?,
+        },
+        now_ms(),
+    )?;
+    let sources: Vec<&str> = merge_of
+        .sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    Ok(merge_answer(id, &sources, cases.len()))
+}
+
+/// The answer of `propose_skill` for the merge draft `id`.
+#[cfg(feature = "skills")]
+fn merge_answer(id: i64, sources: &[&str], cases: usize) -> Value {
+    json!({
+        "skill_draft": id,
+        "merges": sources,
+        "status": format!(
+            "the harness measures the merge on {cases} cases, the kept cases of its \
+             sources first. No trial on a case of a source may fall more than the margin \
+             below that source's own mean. The owner sees each source beside the merge; \
+             an accept retires the sources"
+        ),
+    })
+}
+
 /// The answer of `propose_skill` to a retried call, from the draft that
 /// the first call stored.
 #[cfg(feature = "skills")]
 fn stored_answer(stored: &littleguy_stores::skill_drafts::SkillDraft) -> Value {
+    if let Some(merge) = crate::skill_merge::of(stored) {
+        let sources: Vec<&str> = merge
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        return merge_answer(stored.id, &sources, merge.case_sources.len());
+    }
     if stored.variant_of.is_empty() {
         return json!({
             "skill_draft": stored.id,
@@ -700,7 +906,11 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          the difference. Give its `record`: the trigger, the steps with the tools each one \
          calls, the check and the boundary. A draft whose steps do what a kept skill does \
          becomes a revision of that skill, and one that does what a waiting draft does is \
-         refused: revise that draft.",
+         refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
+         skills into one: give `merge` with every source and, for each heading of your \
+         body, the sources whose sections it replaces. Keep what each source does and its \
+         boundary. The merge is measured on the kept evals of its sources too, and no trial \
+         may fall below a source's own mean; an accept retires the sources.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -717,6 +927,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 },
                 "evals": evals_schema(),
                 "record": record_schema(),
+                "merge": merge_schema(),
             }),
             &["name", "description", "body", "null_hypothesis", "evals", "record"],
         ),
@@ -725,7 +936,8 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
             let shelf = shelf.clone();
             async move {
                 let name = text(&input, "name")?.trim();
-                near_name(&stores, &shelf, name, &input["not_a_duplicate_of"])?;
+                let merge = merge_ask(&input["merge"])?;
+                near_name(&stores, &shelf, name, &checked_names(&input, merge.as_ref()))?;
                 // A retried call answers with the draft that it stored,
                 // before any check that depends on the drafts that wait now.
                 if let Some(stored) = stores.skill_draft_by_key(&call_key(&ctx))? {
@@ -737,34 +949,20 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 let trace = crate::skill_consolidate::plain_trace(
                     shelf.run_tools(ctx.run_id.as_str()),
                 );
-                let distinct = distinct(&stores, &shelf, name, &record, &trace)?;
-                let variant_of = match &distinct {
-                    crate::skill_consolidate::Distinct::VariantOfKept { of, .. } => of.as_str(),
-                    _ => "",
+                let drafted = Drafted {
+                    key: call_key(&ctx),
+                    name,
+                    description: text(&input, "description")?,
+                    body: text(&input, "body")?,
+                    hypothesis,
+                    evals: &evals,
+                    record: &record,
+                    trace: &trace,
                 };
-                let stored_name = if variant_of.is_empty() { name } else { variant_of };
-                let record_json = serde_json::to_string(&record)
-                    .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
-                let trace_json = serde_json::to_string(&trace)
-                    .map_err(|error| refuse(format!("the trace does not encode: {error}")))?;
-                let id = stores.add_shaped_skill_draft(
-                    &call_key(&ctx),
-                    stored_name,
-                    text(&input, "description")?,
-                    text(&input, "body")?,
-                    littleguy_stores::skill_drafts::DraftEvals {
-                        null_hypothesis: hypothesis,
-                        evals: &evals,
-                    },
-                    littleguy_stores::skill_drafts::DraftShape {
-                        record: &record_json,
-                        trace: &trace_json,
-                        variant_of,
-                        proposed_name: if variant_of.is_empty() { "" } else { name },
-                    },
-                    now_ms(),
-                )?;
-                Ok(draft_answer(id, distinct))
+                merge.map_or_else(
+                    || propose_one(&stores, &shelf, &drafted),
+                    |merge| propose_merge(&stores, &shelf, &drafted, &merge),
+                )
             }
         },
     )
@@ -1185,6 +1383,7 @@ mod tests {
                     trace: "[]",
                     variant_of: "",
                     proposed_name: "",
+                    merge_of: "",
                 },
                 1,
             )

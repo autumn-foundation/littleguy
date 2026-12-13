@@ -19,7 +19,9 @@
 //! statement and the hold of each call site.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
@@ -39,9 +41,9 @@ pub struct SqlArgs {
     /// Write the report to this file too, such as a baseline in `docs/`.
     #[arg(long)]
     pub write: Option<std::path::PathBuf>,
-    /// After the measured reads, open every past conversation, find each
-    /// phrase of the find phase, and write each answer to this file, so a
-    /// change can show the same answers.
+    /// After the measured reads, list the past conversations, open each
+    /// one, find each phrase of the find phase, and write each answer to
+    /// this file, so a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
 }
@@ -66,6 +68,7 @@ struct Row {
 }
 
 /// Sends one request on the socket and reads its answer.
+#[cfg(unix)]
 fn ask(socket: &Path, request: &Value) -> Result<Value> {
     let mut stream = UnixStream::connect(socket).context("connecting to the daemon")?;
     let mut line = serde_json::to_vec(request)?;
@@ -74,6 +77,14 @@ fn ask(socket: &Path, request: &Value) -> Result<Value> {
     let mut answer = String::new();
     BufReader::new(stream).read_line(&mut answer)?;
     serde_json::from_str(&answer).context("reading the answer of the daemon")
+}
+
+/// `lg` serves its socket on Unix only, so the profile does not run on
+/// another system. The rest of xtask still builds there, for
+/// `cargo xtask dist-acp`.
+#[cfg(not(unix))]
+fn ask(_socket: &Path, _request: &Value) -> Result<Value> {
+    bail!("cargo xtask profile sql needs the Unix socket of lg")
 }
 
 /// The SQL profile of the daemon.
@@ -502,7 +513,8 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         &after_seed,
     )?;
     if let Some(path) = &args.answers {
-        let mut all = Vec::with_capacity(ids.len());
+        let mut all = Vec::with_capacity(ids.len() + 1);
+        all.push(ask(&socket, &serde_json::json!({"kind": "conversations"}))?);
         for id in &ids {
             all.push(ask(
                 &socket,

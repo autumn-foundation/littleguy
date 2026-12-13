@@ -64,6 +64,8 @@ fn defaults() -> Vec<KeyValue> {
             &["compaction", "notes_bytes"],
             json!(compaction.notes_bytes),
         ),
+        (&["plan", "enabled"], json!(true)),
+        (&["plan", "ops"], json!("all")),
         (&["research", "concurrency"], json!(1)),
         (&["discord", "pairing"], json!(true)),
         (&["slack", "pairing"], json!(true)),

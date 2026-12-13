@@ -103,12 +103,16 @@ pub struct InitializeRequest {
     pub client_capabilities: ClientCapabilities,
 }
 
-/// What the editor can do. The bridge reads only the file methods.
+/// What the editor can do. The bridge reads the file methods and the
+/// terminals.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct ClientCapabilities {
     /// The file methods of the editor.
     #[serde(default)]
     pub fs: FileSystemCapability,
+    /// Whether the editor offers the `terminal/*` methods.
+    #[serde(default)]
+    pub terminal: bool,
 }
 
 /// The file methods of the editor.
@@ -219,6 +223,68 @@ pub struct SetSessionModeRequest {
     pub session_id: String,
     /// The mode.
     pub mode_id: String,
+}
+
+/// The `terminal/create` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTerminalRequest {
+    /// The session.
+    pub session_id: String,
+    /// The program.
+    pub command: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// The absolute folder that it runs in.
+    pub cwd: String,
+    /// The most bytes of output that the editor keeps. It drops the start
+    /// of a longer output.
+    pub output_byte_limit: u64,
+}
+
+/// The answer of the editor to `terminal/create`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTerminalResponse {
+    /// The terminal.
+    pub terminal_id: String,
+}
+
+/// A `terminal/output`, `terminal/wait_for_exit`, `terminal/kill` or
+/// `terminal/release` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRequest {
+    /// The session.
+    pub session_id: String,
+    /// The terminal.
+    pub terminal_id: String,
+}
+
+/// How a command of a terminal ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitStatus {
+    /// The exit code, when the command exited.
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    /// The signal that ended it, if any.
+    #[serde(default)]
+    pub signal: Option<String>,
+}
+
+/// The answer of the editor to `terminal/output`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputResponse {
+    /// The output so far.
+    pub output: String,
+    /// Whether the editor dropped the start of the output.
+    #[serde(default)]
+    pub truncated: bool,
+    /// How the command ended, once it ended.
+    #[serde(default)]
+    pub exit_status: Option<TerminalExitStatus>,
 }
 
 /// The `fs/read_text_file` request to the editor.
@@ -385,6 +451,12 @@ pub enum ToolCallContent {
         old_text: Option<String>,
         /// The text after.
         new_text: String,
+    },
+    /// A terminal of the editor, which shows its output live.
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        /// The terminal.
+        terminal_id: String,
     },
 }
 

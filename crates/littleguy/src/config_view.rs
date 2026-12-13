@@ -99,6 +99,16 @@ fn compaction_on(config: &Config) -> Option<littleguy_core::CompactionConfig> {
     }
 }
 
+/// The plan of an op that runs, or `None` when the build or the config
+/// turns it off (ADR `the-harness-fits-the-model`).
+fn plan_on(config: &Config) -> Option<littleguy_core::PlanConfig> {
+    if cfg!(feature = "op-plan") {
+        config.plan_settings()
+    } else {
+        None
+    }
+}
+
 /// The size over which an old tool result is masked, or `None` when the
 /// build or the config sends each result in full.
 fn masks_over(config: &Config) -> Option<usize> {
@@ -213,9 +223,16 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "max_resets": section.max_resets,
             "notes_bytes": section.notes_bytes,
         })),
+        // null is off: `enabled = false`, or a build without the feature.
+        "plan": plan_on(config).map(|plan| json!({
+            "ops": match plan.ops {
+                littleguy_core::PlanOps::All => "all",
+                littleguy_core::PlanOps::Project => "project",
+            },
+        })),
         // A null bound is no bound of its own: the ceiling of the call
         // applies (ADR 0044).
-        "research": config.research.map(|section| json!({
+        "research": config.research.as_ref().map(|section| json!({
             "max_tokens_per_call": section.max_tokens_per_call.map(std::num::NonZeroU32::get),
             "max_tokens_per_item": section.max_tokens_per_item.map(std::num::NonZeroU32::get),
             "max_steps_per_item": section.max_steps_per_item.map(std::num::NonZeroU32::get),
@@ -223,6 +240,8 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "max_items": section.max_items.map(std::num::NonZeroU32::get),
             "warm_first": section.warm_first,
             "warm_wait_secs": section.warm_wait.as_secs(),
+            "support": section.support,
+            "judge": section.judge,
         })),
         "refine": config.refine.as_ref().map(|refine| json!({"messages": refine.messages})),
         "skills": {
@@ -487,6 +506,10 @@ mod tests {
         assert_eq!(value["agent"]["model_window"], Value::Null, "not known");
         let off = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
         assert_eq!(summary(&off, &boot(), None)["compaction"], Value::Null);
+        // The plan of an op is on by default too.
+        assert_eq!(value["plan"]["ops"], "all");
+        let no_plan = Config::parse("owner = \"mark\"\n[plan]\nenabled = false").unwrap();
+        assert_eq!(summary(&no_plan, &boot(), None)["plan"], Value::Null);
         let found = crate::window::Window {
             tokens: 200_000,
             source: crate::window::Source::Table,

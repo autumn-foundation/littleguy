@@ -971,7 +971,18 @@ async fn the_skills_that_mark_a_script_get_its_section() {
     );
     assert_eq!(warned.matches("## Script walk").count(), 1, "{warned}");
 
+    // A skill that its section would push over the body limit of the
+    // engine keeps its old text and stays loaded.
+    let limit = autumn_harvest_agent::skill::MAX_SKILL_BODY_BYTES;
+    let full = format!("<!-- lg:script walk -->\n{}", "x".repeat(limit - 40));
+    crate::skills::write(&shelf, "full", "Full.", &full, "mark").unwrap();
+    let before = std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap();
     bench.scripts.retire("walk", None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap(),
+        before
+    );
+    assert_eq!(crate::skills::load(&shelf).unwrap().skills.len(), 3);
     let retired = read();
     assert!(
         retired.contains("No accepted script has this name"),

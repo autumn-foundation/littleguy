@@ -104,8 +104,12 @@ fn a_hand_edit_inside_the_markers_is_found() {
     assert_eq!(hand_edit(&gone, &docs), None);
     let claimed = gone.replace("No accepted script has this name", "It deletes the repo");
     assert_eq!(hand_edit(&claimed, &docs).as_deref(), Some("gone"));
-    // An open marker alone holds nothing to edit.
+    // An open marker alone, or a pair with nothing between, holds
+    // nothing to edit: both ask for the section.
     assert_eq!(hand_edit("<!-- lg:script walk-repo -->", &docs), None);
+    let empty = "<!-- lg:script walk-repo -->\n\n<!-- /lg:script walk-repo -->";
+    assert_eq!(hand_edit(empty, &docs), None);
+    assert_eq!(fill(empty, &docs), filled.trim_end());
 }
 
 #[test]

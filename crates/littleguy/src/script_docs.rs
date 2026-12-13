@@ -173,13 +173,17 @@ pub fn fill(text: &str, doc_of: &dyn Fn(&str) -> Option<Doc>) -> String {
 }
 
 /// The first script whose closed section in `text` differs from the one
-/// that `doc_of` writes, if any: a hand edit, which is refused.
+/// that `doc_of` writes, if any: a hand edit, which is refused. An empty
+/// section asks for the section, as an open marker alone does.
 #[must_use]
 pub fn hand_edit(text: &str, doc_of: &dyn Fn(&str) -> Option<Doc>) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     blocks(&lines).into_iter().find_map(|block| {
         let end = block.end?;
         let written = lines[block.start + 1..end].join("\n");
+        if written.trim().is_empty() {
+            return None;
+        }
         let expected = section(block.name, doc_of(block.name).as_ref());
         (written.trim() != expected.trim()).then(|| block.name.to_owned())
     })
@@ -224,8 +228,11 @@ pub fn refusal(stores: &SqliteStores, body: &str) -> Option<String> {
 }
 
 /// Writes the sections of the script `name` again in each skill of `dir`
-/// that marks it. A file whose text does not change is not written.
-/// Returns the names of the skills that changed.
+/// that marks it. A file whose text does not change is not written. A
+/// filled file that would not load, such as one over the body limit of
+/// the engine, is not written either: the skill keeps its old sections
+/// and stays loaded, and the log says why. Returns the names of the
+/// skills that changed.
 ///
 /// # Errors
 ///
@@ -238,10 +245,15 @@ pub fn refresh(dir: &Path, stores: &SqliteStores, name: &str) -> anyhow::Result<
         }
         let text = std::fs::read_to_string(&skill.path)?;
         let filled = fill(&text, &|marked| doc_of(stores, marked));
-        if filled != text {
-            std::fs::write(&skill.path, filled)?;
-            changed.push(skill.name);
+        if filled == text {
+            continue;
         }
+        if let Err(reason) = crate::skills::parse(&filled, &skill.path) {
+            tracing::warn!(skill = %skill.name, script = %name, "the script section was not written: {reason}");
+            continue;
+        }
+        std::fs::write(&skill.path, filled)?;
+        changed.push(skill.name);
     }
     Ok(changed)
 }

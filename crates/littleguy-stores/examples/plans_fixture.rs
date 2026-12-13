@@ -47,7 +47,7 @@ fn arguments() -> Option<(String, u32, u32)> {
 struct Clock(i64);
 
 impl Clock {
-    fn tick(&mut self) -> i64 {
+    const fn tick(&mut self) -> i64 {
         self.0 += HOUR_MS;
         self.0
     }

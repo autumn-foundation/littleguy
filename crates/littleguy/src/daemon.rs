@@ -1257,6 +1257,12 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The commit count of the runtime database (ADR
+    /// `a-quiet-tick-replays-nothing`).
+    commits: littleguy_stores::runtime_state::Commits,
+    /// The wait that the last idle drive ended in, while no connection
+    /// committed since.
+    quiet: Option<Quiet>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
@@ -1464,6 +1470,8 @@ impl Daemon {
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            commits: littleguy_stores::runtime_state::Commits::new(db),
+            quiet: None,
             #[cfg(test)]
             idle_drives: 0,
         })
@@ -3165,6 +3173,67 @@ impl Daemon {
         )))
     }
 
+    /// Drives the run `run` of an idle tick until it blocks, unless the
+    /// tick may reuse the wait of its last drive (ADR
+    /// `a-quiet-tick-replays-nothing`).
+    ///
+    /// A drive replays the whole history of the run. A blocked run that
+    /// nothing changed blocks again in the same place, so a quiet tick
+    /// replays nothing. A commit of any connection, a wake that fell due
+    /// or another run leads to a drive. A count that fails leads to a
+    /// drive too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes or drive
+    /// the run.
+    async fn idle_drive(&mut self, run: Option<ExecutionId>) -> Result<Option<RunState>> {
+        let Some(exec) = run else {
+            self.quiet = None;
+            return Ok(None);
+        };
+        let before = self.commit_count();
+        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+            let now = (self.clock)().as_millisecond();
+            let due = self
+                .rt
+                .next_wake_since(quiet.started)?
+                .is_some_and(|at| at <= now);
+            if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
+                return Ok(Some(quiet.wait.state()));
+            }
+        }
+        self.quiet = None;
+        let started = (self.clock)().as_millisecond();
+        #[cfg(test)]
+        {
+            self.idle_drives += 1;
+        }
+        let state = drive_run(&mut self.rt, Some(exec)).await?;
+        let after = self.commit_count();
+        let wait = state.as_ref().and_then(Wait::of);
+        if let (Some(wait), Some(before), Some(after)) = (wait, before, after)
+            && littleguy_core::quiet::keeps(true, before, after)
+        {
+            self.quiet = Some(Quiet {
+                exec,
+                count: after,
+                started,
+                wait,
+            });
+        }
+        Ok(state)
+    }
+
+    /// The commit count of the runtime database, or `None` when it cannot
+    /// be read. A tick without a count drives.
+    fn commit_count(&mut self) -> Option<i64> {
+        self.commits
+            .count()
+            .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
+            .ok()
+    }
+
     /// Drives the assistant until it blocks, so a due timer fires. Then it
     /// arms the next brief slot.
     ///
@@ -3187,13 +3256,7 @@ impl Daemon {
                 self.rt.poll_once().await?;
                 sqlite::drive(&mut self.rt, self.routing.assistant()).await?
             }
-            Poll::Idle(run) => {
-                #[cfg(test)]
-                {
-                    self.idle_drives += u64::from(run.is_some());
-                }
-                drive_run(&mut self.rt, run).await?
-            }
+            Poll::Idle(run) => self.idle_drive(run).await?,
         };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
@@ -3248,6 +3311,49 @@ enum Poll {
     Needed,
     /// Only the assistant runs, if anything: its run, as the check found it.
     Idle(Option<ExecutionId>),
+}
+
+/// The wait that an idle drive ended in, kept with the commit count of the
+/// runtime database after that drive (ADR `a-quiet-tick-replays-nothing`).
+#[derive(Debug)]
+struct Quiet {
+    /// The run that the drive drove.
+    exec: ExecutionId,
+    /// The commit count before and after the drive.
+    count: i64,
+    /// When the drive started, in epoch milliseconds. A wake after it is
+    /// one that the drive did not see.
+    started: i64,
+    /// The wait that the drive ended in.
+    wait: Wait,
+}
+
+/// A wait that an idle tick may reuse: on a signal or on a timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Wait {
+    /// The run waits on the signal of this name.
+    Signal(String),
+    /// The run waits on a timer.
+    Timer,
+}
+
+impl Wait {
+    /// The wait of `state`, when it is one that a tick may reuse.
+    fn of(state: &RunState) -> Option<Self> {
+        match state {
+            RunState::WaitingSignal(name) => Some(Self::Signal(name.clone())),
+            RunState::WaitingTimer => Some(Self::Timer),
+            _ => None,
+        }
+    }
+
+    /// The outcome that a drive returns for this wait.
+    fn state(&self) -> RunState {
+        match self {
+            Self::Signal(name) => RunState::WaitingSignal(name.clone()),
+            Self::Timer => RunState::WaitingTimer,
+        }
+    }
 }
 
 /// Drives the run `exec` until it blocks, as `sqlite::drive` does. Each

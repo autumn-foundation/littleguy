@@ -142,9 +142,13 @@ impl Editor {
 }
 
 fn start(script: Script) -> Editor {
+    start_on(Bridge::new(script))
+}
+
+fn start_on(bridge: Bridge<Script>) -> Editor {
     let (agent, editor) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(agent);
-    tokio::spawn(serve(read, write, Arc::new(Bridge::new(script))));
+    tokio::spawn(serve(read, write, Arc::new(bridge)));
     let (read, write) = tokio::io::split(editor);
     Editor {
         write,
@@ -933,6 +937,53 @@ async fn an_editor_without_terminals_lends_none() {
         } => assert!(!folder.terminal),
         other => panic!("no folder: {other:?}"),
     }
+}
+
+/// With a fresh assistant for each session, a session opens its own at
+/// its first prompt, in its folder, and keeps it for the next prompt. A
+/// session that never prompts opens none.
+#[tokio::test]
+async fn each_fresh_session_opens_its_own_assistant_once() {
+    let opened: Arc<Mutex<Vec<(String, Script)>>> = Arc::default();
+    let kept = Arc::clone(&opened);
+    let open: Opener<Script> = Arc::new(move |cwd| {
+        let script = Script::default()
+            .stream(vec![Line::Response(reply("one"))])
+            .stream(vec![Line::Response(reply("two"))]);
+        kept.lock().unwrap().push((cwd, script.clone()));
+        Box::pin(async move { Ok(script) })
+    });
+    let mut editor = start_on(Bridge::fresh(open));
+    let first = editor.session().await;
+    let second = editor.session().await;
+    let _idle = editor.session().await;
+    for session in [&first, &second, &first] {
+        let id = editor.prompt(session, "hi").await;
+        let (done, _) = editor.until(id).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+    }
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2, "one for each session that prompted");
+    assert!(opened.iter().all(|(cwd, _)| cwd == "/w"));
+    assert_eq!(
+        opened[0].1.seen().len(),
+        2,
+        "the first session kept its own"
+    );
+    assert_eq!(opened[1].1.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_session_that_cannot_open_says_why() {
+    let open: Opener<Script> = Arc::new(|_| {
+        Box::pin(async { Err(DaemonError::Unreachable(String::from("no model key"))) })
+    });
+    let mut editor = start_on(Bridge::fresh(open));
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "hi").await;
+    let (done, _) = editor.until(id).await;
+    let message = done["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no model key"), "{done}");
 }
 
 /// The owner may change a file while the question waits. The edit then

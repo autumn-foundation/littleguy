@@ -1356,10 +1356,32 @@ The token reaches that one agent, and only the requests of an editor.
 it on the same page. Build `lg-acp` yourself with
 `cargo build --release -p littleguy-acp --features zerg`.
 
+### A fresh assistant for each session
+
+`lg acp --run` needs no `lg serve`. Each session of the editor gets a
+fresh assistant in the bridge process, at its first prompt, on a database
+of its own in a private temp folder, as `lg run` opens one. It reads the
+config, the model flags and the keys as `lg run` does, and refuses a
+section that `lg run` does not start. The folder goes when the editor
+ends the bridge, so nothing of the session stays. It is Unix only, as
+`lg run` is.
+
+```json
+{
+  "agent_servers": {
+    "littleguy-fresh": {
+      "type": "custom",
+      "command": "lg",
+      "args": ["acp", "--run", "--model", "claude"],
+      "env": { "ANTHROPIC_API_KEY": "<key>" }
+    }
+  }
+}
+```
+
 Build without the `acp` feature to leave `lg acp` out. The ADR
 [The assistant in an editor](docs/adr/the-assistant-in-an-editor.md)
-has the design and the later steps: commands in a terminal of the
-editor, and a fresh agent per session.
+has the design.
 
 ## MCP servers
 

@@ -93,5 +93,9 @@ required-features = ["history"]
 name = "find_stops_at_the_cap"
 required-features = ["history-find"]
 
+[[test]]
+name = "listing_reads_each_op_once"
+required-features = ["history"]
+
 [lints]
 workspace = true

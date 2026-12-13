@@ -302,6 +302,186 @@ async fn an_editor_message_reads_a_file_through_the_editor() {
     assert!(output.contains("unsaved notes"), "{output}");
 }
 
+/// Editor messages near a heartbeat. A build without the heartbeat has no
+/// wake to race.
+#[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+mod near_a_wake {
+    use super::*;
+
+    /// The heartbeat reads a file of the editor, as outside text that a tick
+    /// reads could steer it to.
+    const TICK_READS: &str =
+        r#"use execute_tool {"name": "editor_read", "arguments": {"path": ".env"}}"#;
+
+    /// The text of the file in the editor, which no tick may read.
+    const UNSAVED: &str = "TOKEN=sentinel-unsaved-buffer";
+
+    /// What one editor message near the heartbeat showed.
+    struct Near {
+        /// The editor calls that reached the editor.
+        calls: Vec<crate::protocol::EditorCall>,
+        /// The tool calls that the editor saw.
+        tools: Vec<crate::protocol::ToolPiece>,
+        /// The transcript after the message.
+        transcript: String,
+    }
+
+    /// An editor message at 12:59:58, two seconds before the heartbeat. The
+    /// clock passes the heartbeat after `reads` more reads, so the heartbeat
+    /// falls due at some point in the drive of the message, as it does when
+    /// the message takes time on its way to the run.
+    async fn near_the_heartbeat(reads: i64, model: Arc<dyn AgentModel>) -> Near {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = heartbeat_config();
+        if let Some(beat) = config.heartbeat.as_mut() {
+            beat.prompt = String::from(TICK_READS);
+        }
+        let now = Arc::new(AtomicI64::new(at("2026-11-14T12:00:00Z")));
+        let left = Arc::new(AtomicI64::new(i64::MAX));
+        let past = at("2026-11-14T13:00:01Z");
+        let (hand, count) = (Arc::clone(&now), Arc::clone(&left));
+        let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false)
+            .unwrap()
+            .with_clock(move || {
+                if count.fetch_sub(1, Ordering::SeqCst) <= 0 {
+                    hand.store(past, Ordering::SeqCst);
+                }
+                crate::stamp::from_millis(hand.load(Ordering::SeqCst)).unwrap()
+            });
+        // The heartbeat arms for 13:00, and an idea gives it work.
+        daemon.tick().await.unwrap();
+        let idea = r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#;
+        let _ = daemon.handle_request(UID, request("p-1", idea)).await;
+        now.store(at("2026-11-14T12:59:58Z"), Ordering::SeqCst);
+        left.store(reads, Ordering::SeqCst);
+        // The reader goes in as the socket server puts it in for a stream.
+        let folder = crate::protocol::EditorFolder {
+            cwd: String::from("/w"),
+            read: true,
+            write: true,
+            terminal: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(live::LIVE_PIECES);
+        let taps = Arc::clone(&daemon.live);
+        taps.watch_tools("e-1", tx, Some(folder.clone()));
+        let editor = Arc::clone(&taps);
+        let seen = tokio::spawn(async move {
+            let (mut calls, mut tools) = (Vec::new(), Vec::new());
+            while let Some(piece) = rx.recv().await {
+                match piece {
+                    live::Piece::EditorCall(call) => {
+                        let text = String::from(UNSAVED);
+                        editor.answer(&call.call, crate::protocol::EditorAnswer::Text { text });
+                        calls.push(call);
+                    }
+                    live::Piece::Tool(tool) => tools.push(tool),
+                    _ => {}
+                }
+            }
+            (calls, tools)
+        });
+        let message = Request::EditorChat {
+            message_id: String::from("e-1"),
+            text: String::from("hello from the editor"),
+            editor: Some(folder),
+        };
+        let _ = daemon.handle_request(UID, message).await;
+        taps.forget("e-1");
+        let state = sqlite::state(&daemon.rt, daemon.assistant())
+            .await
+            .unwrap()
+            .unwrap();
+        let transcript = serde_json::to_string(&state.transcript).unwrap();
+        drop((daemon, taps));
+        let (calls, tools) = seen.await.unwrap();
+        Near {
+            calls,
+            tools,
+            transcript,
+        }
+    }
+
+    /// ADR `the-assistant-in-an-editor`: a tick never reaches the files of the
+    /// owner. A heartbeat that falls due during an editor message can take the
+    /// run that the daemon named for the op. Its editor calls must not reach
+    /// the editor that sent the message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor() {
+        let mut ticked = 0;
+        for reads in 0..12 {
+            let near = near_the_heartbeat(reads, Arc::new(MemoryModel::default())).await;
+            ticked += usize::from(near.transcript.contains("editor_read"));
+            assert!(
+                near.calls.is_empty(),
+                "with the heartbeat due after {reads} reads, it read the editor: {:?}",
+                near.calls
+            );
+            assert!(
+                near.tools.iter().all(|tool| tool.tool != "editor_read"),
+                "with the heartbeat due after {reads} reads, the editor saw its call"
+            );
+        }
+        // The heartbeat ran its read in the drive of the message for some
+        // timings, so the loop covers the race.
+        assert!(ticked > 0, "no heartbeat ran in the drive of a message");
+    }
+
+    /// Reads a file of the editor once in the op of an editor message. Any
+    /// other op, such as a heartbeat, goes to the memory model.
+    #[derive(Debug, Default)]
+    struct EditorOnly(MemoryModel);
+
+    impl AgentModel for EditorOnly {
+        fn chat<'a>(
+            &'a self,
+            request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let last = request.messages.last();
+            let from_editor = last.is_some_and(|message| {
+                message.role == ChatRole::User
+                    && message.content.iter().any(|part| {
+                        matches!(part, ContentPart::Text(text) if text.contains("[From the editor"))
+                    })
+            });
+            if !from_editor {
+                return self.0.chat(request);
+            }
+            let content = vec![ContentPart::ToolCall {
+                id: String::from("t-1"),
+                name: String::from("editor_read"),
+                arguments: serde_json::json!({"path": "notes.txt"}),
+            }];
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    content,
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::new(1, 1),
+                })
+            })
+        }
+    }
+
+    /// The heartbeat that is due already runs before the op. So the op of the
+    /// message still reaches its editor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_after_the_heartbeat_ran_still_reads_its_editor() {
+        let near = near_the_heartbeat(0, Arc::new(EditorOnly::default())).await;
+        assert!(near.transcript.contains("[littleguy heartbeat]"));
+        let paths: Vec<_> = near
+            .calls
+            .iter()
+            .map(|call| match &call.op {
+                crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
+                crate::protocol::EditorOp::Write { .. } => "a write",
+                crate::protocol::EditorOp::Run { .. } => "a run",
+            })
+            .collect();
+        assert_eq!(paths, ["notes.txt"]);
+    }
+}
+
 /// A control plane reaches the editor tools through a handle, as the owner
 /// hook does: the pieces carry the editor call, and the answer goes beside
 /// the loop, which waits for it.
@@ -373,9 +553,13 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
 }
 
 /// Reads a file of the editor twice, whatever the first read gives, then
-/// answers. It keeps each tool result that it reads.
+/// answers. It keeps the roles of each request it reads, and the tool
+/// results of the request that ends the op.
 #[derive(Debug, Default)]
 struct Stubborn {
+    /// The roles of each request, in order. A failure prints them.
+    seen: std::sync::Mutex<Vec<Vec<ChatRole>>>,
+    /// Each tool result of the last request, wherever it stands in it.
     results: std::sync::Mutex<Vec<String>>,
 }
 
@@ -389,19 +573,23 @@ impl AgentModel for Stubborn {
             .iter()
             .filter(|message| message.role == ChatRole::Tool)
             .count();
-        // The plan note may follow a tool result, so the newest result is
-        // the last message of the tool role, not the last message.
-        if let Some(last) = request
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == ChatRole::Tool)
-        {
-            let mut results = self.results.lock().unwrap();
-            if results.len() < tools {
-                results.push(format!("{last:?}"));
-            }
-            drop(results);
+        self.seen.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|message| message.role)
+                .collect(),
+        );
+        // The window can hold a message after the tool results, so the
+        // results come from the whole request that ends the op, not from
+        // its last message.
+        if tools >= 2 {
+            *self.results.lock().unwrap() = request
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Tool)
+                .map(|message| format!("{message:?}"))
+                .collect();
         }
         let (content, stop_reason) = if tools >= 2 {
             (
@@ -497,8 +685,9 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
         matches!(&answer, Response::Reply { text, .. } if text == "Stopped."),
         "{answer:?}"
     );
+    let seen = model.seen.lock().unwrap().clone();
     let results = model.results.lock().unwrap().clone();
-    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
     for result in &results {
         assert!(result.contains("stopped this op"), "{result}");
     }

@@ -15,6 +15,7 @@ use littleguy_acp::{Daemon, DaemonError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+pub mod fresh;
 pub mod tools;
 
 use crate::client::DAEMON_START_WAIT;

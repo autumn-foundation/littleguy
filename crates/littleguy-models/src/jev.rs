@@ -8,7 +8,7 @@
 //! request to the Jev endpoint. `TypeSafe` serves it at
 //! `POST https://api.typesafe.ai/v1/systemone`, and `OpenRouter` serves the
 //! same request and answer at `POST https://openrouter.ai/api/alpha/decisions`,
-//! with the model `typesafe/jev-latest`.
+//! with the model `~typesafe/jev-latest`.
 //!
 //! arXiv 2612.10543 used Jev as the skill router: it restored skill
 //! loading from 2 of 24 sessions to 23 of 24 on `SkillsBench`.
@@ -91,7 +91,7 @@ impl JevGate {
         if !(200..300).contains(&status) {
             return Err(AgentError::new(
                 http::error_kind(status),
-                format!("Jev answered {status}"),
+                refusal(status, &text),
             ));
         }
         let value: Value = serde_json::from_str(&text).map_err(|e| {
@@ -101,6 +101,27 @@ impl JevGate {
             )
         })?;
         answers(&value, asks.len(), &self.model)
+    }
+}
+
+/// The most characters of an error answer that an error quotes.
+const DETAIL_CHARS: usize = 300;
+
+/// The message of an answer with `status` and `body`. It quotes the start
+/// of the body, so a 400 names its reason, with control characters
+/// removed.
+#[must_use]
+pub fn refusal(status: u16, body: &str) -> String {
+    let detail: String = body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(DETAIL_CHARS)
+        .collect();
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("Jev answered {status}")
+    } else {
+        format!("Jev answered {status}: {detail}")
     }
 }
 
@@ -172,6 +193,16 @@ mod tests {
     use littleguy_core::gate::Kind;
 
     use super::*;
+
+    #[test]
+    fn a_refusal_names_its_reason() {
+        let message = refusal(400, "{\"error\":{\"message\":\"unknown model\"}}\n");
+        assert_eq!(
+            message,
+            "Jev answered 400: {\"error\":{\"message\":\"unknown model\"}}"
+        );
+        assert_eq!(refusal(502, "  \n"), "Jev answered 502");
+    }
 
     fn questions() -> Vec<Question> {
         vec![Question {

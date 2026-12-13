@@ -674,17 +674,18 @@ fn render_scripts(
     if !runs.is_empty() {
         lines.push(String::from("recent runs:"));
         lines.extend(runs.iter().map(|run| {
+            // An outcome can name a pattern that the model wrote (issue 342).
             let mut line = format!(
                 "  {} {} {}",
                 crate::stamp::from_millis(run.at_ms)
                     .map_or_else(String::new, crate::stamp::rfc3339),
-                run.name,
+                code_text::text(&run.name),
                 littleguy_core::argv::text(&run.args)
             );
             if let Some(stdin) = &run.stdin {
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
             }
-            let _ = write!(line, ": {}", run.outcome);
+            let _ = write!(line, ": {}", code_text::text(&run.outcome));
             line
         }));
     }
@@ -1660,6 +1661,30 @@ mod tests {
         });
         assert!(
             text.contains(r#"s ["x", "", "a\u200b"]: exited 0"#),
+            "{text}"
+        );
+    }
+
+    /// Issue 342: a refused run names the pattern of the model. Its escape
+    /// and carriage return show as marks, as in the draft preview.
+    #[test]
+    fn a_run_outcome_shows_no_escape_sequence() {
+        let run = ScriptRunEntry {
+            name: String::from("esc"),
+            args: vec![String::from("A")],
+            stdin: None,
+            outcome: String::from("refused: `w` must match `\u{1b}]0;x\u{7}\r[a-z]+`. Usage: <w>"),
+            duration_ms: 0,
+            at_ms: 0,
+        };
+        let text = render_scripts("/s", &[], &[], &[run]);
+        assert!(
+            !text.contains(['\u{1b}', '\u{7}', '\r']),
+            "{}",
+            text.escape_debug()
+        );
+        assert!(
+            text.contains("must match `<U+001B>]0;x<U+0007><U+000D>[a-z]+`"),
             "{text}"
         );
     }

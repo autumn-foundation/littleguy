@@ -22,6 +22,7 @@ pub mod find;
 pub mod gate;
 pub mod held;
 pub mod house_keys;
+pub mod ics;
 pub mod lately;
 pub mod latency;
 pub mod memory_room;

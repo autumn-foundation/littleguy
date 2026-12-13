@@ -35,6 +35,8 @@ impl Bench {
                 stores: Arc::new(SqliteStores::open_in_memory().unwrap()),
                 runtime,
                 dir: folder,
+                #[cfg(feature = "skills")]
+                skills: crate::plans::SkillsDir::default(),
             }),
             backend,
             dir,
@@ -905,4 +907,90 @@ async fn a_retire_with_a_hash_keeps_a_script_that_changed() {
     let pinned = sha256(ECHO.as_bytes());
     bench.scripts.retire("echo-args", Some(&pinned)).unwrap();
     assert_eq!(bench.listing().1, []);
+}
+
+/// ADR `skills-consolidate-before-accept`, step 3b: the accept, a run with
+/// a code that the usage does not name and the retire each write the
+/// section of a skill that marks the script. A skill that does not mark
+/// it is not written.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn the_skills_that_mark_a_script_get_its_section() {
+    let bench = Bench::new(false);
+    let shelf = bench.dir.path().join("skills");
+    crate::skills::write(
+        &shelf,
+        "walk-it",
+        "Walk a repo.",
+        "1. Read the repo.\n<!-- lg:script walk -->\n2. Report.",
+        "mark",
+    )
+    .unwrap();
+    crate::skills::write(&shelf, "other", "Other.", "Nothing to run.", "mark").unwrap();
+    let other = std::fs::read_to_string(shelf.join("other").join("SKILL.md")).unwrap();
+    bench.scripts.skills.set(Some(shelf.clone()));
+    let read = || std::fs::read_to_string(shelf.join("walk-it").join("SKILL.md")).unwrap();
+
+    let answer = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            "p1",
+        )
+        .await
+        .unwrap();
+    let id = answer["script_draft"].as_i64().unwrap();
+    assert!(!read().contains("## Script walk"), "a draft writes nothing");
+    bench.scripts.accept(id, &bench.digest(id)).unwrap();
+    let accepted = read();
+    assert!(accepted.contains("## Script walk\n"), "{accepted}");
+    assert!(accepted.contains("Usage: `<repo>`"), "{accepted}");
+    assert!(accepted.contains("| 3 | no such repo |"), "{accepted}");
+    assert!(
+        accepted.contains("<!-- /lg:script walk -->\n2. Report."),
+        "{accepted}"
+    );
+    assert!(!accepted.contains("Warning"), "{accepted}");
+    // The skill still loads, with the section in its body.
+    let loaded = crate::skills::load(&shelf).unwrap();
+    assert_eq!(loaded.skills.len(), 2, "{:?}", loaded.invalid);
+
+    // The run exits 0, which the usage does not name.
+    bench
+        .call(
+            "run_script",
+            json!({"name": "walk", "args": ["acme/app"]}),
+            "r1",
+        )
+        .await
+        .unwrap();
+    let warned = read();
+    assert!(
+        warned.contains("Warning: runs returned exit code 0, which the usage does not name."),
+        "{warned}"
+    );
+    assert_eq!(warned.matches("## Script walk").count(), 1, "{warned}");
+
+    // A skill that its section would push over the body limit of the
+    // engine keeps its old text and stays loaded.
+    let limit = autumn_harvest_agent::skill::MAX_SKILL_BODY_BYTES;
+    let full = format!("<!-- lg:script walk -->\n{}", "x".repeat(limit - 40));
+    crate::skills::write(&shelf, "full", "Full.", &full, "mark").unwrap();
+    let before = std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap();
+    bench.scripts.retire("walk", None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(shelf.join("full").join("SKILL.md")).unwrap(),
+        before
+    );
+    assert_eq!(crate::skills::load(&shelf).unwrap().skills.len(), 3);
+    let retired = read();
+    assert!(
+        retired.contains("No accepted script has this name"),
+        "{retired}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shelf.join("other").join("SKILL.md")).unwrap(),
+        other,
+        "a skill that marks no script is not written"
+    );
 }

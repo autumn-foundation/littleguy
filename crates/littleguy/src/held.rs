@@ -343,12 +343,18 @@ impl Held {
             .iter()
             .find(|held| held.label == op.block())
             .map_or(&[], |held| held.entries.as_slice());
+        // The engine finds the entry of `old` this way (`find_unique`): it
+        // trims `old`, and takes any of equal entries. The wrapper must find
+        // the same entry. Otherwise a padded `old` reads as no entry, so as
+        // a tagged one, and the engine still ends the clean entry.
         let unique = |old: &str| {
-            let mut found = entries.iter().filter(|entry| entry.contains(old));
-            match (found.next(), found.next()) {
-                (Some(entry), None) => Some(entry.clone()),
-                _ => None,
+            let old = old.trim();
+            if old.is_empty() {
+                return None;
             }
+            let mut found = entries.iter().filter(|entry| entry.contains(old));
+            let first = found.next()?;
+            found.all(|entry| entry == first).then(|| first.clone())
         };
         Ok(match op {
             MemoryOp::Add { text, .. } => {

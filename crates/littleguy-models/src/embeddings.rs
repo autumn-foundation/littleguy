@@ -34,9 +34,20 @@ pub const MAX_INPUT_CHARS: usize = 8_000;
 /// The most characters of an error answer that an error quotes.
 const DETAIL_CHARS: usize = 300;
 
-/// `text` cut to [`MAX_INPUT_CHARS`] characters.
+/// The input that stands for an empty text.
+///
+/// OpenAI-compatible endpoints refuse an empty input with an HTTP 400, and
+/// one empty text failed the whole batch. An op that ends with no answer
+/// logs an episode with no text, so empty texts do reach the embedder.
+pub const EMPTY_INPUT: &str = " ";
+
+/// `text` cut to [`MAX_INPUT_CHARS`] characters. An empty text becomes
+/// [`EMPTY_INPUT`].
 #[must_use]
 pub fn clip_input(text: &str) -> String {
+    if text.is_empty() {
+        return String::from(EMPTY_INPUT);
+    }
     text.chars().take(MAX_INPUT_CHARS).collect()
 }
 
@@ -261,6 +272,8 @@ mod tests {
         let cut = clip_input(&long);
         assert_eq!(cut.chars().count(), MAX_INPUT_CHARS);
         assert_eq!(clip_input("short"), "short");
+        // An endpoint refuses an empty input, so it never goes empty.
+        assert_eq!(clip_input(""), EMPTY_INPUT);
     }
 
     #[test]

@@ -910,7 +910,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          skills into one: give `merge` with every source and, for each heading of your \
          body, the sources whose sections it replaces. Keep what each source does and its \
          boundary. The merge is measured on the kept evals of its sources too, and no trial \
-         may fall below a source's own mean; an accept retires the sources.",
+         may fall below a source's own mean; an accept retires the sources. To use a script, \
+         put the line `<!-- lg:script <name> -->` in the body: littleguy writes the section \
+         of the script after it, with its arguments and exit codes, and keeps it current. \
+         Never write inside that section.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -949,11 +952,12 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 let trace = crate::skill_consolidate::plain_trace(
                     shelf.run_tools(ctx.run_id.as_str()),
                 );
+                let body = script_sections(&stores, text(&input, "body")?)?;
                 let drafted = Drafted {
                     key: call_key(&ctx),
                     name,
                     description: text(&input, "description")?,
-                    body: text(&input, "body")?,
+                    body: &body,
                     hypothesis,
                     evals: &evals,
                     record: &record,
@@ -968,6 +972,30 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
     )
     .effect(ToolEffect::Internal)
     .shared()
+}
+
+/// `body` with the `## Script <name>` section of each script that it
+/// marks, as littleguy writes it (ADR `skills-consolidate-before-accept`).
+/// A section edited by hand is refused. A build with no scripts keeps the
+/// body as it is.
+#[cfg(all(feature = "skills", feature = "scripts"))]
+fn script_sections(stores: &SqliteStores, body: &str) -> Result<String, AgentError> {
+    if let Some(reason) = crate::script_docs::refusal(stores, body) {
+        return Err(refuse(reason));
+    }
+    Ok(crate::script_docs::fill(body, &|name| {
+        crate::script_docs::doc_of(stores, name)
+    }))
+}
+
+/// A build with no scripts keeps the body as it is.
+#[cfg(all(feature = "skills", not(feature = "scripts")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with scripts refuses a hand edit"
+)]
+fn script_sections(_stores: &SqliteStores, body: &str) -> Result<String, AgentError> {
+    Ok(body.to_owned())
 }
 
 /// The name and description of each skill that loads from `dir`. A folder
@@ -1420,6 +1448,73 @@ mod tests {
         let again = propose.execute(input, &bare("call_7")).await.unwrap();
         assert_eq!(again["skill_draft"], first["skill_draft"]);
         assert_eq!(again["variant_of"], "fix-ci");
+    }
+
+    /// ADR `skills-consolidate-before-accept`, step 3b: a draft gets the
+    /// section of each script that it marks, and a hand edit inside the
+    /// markers is refused.
+    #[cfg(all(feature = "skills", feature = "scripts"))]
+    #[tokio::test]
+    async fn a_draft_gets_the_sections_of_its_scripts_and_no_hand_edit() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores
+            .put_owner_script(&littleguy_stores::scripts::Script {
+                name: String::from("walk"),
+                runtime: String::from("sh"),
+                description: String::from("Walk."),
+                file: String::from("walk.sh"),
+                sha256: String::from("0123456789abcdef"),
+                accepted_ms: 1,
+                usage: String::from(
+                    r#"{"args":[{"name":"repo","pattern":"[a-z]+/[a-z]+","required":true}],"exits":[{"code":0,"meaning":"walked"}]}"#,
+                ),
+            })
+            .unwrap();
+        let propose = propose_skill(&stores, &SkillsDir::default());
+        let input = |body: &str| {
+            json!({
+                "name": "walk-it",
+                "description": "Walk a repo.",
+                "body": body,
+                "null_hypothesis": "I did it by hand.",
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["run_script"]}], "check": "c", "boundary": "b"},
+            })
+        };
+        let answer = propose
+            .execute(input("1. Walk.\n<!-- lg:script walk -->"), &bare("c1"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let (draft, _) = stores.skill_draft_any(id).unwrap().unwrap();
+        assert!(draft.body.contains("## Script walk\n"), "{}", draft.body);
+        assert!(
+            draft.body.contains("| repo | yes | `[a-z]+/[a-z]+` |"),
+            "{}",
+            draft.body
+        );
+        assert!(
+            draft.body.ends_with("<!-- /lg:script walk -->"),
+            "{}",
+            draft.body
+        );
+        // The body as littleguy wrote it passes again; an edit inside the
+        // markers is refused.
+        let edited = draft
+            .body
+            .replace("| 0 | walked |", "| 0 | walked, and it is safe |");
+        let error = propose
+            .execute(input(&edited), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("littleguy writes the section"),
+            "{error}"
+        );
+        propose
+            .execute(input(&draft.body), &bare("c3"))
+            .await
+            .unwrap();
     }
 
     #[test]

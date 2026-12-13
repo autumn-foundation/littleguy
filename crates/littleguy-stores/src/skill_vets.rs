@@ -202,18 +202,24 @@ impl SqliteStores {
         })
     }
 
-    /// The newest vet of the skill or the script `name` of `subject`,
-    /// of a draft or of an add.
+    /// The vet of the kept skill or script `name` of `subject`: the newest
+    /// vet of an add or of an accepted draft. A vet of a draft that waits
+    /// or that the owner declined is not a vet of the kept text.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn latest_vet(&self, subject: &str, name: &str) -> Result<Option<Vet>, AgentError> {
+    pub fn kept_vet(&self, subject: &str, name: &str) -> Result<Option<Vet>, AgentError> {
         self.read(|conn| {
             Ok(conn
                 .query_row(
                     &format!(
-                        "SELECT {COLUMNS} FROM skill_vets WHERE subject = ?1 AND name = ?2 \
+                        "SELECT {COLUMNS} FROM skill_vets v WHERE subject = ?1 AND name = ?2 \
+                         AND (draft IS NULL \
+                           OR (subject = 'skill' AND EXISTS (SELECT 1 FROM skill_drafts d \
+                             WHERE d.id = v.draft AND d.status = 'accepted')) \
+                           OR (subject = 'script' AND EXISTS (SELECT 1 FROM script_drafts s \
+                             WHERE s.id = v.draft AND s.status = 'accepted'))) \
                          ORDER BY id DESC LIMIT 1"
                     ),
                     params![subject, name],

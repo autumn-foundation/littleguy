@@ -875,7 +875,7 @@ fn listing(
     for skill in found.skills {
         let vet = match stores {
             Some(stores) => stores
-                .latest_vet(littleguy_stores::skill_vets::SKILL, &skill.name)?
+                .kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name)?
                 .map(vet_entry),
             None => None,
         };

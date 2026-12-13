@@ -733,4 +733,64 @@ mod tests {
             "a vet of the old text records nothing"
         );
     }
+
+    /// The vet of a kept script is the vet of its accepted text. A
+    /// revision that waits or that the owner declined never hides it.
+    #[test]
+    fn a_kept_script_keeps_the_vet_of_its_accepted_text() {
+        use crate::skill_vets::{NewVet, SCRIPT};
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let vet = |draft: i64, verdict: &'static str| NewVet {
+            subject: SCRIPT,
+            name: "walk",
+            draft: Some(draft),
+            digest: "d",
+            verdict,
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model: "m",
+            usage: None,
+            at_ms: 1,
+        };
+        let first = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        stores.add_vet(&vet(first, "flag")).unwrap();
+        assert_eq!(
+            stores.kept_vet(SCRIPT, "walk").unwrap(),
+            None,
+            "a waiting draft is not kept"
+        );
+        let script = Script {
+            name: String::from("walk"),
+            runtime: String::from("sh"),
+            description: String::from("d"),
+            file: String::from("walk.sh"),
+            sha256: String::from("ab"),
+            accepted_ms: 2,
+            usage: String::new(),
+        };
+        assert!(stores.accept_script_draft(first, &script).unwrap());
+        let revision = stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 3)
+            .unwrap();
+        stores.add_vet(&vet(revision, "clear")).unwrap();
+        let kept =
+            |stores: &SqliteStores| stores.kept_vet(SCRIPT, "walk").unwrap().unwrap().verdict;
+        assert_eq!(kept(&stores), "flag", "a waiting revision hides nothing");
+        assert!(stores.decline_script_draft(revision).unwrap());
+        assert_eq!(kept(&stores), "flag", "a declined revision hides nothing");
+        stores
+            .add_vet(&NewVet {
+                draft: None,
+                ..vet(0, "note")
+            })
+            .unwrap();
+        assert_eq!(
+            kept(&stores),
+            "note",
+            "an add of the owner replaces the text"
+        );
+    }
 }

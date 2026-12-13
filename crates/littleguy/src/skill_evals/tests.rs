@@ -1012,7 +1012,7 @@ async fn a_pass_vets_script_drafts_and_added_texts_once() {
     assert_eq!(idle, Pass::Idle, "no eval run waits");
     let vet = stores.draft_vet(SCRIPT, id).unwrap().unwrap();
     assert_eq!(vet.verdict, "note");
-    let added = stores.latest_vet(SKILL, "deploy").unwrap().unwrap();
+    let added = stores.kept_vet(SKILL, "deploy").unwrap().unwrap();
     assert_eq!((added.verdict.as_str(), added.draft), ("note", None));
     assert_eq!(
         stores.next_queued_vet().unwrap(),

@@ -538,7 +538,7 @@ impl Scripts {
     fn kept_vet_entry(&self, name: &str) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
         Ok(self
             .stores
-            .latest_vet(littleguy_stores::skill_vets::SCRIPT, name)?
+            .kept_vet(littleguy_stores::skill_vets::SCRIPT, name)?
             .map(crate::skill_vet::vet_entry))
     }
 

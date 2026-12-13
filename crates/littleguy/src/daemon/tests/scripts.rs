@@ -422,7 +422,7 @@ async fn a_flagged_script_waits_for_the_owner_who_names_each_flag() {
         Some("flag"),
         "the kept script shows its vet"
     );
-    let kept = stores.latest_vet(SCRIPT, "walk-repo").unwrap().unwrap();
+    let kept = stores.kept_vet(SCRIPT, "walk-repo").unwrap().unwrap();
     assert_eq!((kept.id, kept.owner.as_deref()), (vet, Some("cleared")));
 }
 

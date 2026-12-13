@@ -293,6 +293,10 @@ pub fn sweep(
     let idle = asked == Some(SweepScope::Idle);
     folders.sort_by_key(|folder| (folder.kind == FolderKind::Cache, folder.last_used_ms));
     let building = builders();
+    // Only a folder on the measured file system frees its space.
+    let disk_dev = std::fs::metadata(&settings.disk_path)
+        .ok()
+        .map(|meta| meta.dev());
     let mut report = SweepReport {
         started_ms: now_ms,
         asked,
@@ -307,10 +311,13 @@ pub fn sweep(
             FolderKind::Build => (stale_ms, idle, folder.busy || fresh),
             FolderKind::Cache => (u64::MAX, false, folder.busy || fresh || building),
         };
-        let why = pick(busy, idle_ms, stale, short, asked_all);
+        let on_disk =
+            disk_dev.is_some() && std::fs::metadata(path).ok().map(|meta| meta.dev()) == disk_dev;
+        let room = if on_disk { short } else { 0 };
+        let why = pick(busy, idle_ms, stale, room, asked_all);
         if why == Pick::Keep {
             // A busy folder that would go otherwise counts as kept.
-            if busy && pick(false, idle_ms, stale, short, asked_all) != Pick::Keep {
+            if busy && pick(false, idle_ms, stale, room, asked_all) != Pick::Keep {
                 report.kept_busy += 1;
             }
             continue;
@@ -321,7 +328,9 @@ pub fn sweep(
         };
         match outcome {
             Ok(true) => {
-                short = short.saturating_sub(folder.bytes);
+                if on_disk {
+                    short = short.saturating_sub(folder.bytes);
+                }
                 report.freed_bytes = report.freed_bytes.saturating_add(folder.bytes);
                 report.removed.push(Removed {
                     path: folder.path.clone(),
@@ -434,10 +443,12 @@ fn take_locks(path: &Path) -> Option<Vec<File>> {
     Some(taken)
 }
 
-/// Whether a cargo or a rustc process runs on this machine.
+/// Whether a cargo or a rustc process runs on this machine. A machine
+/// with no `/proc`, such as macOS, cannot tell, so it counts as building
+/// and keeps each cache.
 fn builders_run() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
+        return true;
     };
     entries.flatten().any(|entry| {
         entry
@@ -494,10 +505,14 @@ pub fn find_builds(root: &Path, found: &mut Vec<PathBuf>) {
 
 /// The bytes on the disk and the last use of the files under `path`. The
 /// last use is the later of the change and the read of each file, so a
-/// build that cargo only reads stays fresh. A link counts as itself.
+/// build that cargo only reads stays fresh. A symbolic link counts as
+/// itself, and a hard-linked file counts once.
 pub fn size_and_use(path: &Path) -> (u64, i64) {
     let mut bytes = 0_u64;
     let mut last_ms = i64::MIN;
+    // Cargo hard-links each artifact into its profile folder, so a file
+    // with more than one link counts once.
+    let mut linked = std::collections::HashSet::new();
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -507,7 +522,9 @@ pub fn size_and_use(path: &Path) -> (u64, i64) {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.nlink() <= 1 || linked.insert((meta.dev(), meta.ino())) {
+                bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            }
             if meta.is_dir() {
                 stack.push(entry.path());
             } else {

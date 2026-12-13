@@ -415,6 +415,37 @@ fn a_pass_with_the_sweep_off_only_measures() {
 
 #[test]
 fn the_process_scan_reads_this_machine() {
-    // This test runs under cargo, so a builder runs.
-    let _ = builders_run();
+    // This test runs under cargo, and a machine with no `/proc` counts as
+    // building, so either way a builder runs.
+    assert!(builders_run());
+}
+
+#[test]
+fn a_hard_linked_artifact_counts_once() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("app/target");
+    build(&target);
+    let (before, _) = size_and_use(&target);
+    std::fs::hard_link(
+        target.join("debug/deps/libapp.rlib"),
+        target.join("debug/libapp.rlib"),
+    )
+    .unwrap();
+    let (after, _) = size_and_use(&target);
+    assert_eq!(after, before, "the link adds no bytes");
+}
+
+#[test]
+fn a_folder_on_another_disk_goes_only_as_stale() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("app/target");
+    build(&target);
+    let now = now_ms();
+    age(&target, now - DAY_MS);
+    // A disk path that cannot be read matches no folder.
+    let settings = settings(vec![root.path().into()], &root.path().join("gone"));
+    let mut folders = measure(&settings, now);
+    let report = sweep(&settings, low_disk(), &mut folders, None, now, idle_machine);
+    assert_eq!(report.removed, Vec::<Removed>::new());
+    assert!(target.exists());
 }

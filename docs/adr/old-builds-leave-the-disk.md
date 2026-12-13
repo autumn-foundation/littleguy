@@ -29,14 +29,16 @@ a button, not a command to type.
    owner, a pass finds each cargo `target` folder under the project
    checkouts and `[disk] roots`, at most four levels deep. A folder is a
    build when it holds `CACHEDIR.TAG` or `.rustc_info.json`. The pass
-   sums its bytes on the disk and its last use: the later of the change
+   sums its bytes on the disk, with each hard-linked file once, and its
+   last use: the later of the change
    time and the read time of each file. A build that cargo only reads
    stays fresh. The pass also measures `registry/src` and `git/checkouts`
    of the cargo home.
 2. **A sweep removes what nobody uses.** A build that nobody used for
    `stale_days` (7) goes. When less than `low_free_percent` (15) of the
    disk is free, the oldest builds go as well, until `goal_free_percent`
-   (25) is free. A cargo cache goes only for room, after every build,
+   (25) is free. Only a folder on the file system of the measure goes
+   for room, because only it frees that space. A cargo cache goes only for room, after every build,
    because cargo makes it again from its local archive with no network,
    and ages it out on its own.
 3. **A sweep never removes a build in progress.** cargo locks
@@ -44,7 +46,8 @@ a button, not a command to type.
    each of those locks without waiting. A lock that it cannot take keeps
    the folder. The sweep holds the locks while it removes the folder, so
    no build starts in it meanwhile. A cache has no lock that covers a
-   compile, so it stays while any cargo or rustc process runs. A folder
+   compile, so it stays while any cargo or rustc process runs. A machine
+   with no `/proc` cannot tell, so its caches always stay. A folder
    used in the last ten minutes stays too: a job between two cargo calls
    holds no lock.
 4. **Verus proves the decision.** `littleguy_core::build_sweep::pick`

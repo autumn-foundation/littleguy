@@ -317,9 +317,70 @@ pub fn matrix(krate: &Crate) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Runs clippy on every target of each crate with features, for each set
-/// of [`matrix`], with warnings denied. Then runs the tests of each crate
-/// with no features.
+/// One part of the matrix: the jobs whose place in the list, counted
+/// from 1, leaves `index` when divided by `count` (with `count` for 0).
+/// CI runs each part in a job of its own, so no job reaches its time
+/// limit as the features grow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shard {
+    /// The part, from 1 to `count`.
+    pub index: usize,
+    /// How many parts there are.
+    pub count: usize,
+}
+
+impl Shard {
+    /// Whether the job at `place`, counted from 0, belongs to this part.
+    #[must_use]
+    pub const fn takes(self, place: usize) -> bool {
+        place % self.count == self.index - 1
+    }
+}
+
+impl std::str::FromStr for Shard {
+    type Err = String;
+
+    /// Reads `K/N`, such as `2/3`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let wrong = || format!("a shard is K/N with 1 <= K <= N, such as 2/3, not {text:?}");
+        let (index, count) = text.split_once('/').ok_or_else(wrong)?;
+        let index: usize = index.trim().parse().map_err(|_| wrong())?;
+        let count: usize = count.trim().parse().map_err(|_| wrong())?;
+        if index == 0 || index > count {
+            return Err(wrong());
+        }
+        Ok(Self { index, count })
+    }
+}
+
+/// One job of the matrix: clippy on one feature set of a crate, or the
+/// tests of a crate with no features.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// Clippy on every target of the crate, with this feature set.
+    Clippy(String, Vec<String>),
+    /// The tests of the crate, with no features.
+    Test(String),
+}
+
+/// Every job of the matrix of `crates`, in order: for each crate, clippy
+/// on each set of [`matrix`], then its tests.
+#[must_use]
+pub fn jobs(crates: &[Crate]) -> Vec<Job> {
+    crates
+        .iter()
+        .flat_map(|krate| {
+            matrix(krate)
+                .into_iter()
+                .map(|set| Job::Clippy(krate.name.clone(), set))
+                .chain(std::iter::once(Job::Test(krate.name.clone())))
+        })
+        .collect()
+}
+
+/// Runs the jobs of the part `shard` of the matrix: clippy on every target
+/// of each crate with features, for each set of [`matrix`], with warnings
+/// denied, and the tests of each crate with no features.
 ///
 /// Each feature set builds its own copy of the dependencies, so the matrix
 /// fills a disk fast. It builds without debug info and without incremental
@@ -327,29 +388,23 @@ pub fn matrix(krate: &Crate) -> Vec<Vec<String>> {
 ///
 /// # Errors
 ///
-/// Returns an error at the first set that fails.
-pub fn check(root: &Path) -> Result<()> {
+/// Returns an error at the first job that fails.
+pub fn check(root: &Path, shard: Shard) -> Result<()> {
     let crates = workspace(root)?;
-    for krate in &crates {
-        for set in matrix(krate) {
-            sh::cargo()
-                .args(["clippy", "--locked", "--all-targets", "-p", &krate.name])
-                .args(&set)
-                .args(["--", "-D", "warnings"])
-                .env(LEAN[0].0, LEAN[0].1)
-                .env(LEAN[1].0, LEAN[1].1)
-                .dir(root)
-                .echo()
-                .run()?;
+    for (place, job) in jobs(&crates).into_iter().enumerate() {
+        if !shard.takes(place) {
+            continue;
         }
-        sh::cargo()
-            .args([
-                "test",
-                "--locked",
-                "-p",
-                &krate.name,
-                "--no-default-features",
-            ])
+        let command = match &job {
+            Job::Clippy(name, set) => sh::cargo()
+                .args(["clippy", "--locked", "--all-targets", "-p", name])
+                .args(set)
+                .args(["--", "-D", "warnings"]),
+            Job::Test(name) => {
+                sh::cargo().args(["test", "--locked", "-p", name, "--no-default-features"])
+            }
+        };
+        command
             .env(LEAN[0].0, LEAN[0].1)
             .env(LEAN[1].0, LEAN[1].1)
             .dir(root)
@@ -377,6 +432,34 @@ mod tests {
                 })
                 .collect(),
             optional: optional.iter().map(|dep| (*dep).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_shards_split_the_jobs_with_none_lost_and_none_twice() {
+        let all = jobs(&sample());
+        // inner: none, web, all, test. outer: none, box, full, web, all, test.
+        assert_eq!(all.len(), 10);
+        let count = 3;
+        let mut seen = vec![0; all.len()];
+        for index in 1..=count {
+            let shard = Shard { index, count };
+            for (place, hits) in seen.iter_mut().enumerate() {
+                if shard.takes(place) {
+                    *hits += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|hits| *hits == 1), "{seen:?}");
+        assert!((0..all.len()).all(|place| Shard { index: 1, count: 1 }.takes(place)));
+        assert_eq!(all.last(), Some(&Job::Test(String::from("outer"))));
+    }
+
+    #[test]
+    fn a_shard_reads_as_k_of_n() {
+        assert_eq!("2/3".parse::<Shard>(), Ok(Shard { index: 2, count: 3 }));
+        for wrong in ["0/3", "4/3", "3", "a/b", "1/0"] {
+            assert!(wrong.parse::<Shard>().is_err(), "{wrong}");
         }
     }
 

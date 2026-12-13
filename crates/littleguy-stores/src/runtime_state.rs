@@ -162,6 +162,52 @@ impl StateReader {
     }
 }
 
+/// Counts the commits of the other connections to the runtime database.
+///
+/// It reads the `data_version` of SQLite over a connection of its own,
+/// which cannot write. A commit of any other connection, such as the one
+/// of the runtime, changes the count. The idle tick reads it before and
+/// after a drive (ADR `a-quiet-tick-replays-nothing`).
+#[derive(Debug)]
+pub struct Commits {
+    db: PathBuf,
+    conn: Option<Connection>,
+}
+
+impl Commits {
+    /// A counter of the commits to `db`. It opens its connection at the
+    /// first count.
+    #[must_use]
+    pub fn new(db: &Path) -> Self {
+        Self {
+            db: db.to_path_buf(),
+            conn: None,
+        }
+    }
+
+    /// The commit count now. Two counts are equal when no other
+    /// connection committed between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read. The next count
+    /// opens a new connection.
+    pub fn count(&mut self) -> Result<i64, AgentError> {
+        if self.conn.is_none() {
+            self.conn = Some(open(&self.db).map_err(|e| read_error(&e))?);
+        }
+        let Some(conn) = &self.conn else {
+            return Err(read_error(&rusqlite::Error::InvalidQuery));
+        };
+        conn.pragma_query_value(None, "data_version", |row| row.get(0))
+            .map_err(|error| {
+                // A failed count starts over on a new connection.
+                self.conn = None;
+                read_error(&error)
+            })
+    }
+}
+
 impl Seen {
     /// Reads the events after the last read, and returns the state.
     fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Result<EntityState, AgentError>> {
@@ -258,6 +304,22 @@ mod tests {
             params![id, state, started_us, error],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_commit_count_moves_only_with_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let mut commits = Commits::new(&db);
+        let first = commits.count().unwrap();
+        assert_eq!(commits.count().unwrap(), first, "a read is no commit");
+        // A write that changes no row commits nothing.
+        conn.execute("DELETE FROM harvest_executions WHERE exec_id = 'none'", [])
+            .unwrap();
+        run(&conn, "r1", "RUNNING", 1, None);
+        let second = commits.count().unwrap();
+        assert_ne!(second, first, "a commit of another connection moves it");
+        assert_eq!(commits.count().unwrap(), second);
     }
 
     #[test]

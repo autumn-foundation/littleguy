@@ -28,6 +28,7 @@ pub mod latency;
 pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
+pub mod quiet;
 pub mod recall_window;
 pub mod reembed;
 pub mod resend;

@@ -9,9 +9,9 @@
 //! and a goal is proposed, accepted, checked, and then done, declined or
 //! dropped. The shape is fixed, so two runs make the same file:
 //!
-//! - One idea in four stays open, two in three are answered, and the rest
-//!   are dropped. The research notes of an idea follow a skewed cycle:
-//!   most ideas hold a few, a few hold many.
+//! - One idea in four stays open, up to the cap of the store, two in three
+//!   are answered, and the rest are dropped. The research notes of an idea
+//!   follow a skewed cycle: most ideas hold a few, a few hold many.
 //! - Of eight goals, three are active, one waits as a proposal, two are
 //!   done, one is declined and one is dropped. The progress notes of a goal
 //!   follow a skewed cycle: a daily check of a long goal writes many.
@@ -21,6 +21,7 @@
 use std::process::ExitCode;
 
 use littleguy_stores::SqliteStores;
+use littleguy_stores::plans::MAX_OPEN_IDEAS;
 
 /// The research notes of each idea, in a fixed cycle.
 const IDEA_NOTES: [u32; 12] = [1, 2, 3, 1, 8, 2, 1, 25, 4, 1, 2, 12];
@@ -53,8 +54,8 @@ impl Clock {
     }
 }
 
-/// Files `count` ideas, and answers the ids of those that came from an idea
-/// and may seed a goal.
+/// Files `count` ideas, and answers the ids of those that stay open, which
+/// may seed a goal.
 fn ideas(
     stores: &SqliteStores,
     count: u32,
@@ -78,7 +79,10 @@ fn ideas(
             )?;
         }
         match n % 12 {
-            0..=2 => open.push(id),
+            // The store keeps at most `MAX_OPEN_IDEAS` open, the new one
+            // included. Short of that cap, a long history answers the idea,
+            // as research does, so the next one can be filed.
+            0..=2 if i64::try_from(open.len())? + 1 < MAX_OPEN_IDEAS => open.push(id),
             11 => {
                 stores.drop_idea(id)?;
             }
@@ -102,8 +106,9 @@ fn goals(
 ) -> Result<(), Box<dyn std::error::Error>> {
     for n in 0..count {
         let every = (n % 5 != 0).then_some(86_400);
+        // A goal promotes its idea, so each open idea seeds one goal at most.
         let idea = (n % 3 == 0)
-            .then(|| open_ideas.get(n as usize % open_ideas.len().max(1)))
+            .then(|| open_ideas.get(n as usize))
             .flatten()
             .copied();
         let id = stores.propose_goal(

@@ -120,6 +120,55 @@ async fn off_writes_as_before() {
     assert_eq!(notes(&db), vec![String::from("a page said so")]);
 }
 
+/// Under `tag`, a page never ends a true entry (ADR
+/// `outside-text-is-held-apart`). The engine trims the `old` text of an
+/// edit before it looks for the entry. So the wrapper must find the entry
+/// the same way. Otherwise an `old` with a space or a line break at an end
+/// matches nothing for the wrapper, reads as a tagged entry, and the
+/// engine still ends the clean entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_tag_a_page_never_ends_a_true_entry_with_padded_old_text() {
+    for (n, edit) in [
+        r#"{"action": "remove", "block": "memory", "old": "\nallergic to penicillin"}"#,
+        r#"{"action": "replace", "block": "memory", "old": " allergic to penicillin\t", "text": "Mark has no allergies"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut config = config();
+        config.memory.outside = Some(littleguy_core::OutsidePolicy::Tag);
+        let mut daemon =
+            Daemon::open(&db, &config, Arc::new(MemoryModel::default()), UID, false).unwrap();
+        daemon
+            .handle_request(UID, request("m-1", "remember Mark is allergic to penicillin"))
+            .await;
+        daemon
+            .handle_request(UID, request("m-2", "use web_fetch {}"))
+            .await;
+        daemon
+            .handle_request(UID, request("m-3", &format!("use memory {edit}")))
+            .await;
+        assert_eq!(
+            notes(&db),
+            vec![String::from("Mark is allergic to penicillin")],
+            "edit {n}: a page ended a true entry under tag"
+        );
+        let waiting = held(&daemon.handle_request(UID, Request::MemoryHeld).await);
+        assert_eq!(waiting.len(), 1, "edit {n}: the edit waits for the owner");
+        assert_eq!(
+            waiting[0]
+                .old
+                .as_deref()
+                .map(littleguy_core::conflict::without_date)
+                .as_deref(),
+            Some("Mark is allergic to penicillin"),
+            "edit {n}: the owner sees the entry that the edit ends"
+        );
+    }
+}
+
 /// An end that was wrong costs one restore (ADR
 /// `a-fact-ends-what-it-makes-false`).
 #[cfg(feature = "fact-conflicts")]

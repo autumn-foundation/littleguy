@@ -30,10 +30,7 @@ const END: &str = "// mirror-end";
 /// holds one, and a body that did would be compared wrongly rather than
 /// passed wrongly: the two sides are cut the same way.
 fn words_of(line: &str) -> impl Iterator<Item = &str> {
-    line.split("//")
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
+    line.split("//").next().unwrap_or("").split_whitespace()
 }
 
 /// The bodies between the markers of `text`, as their words joined by one
@@ -143,7 +140,10 @@ pub fn check(root: &Path) -> Result<()> {
         compared += 1;
     }
     if checked == 0 {
-        bail!("no mirror body under {}: the markers are gone", mirrors.display());
+        bail!(
+            "no mirror body under {}: the markers are gone",
+            mirrors.display()
+        );
     }
     println!("{checked} mirror bodies match, in {compared} files");
     Ok(())
@@ -176,13 +176,19 @@ mod tests {
     #[test]
     fn an_unkeyed_block_is_keyed_by_the_empty_string() {
         let text = "// mirror-begin\nif !enabled {\n// mirror-end\n";
-        assert_eq!(bodies(text).get("").map(String::as_str), Some("if !enabled {"));
+        assert_eq!(
+            bodies(text).get("").map(String::as_str),
+            Some("if !enabled {")
+        );
     }
 
     #[test]
     fn a_mirror_can_live_under_another_name() {
         let text = "// mirror: crates/littleguy-core/src/conflict.rs needs_call\n";
-        assert_eq!(kernel_of(text), Some("crates/littleguy-core/src/conflict.rs"));
+        assert_eq!(
+            kernel_of(text),
+            Some("crates/littleguy-core/src/conflict.rs")
+        );
     }
 
     #[test]

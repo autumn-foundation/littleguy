@@ -434,23 +434,62 @@ pub(super) fn write_draft(
     found: &littleguy_stores::skill_drafts::SkillDraft,
     author: &str,
 ) -> Result<Option<String>> {
+    let body = final_body(dir, stores, found);
+    // The draft body passed the engine at the proposal, but check the body
+    // that lands before a merge retires its sources: a refused write after
+    // the retire would leave the cluster with no skill.
+    if let Err(reason) = skills::check(&skills::Skill {
+        name: found.name.clone(),
+        description: found.description.clone(),
+        body: body.clone(),
+        author: Some(author.to_owned()),
+        category: None,
+        path: dir.join(&found.name).join(skills::SKILL_FILE),
+    }) {
+        return Ok(Some(reason));
+    }
     if let Some(merge) = crate::skill_merge::of(found) {
         if let Some(reason) = crate::skill_merge::changed_since(stores, dir, &merge)? {
             return Ok(Some(reason));
         }
         crate::skill_merge::absorb(dir, stores, &merge, &found.name)?;
     }
-    // A script may have changed since the draft: its sections say what
-    // run_script enforces at the accept.
-    #[cfg(feature = "scripts")]
-    let body = crate::script_docs::fill(&found.body, &|name| {
-        crate::script_docs::doc_of(stores, name)
-    });
-    #[cfg(not(feature = "scripts"))]
-    let body = found.body.clone();
     skills::write(dir, &found.name, &found.description, &body, author)?;
     stores.accept_skill_draft(found.id, jiff::Timestamp::now().as_millisecond())?;
     Ok(None)
+}
+
+/// The body that an accept of `found` writes. A script may have changed
+/// since the draft, so its sections are filled again to say what
+/// `run_script` enforces now. When the filled body would not pass the
+/// engine, such as over its body limit, the body as drafted lands: it
+/// passed at the proposal, and its sections are only older.
+pub(super) fn final_body(
+    dir: &std::path::Path,
+    stores: &littleguy_stores::SqliteStores,
+    found: &littleguy_stores::skill_drafts::SkillDraft,
+) -> String {
+    #[cfg(feature = "scripts")]
+    {
+        let filled = crate::script_docs::fill(&found.body, &|name| {
+            crate::script_docs::doc_of(stores, name)
+        });
+        let fits = skills::check(&skills::Skill {
+            name: found.name.clone(),
+            description: found.description.clone(),
+            body: filled.clone(),
+            author: None,
+            category: None,
+            path: dir.join(&found.name).join(skills::SKILL_FILE),
+        })
+        .is_ok();
+        if fits {
+            return filled;
+        }
+    }
+    #[cfg(not(feature = "scripts"))]
+    let _ = (dir, stores);
+    found.body.clone()
 }
 
 /// Keeps the kept skills of the cluster `digest` apart, so no merge of

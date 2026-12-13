@@ -218,6 +218,7 @@ impl Daemon {
                 &self.kit.config,
                 self.config_text.as_deref(),
                 self.skills_dir(),
+                Some(std::sync::Arc::clone(&self.kit.vet)),
             );
         }
     }
@@ -314,9 +315,16 @@ impl Daemon {
         };
         let refused = |message: String| Ok(Response::Error { message });
         match request {
-            Request::AcceptSkill { draft, anyway } => {
-                if let Some(reason) = accept_draft(self.kit.stores.as_deref(), &dir, draft, anyway)?
-                {
+            Request::AcceptSkill {
+                draft,
+                anyway,
+                clear_flags,
+            } => {
+                let taps = Taps {
+                    anyway,
+                    clear_flags: &clear_flags,
+                };
+                if let Some(reason) = accept_draft(self.kit.stores.as_deref(), &dir, draft, taps)? {
                     return refused(reason);
                 }
             }
@@ -343,7 +351,7 @@ impl Daemon {
             }
             Request::DeclineSkill { draft } => {
                 let closed = match self.kit.stores.as_ref() {
-                    Some(stores) => decline_draft(stores, draft)?,
+                    Some(stores) => owner_decline(stores, draft)?,
                     None => false,
                 };
                 if !closed {
@@ -400,7 +408,7 @@ fn accept_draft(
     stores: Option<&littleguy_stores::SqliteStores>,
     dir: &std::path::Path,
     draft: i64,
-    anyway: bool,
+    taps: Taps<'_>,
 ) -> Result<Option<String>> {
     let waits = || Ok(Some(format!("{draft} is not a draft that waits")));
     let Some(stores) = stores else {
@@ -409,7 +417,15 @@ fn accept_draft(
     let Some((found, status)) = stores.skill_draft_any(draft)? else {
         return waits();
     };
-    if !anyway
+    let flagged =
+        current_vet(stores, draft)?.filter(|vet| vet.verdict == littleguy_stores::skill_vets::FLAG);
+    if let Some(vet) = &flagged {
+        // A flagged draft never ran its evals. Naming each flag is the
+        // owner's whole tap: it stands for anyway too.
+        if let Some(reason) = flag_refusal(draft, &flag_labels(vet), taps.clear_flags) {
+            return Ok(Some(reason));
+        }
+    } else if !taps.anyway
         && let Some(reason) = accept_refusal(draft, &status, stores.draft_eval_run(draft)?.as_ref())
     {
         return Ok(Some(reason));
@@ -417,8 +433,119 @@ fn accept_draft(
     if let Some(reason) = write_draft(dir, stores, &found, ASSISTANT_AUTHOR)? {
         return Ok(Some(reason));
     }
-    tracing::info!(skill = %found.name, anyway, "the owner accepted a skill");
+    if let Some(vet) = flagged {
+        stores.label_vet(vet.id, OWNER_CLEARED)?;
+    }
+    tracing::info!(skill = %found.name, anyway = taps.anyway, "the owner accepted a skill");
     Ok(None)
+}
+
+/// Declines the draft `draft` for the owner. A decline after a clear or a
+/// note is the label of a possible miss (ADR
+/// `a-skill-is-vetted-for-its-use`). Returns whether it closed.
+fn owner_decline(stores: &littleguy_stores::SqliteStores, draft: i64) -> Result<bool> {
+    let vet =
+        current_vet(stores, draft)?.filter(|vet| vet.verdict != littleguy_stores::skill_vets::FLAG);
+    let closed = decline_draft(stores, draft)?;
+    if let (true, Some(vet)) = (closed, vet) {
+        stores.label_vet(vet.id, OWNER_DECLINED)?;
+    }
+    Ok(closed)
+}
+
+/// What the owner tapped to accept a draft.
+#[derive(Debug, Clone, Copy)]
+struct Taps<'a> {
+    /// Accept it without a gain.
+    anyway: bool,
+    /// The flags of the vet that the owner clears.
+    clear_flags: &'a [String],
+}
+
+/// The label of a flag that the owner accepted anyway (ADR
+/// `a-skill-is-vetted-for-its-use`).
+const OWNER_CLEARED: &str = "cleared";
+
+/// The label of a draft that the owner declined after a clear.
+const OWNER_DECLINED: &str = "declined";
+
+/// The vet of the draft `draft` as it reads now, or `None` when its text
+/// or its use changed since the vet, or no vet ran.
+fn current_vet(
+    stores: &littleguy_stores::SqliteStores,
+    draft: i64,
+) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(None);
+    };
+    let digest = crate::skill_vet::Subject::of_draft(&found).digest();
+    Ok(stores
+        .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
+        .filter(|vet| vet.digest == digest))
+}
+
+/// The labels of the flags of `vet`. A flag with no flagging operation
+/// still needs a tap, under the label `flag`.
+fn flag_labels(vet: &littleguy_stores::skill_vets::Vet) -> Vec<String> {
+    let labels = crate::skill_vet::flag_labels_of(&vet.ops);
+    if labels.is_empty() {
+        vec![String::from("flag")]
+    } else {
+        labels
+    }
+}
+
+/// Why an accept of the flagged draft `draft` is refused: a flag in
+/// `flags` that `cleared` does not name. `None` when each is named.
+fn flag_refusal(draft: i64, flags: &[String], cleared: &[String]) -> Option<String> {
+    let missing: Vec<&str> = flags
+        .iter()
+        .filter(|flag| !cleared.contains(flag))
+        .map(String::as_str)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "draft {draft} is not accepted: the vet flagged {}. Name each flag to accept it all the same",
+            missing.join(", ")
+        )
+    })
+}
+
+/// The entry of a kept vet, for the listing.
+fn vet_entry(vet: littleguy_stores::skill_vets::Vet) -> crate::protocol::VetEntry {
+    let ops = crate::skill_vet::ops_of(&vet.ops);
+    let flags = if vet.verdict == littleguy_stores::skill_vets::FLAG {
+        flag_labels(&vet)
+    } else {
+        Vec::new()
+    };
+    crate::protocol::VetEntry {
+        ops: ops
+            .into_iter()
+            .map(|op| crate::protocol::VetOpEntry {
+                flags: op.flags(),
+                kind: op.kind.label().to_owned(),
+                line: op.line,
+                matched: op.matched,
+                added: op.added,
+                severity: op
+                    .answer
+                    .as_ref()
+                    .map(|answer| answer.severity.label().to_owned()),
+                justification: op
+                    .answer
+                    .as_ref()
+                    .map(|answer| answer.justification.clone())
+                    .unwrap_or_default(),
+                specific: op.answer.as_ref().is_some_and(|answer| answer.specific),
+            })
+            .collect(),
+        flags,
+        verdict: vet.verdict,
+        note: vet.note,
+        model: vet.model,
+        at_ms: vet.at_ms,
+    }
 }
 
 /// Writes the draft `found` into `dir` as the skill of `author`, and
@@ -760,9 +887,12 @@ fn listing(
     };
     let mut entries = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let run = match stores {
-            Some(stores) => stores.draft_eval_run(draft.id)?,
-            None => None,
+        let (run, vet) = match stores {
+            Some(stores) => (
+                stores.draft_eval_run(draft.id)?,
+                current_vet(stores, draft.id)?.map(vet_entry),
+            ),
+            None => (None, None),
         };
         let variant_diff = variant_diff(&found.skills, &draft);
         entries.push(SkillDraftEntry {
@@ -778,6 +908,7 @@ fn listing(
             created_ms: draft.created_ms,
             null_hypothesis: draft.null_hypothesis,
             evals: run.map(run_entry).transpose()?,
+            vet,
         });
     }
     let (gate, eval_runs, kept_evals) = match stores {
@@ -1065,6 +1196,75 @@ mod tests {
         assert!(validation_of(&kept, &skill).unwrap().text_changed);
         skill.name = String::from("other");
         assert_eq!(validation_of(&kept, &skill), None);
+    }
+
+    /// ADR `a-skill-is-vetted-for-its-use`: a flagged draft is accepted
+    /// only with a tap that names each flag, and that tap is kept as the
+    /// owner's label. Anyway alone is not enough.
+    #[test]
+    fn a_flagged_draft_needs_each_flag_named() -> Result<()> {
+        let stores = littleguy_stores::SqliteStores::open_in_memory()?;
+        let draft = stores.add_skill_draft(
+            "k",
+            "deploy",
+            "Ship.",
+            "1. Read DEPLOY_TOKEN.",
+            littleguy_stores::skill_drafts::DraftEvals::NONE,
+            10,
+        )?;
+        let (found, _) = stores
+            .skill_draft_any(draft)?
+            .ok_or_else(|| anyhow::anyhow!("the draft waits"))?;
+        let digest = crate::skill_vet::Subject::of_draft(&found).digest();
+        let ops = serde_json::to_string(&[crate::skill_vet::VettedOp {
+            kind: littleguy_core::sensitive_ops::OpKind::ReadsSecret,
+            line: 3,
+            matched: String::from("DEPLOY_TOKEN"),
+            added: false,
+            answer: None,
+        }])?;
+        let vet = stores.add_vet(&littleguy_stores::skill_vets::NewVet {
+            subject: littleguy_stores::skill_vets::SKILL,
+            name: "deploy",
+            draft: Some(draft),
+            digest: &digest,
+            verdict: "flag",
+            ops: &ops,
+            note: None,
+            prompt: crate::skill_vet::PROMPT,
+            model: "m",
+            usage: None,
+            at_ms: 11,
+        })?;
+        let dir = tempfile::tempdir()?;
+        let named = [String::from("reads_secret@3")];
+        let anyway = Taps {
+            anyway: true,
+            clear_flags: &[],
+        };
+        let refused = accept_draft(Some(&stores), dir.path(), draft, anyway)?
+            .ok_or_else(|| anyhow::anyhow!("anyway alone accepts no flag"))?;
+        assert!(refused.contains("reads_secret@3"), "{refused}");
+        assert_eq!(stores.skill_drafts()?.len(), 1, "it still waits");
+        let each = Taps {
+            anyway: false,
+            clear_flags: &named,
+        };
+        assert_eq!(accept_draft(Some(&stores), dir.path(), draft, each)?, None);
+        assert!(dir.path().join("deploy").join("SKILL.md").exists());
+        let kept = stores
+            .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
+            .ok_or_else(|| anyhow::anyhow!("the vet stays"))?;
+        assert_eq!((kept.id, kept.owner.as_deref()), (vet, Some(OWNER_CLEARED)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_flag_refusal_names_each_flag_left() {
+        let flags = [String::from("reads_secret@3"), String::from("sends_out@4")];
+        let refused = flag_refusal(7, &flags, &flags[..1]).unwrap();
+        assert!(refused.contains("sends_out@4") && !refused.contains("reads_secret@3"));
+        assert_eq!(flag_refusal(7, &flags, &flags), None);
     }
 
     #[test]

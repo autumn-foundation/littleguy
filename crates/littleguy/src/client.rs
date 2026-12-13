@@ -596,15 +596,21 @@ fn render_skills(
             .iter()
             .map(|file| format!("does not load: {} ({})", file.path, file.reason)),
     );
-    lines.extend(drafts.iter().map(
-        |draft| match draft.evals.as_ref().map(|run| run.state.as_str()) {
+    lines.extend(drafts.iter().map(|draft| {
+        let line = match draft.evals.as_ref().map(|run| run.state.as_str()) {
             Some(state @ ("queued" | "running")) => {
                 format!("draft {}: {} is measured ({state})", draft.id, draft.name)
             }
             Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
             None => format!("draft {}: {} waits for you", draft.id, draft.name),
-        },
-    ));
+        };
+        // The vet of the draft (ADR `a-skill-is-vetted-for-its-use`).
+        match &draft.vet {
+            Some(vet) if vet.flags.is_empty() => format!("{line} · vet {}", vet.verdict),
+            Some(vet) => format!("{line} · vet {}: {}", vet.verdict, vet.flags.join(", ")),
+            None => line,
+        }
+    }));
     if lines.is_empty() {
         return String::from("no skills yet");
     }
@@ -1541,6 +1547,32 @@ mod tests {
             "{shown}"
         );
         assert!(shown.ends_with("print(1)\n"), "{shown}");
+    }
+
+    /// `lg skills` names the vet of each draft, with each flag.
+    #[test]
+    fn the_skills_listing_names_the_vet_of_each_draft() {
+        let draft = |id: i64, vet: serde_json::Value| {
+            serde_json::from_value::<SkillDraftEntry>(serde_json::json!({
+                "id": id, "name": "tidy", "description": "d", "body": "b",
+                "created_ms": 1, "revises": false, "vet": vet
+            }))
+            .unwrap()
+        };
+        let drafts = [
+            draft(
+                1,
+                serde_json::json!({"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 1}),
+            ),
+            draft(2, serde_json::json!({"verdict": "note", "at_ms": 1})),
+            draft(3, serde_json::Value::Null),
+        ];
+        assert_eq!(
+            render_skills(&[], &[], &drafts, None),
+            "draft 1: tidy waits for you · vet flag: reads_secret@3\n\
+             draft 2: tidy waits for you · vet note\n\
+             draft 3: tidy waits for you"
+        );
     }
 
     /// With the gate, `lg skills` names the model that each skill is

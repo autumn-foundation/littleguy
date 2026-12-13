@@ -595,9 +595,9 @@ async fn spend(
 
 /// The model calls of the eval trials of skills since `since_ms`, one row
 /// per model with ` (skill evals)` after its name, then those of the
-/// prompt optimizer with ` (prompt evals)`. The trials run on the
-/// model of this agent, so their cost is its own (ADR
-/// `a-skill-proves-its-gain`).
+/// prompt optimizer with ` (prompt evals)`, then the vet calls with
+/// ` (skill vet)`. The trials run on the model of this agent, so their
+/// cost is its own (ADR `a-skill-proves-its-gain`).
 #[cfg(all(feature = "self-debug", feature = "skills"))]
 fn trial_spend(
     stores: Option<&littleguy_stores::SqliteStores>,
@@ -635,7 +635,20 @@ fn trial_spend(
         .collect();
     #[cfg(not(feature = "prompt-optimizer"))]
     let prompts = Vec::new();
-    Ok(rows.chain(prompts).collect())
+    // Each vet of a draft is one call, charged to the agent (ADR
+    // `a-skill-is-vetted-for-its-use`).
+    let vets = stores
+        .vet_spend(since_ms)?
+        .into_iter()
+        .map(|row| crate::protocol::ModelSpend {
+            model: format!("{} (skill vet)", row.model),
+            calls: row.calls,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_usd_micros: row.cost_usd_micros,
+            unpriced_calls: row.unpriced,
+        });
+    Ok(rows.chain(prompts).chain(vets).collect())
 }
 
 /// A build without skills runs no eval trials.

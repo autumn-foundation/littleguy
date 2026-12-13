@@ -42,6 +42,7 @@ pub mod sprite_hold;
 pub mod tenant_name;
 pub mod tick_calls;
 pub mod unread;
+pub mod vet_verdict;
 
 verus! {
 

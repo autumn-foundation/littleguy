@@ -41,6 +41,7 @@ pub mod route;
 pub mod run_key;
 pub mod script_name;
 pub mod script_usage;
+pub mod sensitive_ops;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
@@ -51,6 +52,7 @@ pub mod tick_calls;
 pub mod tls;
 pub mod trace_context;
 pub mod unread;
+pub mod vet_verdict;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,

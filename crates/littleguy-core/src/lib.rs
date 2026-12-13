@@ -8,6 +8,7 @@ pub mod ahead;
 pub mod argv;
 pub mod as_of;
 pub mod batch_wait;
+pub mod build_sweep;
 pub mod catalog;
 pub mod clock;
 pub mod code_text;
@@ -55,7 +56,7 @@ pub mod unread;
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
-    CouncilSplit, DiscordConfig, DurabilityConfig, DurabilityOwnership, EditorConfig,
+    CouncilSplit, DiscordConfig, DiskConfig, DurabilityConfig, DurabilityOwnership, EditorConfig,
     EmbeddingsConfig, FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig,
     HeartbeatDelivery, HooksConfig, Integration, JobsConfig, McpServer, McpTransport,
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,

@@ -71,6 +71,9 @@ pub struct View {
     /// Why the AletheiaDB store did not open at start.
     #[cfg(feature = "aletheia")]
     pub(super) memory_down: Option<String>,
+    /// The build sweep (ADR `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    pub(super) disk: Option<Arc<crate::disk::sweep::Disk>>,
 }
 
 impl std::fmt::Debug for View {
@@ -363,6 +366,12 @@ impl View {
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)
             }
+            #[cfg(feature = "disk")]
+            Request::Disk | Request::DiskSweep { .. } => {
+                Ok(super::disk::answer(self.disk.as_ref(), request))
+            }
+            #[cfg(not(feature = "disk"))]
+            Request::Disk | Request::DiskSweep { .. } => Ok(super::disk::answer(request)),
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
             Request::Skills => self.skills_listing(false),

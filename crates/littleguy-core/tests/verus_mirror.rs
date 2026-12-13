@@ -335,3 +335,11 @@ fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/diary.rs",
     )
 }
+
+#[test]
+fn the_build_sweep_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/build_sweep.rs",
+        "formal/verus/src/build_sweep.rs",
+    )
+}

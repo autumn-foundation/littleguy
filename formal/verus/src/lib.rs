@@ -9,6 +9,7 @@ use vstd::prelude::*;
 pub mod addr;
 pub mod ahead;
 pub mod argv;
+pub mod build_sweep;
 pub mod as_of;
 pub mod batch_wait;
 pub mod catalog;

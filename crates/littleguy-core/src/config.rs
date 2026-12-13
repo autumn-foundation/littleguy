@@ -313,6 +313,7 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod disk;
 mod editor;
 mod gate;
 mod jobs;
@@ -325,6 +326,10 @@ mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use disk::{
+    DEFAULT_GOAL_FREE_PERCENT, DEFAULT_LOW_FREE_PERCENT, DEFAULT_STALE_DAYS, DiskConfig,
+    MAX_DISK_ROOTS, MAX_STALE_DAYS,
+};
 pub use editor::EditorConfig;
 pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
@@ -584,6 +589,9 @@ pub enum ConfigError {
     /// The jobs section is not valid.
     #[error("the jobs section is not valid: {0}")]
     Jobs(String),
+    /// The disk section is not valid.
+    #[error("the disk section is not valid: {0}")]
+    Disk(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -3903,6 +3911,9 @@ struct Raw {
     scripts: Option<RawScripts>,
     /// The jobs that run outside a turn, when the config has the section.
     jobs: Option<jobs::RawJobs>,
+    /// The build sweep and the disk report. With no section, the sweep
+    /// runs with the defaults.
+    disk: Option<disk::RawDisk>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -4627,6 +4638,10 @@ pub struct Config {
     /// The jobs that run outside a turn, when the config has the section
     /// (ADR `background-jobs`).
     pub jobs: Option<JobsConfig>,
+    /// The build sweep, when the config has the section (ADR
+    /// `old-builds-leave-the-disk`). With none, the sweep takes the
+    /// defaults.
+    pub disk: Option<DiskConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -4761,6 +4776,7 @@ impl Config {
             sandbox: None,
             scripts: None,
             jobs: None,
+            disk: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -4863,6 +4879,7 @@ impl Config {
             sandbox: sandbox_section,
             scripts: scripts_section,
             jobs: jobs_section,
+            disk: raw.disk.map(disk::disk).transpose()?,
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),

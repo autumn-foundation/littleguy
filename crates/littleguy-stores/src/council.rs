@@ -76,7 +76,8 @@ pub struct Proposal {
     /// The goal title, or the skill name.
     pub title: String,
     /// Why the goal matters, the description and the body of the skill,
-    /// or the runtime, the description and the code of the script.
+    /// or the runtime, the description, the usage and the code of the
+    /// script. A member checks that the usage fits the code.
     pub text: String,
     /// Whether the run that filed it read outside text.
     pub tainted: bool,
@@ -160,6 +161,8 @@ impl SqliteStores {
                    UNION ALL \
                    SELECT 'script', s.id, s.name, \
                           'runtime: ' || s.runtime || char(10) || s.description \
+                          || char(10) || 'usage: ' \
+                          || CASE WHEN s.usage = '' THEN 'not declared' ELSE s.usage END \
                           || char(10) || char(10) || s.code, s.created_ms, m.tainted \
                    FROM script_drafts s JOIN council_marks m ON m.kind = 'script' AND m.item = s.id \
                    WHERE ?3 AND s.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \

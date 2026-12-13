@@ -7,7 +7,7 @@ use littleguy_core::{SandboxApprove, SandboxBackend as BackendKind, SandboxConfi
 use super::*;
 use crate::scripts::testing::EchoBackend;
 
-const PROPOSE: &str = r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Print each argument.", "code": "printf '%s\n' \"$@\"\n"}"#;
+const PROPOSE: &str = r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Print each argument.", "code": "printf '%s\n' \"$@\"\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#;
 
 fn scripts_config(dir: &Path) -> Config {
     let mut config = config();
@@ -270,6 +270,10 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
         model.briefs.lock().unwrap()[0].contains("printf"),
         "a member reads the code"
     );
+    assert!(
+        model.briefs.lock().unwrap()[0].contains(r#"usage: {"args":[{"name":"first""#),
+        "a member reads the usage that an accept enforces"
+    );
     let Response::Scripts {
         scripts, drafts, ..
     } = daemon.handle_request(UID, Request::Scripts).await
@@ -279,7 +283,7 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
     assert_eq!(drafts, []);
     assert_eq!(scripts[0].name, "walk-repo");
     model.accept.store(false, Ordering::SeqCst);
-    let second = r#"use propose_script {"name": "wipe", "runtime": "sh", "description": "Remove a folder.", "code": "rm -rf \"$1\"\n"}"#;
+    let second = r#"use propose_script {"name": "wipe", "runtime": "sh", "description": "Remove a folder.", "code": "rm -rf \"$1\"\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#;
     daemon.handle_request(UID, request("p-2", second)).await;
     daemon.tick().await.unwrap();
     let Response::Scripts {

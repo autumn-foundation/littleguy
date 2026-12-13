@@ -149,6 +149,10 @@ pub const ALL: [Feature; 57] = [
         on: cfg!(feature = "lately"),
     },
     Feature {
+        name: "diary",
+        on: cfg!(feature = "diary"),
+    },
+    Feature {
         name: "clock",
         on: cfg!(feature = "clock"),
     },

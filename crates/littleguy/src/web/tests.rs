@@ -1181,6 +1181,23 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
 }
 
+#[cfg(feature = "diary")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_diary_page_shows_each_day() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/diary").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/diary\"]", 1);
+    let page = rig.client.get("/diary?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#diary", 1);
+    page.assert_selector_count("main#diary tbody tr", 14);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/diary?days=14\"]", 1);
+    let page = rig.client.get("/diary").send().await;
+    page.assert_selector_count("main#diary tbody tr", 7);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
     let rig = rig(&config(false)).await;
@@ -1866,7 +1883,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n"}"#,
+        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -1899,6 +1916,9 @@ async fn the_owner_accepts_a_script_with_the_digest_on_the_scripts_tab() {
     page.assert_selector_count(&format!("#file button[hx-post='{accept_url}']"), 1);
     page.assert_selector_count("#file button[hx-post='/scripts/decline/1']", 1);
     page.assert_selector_count("#file b", 0);
+    page.assert_text_contains("#file .doc", "[first] [second]");
+    page.assert_selector_count("#file .doc table.usage-args tbody tr", 2);
+    page.assert_text_contains("#file .doc table.usage-exits", "printed");
     page.assert_text_contains("#plan-view .runs", "No script has run yet");
 
     rig.client.post(&accept_url).send().await.assert_status(403);
@@ -2035,7 +2055,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   "}"#,
+        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");

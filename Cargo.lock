@@ -4394,6 +4394,7 @@ dependencies = [
  "gungraun",
  "proptest",
  "rcgen",
+ "regex",
  "rustls",
  "schemars 1.2.3",
  "serde",

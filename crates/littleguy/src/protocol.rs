@@ -383,6 +383,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hours: Option<u32>,
     },
+    /// What each of the last `days` local days cost, beside the ticks
+    /// that ran on their own that day (ADR `the-owner-reads-the-diary`).
+    /// It changes nothing. Only the owner may.
+    Diary {
+        /// The days. `None` takes a week. Thirty days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// Search the memory of the assistant by meaning, as its `recall`
     /// tool does, and change nothing (ADR 0061). Only the owner may.
     Recall {
@@ -1026,6 +1034,9 @@ pub struct ScriptDraftEntry {
     pub revises: bool,
     /// When it was drafted, in epoch milliseconds.
     pub created_ms: i64,
+    /// Its declared interface, or `None` for a draft that declares none.
+    #[serde(default)]
+    pub usage: Option<littleguy_core::script_usage::Usage>,
 }
 
 /// A script that the owner accepted (ADR 0046).
@@ -1051,6 +1062,13 @@ pub struct ScriptEntry {
     pub fault: Option<ScriptFault>,
     /// When the owner accepted it, in epoch milliseconds.
     pub accepted_ms: i64,
+    /// Its declared interface, or `None` when it declares none.
+    #[serde(default)]
+    pub usage: Option<littleguy_core::script_usage::Usage>,
+    /// The exit codes that its runs returned since its accept and that
+    /// its usage does not name.
+    #[serde(default)]
+    pub unnamed_exits: Vec<i32>,
 }
 
 /// Why the file of an accepted script does not run (ADR 0046).
@@ -1951,6 +1969,20 @@ pub enum Response {
         /// The newest ticks of the window, newest first.
         ticks: Vec<littleguy_core::lately::Tick>,
     },
+    /// What each local day cost and what ran on its own that day, newest
+    /// first.
+    Diary {
+        /// The time of the diary, in epoch milliseconds.
+        now_ms: i64,
+        /// The IANA zone of the days.
+        zone: String,
+        /// Whether the tick log lost older ticks of the diary. It keeps its
+        /// newest rows only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// Each day, today first.
+        days: Vec<littleguy_core::diary::Day>,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -2638,6 +2670,33 @@ mod tests {
             }],
         };
         let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_diary_request_and_answer_round_trip() {
+        let request = Request::Diary { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"diary"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Diary { days: Some(14) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Diary {
+            now_ms: 1_000,
+            zone: String::from("UTC"),
+            partial: false,
+            days: vec![littleguy_core::diary::Day::new(
+                String::from("Thu 2026-12-10"),
+                0,
+                86_400_000,
+            )],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(
+            !line.contains("partial"),
+            "a whole diary leaves the flag out"
+        );
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

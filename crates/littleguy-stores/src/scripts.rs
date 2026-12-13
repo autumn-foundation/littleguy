@@ -37,6 +37,9 @@ pub struct ScriptDraft {
     pub code: String,
     /// When it was drafted, in epoch milliseconds.
     pub created_ms: i64,
+    /// Its declared interface as JSON, or empty for a draft from before
+    /// ADR `skills-consolidate-before-accept`.
+    pub usage: String,
 }
 
 /// One script that the owner accepted.
@@ -54,6 +57,9 @@ pub struct Script {
     pub sha256: String,
     /// When the owner accepted it, in epoch milliseconds.
     pub accepted_ms: i64,
+    /// Its declared interface as JSON, or empty when it declares none.
+    /// `run_script` checks each call against it.
+    pub usage: String,
 }
 
 /// One row of the run log.
@@ -110,6 +116,7 @@ fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
         description: row.get(3)?,
         code: row.get(4)?,
         created_ms: row.get(5)?,
+        usage: row.get(6)?,
     })
 }
 
@@ -121,11 +128,12 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
         file: row.get(3)?,
         sha256: row.get(4)?,
         accepted_ms: row.get(5)?,
+        usage: row.get(6)?,
     })
 }
 
-const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms";
-const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms";
+const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage";
+const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
 impl SqliteStores {
     /// Stores a draft for the call `key`. Returns its id. A draft with the
@@ -150,7 +158,7 @@ impl SqliteStores {
         if draft.code.trim().is_empty() {
             return Err(refuse("the script has no code"));
         }
-        let code = draft.code.as_str();
+        let (code, usage) = (draft.code.as_str(), draft.usage.as_str());
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -172,8 +180,8 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE script_drafts SET runtime = ?1, description = ?2, code = ?3, \
-                     created_ms = ?4, key = ?5 WHERE id = ?6",
-                    params![runtime, description, code, now_ms, key, id],
+                     created_ms = ?4, key = ?5, usage = ?7 WHERE id = ?6",
+                    params![runtime, description, code, now_ms, key, id, usage],
                 )?;
                 // New code needs a new mark, as for a skill draft: the op
                 // that wrote it may have read a page (ADR 0057).
@@ -194,9 +202,10 @@ impl SqliteStores {
                 ))));
             }
             tx.execute(
-                "INSERT INTO script_drafts (name, runtime, description, code, created_ms, key) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![name, runtime, description, code, now_ms, key],
+                "INSERT INTO script_drafts \
+                 (name, runtime, description, code, created_ms, key, usage) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![name, runtime, description, code, now_ms, key, usage],
             )?;
             Ok(Ok(tx.last_insert_rowid()))
         })?
@@ -268,10 +277,12 @@ impl SqliteStores {
             if closed {
                 tx.execute(
                     "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
-                     draft) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (name) DO UPDATE SET \
+                     draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     ON CONFLICT (name) DO UPDATE SET \
                      runtime = excluded.runtime, description = excluded.description, \
                      file = excluded.file, sha256 = excluded.sha256, \
-                     accepted_ms = excluded.accepted_ms, draft = excluded.draft",
+                     accepted_ms = excluded.accepted_ms, draft = excluded.draft, \
+                     usage = excluded.usage",
                     params![
                         script.name,
                         script.runtime,
@@ -279,7 +290,8 @@ impl SqliteStores {
                         script.file,
                         script.sha256,
                         script.accepted_ms,
-                        id
+                        id,
+                        script.usage
                     ],
                 )?;
             }
@@ -298,17 +310,19 @@ impl SqliteStores {
         self.write(|tx| {
             tx.execute(
                 "INSERT INTO scripts (name, runtime, description, file, sha256, accepted_ms, \
-                 draft) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0) ON CONFLICT (name) DO UPDATE SET \
+                 draft, usage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7) \
+                 ON CONFLICT (name) DO UPDATE SET \
                  runtime = excluded.runtime, description = excluded.description, \
                  file = excluded.file, sha256 = excluded.sha256, \
-                 accepted_ms = excluded.accepted_ms, draft = 0",
+                 accepted_ms = excluded.accepted_ms, draft = 0, usage = excluded.usage",
                 params![
                     script.name,
                     script.runtime,
                     script.description,
                     script.file,
                     script.sha256,
-                    script.accepted_ms
+                    script.accepted_ms,
+                    script.usage
                 ],
             )?;
             Ok(())
@@ -344,6 +358,31 @@ impl SqliteStores {
                     script_of,
                 )
                 .optional()?)
+        })
+    }
+
+    /// The exit codes that runs of the script `name` returned at or after
+    /// `since_ms`, the time of its accept, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn script_exit_codes(&self, name: &str, since_ms: i64) -> Result<Vec<i32>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT outcome FROM script_runs \
+                 WHERE name = ?1 AND at_ms >= ?2 AND outcome LIKE 'exited %'",
+            )?;
+            let rows =
+                statement.query_map(params![name, since_ms], |row| row.get::<_, String>(0))?;
+            let mut codes: Vec<i32> = rows
+                .collect::<rusqlite::Result<Vec<String>>>()?
+                .iter()
+                .filter_map(|outcome| outcome.strip_prefix("exited ")?.parse().ok())
+                .collect();
+            codes.sort_unstable();
+            codes.dedup();
+            Ok(codes)
         })
     }
 
@@ -447,6 +486,7 @@ mod tests {
             description: String::from("Walk a repository."),
             code: code.to_owned(),
             created_ms: 0,
+            usage: String::new(),
         }
     }
 
@@ -458,6 +498,7 @@ mod tests {
             file: format!("{name}.py"),
             sha256: sha.to_owned(),
             accepted_ms: 5,
+            usage: String::new(),
         }
     }
 

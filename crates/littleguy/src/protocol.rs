@@ -612,8 +612,10 @@ pub struct SkillEntry {
     /// An older daemon sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<SkillValidation>,
-    /// The vet of its kept text: the newest vet of an add of the owner or
-    /// zerg, or of an accepted draft (ADR `a-skill-is-vetted-for-its-use`).
+    /// The vet of its kept text: the newest vet of its own digest, from an
+    /// add of the owner or zerg or an accepted draft, or for a skill of the
+    /// assistant the vet of its accepted draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
     /// An add is never refused, so a flag here only asks the owner to read
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1212,8 +1214,9 @@ pub struct ScriptEntry {
     /// its usage does not name.
     #[serde(default)]
     pub unnamed_exits: Vec<i32>,
-    /// The vet of its kept text: the newest vet of an add or of an
-    /// accepted draft (ADR `a-skill-is-vetted-for-its-use`).
+    /// The vet of its kept text: the vet of the draft that it came from,
+    /// or for an add the newest vet of its own digest (ADR
+    /// `a-skill-is-vetted-for-its-use`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vet: Option<VetEntry>,
 }

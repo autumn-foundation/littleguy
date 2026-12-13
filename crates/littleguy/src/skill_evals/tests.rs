@@ -1012,7 +1012,16 @@ async fn a_pass_vets_script_drafts_and_added_texts_once() {
     assert_eq!(idle, Pass::Idle, "no eval run waits");
     let vet = stores.draft_vet(SCRIPT, id).unwrap().unwrap();
     assert_eq!(vet.verdict, "note");
-    let added = stores.kept_vet(SKILL, "deploy").unwrap().unwrap();
+    let digest = crate::skill_vet::Subject {
+        declared_use: String::from("Skill deploy: Ship."),
+        text: String::from("description: Ship.\n\nRead DEPLOY_TOKEN."),
+    }
+    .digest();
+    let kept = littleguy_stores::skill_vets::KeptText {
+        digest: &digest,
+        draft: None,
+    };
+    let added = stores.kept_vet(SKILL, "deploy", &kept).unwrap().unwrap();
     assert_eq!((added.verdict.as_str(), added.draft), ("note", None));
     assert_eq!(
         stores.next_queued_vet().unwrap(),

@@ -26,6 +26,16 @@ pub const FLAG: &str = "flag";
 /// added, unless its draft still waits.
 pub const MAX_VETS: i64 = 1_000;
 
+/// The text that a skill or a script keeps now, as a vet names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptText<'a> {
+    /// The digest of its declared use and its text.
+    pub digest: &'a str,
+    /// The accepted draft that the text came from, when the store records
+    /// it. A script records it. A skill and an add do not.
+    pub draft: Option<i64>,
+}
+
 /// A vet to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewVet<'a> {
@@ -202,27 +212,71 @@ impl SqliteStores {
         })
     }
 
-    /// The vet of the kept skill or script `name` of `subject`: the newest
-    /// vet of an add or of an accepted draft. A vet of a draft that waits
-    /// or that the owner declined is not a vet of the kept text.
+    /// The vet of the kept text `kept` of the skill or script `name` of
+    /// `subject`. A kept text that came from a known draft takes the vet
+    /// of that draft. Any other kept text takes the newest vet of its own
+    /// digest, from an add or an accepted draft. A vet of other text is
+    /// never a vet of the kept text, however new it is.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn kept_vet(&self, subject: &str, name: &str) -> Result<Option<Vet>, AgentError> {
+    pub fn kept_vet(
+        &self,
+        subject: &str,
+        name: &str,
+        kept: &KeptText<'_>,
+    ) -> Result<Option<Vet>, AgentError> {
         self.read(|conn| {
+            if let Some(draft) = kept.draft {
+                return Ok(conn
+                    .query_row(
+                        &format!(
+                            "SELECT {COLUMNS} FROM skill_vets WHERE subject = ?1 AND name = ?2 \
+                             AND draft = ?3 ORDER BY id DESC LIMIT 1"
+                        ),
+                        params![subject, name, draft],
+                        vet_of,
+                    )
+                    .optional()?);
+            }
             Ok(conn
                 .query_row(
                     &format!(
                         "SELECT {COLUMNS} FROM skill_vets v WHERE subject = ?1 AND name = ?2 \
-                         AND (draft IS NULL \
+                         AND digest = ?3 AND (draft IS NULL \
                            OR (subject = 'skill' AND EXISTS (SELECT 1 FROM skill_drafts d \
                              WHERE d.id = v.draft AND d.status = 'accepted')) \
                            OR (subject = 'script' AND EXISTS (SELECT 1 FROM script_drafts s \
                              WHERE s.id = v.draft AND s.status = 'accepted'))) \
                          ORDER BY id DESC LIMIT 1"
                     ),
-                    params![subject, name],
+                    params![subject, name, kept.digest],
+                    vet_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// The newest vet of an accepted skill draft `name`. A kept skill that
+    /// the assistant wrote takes it when no vet holds its digest, since an
+    /// accept fills the script docs of its body (ADR
+    /// `skills-consolidate-before-accept`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_vet(&self, name: &str) -> Result<Option<Vet>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM skill_vets v WHERE subject = ?1 AND name = ?2 \
+                         AND EXISTS (SELECT 1 FROM skill_drafts d \
+                           WHERE d.id = v.draft AND d.status = 'accepted') \
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![SKILL, name],
                     vet_of,
                 )
                 .optional()?)

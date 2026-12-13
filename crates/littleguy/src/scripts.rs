@@ -533,12 +533,31 @@ impl Scripts {
         Ok(None)
     }
 
-    /// The listing entry of the newest vet of the accepted script `name`.
+    /// The listing entry of the vet of the kept text of `script`. A script
+    /// from a draft takes the vet of that draft. An add takes the vet of
+    /// its own text, read from `code`, so an unread file shows no vet.
     #[cfg(feature = "skills")]
-    fn kept_vet_entry(&self, name: &str) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+    fn kept_vet_entry(
+        &self,
+        script: &Script,
+        code: Option<&str>,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        let draft = self.stores.kept_script_draft(&script.name)?;
+        let digest = match (draft, code) {
+            (Some(_), _) => String::new(),
+            (None, Some(code)) => {
+                crate::skill_vet::Subject::of_script(&script.name, "", &script.description, code)
+                    .digest()
+            }
+            (None, None) => return Ok(None),
+        };
+        let kept = littleguy_stores::skill_vets::KeptText {
+            digest: &digest,
+            draft,
+        };
         Ok(self
             .stores
-            .kept_vet(littleguy_stores::skill_vets::SCRIPT, name)?
+            .kept_vet(littleguy_stores::skill_vets::SCRIPT, &script.name, &kept)?
             .map(crate::skill_vet::vet_entry))
     }
 
@@ -551,7 +570,8 @@ impl Scripts {
     )]
     const fn kept_vet_entry(
         &self,
-        _name: &str,
+        _script: &Script,
+        _code: Option<&str>,
     ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
         Ok(None)
     }
@@ -588,7 +608,6 @@ impl Scripts {
         let scripts = scripts
             .into_iter()
             .map(|script| {
-                let vet = self.kept_vet_entry(&script.name)?;
                 let path = dir.as_ref().map(|dir| dir.join(&script.file));
                 // The tab shows a changed file too, so read it apart from the pin.
                 let (code, fault) = match &dir {
@@ -603,6 +622,7 @@ impl Scripts {
                     }
                     None => (None, Some(ScriptFault::NoFolder)),
                 };
+                let vet = self.kept_vet_entry(&script, code.as_deref())?;
                 let usage = usage_of(&script.usage).ok().flatten();
                 let unnamed_exits = self.unnamed_exits(&script, usage.as_ref());
                 Ok(ScriptEntry {

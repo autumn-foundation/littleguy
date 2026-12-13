@@ -204,9 +204,13 @@ Step 2 for scripts and adds (2026-12-13):
 - An `add_skill` or an `add_script` of the owner or zerg goes into the
   `vet_queue` table with its use and its text. The next pass vets it and
   keeps the vet with no draft. It is never refused. The Skills and Scripts
-  tabs show the vet of each kept text, with no accept form: the newest vet
-  of an add or of an accepted draft. A revision that waits or that the
-  owner declined never hides it.
+  tabs show the vet of each kept text, with no accept form. A script from
+  a draft shows the vet of that draft, as its row names the draft. Any
+  other kept text shows the newest vet of its own digest. A skill of the
+  assistant falls back to the vet of its accepted draft, since an accept
+  fills its script docs. A newer vet of other text never hides it: not a
+  waiting or declined revision, and not an add that a later accept
+  replaced. A kept text with no vet of its own shows none.
 
 Left for the next steps: the two rates, the chain check and
 `lg skills vet --all --dry-run`.

@@ -390,6 +390,25 @@ impl SqliteStores {
         })
     }
 
+    /// The accepted draft that the kept script `name` came from, or `None`
+    /// for an add of the owner or zerg or no script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_script_draft(&self, name: &str) -> Result<Option<i64>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT NULLIF(draft, 0) FROM scripts WHERE name = ?1",
+                    params![name],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
     /// The accepted script `name`, if any.
     ///
     /// # Errors
@@ -734,17 +753,18 @@ mod tests {
         );
     }
 
-    /// The vet of a kept script is the vet of its accepted text. A
-    /// revision that waits or that the owner declined never hides it.
+    /// The vet of a kept script is the vet of its installed text. A
+    /// revision that waits or that the owner declined never hides it, and
+    /// a newer vet of an add never hides a draft accepted over the add.
     #[test]
-    fn a_kept_script_keeps_the_vet_of_its_accepted_text() {
-        use crate::skill_vets::{NewVet, SCRIPT};
+    fn a_kept_script_keeps_the_vet_of_its_installed_text() {
+        use crate::skill_vets::{KeptText, NewVet, SCRIPT};
         let stores = SqliteStores::open_in_memory().unwrap();
-        let vet = |draft: i64, verdict: &'static str| NewVet {
+        let vet = |draft: Option<i64>, digest: &'static str, verdict: &'static str| NewVet {
             subject: SCRIPT,
             name: "walk",
-            draft: Some(draft),
-            digest: "d",
+            draft,
+            digest,
             verdict,
             ops: "[]",
             note: None,
@@ -753,44 +773,61 @@ mod tests {
             usage: None,
             at_ms: 1,
         };
-        let first = stores
-            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
-            .unwrap();
-        stores.add_vet(&vet(first, "flag")).unwrap();
-        assert_eq!(
-            stores.kept_vet(SCRIPT, "walk").unwrap(),
-            None,
-            "a waiting draft is not kept"
-        );
-        let script = Script {
+        let kept = |stores: &SqliteStores, digest: &str| {
+            let draft = stores.kept_script_draft("walk").unwrap();
+            stores
+                .kept_vet(SCRIPT, "walk", &KeptText { digest, draft })
+                .unwrap()
+                .map(|vet| vet.verdict)
+        };
+        let script = |accepted_ms: i64| Script {
             name: String::from("walk"),
             runtime: String::from("sh"),
             description: String::from("d"),
             file: String::from("walk.sh"),
             sha256: String::from("ab"),
-            accepted_ms: 2,
+            accepted_ms,
             usage: String::new(),
         };
-        assert!(stores.accept_script_draft(first, &script).unwrap());
+        let first = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        stores.add_vet(&vet(Some(first), "d1", "flag")).unwrap();
+        assert_eq!(kept(&stores, "d1"), None, "a waiting draft is not kept");
+        assert!(stores.accept_script_draft(first, &script(2)).unwrap());
+        assert_eq!(kept(&stores, "d1").as_deref(), Some("flag"));
         let revision = stores
             .add_script_draft("k2", &draft("walk", "echo 2"), 3)
             .unwrap();
-        stores.add_vet(&vet(revision, "clear")).unwrap();
-        let kept =
-            |stores: &SqliteStores| stores.kept_vet(SCRIPT, "walk").unwrap().unwrap().verdict;
-        assert_eq!(kept(&stores), "flag", "a waiting revision hides nothing");
-        assert!(stores.decline_script_draft(revision).unwrap());
-        assert_eq!(kept(&stores), "flag", "a declined revision hides nothing");
-        stores
-            .add_vet(&NewVet {
-                draft: None,
-                ..vet(0, "note")
-            })
-            .unwrap();
+        stores.add_vet(&vet(Some(revision), "d2", "clear")).unwrap();
         assert_eq!(
-            kept(&stores),
-            "note",
-            "an add of the owner replaces the text"
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a waiting revision hides nothing"
+        );
+        assert!(stores.decline_script_draft(revision).unwrap());
+        assert_eq!(
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a declined revision hides nothing"
+        );
+
+        // A flagged draft waits while the owner adds a clear text.
+        let flagged = stores
+            .add_script_draft("k3", &draft("walk", "echo 3"), 4)
+            .unwrap();
+        stores.add_vet(&vet(Some(flagged), "d3", "flag")).unwrap();
+        stores.put_owner_script(&script(5)).unwrap();
+        assert_eq!(kept(&stores, "add"), None, "the add waits for its vet");
+        stores.add_vet(&vet(None, "add", "clear")).unwrap();
+        assert_eq!(kept(&stores, "add").as_deref(), Some("clear"));
+
+        // The owner then accepts the flagged draft over the add.
+        assert!(stores.accept_script_draft(flagged, &script(6)).unwrap());
+        assert_eq!(
+            kept(&stores, "d3").as_deref(),
+            Some("flag"),
+            "the installed draft shows its own vet, not the newer add"
         );
     }
 }

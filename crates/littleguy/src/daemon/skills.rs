@@ -874,9 +874,7 @@ fn listing(
     let mut skills = Vec::with_capacity(found.skills.len());
     for skill in found.skills {
         let vet = match stores {
-            Some(stores) => stores
-                .kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name)?
-                .map(vet_entry),
+            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
             None => None,
         };
         skills.push(SkillEntry {
@@ -927,6 +925,30 @@ fn eval_gate(
         finished,
         model: stores.skill_evals_meta(crate::skill_evals::MODEL_KEY)?,
     })
+}
+
+/// The vet of the kept text of `skill`: the vet of its own digest, or,
+/// for a skill of the assistant, the vet of its accepted draft. An accept
+/// fills the script docs of a body, so that text can differ from the
+/// vetted draft. A skill of the owner whose text has no vet yet shows none
+/// (ADR `a-skill-is-vetted-for-its-use`).
+fn kept_skill_vet(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
+    let digest =
+        crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body).digest();
+    let kept = littleguy_stores::skill_vets::KeptText {
+        digest: &digest,
+        draft: None,
+    };
+    if let Some(vet) = stores.kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name, &kept)? {
+        return Ok(Some(vet));
+    }
+    if skill.author.as_deref() == Some(ASSISTANT_AUTHOR) {
+        return Ok(stores.accepted_skill_vet(&skill.name)?);
+    }
+    Ok(None)
 }
 
 /// The validation of the kept `skill` among `kept`, if a run showed its

@@ -422,7 +422,12 @@ async fn a_flagged_script_waits_for_the_owner_who_names_each_flag() {
         Some("flag"),
         "the kept script shows its vet"
     );
-    let kept = stores.kept_vet(SCRIPT, "walk-repo").unwrap().unwrap();
+    let draft = stores.kept_script_draft("walk-repo").unwrap();
+    let kept = littleguy_stores::skill_vets::KeptText { digest: "", draft };
+    let kept = stores
+        .kept_vet(SCRIPT, "walk-repo", &kept)
+        .unwrap()
+        .unwrap();
     assert_eq!((kept.id, kept.owner.as_deref()), (vet, Some("cleared")));
 }
 
@@ -458,6 +463,45 @@ async fn an_added_script_waits_for_its_vet_and_is_never_refused() {
         ("script", "leak")
     );
     assert!(queued.text.contains("$API_KEY"));
+    let listed = |scripts: &[crate::protocol::ScriptEntry]| {
+        scripts[0].vet.as_ref().map(|vet| vet.verdict.clone())
+    };
+    let Response::Scripts { scripts, .. } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("no listing");
+    };
+    assert_eq!(listed(&scripts), None, "the add waits for its vet");
+
+    // The vet of the queued text is the vet of the installed add.
+    let digest = crate::skill_vet::Subject {
+        declared_use: queued.declared_use.clone(),
+        text: queued.text.clone(),
+    }
+    .digest();
+    let stores = daemon.kit.stores.as_ref().unwrap();
+    stores
+        .finish_queued_vet(
+            queued.id,
+            &littleguy_stores::skill_vets::NewVet {
+                subject: littleguy_stores::skill_vets::SCRIPT,
+                name: "leak",
+                draft: None,
+                digest: &digest,
+                verdict: "flag",
+                ops: "[]",
+                note: None,
+                prompt: crate::skill_vet::PROMPT,
+                model: "m",
+                usage: None,
+                at_ms: 1,
+            },
+        )
+        .unwrap();
+    let Response::Scripts { scripts, .. } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("no listing");
+    };
+    assert_eq!(listed(&scripts).as_deref(), Some("flag"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -270,6 +270,10 @@ async fn the_council_accepts_a_clean_script_and_declines_the_next() {
         model.briefs.lock().unwrap()[0].contains("printf"),
         "a member reads the code"
     );
+    assert!(
+        model.briefs.lock().unwrap()[0].contains(r#"usage: {"args":[{"name":"first""#),
+        "a member reads the usage that an accept enforces"
+    );
     let Response::Scripts {
         scripts, drafts, ..
     } = daemon.handle_request(UID, Request::Scripts).await

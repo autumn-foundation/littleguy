@@ -2960,3 +2960,28 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     let page = super::pages::consolidation_doc(&empty).into_string();
     assert!(page.contains("No two skills overlap enough"));
 }
+
+/// The eval log shows the two owner-label rates of the vet apart, for
+/// each prompt version (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+#[test]
+fn the_eval_log_shows_the_two_vet_rates_apart() {
+    let gate = serde_json::from_value::<crate::protocol::EvalGate>(serde_json::json!({
+        "on": true, "trials": 5, "margin": 200, "trials_today": 0, "daily_trials": 60,
+        "fired": 0, "finished": 0,
+        "vet_labels": [{"prompt": "vet-1", "flags": 4, "cleared": 1, "passed": 9, "declined": 2}]
+    }))
+    .unwrap();
+    let page = super::pages::eval_log_doc(&gate, &[]).into_string();
+    assert!(page.contains("<code>vet-1</code>"), "{page}");
+    assert!(page.contains("1 of 4") && page.contains("2 of 9"));
+    let none = crate::protocol::EvalGate {
+        vet_labels: Vec::new(),
+        ..gate
+    };
+    assert!(
+        !super::pages::eval_log_doc(&none, &[])
+            .into_string()
+            .contains("vet-labels")
+    );
+}

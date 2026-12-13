@@ -143,6 +143,25 @@ pub struct QueuedVet {
 /// which an owner can vet again later.
 pub const MAX_QUEUED: i64 = 100;
 
+/// The owner labels of one version of the vet prompt (ADR
+/// `a-skill-is-vetted-for-its-use`). Each draft counts once, by its newest
+/// vet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VetLabels {
+    /// The version of the vet prompt.
+    pub prompt: String,
+    /// The drafts whose vet flagged.
+    pub flags: u32,
+    /// The flagged drafts that the owner accepted all the same: false
+    /// positives, the context failure.
+    pub cleared: u32,
+    /// The drafts whose vet cleared or noted.
+    pub passed: u32,
+    /// The passed drafts that the owner declined: possible misses, the
+    /// dismissal failure.
+    pub declined: u32,
+}
+
 /// A count as an SQLite integer.
 fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -371,6 +390,36 @@ impl SqliteStores {
                 "UPDATE skill_vets SET owner = ?2 WHERE id = ?1",
                 params![id, owner],
             )? == 1)
+        })
+    }
+
+    /// The owner labels of each version of the vet prompt, the newest
+    /// version first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn vet_labels(&self) -> Result<Vec<VetLabels>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT prompt, SUM(verdict = 'flag'), \
+                 SUM(verdict = 'flag' AND COALESCE(owner, '') = 'cleared'), SUM(verdict <> 'flag'), \
+                 SUM(verdict <> 'flag' AND COALESCE(owner, '') = 'declined') FROM skill_vets \
+                 WHERE id IN (SELECT MAX(id) FROM skill_vets WHERE draft IS NOT NULL \
+                   GROUP BY subject, draft) \
+                 GROUP BY prompt ORDER BY MAX(id) DESC",
+            )?;
+            let rows = statement.query_map([], |row| {
+                let n = |i: usize| row.get::<_, i64>(i).map(|n| u32::try_from(n).unwrap_or(0));
+                Ok(VetLabels {
+                    prompt: row.get(0)?,
+                    flags: n(1)?,
+                    cleared: n(2)?,
+                    passed: n(3)?,
+                    declined: n(4)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

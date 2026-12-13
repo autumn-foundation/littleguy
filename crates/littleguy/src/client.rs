@@ -473,7 +473,10 @@ pub fn render(response: &Response) -> (String, bool) {
             drafts,
             gate,
             ..
-        } => (render_skills(skills, invalid, drafts, gate.as_ref()), true),
+        } => (
+            render_skills(skills, invalid, drafts, gate.as_deref()),
+            true,
+        ),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -613,8 +616,14 @@ fn render_skills(
         format!("{line}{}", vet_words(draft.vet.as_ref()))
     }));
     if lines.is_empty() {
-        return String::from("no skills yet");
+        lines.push(String::from("no skills yet"));
     }
+    // The owner labels of the vet (ADR `a-skill-is-vetted-for-its-use`).
+    lines.extend(
+        gate.into_iter()
+            .flat_map(|gate| &gate.vet_labels)
+            .map(|labels| format!("vet {}", labels.words())),
+    );
     lines.join("\n")
 }
 
@@ -1661,6 +1670,7 @@ mod tests {
             fired: 0,
             finished: 0,
             model: Some(String::from("m2")),
+            vet_labels: Vec::new(),
         };
         assert_eq!(
             render_skills(std::slice::from_ref(&skill), &[], &[], Some(&gate)),
@@ -1669,6 +1679,20 @@ mod tests {
         assert_eq!(
             render_skills(std::slice::from_ref(&skill), &[], &[], None),
             "deploy: Ship."
+        );
+        let labelled = crate::protocol::EvalGate {
+            vet_labels: vec![crate::protocol::VetLabelsEntry {
+                prompt: String::from("vet-1"),
+                flags: 4,
+                cleared: 1,
+                passed: 9,
+                declined: 0,
+            }],
+            ..gate
+        };
+        assert_eq!(
+            render_skills(&[], &[], &[], Some(&labelled)),
+            "no skills yet\nvet vet-1: the owner cleared 1 of 4 flags, and declined 0 of 9 passed drafts"
         );
     }
 

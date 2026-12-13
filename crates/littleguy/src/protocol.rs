@@ -886,6 +886,39 @@ pub struct EvalGate {
     /// daemon sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner labels of each version of the vet prompt, the newest
+    /// first (ADR `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The owner labels of one version of the vet prompt. The two rates stay
+/// apart, because they have different causes and costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetLabelsEntry {
+    /// The version of the vet prompt, such as `vet-1`.
+    pub prompt: String,
+    /// The drafts whose vet flagged.
+    pub flags: u32,
+    /// The flagged drafts that the owner accepted all the same: false
+    /// positives.
+    pub cleared: u32,
+    /// The drafts whose vet cleared or noted.
+    pub passed: u32,
+    /// The passed drafts that the owner declined: possible misses.
+    pub declined: u32,
+}
+
+impl VetLabelsEntry {
+    /// The two rates in words, such as `vet-1: the owner cleared 1 of 4
+    /// flags, and declined 0 of 9 passed drafts`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!(
+            "{}: the owner cleared {} of {} flags, and declined {} of {} passed drafts",
+            self.prompt, self.cleared, self.flags, self.declined, self.passed
+        )
+    }
 }
 
 /// A skill that the assistant drafted, which waits for the owner.
@@ -2197,7 +2230,7 @@ pub enum Response {
         drafts: Vec<SkillDraftEntry>,
         /// How the gate stands, when this build has it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        gate: Option<EvalGate>,
+        gate: Option<Box<EvalGate>>,
         /// The newest eval runs, newest first: the log of the gate.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         eval_runs: Vec<EvalRunEntry>,

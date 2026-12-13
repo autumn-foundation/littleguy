@@ -212,5 +212,13 @@ Step 2 for scripts and adds (2026-12-13):
   waiting or declined revision, and not an add that a later accept
   replaced. A kept text with no vet of its own shows none.
 
-Left for the next steps: the two rates, the chain check and
-`lg skills vet --all --dry-run`.
+Step 3, the two rates (2026-12-13):
+
+- `vet_labels` counts each draft once, by its newest vet, apart for each
+  prompt version: the flags and the flags that the owner cleared, and the
+  passed drafts (clear or note) and the passed drafts that the owner
+  declined. A vet of an add has no draft, so it never counts.
+- The eval log of the Skills tab shows both rates in one table, one row per
+  prompt version. `lg skills` ends with one `vet` line per version.
+
+Left for the next step: the chain check and `lg skills vet --all --dry-run`.

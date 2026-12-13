@@ -134,3 +134,84 @@ async fn a_check_with_another_run_polls() {
         .unwrap();
     assert_eq!(daemon.poll_plan().unwrap(), Poll::Needed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_tick_replays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    // The first tick commits after its drive, so the second tick drives
+    // once more. From then on nothing commits.
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let drives = daemon.idle_drives;
+    // Nothing commits and nothing falls due, so the run blocks where it
+    // blocked. The ticks reuse that wait.
+    for second in 1..=3 {
+        clock.set(&format!("2026-11-14T12:00:0{second}Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(daemon.idle_drives, drives, "a quiet tick drives nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_after_a_message_drives_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let Response::Reply { text, .. } = daemon
+        .handle_request(UID, request("r-2", "and coffee"))
+        .await
+    else {
+        panic!("no reply");
+    };
+    assert!(text.contains("and coffee"));
+    let drives = daemon.idle_drives;
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.idle_drives, drives + 1, "the op committed");
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.idle_drives, drives + 1, "and then it is quiet");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_another_connection_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    let drives = daemon.idle_drives;
+    let other = rusqlite::Connection::open(dir.path().join("lg.db")).unwrap();
+    other
+        .execute_batch("CREATE TABLE elsewhere (n INTEGER); INSERT INTO elsewhere VALUES (1);")
+        .unwrap();
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.idle_drives, drives + 1, "a commit leads to a drive");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_without_a_drive_reaches_the_run_at_the_next_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    // An op that arrives as a bare signal, with no drive after it, as a
+    // send from beside the loop would leave it.
+    let op = autumn_harvest_agent::AgentOp::message_with_id("and cocoa", "r-2");
+    sqlite::send(&mut daemon.rt, daemon.routing.assistant(), &op, Some("r-2")).unwrap();
+    let drives = daemon.idle_drives;
+    daemon.tick().await.unwrap();
+    assert_eq!(
+        daemon.idle_drives,
+        drives + 1,
+        "the signal leads to a drive"
+    );
+    let state = sqlite::state(&daemon.rt, daemon.routing.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let said = serde_json::to_string(&state.transcript).unwrap();
+    assert!(said.contains("and cocoa"), "the tick drove the op");
+}

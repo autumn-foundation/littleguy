@@ -1257,6 +1257,9 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// How many idle ticks drove the assistant. A test seam.
+    #[cfg(test)]
+    idle_drives: u64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1461,6 +1464,8 @@ impl Daemon {
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            #[cfg(test)]
+            idle_drives: 0,
         })
     }
 
@@ -3182,7 +3187,13 @@ impl Daemon {
                 self.rt.poll_once().await?;
                 sqlite::drive(&mut self.rt, self.routing.assistant()).await?
             }
-            Poll::Idle(run) => drive_run(&mut self.rt, run).await?,
+            Poll::Idle(run) => {
+                #[cfg(test)]
+                {
+                    self.idle_drives += u64::from(run.is_some());
+                }
+                drive_run(&mut self.rt, run).await?
+            }
         };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]

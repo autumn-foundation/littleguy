@@ -14,6 +14,8 @@
 //! the mirror markers matches the proof. `verus_mirror` fails when they
 //! drift.
 
+use crate::as_of::held;
+
 /// The time that a search looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Window {

@@ -458,6 +458,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::MemoryEnded { ends } => (render_ended(ends), true),
         Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
+        Response::Disk { disk } => (crate::disk::render(disk), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
         }

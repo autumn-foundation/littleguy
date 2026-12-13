@@ -150,10 +150,20 @@ fn defaults() -> Vec<KeyValue> {
 }
 
 /// The defaults of the sections that place the host: the pages, the hooks,
-/// durability and the camel routes.
+/// durability, the build sweep and the camel routes.
 fn host_defaults() -> Vec<KeyValue> {
     vec![
         (&["runs", "keep_days"], json!(DEFAULT_KEEP_DAYS)),
+        (&["disk", "sweep"], json!(true)),
+        (&["disk", "stale_days"], json!(super::DEFAULT_STALE_DAYS)),
+        (
+            &["disk", "low_free_percent"],
+            json!(super::DEFAULT_LOW_FREE_PERCENT),
+        ),
+        (
+            &["disk", "goal_free_percent"],
+            json!(super::DEFAULT_GOAL_FREE_PERCENT),
+        ),
         (&["ui", "bind"], json!(DEFAULT_UI_BIND)),
         (&["hooks", "bind"], json!(DEFAULT_HOOKS_BIND)),
         (&["hooks", "token_env"], json!(DEFAULT_HOOKS_TOKEN_ENV)),

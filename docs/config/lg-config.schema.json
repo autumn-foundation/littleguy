@@ -661,6 +661,68 @@
       },
       "type": "object"
     },
+    "RawDisk": {
+      "additionalProperties": false,
+      "description": "The `[disk]` section as the file holds it: the build sweep of `lg\nserve`, which removes old Rust builds and makes room on a full disk.",
+      "properties": {
+        "cargo_home": {
+          "description": "The cargo home whose extracted sources a sweep for room may clear.\nEmpty takes `CARGO_HOME`, then `~/.cargo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "goal_free_percent": {
+          "default": 25,
+          "description": "The free percent at which that sweep stops, from `low_free_percent`\nto 95.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "low_free_percent": {
+          "default": 15,
+          "description": "The free percent of the disk under which a sweep also removes the\nleast recently used builds, from 1 to 90.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "roots": {
+          "default": [],
+          "description": "More folders to search for Rust builds, beside the project\ncheckouts. A relative folder is relative to the config file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stale_days": {
+          "default": 7,
+          "description": "The days after which a build folder that nobody used goes, from 1\nto 366.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sweep": {
+          "default": true,
+          "description": "Whether the hourly sweep runs. The disk report and a sweep that the\nowner asks for work either way.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawDurability": {
       "additionalProperties": false,
       "description": "The tenant database of the owner and its replica (ADR `durability`).\n\nThe memory, the episode log, the approvals, the refine overlays and the\nOAuth connections live in it. Its WAL and the WAL of the runtime ship\nto the replica. A new volume restores both files from the replica when\n`restore_missing` is on.",
@@ -2652,6 +2714,17 @@
     "discord": {
       "$ref": "#/$defs/RawDiscord",
       "description": "The Discord settings."
+    },
+    "disk": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawDisk"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The build sweep and the disk report. With no section, the sweep\nruns with the defaults."
     },
     "durability": {
       "anyOf": [

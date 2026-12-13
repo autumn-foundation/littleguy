@@ -429,6 +429,17 @@ pub enum Request {
         /// The node id.
         id: u64,
     },
+    /// The disk of the assistant: its free space, its Rust build folders
+    /// and its sweeps (ADR `old-builds-leave-the-disk`). Only the owner may.
+    Disk,
+    /// Sweeps the Rust build folders now, under the rules of the hourly
+    /// sweep, or every idle build with `scope: "idle"`. It answers the
+    /// disk at once, while the sweep runs. Only the owner may.
+    DiskSweep {
+        /// What the sweep removes. `stale` when left out.
+        #[serde(default)]
+        scope: crate::disk::SweepScope,
+    },
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
@@ -2133,6 +2144,11 @@ pub enum Response {
         /// The node, or `None` when no current node has the id.
         node: Option<Box<littleguy_stores::memory_health::NodeDetail>>,
     },
+    /// The disk of the assistant.
+    Disk {
+        /// The space, the build folders and the last sweep.
+        disk: Box<crate::disk::DiskHealth>,
+    },
     /// The goals and the ideas of the assistant.
     Plans {
         /// The active goals, then the proposed ones.
@@ -2968,6 +2984,27 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryHealth).unwrap(),
             serde_json::json!({"kind": "memory_health"})
+        );
+    }
+
+    #[test]
+    fn the_disk_requests_keep_their_wire() {
+        assert_eq!(
+            serde_json::to_value(Request::Disk).unwrap(),
+            serde_json::json!({"kind": "disk"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Request>(serde_json::json!({"kind": "disk_sweep"})).unwrap(),
+            Request::DiskSweep {
+                scope: crate::disk::SweepScope::Stale
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(Request::DiskSweep {
+                scope: crate::disk::SweepScope::Idle
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "disk_sweep", "scope": "idle"})
         );
     }
 

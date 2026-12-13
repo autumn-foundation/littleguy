@@ -57,6 +57,7 @@ mod connect;
 mod daemon;
 #[cfg(any(feature = "catalog", feature = "skill-catalog"))]
 mod discover;
+mod disk;
 #[cfg(feature = "durability")]
 mod durability;
 #[cfg(feature = "acp")]
@@ -338,6 +339,17 @@ enum Command {
         /// and restore the entries that a newer fact ended.
         #[command(subcommand)]
         held: Option<HeldCommand>,
+    },
+    /// Show the disk: free space, each Rust build folder and cargo cache,
+    /// and the last build sweep. With `--sweep`, sweep the builds now
+    /// (ADR `old-builds-leave-the-disk`).
+    Disk {
+        /// Sweep now, under the rules of the hourly sweep.
+        #[arg(long)]
+        sweep: bool,
+        /// With `--sweep`, also remove every build that no build holds.
+        #[arg(long, requires = "sweep")]
+        idle: bool,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -2494,6 +2506,19 @@ async fn memory(
     ask(socket, &request).await
 }
 
+/// The request of `lg disk`: the report, or a sweep with `--sweep`.
+const fn disk_request(sweep: bool, idle: bool) -> Request {
+    match (sweep, idle) {
+        (false, _) => Request::Disk,
+        (true, false) => Request::DiskSweep {
+            scope: disk::SweepScope::Stale,
+        },
+        (true, true) => Request::DiskSweep {
+            scope: disk::SweepScope::Idle,
+        },
+    }
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
@@ -2579,6 +2604,7 @@ async fn run(cli: Cli) -> Result<bool> {
             limit,
             held,
         } => memory(&socket, label, node, limit, held).await,
+        Command::Disk { sweep, idle } => ask(&socket, &disk_request(sweep, idle)).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
         Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,

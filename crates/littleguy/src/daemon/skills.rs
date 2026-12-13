@@ -667,9 +667,11 @@ fn add_owner_skill(
         return Ok(Some(reason));
     }
     skills::write(dir, name, description, body, OWNER_AUTHOR)?;
-    // The record of the old text no longer says what the skill does.
+    // The record and the validation of the old text no longer hold for
+    // the new one.
     if let Some(stores) = stores {
         stores.forget_skill_record(name)?;
+        stores.forget_skill_validation(name)?;
     }
     tracing::info!(skill = %name, replace, "the owner added a skill");
     Ok(None)
@@ -993,6 +995,47 @@ mod tests {
             );
         }
         assert!(accept_refusal(7, "draft", None).is_some());
+    }
+
+    /// A new text of the owner was never measured, so it drops the
+    /// validation of the text that it replaces.
+    #[test]
+    fn an_owner_replace_drops_the_validation() -> Result<()> {
+        use anyhow::Context as _;
+        let stores = littleguy_stores::SqliteStores::open_in_memory()?;
+        let evals = littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: "I shipped by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        let draft = stores.add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)?;
+        let run = stores.next_eval_run()?.context("a draft queues a run")?;
+        assert!(stores.start_eval_run(run.id, 5, 200)?);
+        stores.set_eval_run_model(run.id, "m1")?;
+        let gain = littleguy_stores::skill_evals::Ending {
+            state: "gain",
+            with_mean: Some(1000),
+            without_mean: Some(500),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, gain, 11)?);
+        assert!(stores.accept_skill_draft(draft, 12)?);
+        let validated =
+            || -> Result<bool> { Ok(stores.kept_skill_evals()?[0].validated.is_some()) };
+        assert!(validated()?);
+
+        let dir = tempfile::tempdir()?;
+        let refused = add_owner_skill(
+            Some(&stores),
+            dir.path(),
+            "deploy",
+            "Ship.",
+            "1. Ship.",
+            false,
+        )?;
+        assert_eq!(refused, None);
+        assert!(!validated()?);
+        assert_eq!(stores.kept_skill_evals()?.len(), 1, "the evals stay");
+        Ok(())
     }
 
     #[test]

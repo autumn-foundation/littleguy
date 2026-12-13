@@ -401,17 +401,22 @@ impl SqliteStores {
             )? == 1;
             if closed {
                 crate::skill_evals::supersede_draft_runs(tx, id)?;
-                // The newest gain of the draft validates the kept skill on
-                // its model. A draft accepted without one keeps none, and a
-                // revision drops the validation of the text that it replaces.
+                // The newest verdict of the current text validates the kept
+                // skill on its model, when it is a gain. A run of an older
+                // revision or a later no-gain validates nothing. A draft
+                // accepted without a gain keeps no validation, so a revision
+                // drops the validation of the text that it replaces.
                 tx.execute(
                     "INSERT INTO skill_evals (name, null_hypothesis, evals, kept_ms, \
                      validated_model, validated_evals, validated_ms) \
                      SELECT d.name, d.null_hypothesis, d.evals, ?2, \
                      COALESCE(r.model, ''), COALESCE(r.evals, ''), r.finished_ms \
                      FROM skill_drafts d LEFT JOIN skill_eval_runs r ON r.id = \
-                       (SELECT id FROM skill_eval_runs WHERE draft = d.id AND state = 'gain' \
-                        AND model IS NOT NULL ORDER BY id DESC LIMIT 1) \
+                       (SELECT id FROM skill_eval_runs WHERE draft = d.id \
+                        AND created_ms >= d.created_ms \
+                        AND state NOT IN ('queued', 'running', 'superseded') \
+                        ORDER BY id DESC LIMIT 1) \
+                       AND r.state = 'gain' AND r.model IS NOT NULL \
                      WHERE d.id = ?1 AND d.evals <> '[]' \
                      ON CONFLICT (name) DO UPDATE SET null_hypothesis = excluded.null_hypothesis, \
                      evals = excluded.evals, kept_ms = excluded.kept_ms, \
@@ -469,6 +474,24 @@ impl SqliteStores {
     pub fn forget_skill_record(&self, name: &str) -> Result<bool, AgentError> {
         self.write(|tx| {
             Ok(tx.execute("DELETE FROM skill_records WHERE name = ?1", params![name])? > 0)
+        })
+    }
+
+    /// Drops the validation of the kept skill `name`, whose text changed
+    /// with no eval of its own (ADR `skills-consolidate-before-accept`,
+    /// step 4). Its evals stay, for a later re-run. Returns whether it had
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn forget_skill_validation(&self, name: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE skill_evals SET validated_model = '', validated_evals = '', \
+                 validated_ms = NULL WHERE name = ?1 AND validated_model <> ''",
+                params![name],
+            )? > 0)
         })
     }
 

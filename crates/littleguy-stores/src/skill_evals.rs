@@ -176,6 +176,10 @@ pub struct Validated {
     pub evals: String,
     /// When it ended.
     pub at_ms: i64,
+    /// The digest of the skill text that its trials measured, or empty
+    /// when the run did not say. A skill whose text has another digest now
+    /// is not validated.
+    pub text: String,
 }
 
 /// The end of a run.
@@ -649,6 +653,8 @@ impl SqliteStores {
                     "UPDATE skill_evals SET \
                      validated_model = (SELECT model FROM skill_eval_runs WHERE id = ?1), \
                      validated_evals = (SELECT evals FROM skill_eval_runs WHERE id = ?1), \
+                     validated_text = COALESCE((SELECT text_digest FROM skill_eval_runs \
+                                                WHERE id = ?1), ''), \
                      validated_ms = ?3 \
                      WHERE name = (SELECT name FROM skill_eval_runs \
                                    WHERE id = ?1 AND subject = ?2 AND model IS NOT NULL)",
@@ -817,17 +823,23 @@ impl SqliteStores {
         })
     }
 
-    /// Records the model that the trials of the running run `id` measure.
-    /// A gain of the run validates its skill on that model.
+    /// Records the model that the trials of the running run `id` measure,
+    /// and the digest of the skill text of its `with` arm. A gain of the
+    /// run validates that text on that model.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn set_eval_run_model(&self, id: i64, model: &str) -> Result<(), AgentError> {
+    pub fn set_eval_run_model(
+        &self,
+        id: i64,
+        model: &str,
+        text_digest: &str,
+    ) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE skill_eval_runs SET model = ?2 WHERE id = ?1",
-                params![id, model],
+                "UPDATE skill_eval_runs SET model = ?2, text_digest = ?3 WHERE id = ?1",
+                params![id, model, text_digest],
             )?;
             Ok(())
         })
@@ -842,7 +854,7 @@ impl SqliteStores {
         self.read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT name, null_hypothesis, evals, kept_ms, validated_model, validated_evals, \
-                 validated_ms FROM skill_evals ORDER BY name",
+                 validated_ms, validated_text FROM skill_evals ORDER BY name",
             )?;
             let rows = statement.query_map([], |row| {
                 let model: String = row.get(4)?;
@@ -856,6 +868,7 @@ impl SqliteStores {
                         model,
                         evals: row.get(5).unwrap_or_default(),
                         at_ms,
+                        text: row.get(7).unwrap_or_default(),
                     }),
                 })
             })?;
@@ -1175,7 +1188,7 @@ mod tests {
         let finish = |model: &str, ending: Ending<'_>, at: i64| {
             let run = stores.next_eval_run().unwrap().unwrap();
             assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
-            stores.set_eval_run_model(run.id, model).unwrap();
+            stores.set_eval_run_model(run.id, model, "t1").unwrap();
             assert!(stores.finish_eval_run(run.id, ending, at).unwrap());
         };
         let validated = || {
@@ -1192,6 +1205,7 @@ mod tests {
         assert_eq!(validated(), Some((String::from("m1"), 11)));
         let kept = &stores.kept_skill_evals().unwrap()[0];
         assert_eq!(kept.validated.as_ref().unwrap().evals, kept.evals);
+        assert_eq!(kept.validated.as_ref().unwrap().text, "t1");
 
         // A re-run on a new model that shows the gain validates it there.
         stores
@@ -1242,7 +1256,7 @@ mod tests {
         let finish = |model: &str, ending: Ending<'_>, at: i64| {
             let run = stores.next_eval_run().unwrap().unwrap();
             assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
-            stores.set_eval_run_model(run.id, model).unwrap();
+            stores.set_eval_run_model(run.id, model, "t1").unwrap();
             assert!(stores.finish_eval_run(run.id, ending, at).unwrap());
         };
         let validated = || {

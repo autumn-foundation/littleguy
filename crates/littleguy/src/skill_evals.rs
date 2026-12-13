@@ -127,6 +127,24 @@ pub fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
         })
 }
 
+/// The digest of the text of one skill: its description and its body. A
+/// gain validates the text that its trials measured, so a later edit of
+/// the skill, by the owner or by a script refresh, ends the validation.
+#[must_use]
+pub fn text_digest(description: &str, body: &str) -> String {
+    digest([description.as_bytes(), body.as_bytes()])
+}
+
+/// The text digest of the skill `name` in `dir`, or empty when it does not
+/// load.
+fn measured_text(dir: &Path, name: &str) -> String {
+    crate::skills::load(dir)
+        .ok()
+        .and_then(|shelf| shelf.skills.into_iter().find(|skill| skill.name == name))
+        .map(|skill| text_digest(&skill.description, &skill.body))
+        .unwrap_or_default()
+}
+
 /// The digest of the skills in `dir`, by name: each name, description,
 /// category and body. A prompt run pins it, so a skill that changes during
 /// the run ends the run rather than counts as a prompt edit (littleguy ADR
@@ -576,16 +594,14 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let by_case = scores(&done, cases.len());
-    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
-    let fell = merge_regression(stores, &run, &by_case, config.margin())?;
-    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
-        skill_gate::Verdict::NoGain
-    } else {
-        judged.verdict
-    };
+    let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
     // A run restarts on a model change, so its trials ran on this model.
-    stores.set_eval_run_model(run.id, &settings.model)?;
+    // The `with` arm holds the text that they measured.
+    stores.set_eval_run_model(
+        run.id,
+        &settings.model,
+        &measured_text(arms.dir(Arm::With), &run.name),
+    )?;
     let ending = Ending {
         state: verdict.label(),
         with_mean: judged.with_mean,
@@ -596,6 +612,27 @@ pub async fn pass(
         tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
     }
     Ok(Pass::Ended)
+}
+
+/// The judgement of the trials `done` of `run` over its `cases`, the
+/// verdict, and why a merge fell below one of its sources. A merge that
+/// fell is no gain, whatever its means say.
+fn verdict_of(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    done: &[Trial],
+    cases: usize,
+    config: SkillEvalsConfig,
+) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
+    let by_case = scores(done, cases);
+    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
+    let fell = merge_regression(stores, run, &by_case, config.margin())?;
+    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
+        skill_gate::Verdict::NoGain
+    } else {
+        judged.verdict
+    };
+    Ok((judged, verdict, fell))
 }
 
 /// For the run of a merge draft, why the merge fell below one of its

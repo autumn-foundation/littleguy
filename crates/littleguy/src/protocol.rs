@@ -616,6 +616,10 @@ pub struct SkillValidation {
     /// Whether the kept cases differ from the cases of that run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cases_changed: bool,
+    /// Whether the text of the skill differs from the text that the run
+    /// measured, such as after an edit of the owner or a script refresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_changed: bool,
 }
 
 impl SkillValidation {
@@ -628,6 +632,13 @@ impl SkillValidation {
             (Some(validated), Some(current)) if validated.model != current => (
                 format!(
                     "not validated on {current}: last validated on {}",
+                    validated.model
+                ),
+                false,
+            ),
+            (Some(validated), _) if validated.text_changed => (
+                format!(
+                    "not validated: its text changed since it was validated on {}",
                     validated.model
                 ),
                 false,
@@ -2558,6 +2569,7 @@ mod tests {
             model: model.to_owned(),
             at_ms: 1,
             cases_changed,
+            text_changed: false,
         };
         assert_eq!(
             SkillValidation::note(Some(&on("m1", false)), Some("m1")),
@@ -2574,6 +2586,17 @@ mod tests {
             SkillValidation::note(Some(&on("m1", true)), Some("m1")),
             (
                 String::from("validated on m1, before its cases changed"),
+                false
+            )
+        );
+        let edited = SkillValidation {
+            text_changed: true,
+            ..on("m1", false)
+        };
+        assert_eq!(
+            SkillValidation::note(Some(&edited), Some("m1")),
+            (
+                String::from("not validated: its text changed since it was validated on m1"),
                 false
             )
         );

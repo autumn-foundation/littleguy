@@ -205,7 +205,8 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     created_ms   INTEGER NOT NULL,
     finished_ms  INTEGER,
     basis        TEXT,
-    model        TEXT
+    model        TEXT,
+    text_digest  TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -236,7 +237,8 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     kept_ms         INTEGER NOT NULL,
     validated_model TEXT NOT NULL DEFAULT '',
     validated_evals TEXT NOT NULL DEFAULT '',
-    validated_ms    INTEGER
+    validated_ms    INTEGER,
+    validated_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_records (
     name    TEXT PRIMARY KEY,
@@ -1216,12 +1218,14 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),
     ("scripts", "usage", "TEXT NOT NULL DEFAULT ''"),
     // Version 24 (ADR `skills-consolidate-before-accept`): the model that a
-    // run measured on, and the model and cases that last showed the gain
-    // of a kept skill.
+    // run measured on, and the model, the cases and the digest of the text
+    // that last showed the gain of a kept skill.
     ("skill_eval_runs", "model", "TEXT"),
     ("skill_evals", "validated_model", "TEXT NOT NULL DEFAULT ''"),
     ("skill_evals", "validated_evals", "TEXT NOT NULL DEFAULT ''"),
     ("skill_evals", "validated_ms", "INTEGER"),
+    ("skill_eval_runs", "text_digest", "TEXT"),
+    ("skill_evals", "validated_text", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

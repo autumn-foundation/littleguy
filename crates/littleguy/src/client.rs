@@ -1556,6 +1556,7 @@ mod tests {
                 model: String::from("m1"),
                 at_ms: 1,
                 cases_changed: false,
+                text_changed: false,
             }),
         };
         let gate = crate::protocol::EvalGate {

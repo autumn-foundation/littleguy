@@ -408,9 +408,10 @@ impl SqliteStores {
                 // drops the validation of the text that it replaces.
                 tx.execute(
                     "INSERT INTO skill_evals (name, null_hypothesis, evals, kept_ms, \
-                     validated_model, validated_evals, validated_ms) \
+                     validated_model, validated_evals, validated_ms, validated_text) \
                      SELECT d.name, d.null_hypothesis, d.evals, ?2, \
-                     COALESCE(r.model, ''), COALESCE(r.evals, ''), r.finished_ms \
+                     COALESCE(r.model, ''), COALESCE(r.evals, ''), r.finished_ms, \
+                     COALESCE(r.text_digest, '') \
                      FROM skill_drafts d LEFT JOIN skill_eval_runs r ON r.id = \
                        (SELECT id FROM skill_eval_runs WHERE draft = d.id \
                         AND created_ms >= d.created_ms \
@@ -422,12 +423,13 @@ impl SqliteStores {
                      evals = excluded.evals, kept_ms = excluded.kept_ms, \
                      validated_model = excluded.validated_model, \
                      validated_evals = excluded.validated_evals, \
-                     validated_ms = excluded.validated_ms",
+                     validated_ms = excluded.validated_ms, \
+                     validated_text = excluded.validated_text",
                     params![id, now_ms],
                 )?;
                 tx.execute(
                     "UPDATE skill_evals SET validated_model = '', validated_evals = '', \
-                     validated_ms = NULL WHERE name = \
+                     validated_ms = NULL, validated_text = '' WHERE name = \
                      (SELECT name FROM skill_drafts WHERE id = ?1 AND evals = '[]')",
                     params![id],
                 )?;
@@ -489,7 +491,7 @@ impl SqliteStores {
         self.write(|tx| {
             Ok(tx.execute(
                 "UPDATE skill_evals SET validated_model = '', validated_evals = '', \
-                 validated_ms = NULL WHERE name = ?1 AND validated_model <> ''",
+                 validated_ms = NULL, validated_text = '' WHERE name = ?1 AND validated_model <> ''",
                 params![name],
             )? > 0)
         })

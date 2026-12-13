@@ -803,7 +803,7 @@ fn listing(
             .skills
             .into_iter()
             .map(|skill| SkillEntry {
-                validated: validation_of(&kept_evals, &skill.name),
+                validated: validation_of(&kept_evals, &skill),
                 path: path(&skill.path),
                 name: skill.name,
                 description: skill.description,
@@ -847,17 +847,20 @@ fn eval_gate(
     })
 }
 
-/// The validation of the kept skill `name` among `kept`, if a run showed
-/// its gain (ADR `skills-consolidate-before-accept`).
+/// The validation of the kept `skill` among `kept`, if a run showed its
+/// gain (ADR `skills-consolidate-before-accept`). The validation holds for
+/// the text that the run measured only.
 fn validation_of(
     kept: &[littleguy_stores::skill_evals::KeptEvals],
-    name: &str,
+    skill: &skills::Skill,
 ) -> Option<SkillValidation> {
-    let kept = kept.iter().find(|kept| kept.name == name)?;
+    let kept = kept.iter().find(|kept| kept.name == skill.name)?;
     kept.validated.as_ref().map(|validated| SkillValidation {
         model: validated.model.clone(),
         at_ms: validated.at_ms,
         cases_changed: validated.evals != kept.evals,
+        text_changed: validated.text
+            != crate::skill_evals::text_digest(&skill.description, &skill.body),
     })
 }
 
@@ -1010,7 +1013,7 @@ mod tests {
         let draft = stores.add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)?;
         let run = stores.next_eval_run()?.context("a draft queues a run")?;
         assert!(stores.start_eval_run(run.id, 5, 200)?);
-        stores.set_eval_run_model(run.id, "m1")?;
+        stores.set_eval_run_model(run.id, "m1", "t1")?;
         let gain = littleguy_stores::skill_evals::Ending {
             state: "gain",
             with_mean: Some(1000),
@@ -1036,6 +1039,32 @@ mod tests {
         assert!(!validated()?);
         assert_eq!(stores.kept_skill_evals()?.len(), 1, "the evals stay");
         Ok(())
+    }
+
+    /// A validation holds for the text that its run measured: an edit of
+    /// the owner or a refresh of its script sections ends it.
+    #[test]
+    fn a_validation_holds_for_the_measured_text_only() {
+        let kept = vec![littleguy_stores::skill_evals::KeptEvals {
+            name: String::from("s0"),
+            null_hypothesis: String::new(),
+            evals: String::from("[]"),
+            kept_ms: 1,
+            validated: Some(littleguy_stores::skill_evals::Validated {
+                model: String::from("m1"),
+                evals: String::from("[]"),
+                at_ms: 2,
+                text: crate::skill_evals::text_digest("d", "1. Build."),
+            }),
+        }];
+        let mut skill = shelf(1).skills.remove(0);
+        skill.body = String::from("1. Build.");
+        let same = validation_of(&kept, &skill).unwrap();
+        assert!(!same.text_changed && !same.cases_changed);
+        skill.body = String::from("1. Build. 2. Ship.");
+        assert!(validation_of(&kept, &skill).unwrap().text_changed);
+        skill.name = String::from("other");
+        assert_eq!(validation_of(&kept, &skill), None);
     }
 
     #[test]

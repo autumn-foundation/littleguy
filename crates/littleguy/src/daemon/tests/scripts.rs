@@ -473,30 +473,7 @@ async fn an_added_script_waits_for_its_vet_and_is_never_refused() {
     assert_eq!(listed(&scripts), None, "the add waits for its vet");
 
     // The vet of the queued text is the vet of the installed add.
-    let digest = crate::skill_vet::Subject {
-        declared_use: queued.declared_use.clone(),
-        text: queued.text.clone(),
-    }
-    .digest();
-    let stores = daemon.kit.stores.as_ref().unwrap();
-    stores
-        .finish_queued_vet(
-            queued.id,
-            &littleguy_stores::skill_vets::NewVet {
-                subject: littleguy_stores::skill_vets::SCRIPT,
-                name: "leak",
-                draft: None,
-                digest: &digest,
-                verdict: "flag",
-                ops: "[]",
-                note: None,
-                prompt: crate::skill_vet::PROMPT,
-                model: "m",
-                usage: None,
-                at_ms: 1,
-            },
-        )
-        .unwrap();
+    finish_vet(daemon.kit.stores.as_ref().unwrap(), &queued, "flag");
     let Response::Scripts { scripts, .. } = daemon.handle_request(UID, Request::Scripts).await
     else {
         panic!("no listing");

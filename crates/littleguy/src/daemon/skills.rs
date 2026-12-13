@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use littleguy_core::config::SkillsConfig;
 
@@ -727,15 +727,24 @@ fn add_owner_skill(
     if let Some(reason) = add_refusal(&skills::load(dir)?, name, taken, replace) {
         return Ok(Some(reason));
     }
-    skills::write(dir, name, description, body, OWNER_AUTHOR)?;
+    let path = skills::write(dir, name, description, body, OWNER_AUTHOR)?;
     // The record and the validation of the old text no longer hold for
     // the new one.
     if let Some(stores) = stores {
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
         // The vet never refuses an add. It keeps a verdict to show (ADR
-        // `a-skill-is-vetted-for-its-use`).
-        let subject = crate::skill_vet::Subject::of_skill(name, description, body);
+        // `a-skill-is-vetted-for-its-use`). It vets the text as the file
+        // loads it, since a write trims the body and a load folds line
+        // ends. The listing then finds the vet by the same digest.
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let installed = skills::parse(&text, &path).unwrap_or(candidate);
+        let subject = crate::skill_vet::Subject::of_skill(
+            &installed.name,
+            &installed.description,
+            &installed.body,
+        );
         stores.queue_vet(
             littleguy_stores::skill_vets::SKILL,
             name,
@@ -1108,7 +1117,6 @@ mod tests {
     /// validation of the text that it replaces.
     #[test]
     fn an_owner_replace_drops_the_validation() -> Result<()> {
-        use anyhow::Context as _;
         let stores = littleguy_stores::SqliteStores::open_in_memory()?;
         let evals = littleguy_stores::skill_drafts::DraftEvals {
             null_hypothesis: "I shipped by hand.",

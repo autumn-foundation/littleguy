@@ -374,6 +374,7 @@ fn run(command: &Command) -> Result<()> {
             fmt()?;
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
+            mirror::check(&repo_root())?;
             clippy()?;
             test()
         }

@@ -18,7 +18,7 @@ use super::ConfigError;
 /// The most characters of `[user] about`.
 ///
 /// The text goes into every model call, so it costs tokens. Four characters
-/// to a token is an English figure: measured on cl100k_base, Simplified
+/// to a token is an English figure: measured on `cl100k_base`, Simplified
 /// Chinese is 0.99 characters to a token and Traditional 0.78, so this
 /// count is a larger budget in Chinese than in English. `OpenClaw` gives
 /// its `USER.md` the same 4,000-character budget.

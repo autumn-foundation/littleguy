@@ -38,7 +38,7 @@ use tokio::sync::watch;
 pub const POLL: Duration = Duration::from_secs(20);
 
 /// The meta key of the model that the last runs used.
-const MODEL_KEY: &str = "model";
+pub const MODEL_KEY: &str = "model";
 
 /// The reason of the re-runs that a change of the model queues.
 pub const MODEL_CHANGED: &str = "model changed";
@@ -584,6 +584,8 @@ pub async fn pass(
     } else {
         judged.verdict
     };
+    // A run restarts on a model change, so its trials ran on this model.
+    stores.set_eval_run_model(run.id, &settings.model)?;
     let ending = Ending {
         state: verdict.label(),
         with_mean: judged.with_mean,

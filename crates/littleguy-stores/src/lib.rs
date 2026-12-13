@@ -94,7 +94,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -204,7 +204,8 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     note         TEXT,
     created_ms   INTEGER NOT NULL,
     finished_ms  INTEGER,
-    basis        TEXT
+    basis        TEXT,
+    model        TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,7 +233,10 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     name            TEXT PRIMARY KEY,
     null_hypothesis TEXT NOT NULL,
     evals           TEXT NOT NULL,
-    kept_ms         INTEGER NOT NULL
+    kept_ms         INTEGER NOT NULL,
+    validated_model TEXT NOT NULL DEFAULT '',
+    validated_evals TEXT NOT NULL DEFAULT '',
+    validated_ms    INTEGER
 );
 CREATE TABLE IF NOT EXISTS skill_records (
     name    TEXT PRIMARY KEY,
@@ -1211,6 +1215,13 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // interface of a script.
     ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),
     ("scripts", "usage", "TEXT NOT NULL DEFAULT ''"),
+    // Version 24 (ADR `skills-consolidate-before-accept`): the model that a
+    // run measured on, and the model and cases that last showed the gain
+    // of a kept skill.
+    ("skill_eval_runs", "model", "TEXT"),
+    ("skill_evals", "validated_model", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_evals", "validated_evals", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_evals", "validated_ms", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

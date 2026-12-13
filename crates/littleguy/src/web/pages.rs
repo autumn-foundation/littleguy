@@ -1291,6 +1291,28 @@ enum SkillItem<'a> {
 struct SkillEvals<'a> {
     kept: bool,
     last: Option<&'a crate::protocol::EvalRunEntry>,
+    /// The gate, whose model the validation names. `None` shows no
+    /// validation.
+    gate: Option<&'a crate::protocol::EvalGate>,
+}
+
+impl<'a> SkillEvals<'a> {
+    /// What the evals say of `skill`: whether `kept` names it, its newest
+    /// run among `runs`, and the gate.
+    fn of(
+        skill: &crate::protocol::SkillEntry,
+        kept: &[String],
+        runs: &'a [crate::protocol::EvalRunEntry],
+        gate: Option<&'a crate::protocol::EvalGate>,
+    ) -> Self {
+        Self {
+            kept: kept.contains(&skill.name),
+            last: runs
+                .iter()
+                .find(|run| run.subject == "skill" && run.name == skill.name),
+            gate,
+        }
+    }
 }
 
 /// The id that opens the log of the gate. No draft has id 0.
@@ -1426,6 +1448,11 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                     span.tag.active { "active" }
                     @if let Some(author) = &skill.author { " · by " (author) }
                     " · " code { (skill.path) }
+                }
+                @if let Some(gate) = evals.gate {
+                    @let (note, holds) = crate::protocol::SkillValidation::note(skill.validated.as_ref(), gate.model.as_deref());
+                    @if holds { p.validated { "Validated: " (note) } }
+                    @else { p.error.validated { "Validation: " (note) } }
                 }
                 h3 { "Description" }
                 p { (skill.description) }
@@ -1794,12 +1821,7 @@ fn skills_view(
             )
         })
         .chain(skills.iter().map(|skill| {
-            let evals = SkillEvals {
-                kept: kept_evals.contains(&skill.name),
-                last: eval_runs
-                    .iter()
-                    .find(|run| run.subject == "skill" && run.name == skill.name),
-            };
+            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate.as_ref());
             (skill_url(&skill.name), SkillItem::Skill(skill, evals))
         }))
         .chain(

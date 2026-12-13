@@ -401,13 +401,30 @@ impl SqliteStores {
             )? == 1;
             if closed {
                 crate::skill_evals::supersede_draft_runs(tx, id)?;
+                // The newest gain of the draft validates the kept skill on
+                // its model. A draft accepted without one keeps none, and a
+                // revision drops the validation of the text that it replaces.
                 tx.execute(
-                    "INSERT INTO skill_evals (name, null_hypothesis, evals, kept_ms) \
-                     SELECT name, null_hypothesis, evals, ?2 FROM skill_drafts \
-                     WHERE id = ?1 AND evals <> '[]' \
+                    "INSERT INTO skill_evals (name, null_hypothesis, evals, kept_ms, \
+                     validated_model, validated_evals, validated_ms) \
+                     SELECT d.name, d.null_hypothesis, d.evals, ?2, \
+                     COALESCE(r.model, ''), COALESCE(r.evals, ''), r.finished_ms \
+                     FROM skill_drafts d LEFT JOIN skill_eval_runs r ON r.id = \
+                       (SELECT id FROM skill_eval_runs WHERE draft = d.id AND state = 'gain' \
+                        AND model IS NOT NULL ORDER BY id DESC LIMIT 1) \
+                     WHERE d.id = ?1 AND d.evals <> '[]' \
                      ON CONFLICT (name) DO UPDATE SET null_hypothesis = excluded.null_hypothesis, \
-                     evals = excluded.evals, kept_ms = excluded.kept_ms",
+                     evals = excluded.evals, kept_ms = excluded.kept_ms, \
+                     validated_model = excluded.validated_model, \
+                     validated_evals = excluded.validated_evals, \
+                     validated_ms = excluded.validated_ms",
                     params![id, now_ms],
+                )?;
+                tx.execute(
+                    "UPDATE skill_evals SET validated_model = '', validated_evals = '', \
+                     validated_ms = NULL WHERE name = \
+                     (SELECT name FROM skill_drafts WHERE id = ?1 AND evals = '[]')",
+                    params![id],
                 )?;
                 // The kept skill keeps its structure, so a later draft is
                 // compared with it (ADR `skills-consolidate-before-accept`).

@@ -16,7 +16,9 @@ use anyhow::Result;
 use littleguy_core::config::SkillsConfig;
 
 use super::Daemon;
-use crate::protocol::{InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry};
+use crate::protocol::{
+    InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry, SkillValidation,
+};
 use crate::skills;
 
 /// The author of a skill that the assistant drafted.
@@ -778,28 +780,12 @@ fn listing(
     }
     let (gate, eval_runs, kept_evals) = match stores {
         Some(stores) => {
-            let day_ago = jiff::Timestamp::now()
-                .as_millisecond()
-                .saturating_sub(littleguy_core::tick_calls::DAY_MS);
-            let (fired, finished) = stores.eval_gate_counts()?;
-            let gate = crate::protocol::EvalGate {
-                on: evals.on,
-                trials: evals.trials,
-                margin: evals.margin(),
-                trials_today: stores.skill_trials_since(day_ago)?,
-                daily_trials: evals.daily_trials,
-                fired,
-                finished,
-            };
+            let gate = eval_gate(stores, evals)?;
             let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
                 .into_iter()
                 .map(run_entry)
                 .collect::<Result<Vec<_>>>()?;
-            let kept = stores
-                .kept_skill_evals()?
-                .into_iter()
-                .map(|kept| kept.name)
-                .collect();
+            let kept = stores.kept_skill_evals()?;
             (Some(gate), runs, kept)
         }
         None => (None, Vec::new(), Vec::new()),
@@ -815,6 +801,7 @@ fn listing(
             .skills
             .into_iter()
             .map(|skill| SkillEntry {
+                validated: validation_of(&kept_evals, &skill.name),
                 path: path(&skill.path),
                 name: skill.name,
                 description: skill.description,
@@ -832,7 +819,43 @@ fn listing(
             .collect(),
         gate,
         eval_runs,
-        kept_evals,
+        kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
+    })
+}
+
+/// How the gate stands: its config, its counts, and the model that the
+/// trials run on now.
+fn eval_gate(
+    stores: &littleguy_stores::SqliteStores,
+    evals: &littleguy_core::config::SkillEvalsConfig,
+) -> Result<crate::protocol::EvalGate> {
+    let day_ago = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(littleguy_core::tick_calls::DAY_MS);
+    let (fired, finished) = stores.eval_gate_counts()?;
+    Ok(crate::protocol::EvalGate {
+        on: evals.on,
+        trials: evals.trials,
+        margin: evals.margin(),
+        trials_today: stores.skill_trials_since(day_ago)?,
+        daily_trials: evals.daily_trials,
+        fired,
+        finished,
+        model: stores.skill_evals_meta(crate::skill_evals::MODEL_KEY)?,
+    })
+}
+
+/// The validation of the kept skill `name` among `kept`, if a run showed
+/// its gain (ADR `skills-consolidate-before-accept`).
+fn validation_of(
+    kept: &[littleguy_stores::skill_evals::KeptEvals],
+    name: &str,
+) -> Option<SkillValidation> {
+    let kept = kept.iter().find(|kept| kept.name == name)?;
+    kept.validated.as_ref().map(|validated| SkillValidation {
+        model: validated.model.clone(),
+        at_ms: validated.at_ms,
+        cases_changed: validated.evals != kept.evals,
     })
 }
 
@@ -935,6 +958,7 @@ mod tests {
             finished_ms: None,
             draft_status: Some(String::from("draft")),
             keeps_apart_as: None,
+            model: None,
         }
     }
 

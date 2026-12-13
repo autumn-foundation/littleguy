@@ -92,6 +92,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
         decide_plan,
         decide_skill,
         accept_flagged_skill,
+        accept_flagged_script,
         add_skill,
         decide_patch,
         accept_script,
@@ -1464,6 +1465,10 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                 }
                 h3 { "Description" }
                 p { (skill.description) }
+                @if let Some(vet) = &skill.vet {
+                    h3 { "Vet" }
+                    (vet_panel(None, vet))
+                }
                 h3 { "SKILL.md" }
                 (markdown(&skill.body))
             }
@@ -1644,7 +1649,7 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
             @else { p { (draft.null_hypothesis) } }
             @if let Some(vet) = &draft.vet {
                 h3 { "Vet" }
-                (vet_panel(draft.id, vet))
+                (vet_panel(Some(&format!("/skills/accept-flags/{}", draft.id)), vet))
             }
             h3 { "Evals" }
             @match &draft.evals {
@@ -1657,10 +1662,11 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
     }
 }
 
-/// The vet of a draft (ADR `a-skill-is-vetted-for-its-use`): each
-/// sensitive operation with the answer of the model, and for a flag, the
-/// tap that accepts it with each flag named.
-fn vet_panel(draft: i64, vet: &crate::protocol::VetEntry) -> Markup {
+/// The vet of a skill or a script (ADR `a-skill-is-vetted-for-its-use`):
+/// each sensitive operation with the answer of the model. For a flagged
+/// draft, `accept` is the URL of the tap that accepts it with each flag
+/// named. A kept text has none: the vet never refuses it.
+pub(super) fn vet_panel(accept: Option<&str>, vet: &crate::protocol::VetEntry) -> Markup {
     let words = match vet.verdict.as_str() {
         "clear" => "clear: nothing sensitive, or only what its use needs",
         "note" => "note: each operation is justified by its use, and some are medium",
@@ -1686,15 +1692,15 @@ fn vet_panel(draft: i64, vet: &crate::protocol::VetEntry) -> Markup {
                                 td { (op.severity.as_deref().unwrap_or("no answer")) }
                                 td {
                                     @if op.justification.is_empty() { em { "none" } } @else { (op.justification) }
-                                    @if !op.specific && !op.justification.is_empty() { " " em { "(fits any skill)" } }
+                                    @if !op.specific && !op.justification.is_empty() { " " em { "(fits any use)" } }
                                 }
                             }
                         }
                     }
                 }
             }
-            @if vet.verdict == "flag" {
-                form hx-post={"/skills/accept-flags/" (draft)} hx-target="#plan-view" hx-swap="outerHTML" {
+            @if let (true, Some(accept)) = (vet.verdict == "flag", accept) {
+                form hx-post=(accept) hx-target="#plan-view" hx-swap="outerHTML" {
                     input type="hidden" name="flags" value=(vet.flags.join(","));
                     label.check {
                         input type="checkbox" name="confirm" required;
@@ -2117,6 +2123,22 @@ struct FlagsForm {
     confirm: Option<String>,
 }
 
+impl FlagsForm {
+    /// The flags that the owner clears. An unticked box names no flag, so
+    /// the daemon refuses and says why.
+    fn cleared(&self) -> Vec<String> {
+        if self.confirm.is_none() {
+            return Vec::new();
+        }
+        self.flags
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 /// Accepts a flagged draft with a tap that names each flag. Answers with
 /// the skills tab.
 #[post("/skills/accept-flags/{draft}")]
@@ -2130,21 +2152,10 @@ async fn accept_flagged_skill(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    // An unticked box names no flag, so the daemon refuses and says why.
-    let clear_flags = if form.confirm.is_some() {
-        form.flags
-            .split(',')
-            .map(str::trim)
-            .filter(|flag| !flag.is_empty())
-            .map(str::to_owned)
-            .collect()
-    } else {
-        Vec::new()
-    };
     let request = Request::AcceptSkill {
         draft,
         anyway: false,
-        clear_flags,
+        clear_flags: form.cleared(),
     };
     skill_decided(&web, request).await
 }
@@ -2323,7 +2334,34 @@ async fn accept_script(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let answer = ask(&web, Request::AcceptScript { id, digest }).await;
+    let request = Request::AcceptScript {
+        id,
+        digest,
+        clear_flags: Vec::new(),
+    };
+    let answer = ask(&web, request).await;
+    script_answer(&web, &answer, Some(id), None).await
+}
+
+/// Accepts a flagged script draft with a tap that names each flag (ADR
+/// `a-skill-is-vetted-for-its-use`). Answers as an accept does.
+#[post("/scripts/accept-flags/{id}/{digest}")]
+async fn accept_flagged_script(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, digest)): Path<(i64, String)>,
+    Form(form): Form<FlagsForm>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let request = Request::AcceptScript {
+        id,
+        digest,
+        clear_flags: form.cleared(),
+    };
+    let answer = ask(&web, request).await;
     script_answer(&web, &answer, Some(id), None).await
 }
 

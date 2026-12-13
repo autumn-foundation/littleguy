@@ -92,14 +92,20 @@ fn outcome(votes: &[Vote], split: CouncilSplit) -> Outcome {
 }
 
 /// The kinds that `council` decides, given whether this daemon has a skills
-/// folder and saved scripts.
-pub(super) fn kinds(council: &CouncilConfig, skills: bool, scripts: bool) -> CouncilKinds {
+/// folder and saved scripts, and whether it vets script drafts.
+pub(super) fn kinds(
+    council: &CouncilConfig,
+    skills: bool,
+    scripts: bool,
+    vetted: bool,
+) -> CouncilKinds {
     CouncilKinds {
         goals: council.accept.contains(&CouncilAccepts::Goals),
         skills: council.accept.contains(&CouncilAccepts::Skills) && skills,
         scripts: council.accept.contains(&CouncilAccepts::Scripts) && scripts,
         tainted_goals: council.accept.contains(&CouncilAccepts::Goals)
             && council.tainted.contains(&CouncilAccepts::Goals),
+        vetted_scripts: vetted,
     }
 }
 
@@ -285,7 +291,12 @@ impl Daemon {
             return Ok(());
         };
         let dir = self.skills_dir();
-        let kinds = kinds(&council, dir.is_some(), self.has_scripts());
+        let kinds = kinds(
+            &council,
+            dir.is_some(),
+            self.has_scripts(),
+            self.vets_scripts(),
+        );
         let Some(proposal) = stores.next_for_council(kinds)? else {
             return Ok(());
         };
@@ -457,6 +468,13 @@ impl Daemon {
     )]
     pub(super) const fn has_scripts(&self) -> bool {
         false
+    }
+
+    /// Whether the eval task vets the script drafts (ADR
+    /// `a-skill-is-vetted-for-its-use`). The vet lives in the skills
+    /// build.
+    pub(super) const fn vets_scripts(&self) -> bool {
+        cfg!(feature = "skills") && self.kit.config.skills.vet.on && self.has_scripts()
     }
 }
 

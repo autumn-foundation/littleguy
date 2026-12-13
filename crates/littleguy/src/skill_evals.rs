@@ -32,6 +32,7 @@ use littleguy_core::config::SkillEvalsConfig;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
 /// How often the task looks for a run that waits.
@@ -566,8 +567,7 @@ pub async fn pass(
     trials: &dyn Trials,
     now: fn() -> i64,
 ) -> Result<Pass> {
-    note_model(stores, &settings.model, now())?;
-    let Some(run) = stores.next_eval_run()? else {
+    let Some(run) = next_run(stores, settings, now).await? else {
         return Ok(Pass::Idle);
     };
     if let Some(stop) = vet_draft(stores, &run, settings, now).await? {
@@ -710,7 +710,7 @@ async fn vet_draft(
     settings: &Settings,
     now: fn() -> i64,
 ) -> Result<Option<Pass>> {
-    use littleguy_stores::skill_vets::{FLAG, NewVet, SKILL};
+    use littleguy_stores::skill_vets::{FLAG, SKILL};
     let Some(draft) = run.draft.filter(|_| settings.vet.on) else {
         return Ok(None);
     };
@@ -718,37 +718,8 @@ async fn vet_draft(
         return Ok(None);
     };
     let subject = crate::skill_vet::Subject::of_draft(&found);
-    let digest = subject.digest();
-    let kept = stores
-        .draft_vet(SKILL, draft)?
-        .filter(|vet| vet.digest == digest);
-    let (verdict, flags) = if let Some(vet) = kept {
-        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
-        (vet.verdict, flags)
-    } else {
-        let vetted = crate::skill_vet::vet(
-            settings.vet.model.as_deref(),
-            &subject.declared_use,
-            &subject.text,
-        )
-        .await;
-        let ops = serde_json::to_string(&vetted.ops)?;
-        stores.add_vet(&NewVet {
-            subject: SKILL,
-            name: &found.name,
-            draft: Some(draft),
-            digest: &digest,
-            verdict: vetted.verdict.label(),
-            ops: &ops,
-            note: vetted.note.as_deref(),
-            prompt: crate::skill_vet::PROMPT,
-            model: &vetted.model,
-            usage: vetted.usage,
-            at_ms: now(),
-        })?;
-        tracing::info!(skill = %found.name, verdict = vetted.verdict.label(), "the vet judged a draft");
-        (vetted.verdict.label().to_owned(), vetted.flag_labels())
-    };
+    let (verdict, flags) =
+        vet_kept_or_new(stores, settings, SKILL, &found.name, draft, &subject, now).await?;
     if verdict != FLAG {
         return Ok(None);
     }
@@ -764,6 +735,139 @@ async fn vet_draft(
     };
     stores.finish_eval_run(run.id, ending, now())?;
     Ok(Some(Pass::Ended))
+}
+
+/// The work of a pass before its run: a re-run of the kept skills on a new
+/// model, and the vet of what waits for it. Returns the oldest run that
+/// waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn next_run(
+    stores: &SqliteStores,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<EvalRun>> {
+    note_model(stores, &settings.model, now())?;
+    vet_waiting(stores, settings, now).await?;
+    Ok(stores.next_eval_run()?)
+}
+
+/// The verdict and the flag labels of the draft `draft` of `subject_kind`
+/// for `subject`: from a kept vet of the same digest, or from a new vet
+/// that this call keeps.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_kept_or_new(
+    stores: &SqliteStores,
+    settings: &Settings,
+    subject_kind: &str,
+    name: &str,
+    draft: i64,
+    subject: &crate::skill_vet::Subject,
+    now: fn() -> i64,
+) -> Result<(String, Vec<String>)> {
+    let digest = subject.digest();
+    if let Some(vet) = stores
+        .draft_vet(subject_kind, draft)?
+        .filter(|vet| vet.digest == digest)
+    {
+        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
+        return Ok((vet.verdict, flags));
+    }
+    let vetted = vet_subject(settings, subject).await;
+    let ops = serde_json::to_string(&vetted.ops)?;
+    stores.add_vet(&NewVet {
+        subject: subject_kind,
+        name,
+        draft: Some(draft),
+        digest: &digest,
+        verdict: vetted.verdict.label(),
+        ops: &ops,
+        note: vetted.note.as_deref(),
+        prompt: crate::skill_vet::PROMPT,
+        model: &vetted.model,
+        usage: vetted.usage,
+        at_ms: now(),
+    })?;
+    tracing::info!(
+        subject = subject_kind,
+        name,
+        verdict = vetted.verdict.label(),
+        "the vet judged a draft"
+    );
+    Ok((vetted.verdict.label().to_owned(), vetted.flag_labels()))
+}
+
+/// The vet of `subject` on the vet model of `settings`.
+async fn vet_subject(
+    settings: &Settings,
+    subject: &crate::skill_vet::Subject,
+) -> crate::skill_vet::Vetted {
+    crate::skill_vet::vet(
+        settings.vet.model.as_deref(),
+        &subject.declared_use,
+        &subject.text,
+    )
+    .await
+}
+
+/// Vets each script draft that waits with no vet of its text, and each
+/// text that the owner or zerg added (ADR `a-skill-is-vetted-for-its-use`).
+/// A script draft that flags waits for the owner. An added text is never
+/// refused: its vet is only kept to show. With the vet off, nothing is
+/// vetted, and the queue waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i64) -> Result<()> {
+    if !settings.vet.on {
+        return Ok(());
+    }
+    #[cfg(feature = "scripts")]
+    for draft in stores.script_drafts()? {
+        let subject = crate::skill_vet::Subject::of_script_draft(&draft);
+        vet_kept_or_new(
+            stores,
+            settings,
+            littleguy_stores::skill_vets::SCRIPT,
+            &draft.name,
+            draft.id,
+            &subject,
+            now,
+        )
+        .await?;
+    }
+    while let Some(queued) = stores.next_queued_vet()? {
+        let subject = crate::skill_vet::Subject {
+            declared_use: queued.declared_use,
+            text: queued.text,
+        };
+        let vetted = vet_subject(settings, &subject).await;
+        let ops = serde_json::to_string(&vetted.ops)?;
+        stores.finish_queued_vet(
+            queued.id,
+            &NewVet {
+                subject: &queued.subject,
+                name: &queued.name,
+                draft: None,
+                digest: &subject.digest(),
+                verdict: vetted.verdict.label(),
+                ops: &ops,
+                note: vetted.note.as_deref(),
+                prompt: crate::skill_vet::PROMPT,
+                model: &vetted.model,
+                usage: vetted.usage,
+                at_ms: now(),
+            },
+        )?;
+        tracing::info!(subject = %queued.subject, name = %queued.name, verdict = vetted.verdict.label(), "the vet judged an added text");
+    }
+    Ok(())
 }
 
 /// For the run of a merge draft, why the merge fell below one of its

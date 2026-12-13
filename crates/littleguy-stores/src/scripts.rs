@@ -40,6 +40,10 @@ pub struct ScriptDraft {
     /// Its declared interface as JSON, or empty for a draft from before
     /// ADR `skills-consolidate-before-accept`.
     pub usage: String,
+    /// The task that it serves, in one sentence, or empty for a draft from
+    /// before ADR `a-skill-is-vetted-for-its-use`. The vet reads it as the
+    /// declared use.
+    pub purpose: String,
 }
 
 /// One script that the owner accepted.
@@ -117,6 +121,7 @@ fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
         code: row.get(4)?,
         created_ms: row.get(5)?,
         usage: row.get(6)?,
+        purpose: row.get(7)?,
     })
 }
 
@@ -132,7 +137,7 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
     })
 }
 
-const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage";
+const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage, purpose";
 const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
 impl SqliteStores {
@@ -158,7 +163,11 @@ impl SqliteStores {
         if draft.code.trim().is_empty() {
             return Err(refuse("the script has no code"));
         }
-        let (code, usage) = (draft.code.as_str(), draft.usage.as_str());
+        let (code, usage, purpose) = (
+            draft.code.as_str(),
+            draft.usage.as_str(),
+            draft.purpose.trim(),
+        );
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -180,8 +189,8 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE script_drafts SET runtime = ?1, description = ?2, code = ?3, \
-                     created_ms = ?4, key = ?5, usage = ?7 WHERE id = ?6",
-                    params![runtime, description, code, now_ms, key, id, usage],
+                     created_ms = ?4, key = ?5, usage = ?7, purpose = ?8 WHERE id = ?6",
+                    params![runtime, description, code, now_ms, key, id, usage, purpose],
                 )?;
                 // New code needs a new mark, as for a skill draft: the op
                 // that wrote it may have read a page (ADR 0057).
@@ -203,9 +212,18 @@ impl SqliteStores {
             }
             tx.execute(
                 "INSERT INTO script_drafts \
-                 (name, runtime, description, code, created_ms, key, usage) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![name, runtime, description, code, now_ms, key, usage],
+                 (name, runtime, description, code, created_ms, key, usage, purpose) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    name,
+                    runtime,
+                    description,
+                    code,
+                    now_ms,
+                    key,
+                    usage,
+                    purpose
+                ],
             )?;
             Ok(Ok(tx.last_insert_rowid()))
         })?
@@ -487,6 +505,7 @@ mod tests {
             code: code.to_owned(),
             created_ms: 0,
             usage: String::new(),
+            purpose: String::new(),
         }
     }
 

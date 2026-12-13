@@ -114,10 +114,14 @@ fn hex(bytes: &[u8]) -> String {
 #[must_use]
 pub fn digest(draft: &ScriptDraft) -> String {
     let mut hash = Sha256::new();
+    // An empty usage or purpose adds nothing, so the digest of an older
+    // draft stays the same.
     let usage = (!draft.usage.is_empty()).then_some(&draft.usage);
+    let purpose = (!draft.purpose.is_empty()).then_some(&draft.purpose);
     for part in [&draft.name, &draft.runtime, &draft.description, &draft.code]
         .into_iter()
         .chain(usage)
+        .chain(purpose)
     {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
@@ -487,6 +491,71 @@ impl Scripts {
         Ok(row.name)
     }
 
+    /// The vet of the draft `draft` as it reads now, or `None` when its
+    /// text or its use changed since the vet, or no vet ran (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg(feature = "skills")]
+    pub fn current_vet(
+        &self,
+        draft: &ScriptDraft,
+    ) -> Result<Option<littleguy_stores::skill_vets::Vet>, AgentError> {
+        let digest = crate::skill_vet::Subject::of_script_draft(draft).digest();
+        Ok(self
+            .stores
+            .draft_vet(littleguy_stores::skill_vets::SCRIPT, draft.id)?
+            .filter(|vet| vet.digest == digest))
+    }
+
+    /// The listing entry of the vet of `draft` as it reads now.
+    #[cfg(feature = "skills")]
+    fn draft_vet_entry(
+        &self,
+        draft: &ScriptDraft,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(self.current_vet(draft)?.map(crate::skill_vet::vet_entry))
+    }
+
+    /// A build without skills has no vet.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the skills build reads the store, and both builds share one call"
+    )]
+    const fn draft_vet_entry(
+        &self,
+        _draft: &ScriptDraft,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(None)
+    }
+
+    /// The listing entry of the newest vet of the accepted script `name`.
+    #[cfg(feature = "skills")]
+    fn kept_vet_entry(&self, name: &str) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(self
+            .stores
+            .latest_vet(littleguy_stores::skill_vets::SCRIPT, name)?
+            .map(crate::skill_vet::vet_entry))
+    }
+
+    /// A build without skills has no vet.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the skills build reads the store, and both builds share one call"
+    )]
+    const fn kept_vet_entry(
+        &self,
+        _name: &str,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(None)
+    }
+
     /// The owner's listing: the drafts, the accepted scripts with their
     /// faults, and the newest runs.
     ///
@@ -500,21 +569,26 @@ impl Scripts {
             .stores
             .script_drafts()?
             .into_iter()
-            .map(|draft| ScriptDraftEntry {
-                digest: digest(&draft),
-                revises: scripts.iter().any(|script| script.name == draft.name),
-                usage: usage_of(&draft.usage).ok().flatten(),
-                id: draft.id,
-                name: draft.name,
-                runtime: draft.runtime,
-                description: draft.description,
-                code: draft.code,
-                created_ms: draft.created_ms,
+            .map(|draft| {
+                Ok(ScriptDraftEntry {
+                    digest: digest(&draft),
+                    revises: scripts.iter().any(|script| script.name == draft.name),
+                    usage: usage_of(&draft.usage).ok().flatten(),
+                    vet: self.draft_vet_entry(&draft)?,
+                    id: draft.id,
+                    name: draft.name,
+                    runtime: draft.runtime,
+                    description: draft.description,
+                    code: draft.code,
+                    created_ms: draft.created_ms,
+                    purpose: draft.purpose,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, AgentError>>()?;
         let scripts = scripts
             .into_iter()
             .map(|script| {
+                let vet = self.kept_vet_entry(&script.name)?;
                 let path = dir.as_ref().map(|dir| dir.join(&script.file));
                 // The tab shows a changed file too, so read it apart from the pin.
                 let (code, fault) = match &dir {
@@ -531,7 +605,8 @@ impl Scripts {
                 };
                 let usage = usage_of(&script.usage).ok().flatten();
                 let unnamed_exits = self.unnamed_exits(&script, usage.as_ref());
-                ScriptEntry {
+                Ok(ScriptEntry {
+                    vet,
                     usage,
                     unnamed_exits,
                     drifted: fault.is_some(),
@@ -543,9 +618,9 @@ impl Scripts {
                     description: script.description,
                     sha256: script.sha256,
                     accepted_ms: script.accepted_ms,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, AgentError>>()?;
         let runs = self
             .stores
             .script_runs(LISTED_RUNS)?
@@ -833,12 +908,13 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Lower-case letters, digits and -, such as walk-repo."},
+                "purpose": {"type": "string", "description": "The task that it serves, in one sentence, such as: list the biggest files of the owner's repositories for the weekly brief. The owner reads each secret, network call or write of the code against it."},
                 "runtime": {"type": "string", "enum": runtimes, "description": "The sandbox runtime."},
                 "description": {"type": "string", "description": "What it does, its arguments and its stdin, and what it prints."},
                 "code": {"type": "string", "description": "The whole program."},
                 "usage": usage_schema(),
             },
-            "required": ["name", "runtime", "description", "code", "usage"],
+            "required": ["name", "purpose", "runtime", "description", "code", "usage"],
         }),
         move |input, ctx| {
             let scripts = Arc::clone(&propose);
@@ -851,6 +927,7 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     code: text(&input, "code")?.to_owned(),
                     created_ms: 0,
                     usage: usage_json(&input["usage"])?,
+                    purpose: text(&input, "purpose")?.to_owned(),
                 };
                 let id = scripts.propose(&call_key(&ctx), &draft)?;
                 Ok(json!({

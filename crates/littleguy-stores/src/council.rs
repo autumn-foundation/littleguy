@@ -168,8 +168,17 @@ impl SqliteStores {
                           || char(10) || char(10) || s.code, s.created_ms, m.tainted \
                    FROM script_drafts s JOIN council_marks m ON m.kind = 'script' AND m.item = s.id \
                    WHERE ?3 AND s.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
+                     AND (NOT ?5 OR COALESCE((SELECT v.verdict FROM skill_vets v \
+                          WHERE v.subject = 'script' AND v.draft = s.id AND v.at_ms >= s.created_ms \
+                          ORDER BY v.id DESC LIMIT 1), 'flag') <> 'flag') \
                  ) ORDER BY created_ms, kind, id LIMIT 1",
-                params![kinds.goals, kinds.skills, kinds.scripts, kinds.tainted_goals],
+                params![
+                    kinds.goals,
+                    kinds.skills,
+                    kinds.scripts,
+                    kinds.tainted_goals,
+                    kinds.vetted_scripts
+                ],
                 |row| {
                     let kind: String = row.get(0)?;
                     Ok(Proposal {
@@ -267,6 +276,7 @@ mod tests {
         skills: true,
         scripts: true,
         tainted_goals: false,
+        vetted_scripts: false,
     };
 
     #[test]

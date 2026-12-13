@@ -44,8 +44,12 @@ pub(super) fn listing_of(scripts: Option<&crate::scripts::Scripts>) -> Result<Re
 #[cfg(feature = "scripts")]
 fn answer(scripts: &crate::scripts::Scripts, request: Request) -> Result<Response> {
     let done = match request {
-        Request::AcceptScript { id, digest } => scripts.accept(id, &digest).map(|_| ()),
-        Request::DeclineScript { id } => scripts.decline(id),
+        Request::AcceptScript {
+            id,
+            digest,
+            clear_flags,
+        } => accept(scripts, id, &digest, &clear_flags)?,
+        Request::DeclineScript { id } => decline(scripts, id)?,
         Request::RetireScript { name, sha256 } => scripts.retire(&name, sha256.as_deref()),
         Request::AddScript {
             name,
@@ -60,7 +64,11 @@ fn answer(scripts: &crate::scripts::Scripts, request: Request) -> Result<Respons
                 description: &description,
                 code: &code,
             };
-            scripts.add(&script, replace.as_deref()).map(|_| ())
+            let added = scripts.add(&script, replace.as_deref()).map(|_| ());
+            if added.is_ok() {
+                queue_vet(scripts, &name, &description, &code)?;
+            }
+            added
         }
         _ => Ok(()),
     };
@@ -68,6 +76,131 @@ fn answer(scripts: &crate::scripts::Scripts, request: Request) -> Result<Respons
         Ok(()) => Ok(scripts.listing()?),
         Err(message) => Ok(Response::Error { message }),
     }
+}
+
+/// Accepts the draft `id` that the owner read as `digest`. A draft whose
+/// vet flags needs each flag in `cleared`, and its vet is labelled
+/// `cleared` (ADR `a-skill-is-vetted-for-its-use`).
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+#[cfg(all(feature = "scripts", feature = "skills"))]
+fn accept(
+    scripts: &crate::scripts::Scripts,
+    id: i64,
+    digest: &str,
+    cleared: &[String],
+) -> Result<Result<(), String>> {
+    let flagged = match scripts.stores.script_draft(id)? {
+        Some(draft) => scripts
+            .current_vet(&draft)?
+            .filter(|vet| vet.verdict == littleguy_stores::skill_vets::FLAG),
+        None => None,
+    };
+    if let Some(vet) = &flagged
+        && let Some(reason) = crate::skill_vet::flag_refusal(
+            &format!("script draft {id}"),
+            &crate::skill_vet::flag_labels(vet),
+            cleared,
+        )
+    {
+        return Ok(Err(reason));
+    }
+    let accepted = scripts.accept(id, digest).map(|_| ());
+    if let (Ok(()), Some(vet)) = (&accepted, flagged) {
+        scripts
+            .stores
+            .label_vet(vet.id, crate::skill_vet::OWNER_CLEARED)?;
+    }
+    Ok(accepted)
+}
+
+/// A build without skills has no vet, so an accept names no flag.
+#[cfg(all(feature = "scripts", not(feature = "skills")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the skills build reads the store, and both builds share one call"
+)]
+fn accept(
+    scripts: &crate::scripts::Scripts,
+    id: i64,
+    digest: &str,
+    _cleared: &[String],
+) -> Result<Result<(), String>> {
+    Ok(scripts.accept(id, digest).map(|_| ()))
+}
+
+/// Declines the draft `id`. A decline after a clear or a note is the
+/// label of a possible miss.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+#[cfg(all(feature = "scripts", feature = "skills"))]
+fn decline(scripts: &crate::scripts::Scripts, id: i64) -> Result<Result<(), String>> {
+    let vet = match scripts.stores.script_draft(id)? {
+        Some(draft) => scripts
+            .current_vet(&draft)?
+            .filter(|vet| vet.verdict != littleguy_stores::skill_vets::FLAG),
+        None => None,
+    };
+    let declined = scripts.decline(id);
+    if let (Ok(()), Some(vet)) = (&declined, vet) {
+        scripts
+            .stores
+            .label_vet(vet.id, crate::skill_vet::OWNER_DECLINED)?;
+    }
+    Ok(declined)
+}
+
+/// A build without skills has no vet to label.
+#[cfg(all(feature = "scripts", not(feature = "skills")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the skills build reads the store, and both builds share one call"
+)]
+fn decline(scripts: &crate::scripts::Scripts, id: i64) -> Result<Result<(), String>> {
+    Ok(scripts.decline(id))
+}
+
+/// Puts a script that the owner or zerg added in the vet queue. The vet
+/// never refuses it. It keeps a verdict to show.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+#[cfg(all(feature = "scripts", feature = "skills"))]
+fn queue_vet(
+    scripts: &crate::scripts::Scripts,
+    name: &str,
+    description: &str,
+    code: &str,
+) -> Result<()> {
+    let subject = crate::skill_vet::Subject::of_script(name.trim(), "", description, code);
+    scripts.stores.queue_vet(
+        littleguy_stores::skill_vets::SCRIPT,
+        name.trim(),
+        &subject.declared_use,
+        &subject.text,
+        jiff::Timestamp::now().as_millisecond(),
+    )?;
+    Ok(())
+}
+
+/// A build without skills has no vet.
+#[cfg(all(feature = "scripts", not(feature = "skills")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the skills build writes the store, and both builds share one call"
+)]
+const fn queue_vet(
+    _scripts: &crate::scripts::Scripts,
+    _name: &str,
+    _description: &str,
+    _code: &str,
+) -> Result<()> {
+    Ok(())
 }
 
 impl Daemon {

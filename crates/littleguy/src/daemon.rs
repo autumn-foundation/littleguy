@@ -3092,7 +3092,14 @@ impl Daemon {
         #[cfg(feature = "council")]
         let kinds = self.kit.config.council.as_ref().map_or_else(
             littleguy_stores::waiting::CouncilKinds::default,
-            |council| council::kinds(council, self.skills_dir().is_some(), self.has_scripts()),
+            |council| {
+                council::kinds(
+                    council,
+                    self.skills_dir().is_some(),
+                    self.has_scripts(),
+                    self.vets_scripts(),
+                )
+            },
         );
         #[cfg(not(feature = "council"))]
         let kinds = littleguy_stores::waiting::CouncilKinds::default();
@@ -10680,6 +10687,19 @@ mod tests {
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].author.as_deref(), Some("owner"));
         assert_eq!(skills[0].body, "1. Build.");
+        // The add waits for its vet, which never refuses it (ADR
+        // `a-skill-is-vetted-for-its-use`).
+        let queued = daemon
+            .kit
+            .stores
+            .as_ref()
+            .and_then(|stores| stores.next_queued_vet().unwrap())
+            .expect("the add is queued for its vet");
+        assert_eq!(
+            (queued.subject.as_str(), queued.name.as_str()),
+            ("skill", "deploy")
+        );
+        assert!(queued.text.ends_with("1. Build."));
         // The add syncs the overlay, so no tick is needed.
         let recall = daemon.handle_request(UID, request("a-1", "recall")).await;
         assert!(reply_text(&recall).contains("`deploy`: Ship the site."));

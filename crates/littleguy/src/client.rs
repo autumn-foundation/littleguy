@@ -604,17 +604,22 @@ fn render_skills(
             Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
             None => format!("draft {}: {} waits for you", draft.id, draft.name),
         };
-        // The vet of the draft (ADR `a-skill-is-vetted-for-its-use`).
-        match &draft.vet {
-            Some(vet) if vet.flags.is_empty() => format!("{line} · vet {}", vet.verdict),
-            Some(vet) => format!("{line} · vet {}: {}", vet.verdict, vet.flags.join(", ")),
-            None => line,
-        }
+        format!("{line}{}", vet_words(draft.vet.as_ref()))
     }));
     if lines.is_empty() {
         return String::from("no skills yet");
     }
     lines.join("\n")
+}
+
+/// The words of a vet after a listing line (ADR
+/// `a-skill-is-vetted-for-its-use`), or none before a vet ran.
+fn vet_words(vet: Option<&crate::protocol::VetEntry>) -> String {
+    match vet {
+        Some(vet) if vet.flags.is_empty() => format!(" · vet {}", vet.verdict),
+        Some(vet) => format!(" · vet {}: {}", vet.verdict, vet.flags.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// One line per accepted script, per draft and per recent run.
@@ -656,10 +661,11 @@ fn render_scripts(
                 )
             };
             format!(
-                "{} [{}]: {}{drift}{usage}{unnamed}",
+                "{} [{}]: {}{drift}{usage}{unnamed}{}",
                 code_text::text(&script.name),
                 code_text::text(&script.runtime),
-                code_text::text(&script.description)
+                code_text::text(&script.description),
+                vet_words(script.vet.as_ref())
             )
         })
         .collect();
@@ -670,9 +676,10 @@ fn render_scripts(
             ""
         };
         format!(
-            "draft {}: {} waits for you{revises}",
+            "draft {}: {} waits for you{revises}{}",
             draft.id,
-            code_text::text(&draft.name)
+            code_text::text(&draft.name),
+            vet_words(draft.vet.as_ref())
         )
     }));
     if lines.is_empty() {
@@ -1454,9 +1461,44 @@ mod tests {
         );
     }
 
+    /// `lg scripts` names the vet of each draft and script, with each
+    /// flag (ADR `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn the_scripts_listing_names_each_vet() {
+        let vet = |verdict: &str, flags: &[&str]| crate::protocol::VetEntry {
+            verdict: verdict.to_owned(),
+            ops: Vec::new(),
+            flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            note: None,
+            model: String::from("m"),
+            at_ms: 0,
+        };
+        let draft = ScriptDraftEntry {
+            purpose: String::from("Rotate the token."),
+            vet: Some(vet("flag", &["sends_out@2"])),
+            id: 2,
+            name: String::from("rotate"),
+            runtime: String::from("sh"),
+            description: String::from("Rotate."),
+            code: String::from("echo\n"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+            usage: None,
+        };
+        assert_eq!(
+            render_scripts("/s", &[draft], &[], &[]),
+            "draft 2: rotate waits for you · vet flag: sends_out@2"
+        );
+        assert_eq!(vet_words(Some(&vet("note", &[]))), " · vet note");
+        assert_eq!(vet_words(None), "");
+    }
+
     #[test]
     fn the_scripts_listing_names_drafts_drift_and_runs() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 2,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
@@ -1468,6 +1510,7 @@ mod tests {
             usage: None,
         };
         let script = ScriptEntry {
+            vet: None,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
             description: String::from("Walk a repository."),
@@ -1580,6 +1623,7 @@ mod tests {
     #[test]
     fn the_skills_listing_names_the_model_of_each_validation() {
         let skill = SkillEntry {
+            vet: None,
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),
@@ -1617,6 +1661,8 @@ mod tests {
     #[test]
     fn the_draft_preview_shows_the_usage() {
         let declared = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             usage: Some(littleguy_core::script_usage::Usage {
                 args: vec![littleguy_core::script_usage::Arg {
                     name: String::from("repo"),
@@ -1759,6 +1805,8 @@ mod tests {
     #[test]
     fn the_draft_marks_each_code_point_that_does_not_show() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 4,
             name: String::from("wipe"),
             runtime: String::from("bash"),
@@ -1782,6 +1830,7 @@ mod tests {
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
         let script = ScriptEntry {
+            vet: None,
             name: String::from("wipe"),
             runtime: String::from("bash"),
             description: String::from("Say\u{1b}[2J hi."),

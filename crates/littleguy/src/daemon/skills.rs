@@ -19,6 +19,7 @@ use super::Daemon;
 use crate::protocol::{
     InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry, SkillValidation,
 };
+use crate::skill_vet::{OWNER_CLEARED, OWNER_DECLINED, flag_labels, flag_refusal, vet_entry};
 use crate::skills;
 
 /// The author of a skill that the assistant drafted.
@@ -422,7 +423,11 @@ fn accept_draft(
     if let Some(vet) = &flagged {
         // A flagged draft never ran its evals. Naming each flag is the
         // owner's whole tap: it stands for anyway too.
-        if let Some(reason) = flag_refusal(draft, &flag_labels(vet), taps.clear_flags) {
+        if let Some(reason) = flag_refusal(
+            &format!("draft {draft}"),
+            &flag_labels(vet),
+            taps.clear_flags,
+        ) {
             return Ok(Some(reason));
         }
     } else if !taps.anyway
@@ -462,13 +467,6 @@ struct Taps<'a> {
     clear_flags: &'a [String],
 }
 
-/// The label of a flag that the owner accepted anyway (ADR
-/// `a-skill-is-vetted-for-its-use`).
-const OWNER_CLEARED: &str = "cleared";
-
-/// The label of a draft that the owner declined after a clear.
-const OWNER_DECLINED: &str = "declined";
-
 /// The vet of the draft `draft` as it reads now, or `None` when its text
 /// or its use changed since the vet, or no vet ran.
 fn current_vet(
@@ -482,70 +480,6 @@ fn current_vet(
     Ok(stores
         .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
         .filter(|vet| vet.digest == digest))
-}
-
-/// The labels of the flags of `vet`. A flag with no flagging operation
-/// still needs a tap, under the label `flag`.
-fn flag_labels(vet: &littleguy_stores::skill_vets::Vet) -> Vec<String> {
-    let labels = crate::skill_vet::flag_labels_of(&vet.ops);
-    if labels.is_empty() {
-        vec![String::from("flag")]
-    } else {
-        labels
-    }
-}
-
-/// Why an accept of the flagged draft `draft` is refused: a flag in
-/// `flags` that `cleared` does not name. `None` when each is named.
-fn flag_refusal(draft: i64, flags: &[String], cleared: &[String]) -> Option<String> {
-    let missing: Vec<&str> = flags
-        .iter()
-        .filter(|flag| !cleared.contains(flag))
-        .map(String::as_str)
-        .collect();
-    (!missing.is_empty()).then(|| {
-        format!(
-            "draft {draft} is not accepted: the vet flagged {}. Name each flag to accept it all the same",
-            missing.join(", ")
-        )
-    })
-}
-
-/// The entry of a kept vet, for the listing.
-fn vet_entry(vet: littleguy_stores::skill_vets::Vet) -> crate::protocol::VetEntry {
-    let ops = crate::skill_vet::ops_of(&vet.ops);
-    let flags = if vet.verdict == littleguy_stores::skill_vets::FLAG {
-        flag_labels(&vet)
-    } else {
-        Vec::new()
-    };
-    crate::protocol::VetEntry {
-        ops: ops
-            .into_iter()
-            .map(|op| crate::protocol::VetOpEntry {
-                flags: op.flags(),
-                kind: op.kind.label().to_owned(),
-                line: op.line,
-                matched: op.matched,
-                added: op.added,
-                severity: op
-                    .answer
-                    .as_ref()
-                    .map(|answer| answer.severity.label().to_owned()),
-                justification: op
-                    .answer
-                    .as_ref()
-                    .map(|answer| answer.justification.clone())
-                    .unwrap_or_default(),
-                specific: op.answer.as_ref().is_some_and(|answer| answer.specific),
-            })
-            .collect(),
-        flags,
-        verdict: vet.verdict,
-        note: vet.note,
-        model: vet.model,
-        at_ms: vet.at_ms,
-    }
 }
 
 /// Writes the draft `found` into `dir` as the skill of `author`, and
@@ -799,6 +733,16 @@ fn add_owner_skill(
     if let Some(stores) = stores {
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
+        // The vet never refuses an add. It keeps a verdict to show (ADR
+        // `a-skill-is-vetted-for-its-use`).
+        let subject = crate::skill_vet::Subject::of_skill(name, description, body);
+        stores.queue_vet(
+            littleguy_stores::skill_vets::SKILL,
+            name,
+            &subject.declared_use,
+            &subject.text,
+            jiff::Timestamp::now().as_millisecond(),
+        )?;
     }
     tracing::info!(skill = %name, replace, "the owner added a skill");
     Ok(None)
@@ -927,21 +871,28 @@ fn listing(
         Some(stores) => Some(consolidation_of(&found, stores, config)?),
         None => None,
     };
+    let mut skills = Vec::with_capacity(found.skills.len());
+    for skill in found.skills {
+        let vet = match stores {
+            Some(stores) => stores
+                .latest_vet(littleguy_stores::skill_vets::SKILL, &skill.name)?
+                .map(vet_entry),
+            None => None,
+        };
+        skills.push(SkillEntry {
+            validated: validation_of(&kept_evals, &skill),
+            path: path(&skill.path),
+            name: skill.name,
+            description: skill.description,
+            body: skill.body,
+            author: skill.author,
+            vet,
+        });
+    }
     Ok(Response::Skills {
         consolidation,
         drafts: entries,
-        skills: found
-            .skills
-            .into_iter()
-            .map(|skill| SkillEntry {
-                validated: validation_of(&kept_evals, &skill),
-                path: path(&skill.path),
-                name: skill.name,
-                description: skill.description,
-                body: skill.body,
-                author: skill.author,
-            })
-            .collect(),
+        skills,
         invalid: found
             .invalid
             .into_iter()
@@ -1262,9 +1213,9 @@ mod tests {
     #[test]
     fn a_flag_refusal_names_each_flag_left() {
         let flags = [String::from("reads_secret@3"), String::from("sends_out@4")];
-        let refused = flag_refusal(7, &flags, &flags[..1]).unwrap();
+        let refused = flag_refusal("draft 7", &flags, &flags[..1]).unwrap();
         assert!(refused.contains("sends_out@4") && !refused.contains("reads_secret@3"));
-        assert_eq!(flag_refusal(7, &flags, &flags), None);
+        assert_eq!(flag_refusal("draft 7", &flags, &flags), None);
     }
 
     #[test]

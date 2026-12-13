@@ -543,6 +543,11 @@ pub enum Request {
         id: i64,
         /// The digest of the draft that the owner read.
         digest: String,
+        /// The label of each flag of its vet that the owner accepts all
+        /// the same (ADR `a-skill-is-vetted-for-its-use`). A flagged draft
+        /// needs each one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clear_flags: Vec<String>,
     },
     /// Decline the waiting draft `id`. Only the owner may.
     DeclineScript {
@@ -607,6 +612,11 @@ pub struct SkillEntry {
     /// An older daemon sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<SkillValidation>,
+    /// The newest vet of its name, of its draft or of an add of the owner
+    /// or zerg (ADR `a-skill-is-vetted-for-its-use`). An add is never
+    /// refused, so a flag here only asks the owner to read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// The run that last showed the gain of a kept skill (ADR
@@ -936,7 +946,8 @@ pub struct VetEntry {
 pub struct VetOpEntry {
     /// The kind, such as `reads_secret`.
     pub kind: String,
-    /// The line of the vetted text: its description, then its body.
+    /// The line of the vetted text: for a skill its description, then its
+    /// body, and for a script its code.
     pub line: usize,
     /// The words that the rule matched, or that the model named.
     pub matched: String,
@@ -1161,6 +1172,13 @@ pub struct ScriptDraftEntry {
     /// Its declared interface, or `None` for a draft that declares none.
     #[serde(default)]
     pub usage: Option<littleguy_core::script_usage::Usage>,
+    /// The task that it serves, or empty for an older draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
+    /// The vet of the draft as it reads now. `None` before it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// A script that the owner accepted (ADR 0046).
@@ -1193,6 +1211,10 @@ pub struct ScriptEntry {
     /// its usage does not name.
     #[serde(default)]
     pub unnamed_exits: Vec<i32>,
+    /// The newest vet of its name, of its draft or of an add (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// Why the file of an accepted script does not run (ADR 0046).
@@ -2787,10 +2809,6 @@ mod tests {
                 reason: None,
             },
             Request::Scripts,
-            Request::AcceptScript {
-                id: 5,
-                digest: String::from("cd34"),
-            },
             Request::DeclineScript { id: 5 },
             Request::RetireScript {
                 name: String::from("walk-repo"),
@@ -2802,6 +2820,28 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    /// An accept of a script names each flag that the owner clears, and
+    /// an older client that sends none still parses (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn an_accept_script_round_trips_its_flags() {
+        let flagged = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: vec![String::from("sends_out@2")],
+        };
+        let line = serde_json::to_string(&flagged).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), flagged);
+        let older = r#"{"kind":"accept_script","id":5,"digest":"cd34"}"#;
+        let plain = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: Vec::new(),
+        };
+        assert_eq!(serde_json::from_str::<Request>(older).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), older);
     }
 
     #[test]

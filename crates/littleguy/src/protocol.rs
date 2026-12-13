@@ -1026,6 +1026,9 @@ pub struct ScriptDraftEntry {
     pub revises: bool,
     /// When it was drafted, in epoch milliseconds.
     pub created_ms: i64,
+    /// Its declared interface, or `None` for a draft that declares none.
+    #[serde(default)]
+    pub usage: Option<littleguy_core::script_usage::Usage>,
 }
 
 /// A script that the owner accepted (ADR 0046).
@@ -1051,6 +1054,13 @@ pub struct ScriptEntry {
     pub fault: Option<ScriptFault>,
     /// When the owner accepted it, in epoch milliseconds.
     pub accepted_ms: i64,
+    /// Its declared interface, or `None` when it declares none.
+    #[serde(default)]
+    pub usage: Option<littleguy_core::script_usage::Usage>,
+    /// The exit codes that its runs returned since its accept and that
+    /// its usage does not name.
+    #[serde(default)]
+    pub unnamed_exits: Vec<i32>,
 }
 
 /// Why the file of an accepted script does not run (ADR 0046).

@@ -37,6 +37,7 @@ pub mod resend;
 pub mod route;
 pub mod run_key;
 pub mod script_name;
+pub mod script_usage;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;

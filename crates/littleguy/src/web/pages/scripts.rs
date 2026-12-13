@@ -58,6 +58,48 @@ fn marks_warning(texts: &[&str]) -> Option<Markup> {
     code_text::warning(texts).map(|warning| html! { p.error.marks { (warning) } })
 }
 
+/// The declared usage of a script: the argument table and the exit codes,
+/// with a warning for each code that runs returned and the usage does not
+/// name.
+fn usage_doc(usage: Option<&littleguy_core::script_usage::Usage>, unnamed: &[i32]) -> Markup {
+    html! {
+        h3 { "Usage" }
+        @match usage {
+            None => p.note { "No declared usage. run_script checks no argument." },
+            Some(usage) => {
+                p { code { (littleguy_core::script_usage::line(usage)) } }
+                @if !usage.args.is_empty() {
+                    table.usage-args {
+                        thead { tr { th { "Argument" } th { "Pattern" } th { "Required" } } }
+                        tbody {
+                            @for arg in &usage.args {
+                                tr {
+                                    td { (marked(&arg.name)) }
+                                    td { code { (marked(&arg.pattern)) } }
+                                    td { @if arg.required { "yes" } @else { "no" } }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if !usage.exits.is_empty() {
+                    table.usage-exits {
+                        thead { tr { th { "Exit code" } th { "Meaning" } } }
+                        tbody {
+                            @for exit in &usage.exits {
+                                tr { td { (exit.code) } td { (marked(&exit.meaning)) } }
+                            }
+                        }
+                    }
+                }
+                @for code in unnamed {
+                    p.error { "Runs returned exit code " (code) ", which the usage does not name." }
+                }
+            }
+        }
+    }
+}
+
 /// The document of one item.
 fn doc(item: &Item<'_>, network: bool) -> Markup {
     let reach = if network {
@@ -90,6 +132,7 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                 }
                 h3 { "Description" }
                 p { (marked(&draft.description)) }
+                (usage_doc(draft.usage.as_ref(), &[]))
                 h3 { "Code" }
                 pre.diff { code.bytes { (marked(&draft.code)) } }
             }
@@ -120,6 +163,7 @@ fn doc(item: &Item<'_>, network: bool) -> Markup {
                 }
                 h3 { "Description" }
                 p { (marked(&script.description)) }
+                (usage_doc(script.usage.as_ref(), &script.unnamed_exits))
                 h3 { "SHA-256" }
                 p { code { (script.sha256) } }
                 h3 { "Code" }

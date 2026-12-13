@@ -94,7 +94,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -381,7 +381,8 @@ CREATE TABLE IF NOT EXISTS script_drafts (
     code        TEXT NOT NULL,
     status      TEXT NOT NULL DEFAULT 'draft',
     created_ms  INTEGER NOT NULL,
-    key         TEXT UNIQUE
+    key         TEXT UNIQUE,
+    usage       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS scripts (
     name        TEXT PRIMARY KEY,
@@ -390,7 +391,8 @@ CREATE TABLE IF NOT EXISTS scripts (
     file        TEXT NOT NULL,
     sha256      TEXT NOT NULL,
     accepted_ms INTEGER NOT NULL,
-    draft       INTEGER NOT NULL
+    draft       INTEGER NOT NULL,
+    usage       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS script_runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -513,6 +515,7 @@ CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
+CREATE INDEX IF NOT EXISTS script_runs_name ON script_runs (name, outcome, at_ms);
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
@@ -1204,6 +1207,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 22 (ADR `skills-consolidate-before-accept`): the kept skills
     // that a draft merges.
     ("skill_drafts", "merge_of", "TEXT NOT NULL DEFAULT ''"),
+    // Version 23 (ADR `skills-consolidate-before-accept`): the declared
+    // interface of a script.
+    ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),
+    ("scripts", "usage", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-12. Mark's research littleguy filed item #36,
+Accepted, 2026-12-12, and built. Mark's research littleguy filed item #36,
 "Automated prompt optimization reality checks". Mark asked whether it is
 a good use of harvest cascades. It amends ADR 0013 (the refine loop). zerg
 shows it on a Prompt tab (zerg ADR `the-prompt-tab`).
@@ -181,9 +181,10 @@ Prompt tab shows the count and the mean cost of a recent trial before a
 start. Trials charge the agent as "(prompt evals)". `[refine.optimize]
 max_trials` bounds a run when set. It has no default (ADR 0034).
 
-**Config.** `[refine.optimize]` holds `trials` (5), `k` (3), `margin`
-(the skill gate default), `max_trials` (none) and `enabled` (true when
-`[refine]` is set). The section is new, so zerg regenerates its schema.
+**Config.** `[refine.optimize]` holds `trials` (5), `k` (3),
+`margin_percent` (10, as the skill gate), `timeout_secs` (300),
+`max_steps` (20), `max_trials` (none) and `on` (true when `[refine]` is
+set). The section is new, so zerg regenerates its schema.
 
 ### Not adopted
 

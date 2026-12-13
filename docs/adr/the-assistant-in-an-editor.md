@@ -2,11 +2,16 @@
 
 ## Status
 
-Proposed, 2026-12-11. Mark: "littleguy and zed interop". Nothing is built
-until Mark agrees to this design. zerg ADR `an-editor-reaches-an-agent` is
+Accepted, 2026-12-11. Mark: "littleguy and zed interop". Nothing was built
+until Mark agreed to this design. zerg ADR `an-editor-reaches-an-agent` is
 the other half, for an agent on a Sprite. Mark chose "both, existing
 first" (2026-12-11): the bridge reaches the existing assistant first, and
 a fresh local agent (`lg acp --run`) comes after.
+Mark merged the design and said to build it (2026-12-11). Built: step 1
+(#291), step 2 (#295), step 3 (the owner hook streams the editor kinds,
+`lg-acp` reaches zerg, and the release ships it; zerg#167), step 4
+(`editor_run` behind `[editor] run`), step 5 (`editor_stop`; see "Stop"
+below), step 6 (`lg acp --run`; see "A fresh assistant").
 
 ## Context
 
@@ -161,7 +166,7 @@ a new agent.
 | `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call id, the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
 | `session/request_permission` | A `busy` answer: another call holds the assistant. The bridge asks about that call, then sends the message again with the same id, up to three times. The answer after an approval comes whole, not as a stream. |
 | `session/request_permission` | A `waiting` answer. The bridge reads the call from `approvals`, and offers `allow_once` and `reject_once`. A choice sends `approve` or `deny`. `cancelled` leaves the wait open for the other channels. |
-| `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The op runs on in the daemon, and its answer stays in the conversation. A `stop` request is a later step. |
+| `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The bridge then sends `editor_stop` for the stream that ran, so the op stops (see "Stop"). |
 | `available_commands_update` | `/new` (`new_conversation`), `/approvals`, `/ahead`, `/lately`, `/spend` and `/recall`, sent after `session/new`. A prompt that is one of them goes as an `editor_command`. The daemon runs the owner request that it names and answers with the text that `lg` prints. |
 | `session/set_mode` (step 2, with `editor_edit`) | Two modes: `ask` (each `editor_edit` waits for a permission) and `edit` (edits go without asking; Zed still shows each one for review). `ask` is the default. |
 | stop reasons | `end_turn` for a reply. `cancelled` for a cancel. `refusal` for `no_answer` and `dropped`. |
@@ -178,10 +183,30 @@ An op that an editor message starts gets the files of the editor:
   the daemon applies the edits, and the bridge calls `fs/write_text_file`.
   The tool call carries each diff, so Zed shows it for review. It never
   deletes a file.
-- `editor_run` (later step): a command in a terminal of the editor. It
+- `editor_run` (`External`): a command in a terminal of the editor. It
   runs on the machine of the owner, outside every sandbox of littleguy.
-  So it waits for a permission each time, it offers no `allow_always`,
-  and `[editor] run` is off by default.
+  So it waits for a permission each time, in each mode, it offers no
+  `allow_always`, and `[editor] run` is off by default: without it the
+  tool does not exist. The bridge uses the ACP `terminal/*` methods only
+  when the editor offers `terminal`, shows the terminal on the tool call,
+  kills the command after 10 minutes, and releases the terminal. The tool
+  gives the model the exit code and the end of the output, as untrusted
+  input. No shell reads `command` and `args`.
+
+A decision from the editor streams too, as an `editor_decide` request.
+After an approval the op goes on in another drive. Without a stream, it
+would find no editor, and an `editor_edit` that a flow rule held could
+never write. A decision on a busy call is the call of another message,
+so it goes as a plain `approve` or `deny`. An editor message starts with
+one line that names the folder and the tools that reach it, so the model
+knows which files are which.
+
+The bridge checks each path again on its own machine: the real path of
+the file, or of its nearest folder that exists, lies in the real path of
+the folder of the session. The daemon may run on a Sprite, where it
+cannot see a symbolic link of the laptop. In `ask` mode, an `editor_edit`
+shows each diff on its tool call and waits for one permission for the
+whole set. In `edit` mode, it writes at once.
 
 The daemon sends each editor call as a `Piece::EditorCall` line on the
 stream. The bridge does it and sends the result back with a new
@@ -193,8 +218,16 @@ The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So
 a tick, a reflection or a colleague message never reaches the files of
-the owner. Each path must lie under the `cwd` of the session, after `..`
-and symbolic links resolve. A kernel checks that. Verus proves it, with a
+the owner. A wake that is due within a few seconds of an editor message
+may run first and take the run that the daemon expects for the op. So
+then the daemon names no run: the op streams nothing, its editor tools
+fail with "no editor is attached", and the answer comes whole at the
+end. The daemon names the run after the context gate, which may wait on
+a model, so the gap before the drive stays short. Each path must lie under the `cwd` of the session, after `..`
+and symbolic links resolve. The kernel `is_tree_path` of
+`littleguy-core::patch_path` checks the path that the model gives: it is
+relative, and no segment is empty, `.`, `..` or `.git`. It is the patch
+path rule without the `.github` rule. Verus proves it, with a
 `verus_mirror` block.
 
 The files on a Sprite (`[projects]`) and the files of the editor are not
@@ -248,8 +281,45 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
 - Each editor call goes from the daemon to the bridge and back. Over zerg
   that is two hops each way. A read of a file takes a fraction of a
   second, not milliseconds.
-- A cancel in Zed does not stop the op. The text after a cancel lands in
-  the conversation only.
+- A cancel in Zed stops the op at its next tool call, not in the middle
+  of a model turn (see "Stop").
+
+## Stop
+
+`editor_stop {message_id}` names the message or decision of the stream
+that the editor cancelled. It answers at once, beside the loop, because
+the op holds the loop. It stops the op only while that message drives,
+and answers `stopped {stopped}`. A stop of a message whose op ended
+stops nothing.
+
+- Each editor call that waits ends with a failure, because the editor no
+  longer listens.
+- Each later tool call of the op fails before it runs. The model reads
+  why, and that it should end the turn.
+- After the drive, a stopped op gets an engine interrupt, and the drive
+  goes on. A call that waits for an approval ends, so no approval is
+  left for the owner. An interrupt that comes when no op runs is stale,
+  and the engine drops it at the next op.
+
+The SQLite engine takes a signal only between drives, so the interrupt
+cannot reach a model turn that runs. The model may still write one more
+turn. An engine handle that stages a signal during a drive would stop the
+op before that turn. That is an engine ask (autumn-harvest#3102). lg adopts it at an upgrade.
+
+## A fresh assistant
+
+`lg acp --run` gives each session a fresh assistant at its first prompt.
+The bridge takes an opener (`Bridge::fresh`), and each session keeps
+what it opened. A session opens the daemon as `lg run` does, on a fresh
+database in a private temp folder, and runs its loop on a socket in that
+folder. The bridge reaches it as it reaches `lg serve`. So an editor
+call still takes the `editor_answer` hop, over a local socket, and
+streams, approvals and stops work as they do with `lg serve`. This
+reuses the whole daemon instead of a second path for the editor tools.
+The setup reads and checks the config once, at the start, so a bad
+config fails the start and not the first prompt. `--db` is refused, and
+`LG_DB` does not apply. The folder and the loop go with the session when
+the bridge ends.
 
 ## Build order
 

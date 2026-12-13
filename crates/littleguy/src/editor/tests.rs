@@ -103,10 +103,50 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
             Wire::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
+                editor: None,
             },
             Request::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
+                editor: None,
+            },
+        ),
+        (
+            Wire::EditorChat {
+                message_id: String::from("m"),
+                text: String::from("t"),
+                editor: Some(littleguy_acp::wire::EditorFolder {
+                    cwd: String::from("C:\\w"),
+                    read: true,
+                    write: true,
+                    terminal: true,
+                }),
+            },
+            Request::EditorChat {
+                message_id: String::from("m"),
+                text: String::from("t"),
+                editor: Some(crate::protocol::EditorFolder {
+                    cwd: String::from("C:\\w"),
+                    read: true,
+                    write: true,
+                    terminal: true,
+                }),
+            },
+        ),
+        (
+            Wire::EditorDecide {
+                message_id: String::from("m-d1"),
+                id: 4,
+                approve: false,
+                reason: Some(String::from("no")),
+                editor: None,
+            },
+            Request::EditorDecide {
+                message_id: String::from("m-d1"),
+                id: 4,
+                approve: false,
+                reason: Some(String::from("no")),
+                editor: None,
             },
         ),
         (
@@ -115,6 +155,14 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
             },
             Request::EditorCommand {
                 line: String::from("/new"),
+            },
+        ),
+        (
+            Wire::EditorStop {
+                message_id: String::from("m-d1"),
+            },
+            Request::EditorStop {
+                message_id: String::from("m-d1"),
             },
         ),
         (Wire::Approvals, Request::Approvals),
@@ -190,6 +238,10 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     );
     assert_eq!(read(&Response::Cleared), WireResponse::Cleared);
     assert_eq!(
+        read(&Response::Stopped { stopped: true }),
+        WireResponse::Stopped { stopped: true }
+    );
+    assert_eq!(
         read(&Response::Error {
             message: String::from("e")
         }),
@@ -237,4 +289,134 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     }
     let line = serde_json::to_string(&Piece::Restart).unwrap();
     assert_eq!(Line::parse(&line).unwrap(), Line::Piece(WirePiece::Restart));
+}
+
+#[test]
+fn an_editor_message_says_which_files_the_tools_reach() {
+    use crate::protocol::EditorFolder;
+    assert_eq!(framed("hi", None), "hi");
+    let mut folder = EditorFolder {
+        cwd: String::from("/w"),
+        read: true,
+        write: true,
+        terminal: false,
+    };
+    let text = framed("fix it", Some(&folder));
+    assert!(text.starts_with("[From the editor, in the folder `/w`: editor_read and editor_edit"));
+    assert!(text.ends_with("]\nfix it"));
+    folder.write = false;
+    assert!(framed("x", Some(&folder)).contains("lets you change none"));
+    folder.read = false;
+    assert!(framed("x", Some(&folder)).contains("only its terminals"));
+}
+
+/// Each editor answer of the bridge reads as the same answer here.
+#[test]
+fn each_editor_answer_of_the_bridge_reads_in_the_daemon() {
+    use littleguy_acp::wire::Request as Wire;
+    let answers = [
+        (
+            littleguy_acp::wire::EditorAnswer::Text {
+                text: String::from("t"),
+            },
+            crate::protocol::EditorAnswer::Text {
+                text: String::from("t"),
+            },
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Missing,
+            crate::protocol::EditorAnswer::Missing,
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Done,
+            crate::protocol::EditorAnswer::Done,
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Refused,
+            crate::protocol::EditorAnswer::Refused,
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Ran {
+                output: String::from("o"),
+                truncated: true,
+                exit_code: Some(2),
+                signal: Some(String::from("SIGKILL")),
+                timed_out: true,
+            },
+            crate::protocol::EditorAnswer::Ran {
+                output: String::from("o"),
+                truncated: true,
+                exit_code: Some(2),
+                signal: Some(String::from("SIGKILL")),
+                timed_out: true,
+            },
+        ),
+        (
+            littleguy_acp::wire::EditorAnswer::Failed {
+                message: String::from("m"),
+            },
+            crate::protocol::EditorAnswer::Failed {
+                message: String::from("m"),
+            },
+        ),
+    ];
+    let answered = answers.into_iter().map(|(wire, daemon)| {
+        (
+            Wire::EditorAnswer {
+                call: String::from("e-1"),
+                answer: wire,
+            },
+            Request::EditorAnswer {
+                call: String::from("e-1"),
+                answer: daemon,
+            },
+        )
+    });
+    for (wire, daemon) in answered {
+        let line = serde_json::to_string(&wire).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Request>(&line).unwrap(),
+            daemon,
+            "{line}"
+        );
+    }
+}
+
+/// Each editor call of the daemon reads the same in the bridge.
+#[test]
+fn each_editor_call_of_the_daemon_reads_in_the_bridge() {
+    let line = serde_json::to_string(&Response::Answered).unwrap();
+    assert_eq!(WireResponse::parse(&line).unwrap(), WireResponse::Answered);
+    for op in [
+        crate::protocol::EditorOp::Read {
+            path: String::from("src/a.rs"),
+            line: Some(3),
+            limit: None,
+        },
+        crate::protocol::EditorOp::Run {
+            command: String::from("cargo"),
+            args: vec![String::from("test")],
+        },
+        crate::protocol::EditorOp::Write {
+            files: vec![crate::protocol::FileWrite {
+                path: String::from("b.rs"),
+                old: None,
+                new: String::from("x"),
+            }],
+        },
+    ] {
+        let piece = Piece::EditorCall(crate::protocol::EditorCall {
+            call: String::from("e-0"),
+            tool_call: String::from("t-1"),
+            op,
+        });
+        let line = serde_json::to_string(&piece).unwrap();
+        match Line::parse(&line).unwrap() {
+            Line::Piece(wire @ WirePiece::EditorCall(_)) => assert_eq!(
+                serde_json::to_value(&wire).unwrap(),
+                serde_json::to_value(&piece).unwrap()
+            ),
+            other => panic!("not an editor call: {other:?}"),
+        }
+    }
 }

@@ -706,8 +706,8 @@ mod tests {
         ),
         (
             "littleguy/src/skill_evals.rs",
-            1,
-            "the eval loop holds each pass",
+            2,
+            "the skill eval loop and the prompt run loop hold each pass",
         ),
         ("littleguy/src/runlog.rs", 1, "the fetch write holds itself"),
         (
@@ -736,6 +736,18 @@ mod tests {
             1,
             "the stream pump of `lg acp`, a bridge of an editor, not `lg serve`; \
              the daemon holds each request that it sends",
+        ),
+        (
+            "littleguy/src/editor/fresh.rs",
+            1,
+            "the loop of a fresh assistant of `lg acp --run`, which runs where \
+             the editor runs, not on a Sprite; it ends with its session",
+        ),
+        (
+            "littleguy-acp/src/zerg.rs",
+            1,
+            "the stream pump of `lg-acp`, a bridge on the machine of the \
+             editor, not `lg serve`; zerg holds each request that it relays",
         ),
         (
             "littleguy-acp/src/rpc.rs",

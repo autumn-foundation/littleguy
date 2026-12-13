@@ -14,6 +14,9 @@ plans = []
 followups = []
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
+# The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR
+# `a-prompt-edit-proves-itself`).
+prompts = []
 # The run log, the tick log and the fetch log that the assistant reads to
 # debug itself (`runlog`, `tick_log`, `fetch_log`).
 self-debug = []
@@ -89,6 +92,10 @@ required-features = ["history"]
 [[test]]
 name = "find_stops_at_the_cap"
 required-features = ["history-find"]
+
+[[test]]
+name = "listing_reads_each_op_once"
+required-features = ["history"]
 
 [lints]
 workspace = true

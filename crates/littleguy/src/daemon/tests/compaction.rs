@@ -68,7 +68,7 @@ impl Worker {
             .any(|tool| tool.name == SAVE_PROGRESS_TOOL);
         let notes = restored(&request.messages);
         self.seen.lock().unwrap().push((offered, notes.is_some()));
-        let last = request.messages.last();
+        let last = littleguy_core::op_plan::before_tail(&request.messages).last();
         if let Some(last) =
             last.filter(|m| m.role == ChatRole::User && text_of(m).starts_with(RESET_NOTICE))
         {
@@ -195,7 +195,7 @@ async fn without_compaction_the_same_op_stops_at_the_cap() {
     let worker = Arc::new(Worker::default());
     let mut daemon = Daemon::open(
         &dir.path().join("lg.db"),
-        &capped(""),
+        &capped("[compaction]\nenabled = false"),
         Arc::clone(&worker) as Arc<dyn AgentModel>,
         UID,
         false,
@@ -374,4 +374,25 @@ async fn a_tick_without_the_flag_stops_at_the_cap_and_a_person_still_resets() {
         offered_since(&worker, from),
         "the person gets save_progress"
     );
+}
+
+#[cfg(feature = "op-plan")]
+#[test]
+fn the_plan_takes_its_room_from_the_cap_of_the_engine() {
+    let budget = littleguy_core::op_plan::budget(200_000);
+    assert_eq!(budget, 10_000);
+    let config = capped("");
+    assert_eq!(
+        plan_room(&config, Some(200_000)),
+        (Some(200_000 - budget), budget)
+    );
+    // With no cap, the room comes out of the cap of the engine.
+    let full = littleguy_core::compaction::DEFAULT_REQUEST_CAP;
+    let (cap, room) = plan_room(&config, None);
+    assert_eq!(cap, Some(full - room));
+    assert_eq!(room, littleguy_core::op_plan::budget(full));
+    // With the plan off, the cap stays and no room goes to blocks.
+    let off = capped("[plan]\nenabled = false\n");
+    assert_eq!(plan_room(&off, Some(200_000)), (Some(200_000), 0));
+    assert_eq!(plan_room(&off, None), (None, 0));
 }

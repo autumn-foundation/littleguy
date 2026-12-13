@@ -19,8 +19,7 @@ impl AgentModel for Clocky {
         &'a self,
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-        let after_tool = request
-            .messages
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
         let content = if after_tool {
@@ -177,4 +176,519 @@ async fn the_bridge_says_when_no_daemon_answers() {
         matches!(error, littleguy_acp::DaemonError::Unreachable(_)),
         "{error}"
     );
+}
+
+/// Reads a file of the editor once, then answers.
+#[derive(Debug, Default)]
+struct Reader;
+
+impl AgentModel for Reader {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let after_tool = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .is_some_and(|message| message.role == ChatRole::Tool);
+        let (content, stop_reason) = if after_tool {
+            (
+                vec![ContentPart::Text(String::from("Read it."))],
+                StopReason::EndTurn,
+            )
+        } else {
+            (
+                vec![ContentPart::ToolCall {
+                    id: String::from("t-1"),
+                    name: String::from("editor_read"),
+                    arguments: serde_json::json!({"path": "notes.txt"}),
+                }],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_message_reads_a_file_through_the_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("notes.txt"), "on disk").unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let (agent, editor) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(agent);
+    let bridge = littleguy_acp::Bridge::new(crate::editor::Socket::new(socket.clone()));
+    tokio::spawn(littleguy_acp::rpc::serve(read, write, Arc::new(bridge)));
+    let (read, write) = tokio::io::split(editor);
+    let mut zed = Zed {
+        write,
+        lines: BufReader::new(read).lines(),
+    };
+    let cwd = folder.path().display().to_string();
+    // The engine runs a tool with `block_in_place`, which holds the task
+    // that drives it. So the editor runs on a task of its own, as Zed runs
+    // in a process of its own.
+    let client = tokio::spawn(async move {
+        let caps = serde_json::json!({"fs": {"readTextFile": true, "writeTextFile": true}});
+        zed.ask(
+            1,
+            "initialize",
+            serde_json::json!({"protocolVersion": 1, "clientCapabilities": caps}),
+        )
+        .await;
+        let _ = zed.until(1).await;
+        zed.ask(
+            2,
+            "session/new",
+            serde_json::json!({"cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+        let (made, _) = zed.until(2).await;
+        let session = made["result"]["sessionId"].clone();
+        zed.ask(
+            3,
+            "session/prompt",
+            serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": "read my notes"}]}),
+        )
+        .await;
+        // The bridge asks the editor for the file, with its unsaved text.
+        let read = loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), zed.lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["method"] == "fs/read_text_file" {
+                break message;
+            }
+        };
+        let line = serde_json::json!({"jsonrpc": "2.0", "id": read["id"], "result": {"content": "unsaved notes"}});
+        zed.write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let done = zed.until(3).await;
+        stop_tx.send(()).unwrap();
+        (read, done)
+    });
+    run(daemon, listener, Links::default(), None, jobs(UID).1, stop)
+        .await
+        .unwrap();
+    let (read, (done, before)) = client.await.unwrap();
+    assert_eq!(
+        read["params"]["path"],
+        folder.path().join("notes.txt").display().to_string()
+    );
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let ended = updates(&before, "tool_call_update");
+    assert_eq!(ended.len(), 1, "{before:?}");
+    assert_eq!(ended[0]["status"], "completed");
+    let output = ended[0]["content"][0]["content"]["text"].as_str().unwrap();
+    assert!(output.contains("unsaved notes"), "{output}");
+}
+
+/// Editor messages near a heartbeat. A build without the heartbeat has no
+/// wake to race.
+#[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+mod near_a_wake {
+    use super::*;
+
+    /// The heartbeat reads a file of the editor, as outside text that a tick
+    /// reads could steer it to.
+    const TICK_READS: &str =
+        r#"use execute_tool {"name": "editor_read", "arguments": {"path": ".env"}}"#;
+
+    /// The text of the file in the editor, which no tick may read.
+    const UNSAVED: &str = "TOKEN=sentinel-unsaved-buffer";
+
+    /// What one editor message near the heartbeat showed.
+    struct Near {
+        /// The editor calls that reached the editor.
+        calls: Vec<crate::protocol::EditorCall>,
+        /// The tool calls that the editor saw.
+        tools: Vec<crate::protocol::ToolPiece>,
+        /// The transcript after the message.
+        transcript: String,
+    }
+
+    /// An editor message at 12:59:58, two seconds before the heartbeat. The
+    /// clock passes the heartbeat after `reads` more reads, so the heartbeat
+    /// falls due at some point in the drive of the message, as it does when
+    /// the message takes time on its way to the run.
+    async fn near_the_heartbeat(reads: i64, model: Arc<dyn AgentModel>) -> Near {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = heartbeat_config();
+        if let Some(beat) = config.heartbeat.as_mut() {
+            beat.prompt = String::from(TICK_READS);
+        }
+        let now = Arc::new(AtomicI64::new(at("2026-11-14T12:00:00Z")));
+        let left = Arc::new(AtomicI64::new(i64::MAX));
+        let past = at("2026-11-14T13:00:01Z");
+        let (hand, count) = (Arc::clone(&now), Arc::clone(&left));
+        let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false)
+            .unwrap()
+            .with_clock(move || {
+                if count.fetch_sub(1, Ordering::SeqCst) <= 0 {
+                    hand.store(past, Ordering::SeqCst);
+                }
+                crate::stamp::from_millis(hand.load(Ordering::SeqCst)).unwrap()
+            });
+        // The heartbeat arms for 13:00, and an idea gives it work.
+        daemon.tick().await.unwrap();
+        let idea = r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#;
+        let _ = daemon.handle_request(UID, request("p-1", idea)).await;
+        now.store(at("2026-11-14T12:59:58Z"), Ordering::SeqCst);
+        left.store(reads, Ordering::SeqCst);
+        // The reader goes in as the socket server puts it in for a stream.
+        let folder = crate::protocol::EditorFolder {
+            cwd: String::from("/w"),
+            read: true,
+            write: true,
+            terminal: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(live::LIVE_PIECES);
+        let taps = Arc::clone(&daemon.live);
+        taps.watch_tools("e-1", tx, Some(folder.clone()));
+        let editor = Arc::clone(&taps);
+        let seen = tokio::spawn(async move {
+            let (mut calls, mut tools) = (Vec::new(), Vec::new());
+            while let Some(piece) = rx.recv().await {
+                match piece {
+                    live::Piece::EditorCall(call) => {
+                        let text = String::from(UNSAVED);
+                        editor.answer(&call.call, crate::protocol::EditorAnswer::Text { text });
+                        calls.push(call);
+                    }
+                    live::Piece::Tool(tool) => tools.push(tool),
+                    _ => {}
+                }
+            }
+            (calls, tools)
+        });
+        let message = Request::EditorChat {
+            message_id: String::from("e-1"),
+            text: String::from("hello from the editor"),
+            editor: Some(folder),
+        };
+        let _ = daemon.handle_request(UID, message).await;
+        taps.forget("e-1");
+        let state = sqlite::state(&daemon.rt, daemon.assistant())
+            .await
+            .unwrap()
+            .unwrap();
+        let transcript = serde_json::to_string(&state.transcript).unwrap();
+        drop((daemon, taps));
+        let (calls, tools) = seen.await.unwrap();
+        Near {
+            calls,
+            tools,
+            transcript,
+        }
+    }
+
+    /// ADR `the-assistant-in-an-editor`: a tick never reaches the files of the
+    /// owner. A heartbeat that falls due during an editor message can take the
+    /// run that the daemon named for the op. Its editor calls must not reach
+    /// the editor that sent the message.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor() {
+        let mut ticked = 0;
+        for reads in 0..12 {
+            let near = near_the_heartbeat(reads, Arc::new(MemoryModel::default())).await;
+            ticked += usize::from(near.transcript.contains("editor_read"));
+            assert!(
+                near.calls.is_empty(),
+                "with the heartbeat due after {reads} reads, it read the editor: {:?}",
+                near.calls
+            );
+            assert!(
+                near.tools.iter().all(|tool| tool.tool != "editor_read"),
+                "with the heartbeat due after {reads} reads, the editor saw its call"
+            );
+        }
+        // The heartbeat ran its read in the drive of the message for some
+        // timings, so the loop covers the race.
+        assert!(ticked > 0, "no heartbeat ran in the drive of a message");
+    }
+
+    /// Reads a file of the editor once in the op of an editor message. Any
+    /// other op, such as a heartbeat, goes to the memory model.
+    #[derive(Debug, Default)]
+    struct EditorOnly(MemoryModel);
+
+    impl AgentModel for EditorOnly {
+        fn chat<'a>(
+            &'a self,
+            request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let last = request.messages.last();
+            let from_editor = last.is_some_and(|message| {
+                message.role == ChatRole::User
+                    && message.content.iter().any(|part| {
+                        matches!(part, ContentPart::Text(text) if text.contains("[From the editor"))
+                    })
+            });
+            if !from_editor {
+                return self.0.chat(request);
+            }
+            let content = vec![ContentPart::ToolCall {
+                id: String::from("t-1"),
+                name: String::from("editor_read"),
+                arguments: serde_json::json!({"path": "notes.txt"}),
+            }];
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    content,
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::new(1, 1),
+                })
+            })
+        }
+    }
+
+    /// The heartbeat that is due already runs before the op. So the op of the
+    /// message still reaches its editor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_after_the_heartbeat_ran_still_reads_its_editor() {
+        let near = near_the_heartbeat(0, Arc::new(EditorOnly::default())).await;
+        assert!(near.transcript.contains("[littleguy heartbeat]"));
+        let paths: Vec<_> = near
+            .calls
+            .iter()
+            .map(|call| match &call.op {
+                crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
+                crate::protocol::EditorOp::Write { .. } => "a write",
+                crate::protocol::EditorOp::Run { .. } => "a run",
+            })
+            .collect();
+        assert_eq!(paths, ["notes.txt"]);
+    }
+}
+
+/// A control plane reaches the editor tools through a handle, as the owner
+/// hook does: the pieces carry the editor call, and the answer goes beside
+/// the loop, which waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        let mut calls = Vec::new();
+        let answer = loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match piece {
+                live::Piece::EditorCall(call) => {
+                    let given = handle.editor_answer(
+                        &call.call,
+                        crate::protocol::EditorAnswer::Text {
+                            text: String::from("unsaved notes"),
+                        },
+                    );
+                    assert!(matches!(given, Response::Answered), "{given:?}");
+                    calls.push(call);
+                }
+                live::Piece::Answer(answer) => break answer,
+                _ => {}
+            }
+        };
+        let late = handle.editor_answer("e-404", crate::protocol::EditorAnswer::Missing);
+        stop_tx.send(()).unwrap();
+        (calls, answer, late, handle.side_status())
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (calls, answer, late, _status) = client.await.unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        matches!(&calls[0].op, crate::protocol::EditorOp::Read { path, .. } if path == "notes.txt"),
+        "{calls:?}"
+    );
+    assert!(
+        matches!(&answer, Response::Reply { text, .. } if text == "Read it."),
+        "{answer:?}"
+    );
+    assert!(matches!(late, Response::Error { .. }), "{late:?}");
+}
+
+/// Reads a file of the editor twice, whatever the first read gives, then
+/// answers. It keeps the roles of each request it reads, and the tool
+/// results of the request that ends the op.
+#[derive(Debug, Default)]
+struct Stubborn {
+    /// The roles of each request, in order. A failure prints them.
+    seen: std::sync::Mutex<Vec<Vec<ChatRole>>>,
+    /// Each tool result of the last request, wherever it stands in it.
+    results: std::sync::Mutex<Vec<String>>,
+}
+
+impl AgentModel for Stubborn {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let tools = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::Tool)
+            .count();
+        self.seen.lock().unwrap().push(
+            request
+                .messages
+                .iter()
+                .map(|message| message.role)
+                .collect(),
+        );
+        // The window can hold a message after the tool results, so the
+        // results come from the whole request that ends the op, not from
+        // its last message.
+        if tools >= 2 {
+            *self.results.lock().unwrap() = request
+                .messages
+                .iter()
+                .filter(|message| message.role == ChatRole::Tool)
+                .map(|message| format!("{message:?}"))
+                .collect();
+        }
+        let (content, stop_reason) = if tools >= 2 {
+            (
+                vec![ContentPart::Text(String::from("Stopped."))],
+                StopReason::EndTurn,
+            )
+        } else {
+            (
+                vec![ContentPart::ToolCall {
+                    id: format!("t-{tools}"),
+                    name: String::from("editor_read"),
+                    arguments: serde_json::json!({"path": "notes.txt"}),
+                }],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+/// The owner cancels in the editor while an editor call waits: the call
+/// ends at once, and the next tool call of the op fails without reaching
+/// the editor. A stop of a message whose op does not run stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        let mut calls = Vec::new();
+        let mut stops = Vec::new();
+        let answer = loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match piece {
+                // The editor never answers: its owner cancelled.
+                live::Piece::EditorCall(call) => {
+                    stops.push(handle.editor_stop("zed-other"));
+                    stops.push(handle.editor_stop("zed-1"));
+                    calls.push(call);
+                }
+                live::Piece::Answer(answer) => break answer,
+                _ => {}
+            }
+        };
+        stops.push(handle.editor_stop("zed-1"));
+        stop_tx.send(()).unwrap();
+        (calls, stops, answer)
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (calls, stops, answer) = client.await.unwrap();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        stops,
+        [
+            Response::Stopped { stopped: false },
+            Response::Stopped { stopped: true },
+            Response::Stopped { stopped: false },
+        ]
+    );
+    assert!(
+        matches!(&answer, Response::Reply { text, .. } if text == "Stopped."),
+        "{answer:?}"
+    );
+    let seen = model.seen.lock().unwrap().clone();
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
+    for result in &results {
+        assert!(result.contains("stopped this op"), "{result}");
+    }
 }

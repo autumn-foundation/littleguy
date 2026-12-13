@@ -808,6 +808,48 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
     assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
+/// A bridge behind a control plane sends the editor kinds to the owner
+/// hook (ADR `the-assistant-in-an-editor`).
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_and_a_stop_at_once() {
+    let rig = rig(&owner_hooked()).await;
+    let call = r#"{"owner":"mark","request":{"kind":"editor_chat","message_id":"zed-s","text":"hi","editor":{"cwd":"/w","write":false}}}"#;
+    let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
+    streamed.assert_status(200);
+    streamed.assert_header_contains("content-type", super::hooks::NDJSON);
+    let body = streamed.text();
+    let kinds: Vec<String> = body
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["reply", "status"], "{body}");
+    // No call waits, and the answer does not wait for the loop.
+    let answer = r#"{"owner":"mark","request":{"kind":"editor_answer","call":"e-9","answer":{"kind":"missing"}}}"#;
+    let answered = owner_call(&rig.client, Some(OWNER_TOKEN), answer).await;
+    answered.assert_status(200);
+    assert!(
+        matches!(answer_of(&answered), Response::Error { message } if message.contains("e-9")),
+        "{}",
+        answered.text()
+    );
+    // The op of the message ended, so a stop stops nothing.
+    let stop = r#"{"owner":"mark","request":{"kind":"editor_stop","message_id":"zed-s"}}"#;
+    let stopped = owner_call(&rig.client, Some(OWNER_TOKEN), stop).await;
+    stopped.assert_status(200);
+    assert_eq!(
+        answer_of(&stopped),
+        Response::Stopped { stopped: false },
+        "{}",
+        stopped.text()
+    );
+}
+
 /// A config with public hooks and an owner hook token.
 fn owner_hooked() -> Config {
     let mut config = hooked("0.0.0.0:0");
@@ -879,7 +921,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0")
     );
     let ticked = rig
         .client
@@ -1210,7 +1252,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
         Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
     > {
         use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
-        let last = request.messages.last().map(|message| &message.content);
+        let last = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .map(|message| &message.content);
         let answered = last
             .into_iter()
             .flatten()
@@ -1592,7 +1636,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
@@ -2397,7 +2441,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0"),
             "the {kind} read says what waits"
         );
     }
@@ -2737,4 +2781,90 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!measuring.contains(rerun));
     let gained = super::pages::draft_doc(&draft("gain")).into_string();
     assert!(!gained.contains(rerun));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
+    let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 9,
+        "name": "fix-ci",
+        "description": "Fix a red run.",
+        "body": "## Steps\n1. Fetch.\n2. Grep.",
+        "created_ms": 1,
+        "revises": true,
+        "record": "{\"trigger\":\"a red run\",\"steps\":[{\"verb\":\"fetch\",\"tools\":[\"fetch\"]}],\"check\":\"green\",\"boundary\":\"no forks\"}",
+        "variant_of": "fix-ci",
+        "proposed_name": "repair-ci",
+        "variant_diff": [
+            {"heading": "Steps", "change": "changed", "old": "1. Fetch.", "new": "1. Fetch.\n2. Grep."}
+        ]
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&draft).into_string();
+    assert!(page.contains("/skills/keep-apart/9"), "{page}");
+    assert!(page.contains("Keep as a new skill, repair-ci"));
+    assert!(page.contains("change-changed"));
+    assert!(page.contains("Applies when") && page.contains("no forks"));
+    let plain = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 10, "name": "x", "description": "d", "body": "b", "created_ms": 1, "revises": false
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&plain).into_string();
+    assert!(!page.contains("keep-apart"));
+    assert!(!page.contains("Applies when"));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
+    let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
+        "on": true,
+        "cluster_at": 450,
+        "cluster_min": 3,
+        "per_category": 5,
+        "clusters": [{
+            "members": [
+                {"name": "fix-ci", "kept": true},
+                {"name": "heal-ci", "kept": true},
+                {"name": "mend-ci", "kept": false}
+            ],
+            "links": [{"a": "fix-ci", "b": "heal-ci", "score": 675}],
+            "mergeable": true,
+            "merge": "due",
+            "digest": "d1"
+        }],
+        "over_cap": [{"category": "ci", "kept": 6}],
+        "unrecorded": ["old-one"],
+        "merges": [{
+            "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
+            "trigger": "CI is red", "boundary": "not for flaky tests",
+            "rows": [
+                {"name": "fix-ci", "trigger": "a build fails", "boundary": "b1",
+                 "kept_mean": 800, "cases": 2, "merged_mean": 500, "merged_low": 300,
+                 "regressed": true, "sections": ["Fix"]},
+                {"name": "heal-ci", "trigger": "a test fails", "boundary": "b2",
+                 "kept_mean": null, "cases": 0, "merged_mean": null, "merged_low": null,
+                 "regressed": false, "sections": ["Fix", "Check"]}
+            ]
+        }]
+    }))
+    .unwrap();
+    let page = super::pages::consolidation_doc(&found).into_string();
+    assert!(page.contains("mend-ci (draft)"), "{page}");
+    assert!(page.contains("merge due"));
+    assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("Merges that wait"));
+    assert!(
+        page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
+        "{page}"
+    );
+    assert!(page.contains("<td>Fix, Check</td>"));
+    assert!(page.contains("not for flaky tests"));
+    assert!(page.contains("675"));
+    assert!(page.contains("ci: 6 kept skills"));
+    assert!(page.contains("old-one"));
+    let empty = crate::protocol::SkillConsolidation::default();
+    let page = super::pages::consolidation_doc(&empty).into_string();
+    assert!(page.contains("No two skills overlap enough"));
 }

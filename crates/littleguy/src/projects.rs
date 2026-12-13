@@ -897,17 +897,25 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 }
 
 /// The project tools.
+///
+/// `[projects] tools = "shell"` leaves out `project_read` and
+/// `project_edit`: the model works on the files with `run_code` (ADR
+/// `the-harness-fits-the-model`). Git, the branch and the PR tools stay,
+/// because they go through the proxy of zerg.
 #[must_use]
 pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        project_status(projects),
-        project_sync(projects),
-        project_read(projects),
-        project_edit(projects),
+    let typed = projects.config.tools == littleguy_core::ProjectTools::Typed;
+    let mut out = vec![project_status(projects), project_sync(projects)];
+    if typed {
+        out.push(project_read(projects));
+        out.push(project_edit(projects));
+    }
+    out.extend([
         propose_branch(projects),
         open_pr(projects),
         project_drop(projects),
-    ]
+    ]);
+    out
 }
 
 #[cfg(test)]

@@ -56,7 +56,7 @@ littleguy today:
 
 ## Decision
 
-- **An op keeps a plan.** A cargo feature, `op_plan`, on by default (ADR
+- **An op keeps a plan.** A cargo feature, `op-plan`, on by default (ADR
   0026), adds one tool, `update_plan`. It takes the whole plan: a list
   of steps, each `todo`, `doing` or `done`, at most 4 KiB. The plan
   belongs to the op and ends with it.
@@ -118,3 +118,30 @@ littleguy today:
   list of the model before it starts, and asks for `--yes`.
 - An ablation on one model says nothing about another. Each table names
   its model, its task set and the version of `lg`.
+
+## Build notes
+
+Built 2026-12-12, after the design merged.
+
+- The feature is named `op-plan`, as the other features are.
+- The plan block is its own user message. A tool message carries no
+  text on the OpenAI wire, so the block cannot join it.
+- The block never enters the history, but each request keeps the earlier
+  blocks of the op, each before the answer that followed it. The wrapper
+  builds each one again from the messages before it. So each request
+  starts with the exact bytes of the one before: the cache holds, and a
+  signed Claude turn replays after the bytes it was signed after. Each
+  block stays in the window of the op.
+- The engine does not count the blocks, because they are not in its
+  history. So with the plan on, the engine gets a cap 5% smaller than the
+  cap of the model, and the blocks and save hints of one request stop at
+  that 5%. A plan that a block showed in full shows again in one short
+  line, until it changes. A long op then spends a few dozen bytes a
+  round, and a request with its blocks stays under the cap of the model.
+- The wrapper keeps no state. It reads the newest valid `update_plan`
+  call (also one sent through `execute_tool` of the catalog), or the plan
+  section of the restored notes.
+- `harness-ablation` runs the tasks with `harbor run`, because Harbor
+  owns the task containers and the verifiers. The owner gives the prices
+  with `--price-in` and `--price-out`. xtask has no HTTP client to read a
+  price list.

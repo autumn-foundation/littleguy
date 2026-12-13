@@ -18,6 +18,8 @@ struct Script {
     calls: Arc<Mutex<VecDeque<Response>>>,
     /// A stream that never ends, for a cancel.
     hang: bool,
+    /// A call that never answers, for an assistant that stalls.
+    stall: bool,
     /// The senders of the streams that hang, kept open.
     open: Held,
 }
@@ -42,6 +44,9 @@ impl Daemon for Script {
     async fn call(&self, request: Request) -> Result<Response, DaemonError> {
         self.seen.lock().unwrap().push(request);
         tokio::task::yield_now().await;
+        if self.stall {
+            std::future::pending::<()>().await;
+        }
         self.calls
             .lock()
             .unwrap()
@@ -137,9 +142,13 @@ impl Editor {
 }
 
 fn start(script: Script) -> Editor {
+    start_on(Bridge::new(script))
+}
+
+fn start_on(bridge: Bridge<Script>) -> Editor {
     let (agent, editor) = tokio::io::duplex(1 << 16);
     let (read, write) = tokio::io::split(agent);
-    tokio::spawn(serve(read, write, Arc::new(Bridge::new(script))));
+    tokio::spawn(serve(read, write, Arc::new(bridge)));
     let (read, write) = tokio::io::split(editor);
     Editor {
         write,
@@ -241,7 +250,15 @@ async fn a_prompt_streams_its_text_and_tool_calls_then_ends_its_turn() {
         "page text"
     );
     match &script.seen()[0] {
-        Request::EditorChat { message_id, text } => {
+        Request::EditorChat {
+            message_id,
+            text,
+            editor,
+        } => {
+            assert_eq!(
+                *editor, None,
+                "an editor with no file methods lends no folder"
+            );
             assert!(message_id.starts_with("cli-acp-"));
             assert!(message_id.ends_with("-0"));
             assert_eq!(text, "read a.b");
@@ -265,7 +282,7 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         .call(Response::Approvals {
             entries: vec![entry],
         })
-        .call(reply("It printed 4."));
+        .stream(vec![Line::Response(reply("It printed 4."))]);
     let mut editor = start(script.clone());
     let session = editor.session().await;
     let id = editor.prompt(&session, "run 2+2").await;
@@ -288,7 +305,15 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
     let (done, before) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "end_turn");
     assert_eq!(said(&before), "It printed 4.");
-    assert_eq!(script.seen()[2], Request::Approve { id: 9 });
+    match &script.seen()[2] {
+        Request::EditorDecide {
+            id: 9,
+            approve: true,
+            reason: None,
+            ..
+        } => {}
+        other => panic!("not an approval: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -298,7 +323,7 @@ async fn a_denial_sends_its_reason_and_a_cancelled_ask_leaves_the_wait() {
         .call(Response::Approvals {
             entries: Vec::new(),
         })
-        .call(reply("Fine, I will not."))
+        .stream(vec![Line::Response(reply("Fine, I will not."))])
         .stream(vec![Line::Response(Response::Waiting { approval: 3 })])
         .call(Response::Approvals {
             entries: Vec::new(),
@@ -321,13 +346,15 @@ async fn a_denial_sends_its_reason_and_a_cancelled_ask_leaves_the_wait() {
         let (done, _) = editor.until(id).await;
         assert_eq!(done["result"]["stopReason"], stop);
     }
-    assert_eq!(
-        script.seen()[2],
-        Request::Deny {
+    match &script.seen()[2] {
+        Request::EditorDecide {
             id: 2,
-            reason: Some(String::from(DENY_REASON))
-        }
-    );
+            approve: false,
+            reason: Some(reason),
+            ..
+        } => assert_eq!(reason, DENY_REASON),
+        other => panic!("not a denial: {other:?}"),
+    }
     assert_eq!(script.seen().len(), 5, "a cancelled ask decides nothing");
 }
 
@@ -361,14 +388,23 @@ async fn a_busy_assistant_asks_about_the_call_that_holds_it_then_sends_again() {
 }
 
 #[tokio::test]
-async fn a_cancel_ends_the_prompt_at_once() {
+async fn a_cancel_ends_the_prompt_at_once_and_stops_its_op() {
     let script = Script {
         hang: true,
         ..Script::default()
-    };
-    let mut editor = start(script);
+    }
+    .call(Response::Stopped { stopped: true });
+    let mut editor = start(script.clone());
     let session = editor.session().await;
     let id = editor.prompt(&session, "a long task").await;
+    // The op runs once its stream starts.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.seen().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     editor
         .send(
             json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
@@ -376,6 +412,16 @@ async fn a_cancel_ends_the_prompt_at_once() {
         .await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["result"]["stopReason"], "cancelled");
+    let seen = script.seen();
+    let Request::EditorChat { message_id, .. } = &seen[0] else {
+        panic!("{seen:?}");
+    };
+    assert_eq!(
+        seen[1..],
+        [Request::EditorStop {
+            message_id: message_id.clone()
+        }]
+    );
 }
 
 #[tokio::test]
@@ -464,4 +510,771 @@ async fn a_closed_stream_or_an_unknown_session_is_an_error() {
     let id = editor.ask("session/load", json!({})).await;
     let (done, _) = editor.until(id).await;
     assert_eq!(done["error"]["code"], crate::rpc::METHOD_NOT_FOUND);
+}
+
+impl Editor {
+    /// A session in `cwd` of an editor that reads and writes files.
+    async fn session_in(&mut self, cwd: &std::path::Path) -> String {
+        self.session_with(
+            cwd,
+            json!({"fs": {"readTextFile": true, "writeTextFile": true}}),
+        )
+        .await
+    }
+
+    /// A session in `cwd` of an editor with the capabilities `caps`.
+    async fn session_with(&mut self, cwd: &std::path::Path, caps: Value) -> String {
+        let id = self
+            .ask(
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": caps}),
+            )
+            .await;
+        self.until(id).await;
+        let id = self
+            .ask(
+                "session/new",
+                json!({"cwd": cwd.display().to_string(), "mcpServers": []}),
+            )
+            .await;
+        let (made, _) = self.until(id).await;
+        assert_eq!(made["result"]["modes"]["currentModeId"], "ask");
+        let session = made["result"]["sessionId"].as_str().unwrap().to_owned();
+        self.next().await;
+        session
+    }
+
+    /// Reads until a request of the bridge with `method`.
+    async fn asked(&mut self, method: &str) -> Value {
+        loop {
+            let message = self.next().await;
+            if message["method"] == method && message.get("id").is_some() {
+                return message;
+            }
+        }
+    }
+
+    async fn answer(&mut self, request: &Value, result: Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .await;
+    }
+
+    /// Answers `request` with an error, as an editor does for a file that
+    /// it does not have.
+    async fn refuse(&mut self, request: &Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32603, "message": "not found"}}))
+            .await;
+    }
+
+    /// Answers the next read of the editor with an error.
+    async fn has_no_file(&mut self) {
+        let read = self.asked("fs/read_text_file").await;
+        self.refuse(&read).await;
+    }
+}
+
+fn editor_call(op: crate::wire::EditorOp) -> Line {
+    Line::Piece(Piece::EditorCall(crate::wire::EditorCall {
+        call: String::from("e-0"),
+        tool_call: String::from("t-1"),
+        op,
+    }))
+}
+
+fn answers(script: &Script) -> Vec<crate::wire::EditorAnswer> {
+    script
+        .seen()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::EditorAnswer { call, answer } => {
+                assert_eq!(call, "e-0");
+                Some(answer)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_editor_read_goes_through_the_editor_and_its_text_goes_back() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "on disk").unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("a.rs"),
+                line: Some(2),
+                limit: None,
+            }),
+            editor_call(EditorOp::Read {
+                path: String::from("gone.rs"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Read it.")),
+        ])
+        .call(Response::Answered)
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.rs").await;
+    let read = editor.asked("fs/read_text_file").await;
+    assert_eq!(
+        read["params"]["path"],
+        dir.path().join("a.rs").display().to_string()
+    );
+    assert_eq!(read["params"]["line"], 2);
+    editor
+        .answer(&read, json!({"content": "unsaved text"}))
+        .await;
+    // The editor decides first, then the disk: no file anywhere.
+    editor.has_no_file().await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        answers(&script),
+        vec![
+            EditorAnswer::Text {
+                text: String::from("unsaved text")
+            },
+            EditorAnswer::Missing,
+        ]
+    );
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => {
+            assert_eq!(folder.cwd, dir.path().display().to_string());
+            assert!(folder.write);
+        }
+        other => panic!("no folder: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_edit_shows_its_diff_and_waits_for_a_permission_in_ask_mode() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let write = || {
+        editor_call(EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("src/new.rs"),
+                old: None,
+                new: String::from("fn main() {}\n"),
+            }],
+        })
+    };
+    let script = Script::default()
+        .stream(vec![write(), Line::Response(reply("Refused."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Written."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Written again."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let full = dir.path().join("src").join("new.rs").display().to_string();
+    // Ask mode: the owner rejects, then allows.
+    for (option, then) in [("reject", None), ("allow", Some(()))] {
+        let id = editor.prompt(&session, "add a file").await;
+        let mut diff = None;
+        let ask = loop {
+            let message = editor.next().await;
+            if message["params"]["update"]["sessionUpdate"] == "tool_call_update" {
+                diff = Some(message.clone());
+            }
+            if message["method"] == "session/request_permission" {
+                break message;
+            }
+        };
+        let diff = diff.expect("the diff shows before the question");
+        assert_eq!(diff["params"]["update"]["toolCallId"], "t-1");
+        let content = &diff["params"]["update"]["content"][0];
+        assert_eq!(content["type"], "diff");
+        assert_eq!(content["path"], full);
+        assert_eq!(content["oldText"], Value::Null);
+        assert_eq!(content["newText"], "fn main() {}\n");
+        assert_eq!(ask["params"]["toolCall"]["toolCallId"], "t-1");
+        editor
+            .answer(
+                &ask,
+                json!({"outcome": {"outcome": "selected", "optionId": option}}),
+            )
+            .await;
+        if then.is_some() {
+            // The file is still new after the question.
+            editor.has_no_file().await;
+            let written = editor.asked("fs/write_text_file").await;
+            assert_eq!(written["params"]["path"], full);
+            assert_eq!(written["params"]["content"], "fn main() {}\n");
+            editor.answer(&written, Value::Null).await;
+        }
+        editor.until(id).await;
+    }
+    // Edit mode: no question.
+    let id = editor
+        .ask(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "edit"}),
+        )
+        .await;
+    let (set, _) = editor.until(id).await;
+    assert!(set.get("error").is_none());
+    let id = editor.prompt(&session, "add it again").await;
+    editor.has_no_file().await;
+    let written = editor.asked("fs/write_text_file").await;
+    editor.answer(&written, Value::Null).await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before
+            .iter()
+            .all(|m| m["method"] != "session/request_permission")
+    );
+    assert_eq!(
+        answers(&script),
+        vec![
+            EditorAnswer::Refused,
+            EditorAnswer::Done,
+            EditorAnswer::Done
+        ]
+    );
+    let id = editor
+        .ask(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "yolo"}),
+        )
+        .await;
+    let (bad, _) = editor.until(id).await;
+    assert_eq!(bad["error"]["code"], crate::rpc::INVALID_PARAMS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_out_of_the_folder_is_refused_on_this_machine() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("out")).unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("out/secret"),
+                line: None,
+                limit: None,
+            }),
+            editor_call(EditorOp::Write {
+                files: vec![FileWrite {
+                    path: String::from("out/new"),
+                    old: None,
+                    new: String::from("x"),
+                }],
+            }),
+            Line::Response(reply("No.")),
+        ])
+        .call(Response::Answered)
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read out/secret").await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before.iter().all(|m| m.get("id").is_none()),
+        "no fs request"
+    );
+    let got = answers(&script);
+    assert_eq!(got.len(), 2);
+    for answer in got {
+        match answer {
+            EditorAnswer::Failed { message } => assert!(message.contains("symbolic link")),
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+}
+
+impl Editor {
+    /// Allows the command that waits, then plays the terminal of the
+    /// editor: it makes `term-1` in `cwd`, the command exits 0, and its
+    /// output is `test result: ok`.
+    async fn allows_and_runs(&mut self, cwd: &std::path::Path) {
+        let editor = self;
+        let ask = editor.asked("session/request_permission").await;
+        editor
+            .answer(
+                &ask,
+                json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+            )
+            .await;
+        let create = editor.asked("terminal/create").await;
+        assert_eq!(create["params"]["command"], "cargo");
+        assert_eq!(create["params"]["args"], json!(["test"]));
+        assert_eq!(create["params"]["cwd"], cwd.display().to_string());
+        assert_eq!(
+            create["params"]["outputByteLimit"],
+            crate::files::OUTPUT_LIMIT
+        );
+        editor
+            .answer(&create, json!({"terminalId": "term-1"}))
+            .await;
+        let mut shown = None;
+        let wait = loop {
+            let message = editor.next().await;
+            if message["params"]["update"]["sessionUpdate"] == "tool_call_update" {
+                shown = Some(message.clone());
+            }
+            if message["method"] == "terminal/wait_for_exit" {
+                break message;
+            }
+        };
+        let shown = shown.expect("the terminal shows on the tool call");
+        assert_eq!(shown["params"]["update"]["content"][0]["type"], "terminal");
+        assert_eq!(
+            shown["params"]["update"]["content"][0]["terminalId"],
+            "term-1"
+        );
+        assert_eq!(wait["params"]["terminalId"], "term-1");
+        editor
+            .answer(&wait, json!({"exitCode": 0, "signal": null}))
+            .await;
+        let output = editor.asked("terminal/output").await;
+        editor
+            .answer(
+                &output,
+                json!({"output": "test result: ok", "truncated": false, "exitStatus": {"exitCode": 0}}),
+            )
+            .await;
+        let release = editor.asked("terminal/release").await;
+        assert_eq!(release["params"]["terminalId"], "term-1");
+        editor.answer(&release, Value::Null).await;
+    }
+}
+
+#[tokio::test]
+async fn a_command_asks_each_time_then_runs_in_a_terminal_of_the_editor() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    let run = || {
+        editor_call(EditorOp::Run {
+            command: String::from("cargo"),
+            args: vec![String::from("test")],
+        })
+    };
+    let script = Script::default()
+        .stream(vec![run(), Line::Response(reply("Refused."))])
+        .call(Response::Answered)
+        .stream(vec![run(), Line::Response(reply("Ran."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    // Edit mode lets edits go, but each command still asks.
+    let id = editor
+        .ask(
+            "session/set_mode",
+            json!({"sessionId": session, "modeId": "edit"}),
+        )
+        .await;
+    editor.until(id).await;
+    let id = editor.prompt(&session, "test it").await;
+    let ask = editor.asked("session/request_permission").await;
+    assert_eq!(ask["params"]["toolCall"]["title"], "Run `cargo test`");
+    assert_eq!(ask["params"]["toolCall"]["kind"], "execute");
+    let kinds: Vec<&str> = ask["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["allow_once", "reject_once"]);
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "reject"}}),
+        )
+        .await;
+    let (_, before) = editor.until(id).await;
+    assert!(before.iter().all(|m| m["method"] != "terminal/create"));
+
+    let id = editor.prompt(&session, "test it now").await;
+    editor.allows_and_runs(dir.path()).await;
+    editor.until(id).await;
+    assert_eq!(
+        answers(&script),
+        vec![
+            EditorAnswer::Refused,
+            EditorAnswer::Ran {
+                output: String::from("test result: ok"),
+                truncated: false,
+                exit_code: Some(0),
+                signal: None,
+                timed_out: false,
+            },
+        ]
+    );
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => assert!(folder.terminal),
+        other => panic!("no folder: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_editor_without_terminals_lends_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default().stream(vec![Line::Response(reply("Hi."))]);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "hi").await;
+    editor.until(id).await;
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => assert!(!folder.terminal),
+        other => panic!("no folder: {other:?}"),
+    }
+}
+
+/// With a fresh assistant for each session, a session opens its own at
+/// its first prompt, in its folder, and keeps it for the next prompt. A
+/// session that never prompts opens none.
+#[tokio::test]
+async fn each_fresh_session_opens_its_own_assistant_once() {
+    let opened: Arc<Mutex<Vec<(String, Script)>>> = Arc::default();
+    let kept = Arc::clone(&opened);
+    let open: Opener<Script> = Arc::new(move |cwd| {
+        let script = Script::default()
+            .stream(vec![Line::Response(reply("one"))])
+            .stream(vec![Line::Response(reply("two"))]);
+        kept.lock().unwrap().push((cwd, script.clone()));
+        Box::pin(async move { Ok(script) })
+    });
+    let mut editor = start_on(Bridge::fresh(open));
+    let first = editor.session().await;
+    let second = editor.session().await;
+    let _idle = editor.session().await;
+    for session in [&first, &second, &first] {
+        let id = editor.prompt(session, "hi").await;
+        let (done, _) = editor.until(id).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+    }
+    let opened = opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 2, "one for each session that prompted");
+    assert!(opened.iter().all(|(cwd, _)| cwd == "/w"));
+    assert_eq!(
+        opened[0].1.seen().len(),
+        2,
+        "the first session kept its own"
+    );
+    assert_eq!(opened[1].1.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_session_that_cannot_open_says_why() {
+    let open: Opener<Script> = Arc::new(|_| {
+        Box::pin(async { Err(DaemonError::Unreachable(String::from("no model key"))) })
+    });
+    let mut editor = start_on(Bridge::fresh(open));
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "hi").await;
+    let (done, _) = editor.until(id).await;
+    let message = done["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no model key"), "{done}");
+}
+
+/// The owner may change a file while the question waits. The edit then
+/// writes nothing. A write that fails halfway puts back each file that it
+/// wrote, so an edit stays all or none.
+#[tokio::test]
+async fn an_edit_checks_each_file_again_and_undoes_a_half_write() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "a1").unwrap();
+    std::fs::write(dir.path().join("b.rs"), "b1").unwrap();
+    let write = || {
+        editor_call(EditorOp::Write {
+            files: vec![
+                FileWrite {
+                    path: String::from("a.rs"),
+                    old: Some(String::from("a1")),
+                    new: String::from("a2"),
+                },
+                FileWrite {
+                    path: String::from("b.rs"),
+                    old: Some(String::from("b1")),
+                    new: String::from("b2"),
+                },
+            ],
+        })
+    };
+    let script = Script::default()
+        .stream(vec![write(), Line::Response(reply("Stale."))])
+        .call(Response::Answered)
+        .stream(vec![write(), Line::Response(reply("Half."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let allow = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+
+    let id = editor.prompt(&session, "edit both").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allow.clone()).await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor
+        .answer(&read, json!({"content": "a1 and the owner"}))
+        .await;
+    let (_, before) = editor.until(id).await;
+    assert!(before.iter().all(|m| m["method"] != "fs/write_text_file"));
+
+    let id = editor.prompt(&session, "edit both again").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allow).await;
+    for text in ["a1", "b1"] {
+        let read = editor.asked("fs/read_text_file").await;
+        editor.answer(&read, json!({"content": text})).await;
+    }
+    let first = editor.asked("fs/write_text_file").await;
+    assert_eq!(first["params"]["content"], "a2");
+    editor.answer(&first, Value::Null).await;
+    let second = editor.asked("fs/write_text_file").await;
+    assert_eq!(second["params"]["content"], "b2");
+    editor.refuse(&second).await;
+    let back = editor.asked("fs/write_text_file").await;
+    assert_eq!(back["params"]["content"], "a1", "a.rs goes back");
+    editor.answer(&back, Value::Null).await;
+    editor.until(id).await;
+
+    let answers = answers(&script);
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("changed in the editor")),
+        "{answers:?}"
+    );
+    assert!(
+        matches!(&answers[1], EditorAnswer::Failed { message } if message.contains("No file changed")),
+        "{answers:?}"
+    );
+}
+
+/// A cancel while the owner looks at an edit refuses the editor call, so
+/// the op does not wait for an answer that never comes.
+#[tokio::test]
+async fn a_cancel_refuses_the_editor_call_that_waits() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("new.rs"),
+                old: None,
+                new: String::from("x"),
+            }],
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "add it").await;
+    editor.asked("session/request_permission").await;
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    assert_eq!(answers(&script), vec![EditorAnswer::Refused]);
+}
+
+/// Two paths of one edit that name one file write nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_edit_of_one_file_under_two_names_writes_nothing() {
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "a").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("a.rs"), dir.path().join("b.rs")).unwrap();
+    let file = |path: &str, new: &str| FileWrite {
+        path: path.to_owned(),
+        old: Some(String::from("a")),
+        new: new.to_owned(),
+    };
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Write {
+                files: vec![file("a.rs", "a1"), file("b.rs", "a2")],
+            }),
+            Line::Response(reply("No.")),
+        ])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "edit").await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before
+            .iter()
+            .all(|m| m["method"] != "session/request_permission")
+    );
+    let answers = answers(&script);
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("another path")),
+        "{answers:?}"
+    );
+}
+
+/// A cancel while a command runs kills it and releases its terminal, so
+/// the command does not outlive its prompt.
+#[tokio::test]
+async fn a_cancel_kills_the_command_and_releases_its_terminal() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Run {
+            command: String::from("sleep"),
+            args: vec![String::from("600")],
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "wait").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .answer(&create, json!({"terminalId": "term-9"}))
+        .await;
+    editor.asked("terminal/wait_for_exit").await;
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, seen) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    let mut methods: Vec<&str> = seen
+        .iter()
+        .filter_map(|m| m["method"].as_str())
+        .filter(|m| m.starts_with("terminal/"))
+        .collect();
+    // The kill and the release may come after the reply to the prompt.
+    let mut later = Vec::new();
+    while !methods.contains(&"terminal/release") && later.len() < 2 {
+        later.push(editor.next().await);
+        methods = seen
+            .iter()
+            .chain(later.iter())
+            .filter_map(|m| m["method"].as_str())
+            .filter(|m| m.starts_with("terminal/"))
+            .collect();
+    }
+    assert_eq!(methods, ["terminal/kill", "terminal/release"]);
+    for message in seen.iter().chain(later.iter()) {
+        if message["method"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("terminal/"))
+        {
+            assert_eq!(message["params"]["terminalId"], "term-9");
+        }
+    }
+}
+
+/// An editor that runs commands but reads no files still lends its
+/// terminals, and no files.
+#[tokio::test]
+async fn an_editor_with_terminals_only_lends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default().stream(vec![Line::Response(reply("Hi."))]);
+    let mut editor = start(script.clone());
+    let caps = json!({"terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "hi").await;
+    editor.until(id).await;
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => {
+            assert!(folder.terminal);
+            assert!(!folder.read);
+            assert!(!folder.write);
+        }
+        other => panic!("no folder: {other:?}"),
+    }
+}
+
+/// A cancel before the editor says which terminal it made still kills
+/// that terminal and releases it, once its id comes.
+#[tokio::test]
+async fn a_cancel_while_the_terminal_is_made_kills_it_when_it_comes() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![editor_call(EditorOp::Run {
+            command: String::from("sleep"),
+            args: vec![String::from("600")],
+        })])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "wait").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    editor
+        .answer(&create, json!({"terminalId": "term-late"}))
+        .await;
+    let kill = editor.asked("terminal/kill").await;
+    assert_eq!(kill["params"]["terminalId"], "term-late");
+    let release = editor.asked("terminal/release").await;
+    assert_eq!(release["params"]["terminalId"], "term-late");
+}
+
+/// An assistant that stalls on the stop does not hold the cancel.
+#[tokio::test]
+async fn a_stalled_stop_does_not_hold_the_cancel() {
+    let script = Script {
+        hang: true,
+        stall: true,
+        ..Script::default()
+    };
+    let mut editor = start(script.clone());
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "a long task").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while script.seen().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    editor
+        .send(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "cancelled");
+    assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }

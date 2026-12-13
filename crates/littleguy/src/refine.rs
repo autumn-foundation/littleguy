@@ -59,6 +59,10 @@ pub const PROPOSER_ID: &str = "lg-refine";
 #[cfg(feature = "skills")]
 pub const SKILLS_ID: &str = "lg-skills";
 
+/// The author of the overlay that a trial of the prompt optimizer runs.
+#[cfg(feature = "prompt-optimizer")]
+pub const TRIAL_ID: &str = "lg-trial";
+
 /// The attempts of one proposal. A reply that does not decode or does not
 /// fit the ceilings gets its reason back on the next attempt.
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -261,6 +265,10 @@ pub struct Refine {
     settings: RefineConfig,
     proposer: ModelProposer,
     base: AgentHarness,
+    /// The model of the proposer. The prompt optimizer asks it for the
+    /// diagnosis too.
+    #[cfg(feature = "prompt-optimizer")]
+    model: Arc<dyn AgentModel>,
 }
 
 impl Refine {
@@ -302,6 +310,8 @@ impl Refine {
         Self {
             store: Arc::new(store),
             settings: settings.clone(),
+            #[cfg(feature = "prompt-optimizer")]
+            model: Arc::clone(&model),
             proposer: ModelProposer::new(model),
             base: base.clone(),
         }
@@ -523,6 +533,39 @@ impl Refine {
         })
     }
 
+    /// Runs `overlay` from the next op: it stores the overlay with the
+    /// skills of the active one, and activates it. Only a trial of the
+    /// prompt optimizer calls it, on the temp database of the trial (ADR
+    /// `a-prompt-edit-proves-itself`). Returns the new version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the engine refuses the overlay, or when the
+    /// store fails.
+    #[cfg(feature = "prompt-optimizer")]
+    pub async fn use_overlay(&self, mut overlay: ProfileOverlay) -> Result<u64> {
+        let active = self.store.active(ASSISTANT_KIND).await?;
+        // The skills come from the skills folder of the trial (ADR 0024).
+        overlay.skills = active
+            .as_ref()
+            .map(|stored| stored.overlay().skills.clone())
+            .unwrap_or_default();
+        let provenance = || Provenance::operator(TRIAL_ID);
+        let version = self
+            .store
+            .put(ASSISTANT_KIND, &overlay, provenance())
+            .await?;
+        self.store
+            .activate(
+                ASSISTANT_KIND,
+                version,
+                active.map(|stored| stored.version()),
+                provenance(),
+            )
+            .await?;
+        Ok(version.get())
+    }
+
     /// Makes `skills` the skills of the active overlay: it stores a new
     /// version with every other part kept, and activates it. Returns the
     /// new version, or `None` when the skills are already active.
@@ -708,6 +751,12 @@ fn block(message: &ChatMessage) -> String {
     format!("[{role}]\n{}", parts.join("\n"))
 }
 
+#[cfg(feature = "prompt-optimizer")]
+mod optimize;
+
+#[cfg(feature = "prompt-optimizer")]
+pub use optimize::{control_of, has_prompt_edit};
+
 #[cfg(test)]
 pub mod tests {
     use std::sync::Mutex;
@@ -747,7 +796,7 @@ pub mod tests {
     /// A model that gives each scripted reply in turn, and records each
     /// request.
     #[derive(Debug, Default)]
-    struct Script {
+    pub struct Script {
         replies: Mutex<Vec<String>>,
         seen: Mutex<Vec<ChatRequest>>,
     }
@@ -760,7 +809,7 @@ pub mod tests {
             })
         }
 
-        fn requests(&self) -> Vec<ChatRequest> {
+        pub fn requests(&self) -> Vec<ChatRequest> {
             self.seen.lock().unwrap().clone()
         }
     }
@@ -786,7 +835,7 @@ pub mod tests {
         AgentHarness::new(model).agent(AgentProfile::new(ASSISTANT_KIND).system("be brief"))
     }
 
-    fn refine(replies: &[&str]) -> (Refine, Arc<Script>) {
+    pub fn refine(replies: &[&str]) -> (Refine, Arc<Script>) {
         let script = Script::new(replies);
         let model: Arc<dyn AgentModel> = script.clone();
         let base = base(Arc::clone(&model));

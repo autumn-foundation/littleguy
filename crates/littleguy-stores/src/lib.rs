@@ -49,6 +49,7 @@ pub mod approvals;
 pub mod batches;
 #[cfg(feature = "camel")]
 pub mod camel_replies;
+pub mod conflict;
 #[cfg(feature = "history")]
 pub mod conversations;
 #[cfg(feature = "council")]
@@ -56,6 +57,7 @@ pub mod council;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
+pub mod held;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -65,6 +67,8 @@ pub mod notes;
 pub mod patches;
 #[cfg(feature = "plans")]
 pub mod plans;
+#[cfg(feature = "prompts")]
+pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
 pub mod runtime_state;
@@ -90,7 +94,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 22;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -178,7 +182,12 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
     null_hypothesis TEXT NOT NULL DEFAULT '',
-    evals       TEXT NOT NULL DEFAULT '[]'
+    evals       TEXT NOT NULL DEFAULT '[]',
+    record      TEXT NOT NULL DEFAULT '',
+    trace       TEXT NOT NULL DEFAULT '[]',
+    variant_of  TEXT NOT NULL DEFAULT '',
+    proposed_name TEXT NOT NULL DEFAULT '',
+    merge_of    TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,7 +234,70 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     evals           TEXT NOT NULL,
     kept_ms         INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_records (
+    name    TEXT PRIMARY KEY,
+    record  TEXT NOT NULL,
+    trace   TEXT NOT NULL,
+    kept_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_merge_declines (
+    digest      TEXT PRIMARY KEY,
+    members     TEXT NOT NULL,
+    declined_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_cases (
+    id         TEXT PRIMARY KEY,
+    task       TEXT NOT NULL,
+    checks     TEXT NOT NULL,
+    side       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'queued',
+    trials      INTEGER NOT NULL,
+    margin      INTEGER NOT NULL,
+    k           INTEGER NOT NULL,
+    note        TEXT,
+    report      TEXT NOT NULL DEFAULT '{}',
+    version     INTEGER,
+    created_ms  INTEGER NOT NULL,
+    finished_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS prompt_trials (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    run        INTEGER NOT NULL,
+    case_id    TEXT NOT NULL,
+    arm        TEXT NOT NULL,
+    side       TEXT NOT NULL,
+    round      INTEGER NOT NULL,
+    score      INTEGER NOT NULL,
+    status     INTEGER NOT NULL,
+    rounds     INTEGER,
+    tokens     INTEGER,
+    ms         INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL,
+    answer     TEXT,
+    trajectory TEXT
+);
+CREATE TABLE IF NOT EXISTS prompt_trial_usage (
+    trial           INTEGER NOT NULL,
+    model           TEXT NOT NULL,
+    calls           INTEGER NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd_micros INTEGER NOT NULL,
+    unpriced        INTEGER NOT NULL,
+    at_ms           INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
@@ -385,6 +457,44 @@ CREATE TABLE IF NOT EXISTS memory_left (
     at_ms       INTEGER NOT NULL,
     UNIQUE (scope, edit_key)
 );
+CREATE TABLE IF NOT EXISTS episode_marks (
+    episode TEXT PRIMARY KEY NOT NULL,
+    outside INTEGER NOT NULL,
+    at_ms   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS held_entries (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT NOT NULL,
+    block      TEXT NOT NULL,
+    op         TEXT NOT NULL,
+    old        TEXT,
+    text       TEXT NOT NULL,
+    labels     TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    edit_key   TEXT NOT NULL,
+    at_ms      INTEGER NOT NULL,
+    state      TEXT NOT NULL,
+    decided_ms INTEGER,
+    UNIQUE (scope, edit_key)
+);
+CREATE TABLE IF NOT EXISTS fact_checks (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope  TEXT NOT NULL,
+    block  TEXT NOT NULL,
+    fact   TEXT NOT NULL,
+    at_ms  INTEGER NOT NULL,
+    errors INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (scope, block, fact)
+);
+CREATE TABLE IF NOT EXISTS fact_ends (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope       TEXT NOT NULL,
+    block       TEXT NOT NULL,
+    entry       TEXT NOT NULL,
+    ended_by    TEXT NOT NULL,
+    at_ms       INTEGER NOT NULL,
+    restored_ms INTEGER
+);
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
@@ -397,6 +507,11 @@ CREATE INDEX IF NOT EXISTS skill_eval_runs_name ON skill_eval_runs (name, id);
 CREATE INDEX IF NOT EXISTS skill_trials_run ON skill_trials (run, case_no, arm);
 CREATE INDEX IF NOT EXISTS skill_trials_started ON skill_trials (started_ms);
 CREATE INDEX IF NOT EXISTS skill_trial_usage_at ON skill_trial_usage (at_ms);
+CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
+CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
+CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
+CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
@@ -406,6 +521,10 @@ CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
 CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
 CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
+CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
+CREATE INDEX IF NOT EXISTS held_entries_at ON held_entries (at_ms);
+CREATE INDEX IF NOT EXISTS episode_marks_at ON episode_marks (at_ms);
+CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 ";
 
 /// An error that opens no store.
@@ -435,7 +554,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 27] = [
+const TABLES: [&str; 33] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -451,6 +570,8 @@ const TABLES: [&str; 27] = [
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
+    "skill_records",
+    "skill_merge_declines",
     "tick_log",
     "council_marks",
     "council_log",
@@ -463,6 +584,10 @@ const TABLES: [&str; 27] = [
     "camel_replies",
     "camel_runs",
     "memory_left",
+    "episode_marks",
+    "held_entries",
+    "fact_checks",
+    "fact_ends",
 ];
 
 /// Where the stores get a connection.
@@ -1070,6 +1195,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_drafts", "evals", "TEXT NOT NULL DEFAULT '[]'"),
     // Version 19 (ADR `a-skill-proves-its-gain`): what a run measures.
     ("skill_eval_runs", "basis", "TEXT"),
+    // Version 20 (ADR `skills-consolidate-before-accept`): the structure of
+    // a draft, and the kept skill that it is a variant of.
+    ("skill_drafts", "record", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "trace", "TEXT NOT NULL DEFAULT '[]'"),
+    ("skill_drafts", "variant_of", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_drafts", "proposed_name", "TEXT NOT NULL DEFAULT ''"),
+    // Version 22 (ADR `skills-consolidate-before-accept`): the kept skills
+    // that a draft merges.
+    ("skill_drafts", "merge_of", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

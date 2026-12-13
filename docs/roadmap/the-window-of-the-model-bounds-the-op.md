@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 The window of the model bounds the op: `[model] window` or the window

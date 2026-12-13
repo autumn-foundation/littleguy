@@ -92,12 +92,39 @@ pub enum StopReason {
     Cancelled,
 }
 
-/// The `initialize` request. The bridge reads only the version.
+/// The `initialize` request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeRequest {
     /// The newest version that the editor speaks.
     pub protocol_version: u16,
+    /// What the editor can do.
+    #[serde(default)]
+    pub client_capabilities: ClientCapabilities,
+}
+
+/// What the editor can do. The bridge reads the file methods and the
+/// terminals.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct ClientCapabilities {
+    /// The file methods of the editor.
+    #[serde(default)]
+    pub fs: FileSystemCapability,
+    /// Whether the editor offers the `terminal/*` methods.
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+/// The file methods of the editor.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSystemCapability {
+    /// Whether the editor offers `fs/read_text_file`.
+    #[serde(default)]
+    pub read_text_file: bool,
+    /// Whether the editor offers `fs/write_text_file`.
+    #[serde(default)]
+    pub write_text_file: bool,
 }
 
 /// The answer to `initialize`.
@@ -149,6 +176,9 @@ pub struct Implementation {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionRequest {
+    /// The folder of the session: an absolute path.
+    #[serde(default)]
+    pub cwd: String,
     /// The MCP servers of the editor. The bridge does not use them.
     #[serde(default)]
     pub mcp_servers: Vec<Value>,
@@ -160,6 +190,136 @@ pub struct NewSessionRequest {
 pub struct NewSessionResponse {
     /// The id of the new session.
     pub session_id: String,
+    /// The modes of the session.
+    pub modes: SessionModeState,
+}
+
+/// The modes of a session, and the one that it is in.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionModeState {
+    /// The mode now.
+    pub current_mode_id: String,
+    /// Each mode.
+    pub available_modes: Vec<SessionMode>,
+}
+
+/// One mode of a session.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionMode {
+    /// The id.
+    pub id: String,
+    /// The name that the editor shows.
+    pub name: String,
+    /// What the mode does.
+    pub description: String,
+}
+
+/// The `session/set_mode` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeRequest {
+    /// The session.
+    pub session_id: String,
+    /// The mode.
+    pub mode_id: String,
+}
+
+/// The `terminal/create` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTerminalRequest {
+    /// The session.
+    pub session_id: String,
+    /// The program.
+    pub command: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// The absolute folder that it runs in.
+    pub cwd: String,
+    /// The most bytes of output that the editor keeps. It drops the start
+    /// of a longer output.
+    pub output_byte_limit: u64,
+}
+
+/// The answer of the editor to `terminal/create`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTerminalResponse {
+    /// The terminal.
+    pub terminal_id: String,
+}
+
+/// A `terminal/output`, `terminal/wait_for_exit`, `terminal/kill` or
+/// `terminal/release` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRequest {
+    /// The session.
+    pub session_id: String,
+    /// The terminal.
+    pub terminal_id: String,
+}
+
+/// How a command of a terminal ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitStatus {
+    /// The exit code, when the command exited.
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    /// The signal that ended it, if any.
+    #[serde(default)]
+    pub signal: Option<String>,
+}
+
+/// The answer of the editor to `terminal/output`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutputResponse {
+    /// The output so far.
+    pub output: String,
+    /// Whether the editor dropped the start of the output.
+    #[serde(default)]
+    pub truncated: bool,
+    /// How the command ended, once it ended.
+    #[serde(default)]
+    pub exit_status: Option<TerminalExitStatus>,
+}
+
+/// The `fs/read_text_file` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadTextFileRequest {
+    /// The session.
+    pub session_id: String,
+    /// The absolute path.
+    pub path: String,
+    /// The first line, from 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// The most lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// The answer of the editor to `fs/read_text_file`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReadTextFileResponse {
+    /// The text.
+    pub content: String,
+}
+
+/// The `fs/write_text_file` request to the editor.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteTextFileRequest {
+    /// The session.
+    pub session_id: String,
+    /// The absolute path.
+    pub path: String,
+    /// The whole new text.
+    pub content: String,
 }
 
 /// The `session/prompt` request.
@@ -281,6 +441,22 @@ pub enum ToolCallContent {
     Content {
         /// The block.
         content: ContentBlock,
+    },
+    /// A change of a file, which the editor shows for review.
+    #[serde(rename_all = "camelCase")]
+    Diff {
+        /// The absolute path.
+        path: String,
+        /// The text before, or `None` for a new file.
+        old_text: Option<String>,
+        /// The text after.
+        new_text: String,
+    },
+    /// A terminal of the editor, which shows its output live.
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        /// The terminal.
+        terminal_id: String,
     },
 }
 

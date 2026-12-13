@@ -18,6 +18,36 @@ pub enum Request {
         message_id: String,
         /// The text.
         text: String,
+        /// The folder that the editor lends to the op.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        editor: Option<EditorFolder>,
+    },
+    /// A decision on a call that waits. It streams as `editor_chat` does.
+    EditorDecide {
+        /// The key of the stream, as the id of an editor message.
+        message_id: String,
+        /// The request number.
+        id: i64,
+        /// Whether the owner approves the call.
+        approve: bool,
+        /// Why the owner refuses it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// The folder that the editor lends to the op.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        editor: Option<EditorFolder>,
+    },
+    /// The result of an [`EditorCall`].
+    EditorAnswer {
+        /// The id of the editor call.
+        call: String,
+        /// What the editor did.
+        answer: EditorAnswer,
+    },
+    /// The owner cancelled the prompt of `message_id`, so its op stops.
+    EditorStop {
+        /// The id of the editor message or decision.
+        message_id: String,
     },
     /// A slash command of the owner, such as `/ahead 12`.
     EditorCommand {
@@ -38,6 +68,120 @@ pub enum Request {
         /// Why, for the assistant.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+}
+
+/// The folder that an editor lends to an op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorFolder {
+    /// The folder of the session, as the editor names it.
+    pub cwd: String,
+    /// Whether the editor reads files. An older bridge lends a folder
+    /// only to an editor that reads, so a missing field means it does.
+    #[serde(default = "reads_by_default")]
+    pub read: bool,
+    /// Whether the editor writes files.
+    pub write: bool,
+    /// Whether the editor runs commands in its terminals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+}
+
+/// The `read` of an [`EditorFolder`] that does not say.
+const fn reads_by_default() -> bool {
+    true
+}
+
+/// A call of an op on the files of the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorCall {
+    /// The id of this editor call, for the answer.
+    pub call: String,
+    /// The tool call that makes it.
+    pub tool_call: String,
+    /// What to do.
+    pub op: EditorOp,
+}
+
+/// What an editor call does. Each path is relative to the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EditorOp {
+    /// Read a file.
+    Read {
+        /// The path.
+        path: String,
+        /// The first line, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        /// The most lines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Write files, all or none.
+    Write {
+        /// The files.
+        files: Vec<FileWrite>,
+    },
+    /// Run a command in a terminal of the editor, in the folder of the
+    /// session. The editor asks the owner first, each time.
+    Run {
+        /// The program.
+        command: String,
+        /// Its arguments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+}
+
+/// One file that an editor call writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWrite {
+    /// The path.
+    pub path: String,
+    /// The text before, or `None` for a new file.
+    #[serde(default)]
+    pub old: Option<String>,
+    /// The text after.
+    pub new: String,
+}
+
+/// What the editor did with an editor call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EditorAnswer {
+    /// The text of a read.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// The file of a read does not exist.
+    Missing,
+    /// The write is done.
+    Done,
+    /// The owner refused the write or the command in the editor.
+    Refused,
+    /// A command ran to its end, or to its time limit.
+    Ran {
+        /// The output of the terminal, maybe cut at its start.
+        output: String,
+        /// Whether the editor cut the output.
+        #[serde(default)]
+        truncated: bool,
+        /// The exit code, when the command exited.
+        #[serde(default)]
+        exit_code: Option<i64>,
+        /// The signal that ended the command, if any.
+        #[serde(default)]
+        signal: Option<String>,
+        /// Whether the bridge killed the command at its time limit.
+        #[serde(default)]
+        timed_out: bool,
+    },
+    /// The call failed.
+    Failed {
+        /// Why.
+        message: String,
     },
 }
 
@@ -64,11 +208,15 @@ enum Known {
     Busy { approval: i64 },
     Approvals { entries: Vec<ApprovalEntry> },
     Cleared,
+    Answered,
+    Stopped { stopped: bool },
     Error { message: String },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
-const KNOWN: [&str; 9] = [
+const KNOWN: [&str; 11] = [
+    "answered",
+    "stopped",
     "reply",
     "duplicate",
     "no_answer",
@@ -117,6 +265,13 @@ pub enum Response {
     },
     /// The conversation starts over.
     Cleared,
+    /// The editor call took the answer.
+    Answered,
+    /// The answer to an [`Request::EditorStop`].
+    Stopped {
+        /// Whether the op of the message ran and now stops.
+        stopped: bool,
+    },
     /// The request failed.
     Error {
         /// What went wrong.
@@ -140,6 +295,8 @@ impl From<Known> for Response {
             Known::Busy { approval } => Self::Busy { approval },
             Known::Approvals { entries } => Self::Approvals { entries },
             Known::Cleared => Self::Cleared,
+            Known::Answered => Self::Answered,
+            Known::Stopped { stopped } => Self::Stopped { stopped },
             Known::Error { message } => Self::Error { message },
         }
     }
@@ -189,10 +346,12 @@ pub enum Piece {
     },
     /// A tool call starts or ends.
     Tool(ToolPiece),
+    /// The op asks the editor to read or write its files.
+    EditorCall(EditorCall),
 }
 
 /// The kinds of [`Piece`], as the wire spells them.
-const PIECES: [&str; 3] = ["restart", "delta", "tool"];
+const PIECES: [&str; 4] = ["restart", "delta", "tool", "editor_call"];
 
 /// One line of a stream: a piece, or the response that ends it.
 #[derive(Debug, Clone, PartialEq, Eq)]

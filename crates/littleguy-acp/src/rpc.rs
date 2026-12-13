@@ -122,7 +122,28 @@ pub trait Handler: Send + Sync + 'static {
     fn notification(&self, peer: &Arc<Peer>, place: u64, method: &str, params: Value);
 }
 
-type Waiters = HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>;
+/// A cleanup for the response of a request that no one waits for any
+/// more.
+pub type Orphan = Box<dyn FnOnce(&Peer, Result<Value, RpcError>) + Send>;
+
+/// Where the response of a request goes.
+enum Waiter {
+    /// A request that waits for it.
+    Wait(oneshot::Sender<Result<Value, RpcError>>),
+    /// A request that no one waits for any more.
+    Then(Orphan),
+}
+
+impl std::fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Wait(_) => "Wait",
+            Self::Then(_) => "Then",
+        })
+    }
+}
+
+type Waiters = HashMap<u64, Waiter>;
 
 /// The editor, as the agent talks to it.
 #[derive(Debug)]
@@ -166,14 +187,60 @@ impl Peer {
     /// Returns the error of the editor, or an error when the editor goes
     /// before it answers.
     pub async fn request(&self, method: &str, params: impl Serialize) -> Result<Value, RpcError> {
+        self.ask(method, params, None).await
+    }
+
+    /// Sends a request and waits for its response, as [`Peer::request`]
+    /// does. When the wait is dropped before the response comes, as a
+    /// cancel does, `orphan` gets the response instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`Peer::request`].
+    pub async fn request_or_else(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        orphan: Orphan,
+    ) -> Result<Value, RpcError> {
+        self.ask(method, params, Some(orphan)).await
+    }
+
+    async fn ask(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        orphan: Option<Orphan>,
+    ) -> Result<Value, RpcError> {
         let params = serde_json::to_value(params).map_err(|e| RpcError::internal(e.to_string()))?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.waiting().insert(id, tx);
+        self.waiting().insert(id, Waiter::Wait(tx));
+        let mut pending = Pending {
+            peer: self,
+            id,
+            rx,
+            orphan,
+            done: false,
+        };
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let answer = rx.await;
-        self.waiting().remove(&id);
+        let answer = (&mut pending.rx).await;
+        pending.done = true;
         answer.unwrap_or_else(|_| Err(RpcError::internal("the editor went before it answered")))
+    }
+
+    /// Sends a request and does not wait for its response. A drop guard
+    /// uses it, where nothing can wait.
+    pub fn request_and_forget(&self, method: &str, params: impl Serialize) {
+        match serde_json::to_value(params) {
+            Ok(params) => {
+                let id = self.next.fetch_add(1, Ordering::Relaxed);
+                // A cleanup that does nothing takes the response quietly.
+                self.waiting().insert(id, Waiter::Then(Box::new(|_, _| {})));
+                self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+            }
+            Err(error) => tracing::error!(%error, method, "a request did not serialize"),
+        }
     }
 
     fn respond(&self, id: &Value, result: Result<Value, RpcError>) {
@@ -189,17 +256,59 @@ impl Peer {
     }
 
     fn resolve(&self, id: &Value, result: Result<Value, RpcError>) {
-        let waiter = id.as_u64().and_then(|id| self.waiting().remove(&id));
-        if let Some(waiter) = waiter {
-            let _ = waiter.send(result);
-        } else {
-            tracing::warn!(%id, "a response for no request of the agent");
+        let mut waiting = self.waiting();
+        match id.as_u64().and_then(|id| waiting.remove(&id)) {
+            // The send happens under the lock, so a wait that drops sees
+            // either its waiter in the map or the response in its channel.
+            Some(Waiter::Wait(tx)) => {
+                let _ = tx.send(result);
+            }
+            Some(Waiter::Then(orphan)) => {
+                drop(waiting);
+                orphan(self, result);
+            }
+            None => tracing::warn!(%id, "a response for no request of the agent"),
         }
     }
 
     /// Fails each request that still waits, because the editor went.
     fn close(&self) {
         self.waiting().clear();
+    }
+}
+
+/// A request that waits for its response. A drop before the response
+/// hands the response to the orphan cleanup, or forgets the request.
+struct Pending<'a> {
+    peer: &'a Peer,
+    id: u64,
+    rx: oneshot::Receiver<Result<Value, RpcError>>,
+    orphan: Option<Orphan>,
+    done: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let mut waiting = self.peer.waiting();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = waiting.entry(self.id) {
+            match self.orphan.take() {
+                Some(orphan) => {
+                    entry.insert(Waiter::Then(orphan));
+                }
+                None => {
+                    entry.remove();
+                }
+            }
+            return;
+        }
+        drop(waiting);
+        // The response came, and no one read it.
+        if let (Ok(result), Some(orphan)) = (self.rx.try_recv(), self.orphan.take()) {
+            orphan(self.peer, result);
+        }
     }
 }
 

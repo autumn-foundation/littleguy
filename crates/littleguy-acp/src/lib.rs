@@ -9,7 +9,8 @@
 //!
 //! The crate builds on Linux, macOS and Windows, because the bridge runs
 //! where the editor runs. So it knows the assistant only through the
-//! [`Daemon`] trait. `lg acp` gives it the socket of `lg serve`.
+//! [`Daemon`] trait. `lg acp` gives it the socket of `lg serve`. With the
+//! `zerg` feature, `lg-acp` gives it an agent on a Sprite through zerg.
 //!
 //! - [`rpc`] reads and writes JSON-RPC 2.0, one message per line.
 //! - [`wire`] holds the lines of the littleguy protocol that the bridge
@@ -22,10 +23,13 @@
 pub mod bridge;
 pub mod commands;
 pub mod daemon;
+pub mod files;
 pub mod rpc;
 pub mod schema;
 pub mod text;
 pub mod wire;
+#[cfg(feature = "zerg")]
+pub mod zerg;
 
 pub use bridge::Bridge;
 pub use daemon::{Daemon, DaemonError};

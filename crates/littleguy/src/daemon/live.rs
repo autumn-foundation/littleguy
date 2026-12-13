@@ -21,6 +21,12 @@ use crate::protocol::Response;
 /// dropped, and the final answer puts the whole text back.
 pub const LIVE_PIECES: usize = 256;
 
+/// Why a tool call of a stopped op fails, and why each of its editor calls
+/// ends. The model reads it, so it says what to do next.
+#[cfg(feature = "acp")]
+pub const STOPPED: &str = "The owner stopped this op in the editor. Call no more tools. \
+                           End the turn with one short line.";
+
 /// One piece of a live answer, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
@@ -32,6 +38,10 @@ pub enum Piece {
     /// gets one (ADR `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
     Tool(ToolPiece),
+    /// The op asks the editor to read or write its files. Only a reader
+    /// with an editor folder gets one.
+    #[cfg(feature = "acp")]
+    EditorCall(crate::protocol::EditorCall),
     /// The answer of the daemon. It is the last piece.
     Answer(Response),
 }
@@ -46,12 +56,21 @@ struct Reader {
     pieces: mpsc::Sender<Piece>,
     /// Whether the reader takes [`Piece::Tool`].
     tools: bool,
+    /// The folder that the editor of the reader lends to the op.
+    #[cfg(feature = "acp")]
+    editor: Option<crate::protocol::EditorFolder>,
 }
 
 /// The readers of live answers, keyed by message id.
 #[derive(Debug, Default)]
 pub struct Live {
     taps: Mutex<Taps>,
+    /// The editor calls that wait for their answer, by call id.
+    #[cfg(feature = "acp")]
+    calls: Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::protocol::EditorAnswer>>>,
+    /// The editor calls so far, for their ids.
+    #[cfg(feature = "acp")]
+    made: std::sync::atomic::AtomicU64,
     /// What each run did, for the tick log (ADR 0028).
     #[cfg(feature = "self-debug")]
     traces: std::sync::Arc<crate::trace::Traces>,
@@ -65,6 +84,9 @@ struct Taps {
     current: Option<String>,
     /// Which run is the op of that message.
     run: Run,
+    /// The owner stopped the op of that message.
+    #[cfg(feature = "acp")]
+    stopped: bool,
 }
 
 /// Which run is the op of the current message.
@@ -87,25 +109,45 @@ impl Live {
 
     /// Sends the live text of `message_id` to `reader`.
     pub fn watch(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
-        self.watch_as(message_id, reader, false);
+        let reader = Reader {
+            pieces: reader,
+            tools: false,
+            #[cfg(feature = "acp")]
+            editor: None,
+        };
+        self.taps().readers.insert(message_id.to_owned(), reader);
     }
 
     /// Sends the live text and the tool calls of `message_id` to `reader`.
+    /// With `editor`, the editor tools of the op reach that folder through
+    /// the reader.
     #[cfg(feature = "acp")]
-    pub fn watch_tools(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
-        self.watch_as(message_id, reader, true);
-    }
-
-    fn watch_as(&self, message_id: &str, pieces: mpsc::Sender<Piece>, tools: bool) {
-        self.taps()
-            .readers
-            .insert(message_id.to_owned(), Reader { pieces, tools });
+    pub fn watch_tools(
+        &self,
+        message_id: &str,
+        reader: mpsc::Sender<Piece>,
+        editor: Option<crate::protocol::EditorFolder>,
+    ) {
+        let reader = Reader {
+            pieces: reader,
+            tools: true,
+            editor,
+        };
+        self.taps().readers.insert(message_id.to_owned(), reader);
     }
 
     /// The reader of the current message, when `run_id` is the run of its
     /// op. The first run that writes becomes that run when it is not known
     /// yet.
     fn reader_of(&self, run_id: &str, tool: bool) -> Option<mpsc::Sender<Piece>> {
+        self.with_reader(run_id, |reader| {
+            (reader.tools || !tool).then(|| reader.pieces.clone())
+        })
+    }
+
+    /// `f` of the reader of the current message, when `run_id` is the run
+    /// of its op.
+    fn with_reader<T>(&self, run_id: &str, f: impl FnOnce(&Reader) -> Option<T>) -> Option<T> {
         let mut taps = self.taps();
         if taps.run == Run::First {
             taps.run = Run::Id(run_id.to_owned());
@@ -117,8 +159,116 @@ impl Live {
             .as_ref()
             .filter(|_| ours)
             .and_then(|current| taps.readers.get(current))
-            .filter(|reader| reader.tools || !tool)
-            .map(|reader| reader.pieces.clone())
+            .and_then(f)
+    }
+
+    /// The folder of the editor of the op of `run_id`, and its reader.
+    /// `None` outside the op of an editor message that lends a folder.
+    #[cfg(feature = "acp")]
+    pub fn editor(
+        &self,
+        run_id: &str,
+    ) -> Option<(crate::protocol::EditorFolder, mpsc::Sender<Piece>)> {
+        self.with_reader(run_id, |reader| {
+            reader
+                .editor
+                .clone()
+                .map(|folder| (folder, reader.pieces.clone()))
+        })
+    }
+
+    /// A new editor call id, and the receiver of its answer.
+    #[cfg(feature = "acp")]
+    pub fn ask(
+        &self,
+    ) -> (
+        String,
+        tokio::sync::oneshot::Receiver<crate::protocol::EditorAnswer>,
+    ) {
+        let n = self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call = format!("e-{n}");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The stop sets its mark and drains the calls under the taps lock,
+        // so a call either sees the mark or is drained.
+        let taps = self.taps();
+        if taps.stopped {
+            let _ = tx.send(crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED),
+            });
+        } else {
+            self.calls().insert(call.clone(), tx);
+        }
+        drop(taps);
+        (call, rx)
+    }
+
+    /// Gives `answer` to the editor call `call`. Returns whether a call
+    /// waited for it.
+    #[cfg(feature = "acp")]
+    pub fn answer(&self, call: &str, answer: crate::protocol::EditorAnswer) -> bool {
+        self.calls()
+            .remove(call)
+            .is_some_and(|waiting| waiting.send(answer).is_ok())
+    }
+
+    /// Stops waiting for the answer of `call`.
+    #[cfg(feature = "acp")]
+    pub fn drop_call(&self, call: &str) {
+        self.calls().remove(call);
+    }
+
+    #[cfg(feature = "acp")]
+    fn calls(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, tokio::sync::oneshot::Sender<crate::protocol::EditorAnswer>>>
+    {
+        // A panic while the lock is held leaves a map that is still whole.
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stops the op of `message_id`, when it is the message of the drive
+    /// that runs now. Each editor call that waits ends at once, because
+    /// the editor of the op no longer listens. Returns whether the op ran.
+    #[cfg(feature = "acp")]
+    pub fn stop(&self, message_id: &str) -> bool {
+        let mut taps = self.taps();
+        if taps.current.as_deref() != Some(message_id) {
+            return false;
+        }
+        taps.stopped = true;
+        // Only the op of the drive makes editor calls, so each one is its.
+        // The drain holds the taps lock, so no call slips in after it.
+        let waiting: Vec<_> = self.calls().drain().collect();
+        drop(taps);
+        for (_, call) in waiting {
+            let _ = call.send(crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED),
+            });
+        }
+        true
+    }
+
+    /// Stops the op of the drive that runs now, whatever its message, as
+    /// [`Live::stop`] does. A fresh assistant whose editor went uses it,
+    /// so its loop can end. Returns whether an op ran.
+    #[cfg(feature = "acp")]
+    pub fn stop_current(&self) -> bool {
+        let current = self.taps().current.clone();
+        current.is_some_and(|message_id| self.stop(&message_id))
+    }
+
+    /// Whether `run_id` is the op of a message that the owner stopped.
+    #[cfg(feature = "acp")]
+    pub fn stopped(&self, run_id: &str) -> bool {
+        let taps = self.taps();
+        taps.stopped && taps.run == Run::Id(run_id.to_owned())
+    }
+
+    /// Whether the owner stopped the op of the current message. The mark
+    /// goes, so one stop interrupts the run once.
+    #[cfg(feature = "acp")]
+    pub(crate) fn take_stop(&self) -> bool {
+        std::mem::take(&mut self.taps().stopped)
     }
 
     /// A tool call of `run_id` starts or ends. Only the reader of the op of
@@ -141,6 +291,10 @@ impl Live {
         let mut taps = self.taps();
         taps.current = Some(message_id.to_owned());
         taps.run = Run::Unknown;
+        #[cfg(feature = "acp")]
+        {
+            taps.stopped = false;
+        }
     }
 
     /// Names `run_id` as the run of the op of the current message.
@@ -167,6 +321,10 @@ impl Live {
         let mut taps = self.taps();
         taps.current = None;
         taps.run = Run::Unknown;
+        #[cfg(feature = "acp")]
+        {
+            taps.stopped = false;
+        }
     }
 }
 
@@ -236,6 +394,34 @@ mod tests {
         assert_eq!(rx.try_recv(), Ok(Piece::Restart));
         assert_eq!(rx.try_recv(), Ok(Piece::Text(String::from("hello"))));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn a_stop_marks_only_the_op_of_the_drive_and_ends_its_editor_calls() {
+        let live = Live::default();
+        assert!(!live.stop("m-1"), "no drive runs");
+        live.begin("m-1");
+        live.expect("r");
+        let (_, waiting) = live.ask();
+        assert!(!live.stop("m-2"), "another message");
+        assert!(!live.stopped("r"));
+        assert!(live.stop("m-1"));
+        assert_eq!(
+            waiting.await.unwrap(),
+            crate::protocol::EditorAnswer::Failed {
+                message: String::from(STOPPED)
+            }
+        );
+        assert!(live.stopped("r"));
+        assert!(!live.stopped("tick"), "a tick of the same drive runs on");
+        assert!(live.take_stop());
+        assert!(!live.take_stop(), "one stop interrupts once");
+        assert!(live.stop("m-1"));
+        live.end();
+        assert!(!live.stopped("r"));
+        live.begin("m-1");
+        assert!(!live.take_stop(), "a new drive starts clean");
     }
 
     #[test]

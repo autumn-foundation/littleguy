@@ -8,6 +8,8 @@ owner = "mark"
 
 [compaction]
 
+[plan]
+
 [research]
 
 [discord]

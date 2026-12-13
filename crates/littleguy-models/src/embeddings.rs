@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(clip_input(""), EMPTY_INPUT);
         // OpenRouter trims, so a blank text is empty to it.
         assert_eq!(clip_input(" \n\t"), EMPTY_INPUT);
-        assert!(!EMPTY_INPUT.trim().is_empty());
+        assert_ne!(EMPTY_INPUT.trim(), "");
     }
 
     #[test]

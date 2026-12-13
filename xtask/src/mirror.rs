@@ -18,8 +18,6 @@ use std::path::{Path, PathBuf};
 
 use smop::prelude::*;
 
-/// The folder of the kernels, and the folder of their mirrors.
-const KERNELS: &str = "crates/littleguy-core/src";
 const MIRRORS: &str = "formal/verus/src";
 
 /// The markers around a shared body.
@@ -97,7 +95,6 @@ fn text_of(path: &Path) -> Option<String> {
 /// Checks every mirror body against the kernel that it mirrors.
 pub fn check(root: &Path) -> Result<()> {
     let mirrors = root.join(MIRRORS);
-    let kernels = root.join(KERNELS);
     let Some(files) = rust_files(&mirrors) else {
         bail!("cannot read {}", mirrors.display());
     };
@@ -193,6 +190,23 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let result = check(&root);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn a_changed_repository_body_fails_the_check() {
+        let root = tempfile::tempdir().expect("temporary repository");
+        let mirror_dir = root.path().join("formal/verus/src");
+        let kernel_dir = root.path().join("crates/littleguy-core/src");
+        std::fs::create_dir_all(&mirror_dir).expect("mirror directory");
+        std::fs::create_dir_all(&kernel_dir).expect("kernel directory");
+        let mirror = "// mirror: crates/littleguy-core/src/conflict.rs needs_call\n\
+                      // mirror-begin needs_call\nover_floor > 0\n// mirror-end needs_call\n";
+        let kernel = "// mirror-begin needs_call\nover_floor > 1\n// mirror-end needs_call\n";
+        std::fs::write(mirror_dir.join("conflict_gate.rs"), mirror).expect("mirror");
+        std::fs::write(kernel_dir.join("conflict.rs"), kernel).expect("kernel");
+
+        let error = check(root.path()).expect_err("the drift must fail");
+        assert!(error.to_string().contains("no longer matches"));
     }
 
     #[test]

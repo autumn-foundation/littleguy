@@ -230,3 +230,23 @@ the merges:
 - The council accepts and declines a merge draft the same way.
 - `propose_merge`, the owner request for a cluster across agents, comes
   with the zerg side.
+
+Step 3 ships in two parts. Part 3a adds `usage` to scripts:
+
+- `propose_script` requires a `usage`: positional `args`, each with a
+  `name`, a `pattern` and `required`, and the `exits` with a meaning for
+  each code. Required arguments come first. A pattern must match the
+  whole argument. `littleguy_core::script_usage` checks the declaration
+  and each call.
+- The digest of a draft covers its usage, so an accept reads what the
+  owner saw. Accept copies the usage to the script.
+- `run_script` checks the arguments before the sandbox starts. A call
+  that does not fit is logged as `refused:` with the reason and the usage
+  line, and the code never runs. A script that an owner added, or one
+  accepted before schema 23, has no usage and runs unchecked. Its listing
+  says so.
+- The run log keeps each exit code. The listing, `lg scripts` and the
+  Scripts tab name each code since the accept that the usage does not
+  declare.
+
+Part 3b writes the generated script sections into skills.

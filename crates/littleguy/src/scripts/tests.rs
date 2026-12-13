@@ -72,6 +72,7 @@ impl Bench {
                     "runtime": "sh",
                     "description": "Print each argument on a line.",
                     "code": code,
+                    "usage": open_usage(),
                 }),
                 call,
             )
@@ -113,6 +114,22 @@ impl Bench {
 
 const ECHO: &str = "for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n";
 
+/// A usage that takes up to eight arguments of any text.
+fn open_usage() -> Value {
+    let args: Vec<Value> = (0..8)
+        .map(|n| json!({"name": format!("a{n}"), "pattern": ".*", "required": false}))
+        .collect();
+    json!({"args": args, "exits": [{"code": 0, "meaning": "printed"}]})
+}
+
+/// A usage that takes one `owner/repo` and names exit code 3 only.
+fn repo_usage() -> Value {
+    json!({
+        "args": [{"name": "repo", "pattern": "[a-z0-9-]+/[a-z0-9-]+"}],
+        "exits": [{"code": 3, "meaning": "no such repo"}],
+    })
+}
+
 #[test]
 fn the_tools_are_safe_on_a_tick_and_mark_what_they_read() {
     let bench = Bench::new(false);
@@ -151,7 +168,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
         let error = bench
             .call(
                 "propose_script",
-                json!({"name": name, "runtime": runtime, "description": description, "code": "x"}),
+                json!({"name": name, "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
                 name,
             )
             .await
@@ -193,6 +210,7 @@ async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
         "runtime": "sh",
         "description": "Print each argument on a line.",
         "code": "echo two\n",
+        "usage": open_usage(),
     });
     bench
         .tool("propose_script")
@@ -230,6 +248,106 @@ async fn acceptance_needs_the_digest_that_the_owner_read() {
         bench.scripts.accept(id, &read).is_err(),
         "a draft accepts once"
     );
+}
+
+#[tokio::test]
+async fn a_draft_must_declare_a_valid_usage() {
+    let bench = Bench::new(false);
+    let draft = |usage: Value| json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
+    let missing = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x"}),
+            "u1",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing.message().contains("declare `usage`"),
+        "{}",
+        missing.message()
+    );
+    let broken = bench
+        .call(
+            "propose_script",
+            draft(json!({"args": [{"name": "a", "pattern": "("}], "exits": []})),
+            "u2",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        broken.message().contains("does not compile"),
+        "{}",
+        broken.message()
+    );
+    let unknown = bench
+        .call("propose_script", draft(json!({"argz": []})), "u3")
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.message().contains("`usage` must be"),
+        "{}",
+        unknown.message()
+    );
+    assert_eq!(bench.scripts.stores.script_drafts().unwrap(), []);
+    bench
+        .call("propose_script", draft(repo_usage()), "u4")
+        .await
+        .unwrap();
+    let (drafts, _, _) = bench.listing();
+    let usage = drafts[0].usage.as_ref().unwrap();
+    assert_eq!(littleguy_core::script_usage::line(usage), "<repo>");
+}
+
+#[tokio::test]
+async fn a_call_that_does_not_fit_the_usage_never_runs() {
+    let bench = Bench::new(false);
+    let answer = bench
+        .call(
+            "propose_script",
+            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            "p1",
+        )
+        .await
+        .unwrap();
+    let id = answer["script_draft"].as_i64().unwrap();
+    bench.scripts.accept(id, &bench.digest(id)).unwrap();
+    for (call, args) in [
+        ("r1", json!([])),
+        ("r2", json!(["acme/app; rm -rf /"])),
+        ("r3", json!(["a/b", "c"])),
+    ] {
+        let error = bench
+            .call("run_script", json!({"name": "walk", "args": args}), call)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("Usage: <repo>"),
+            "{}",
+            error.message()
+        );
+    }
+    assert_eq!(bench.jobs(), 0, "nothing reached the sandbox");
+    let (_, scripts, runs) = bench.listing();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run.outcome.starts_with("refused: ")));
+    assert_eq!(
+        scripts[0].unnamed_exits,
+        Vec::<i32>::new(),
+        "no run returned a code yet"
+    );
+    bench
+        .call(
+            "run_script",
+            json!({"name": "walk", "args": ["acme/app"]}),
+            "r4",
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench.jobs(), 1);
+    // The run exited 0, which the usage does not name.
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(scripts[0].unnamed_exits, [0]);
 }
 
 #[tokio::test]
@@ -602,11 +720,21 @@ fn the_digest_covers_every_field_and_their_bounds() {
         description: String::from("d"),
         code: code.to_owned(),
         created_ms: 0,
+        usage: String::new(),
     };
     assert_eq!(digest(&draft("a", "b")), digest(&draft("a", "b")));
     assert_ne!(digest(&draft("a", "b")), digest(&draft("a", "c")));
     assert_ne!(digest(&draft("ab", "")), digest(&draft("a", "b")));
     assert_eq!(digest(&draft("a", "b")).len(), 64);
+    let declared = ScriptDraft {
+        usage: String::from(r#"{"args":[],"exits":[]}"#),
+        ..draft("a", "b")
+    };
+    assert_ne!(
+        digest(&declared),
+        digest(&draft("a", "b")),
+        "the usage counts"
+    );
 }
 
 #[test]

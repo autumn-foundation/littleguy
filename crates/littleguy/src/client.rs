@@ -609,8 +609,30 @@ fn render_scripts(
                 (None, true) => String::from(" (it does not run)"),
                 (None, false) => String::new(),
             };
+            let usage = script.usage.as_ref().map_or_else(
+                || String::from(" (no declared usage)"),
+                |usage| {
+                    format!(
+                        " usage: {}",
+                        code_text::text(&littleguy_core::script_usage::line(usage))
+                    )
+                },
+            );
+            let unnamed = if script.unnamed_exits.is_empty() {
+                String::new()
+            } else {
+                let codes: Vec<String> = script
+                    .unnamed_exits
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                format!(
+                    " (runs returned undeclared exit codes {})",
+                    codes.join(", ")
+                )
+            };
             format!(
-                "{} [{}]: {}{drift}",
+                "{} [{}]: {}{drift}{usage}{unnamed}",
                 code_text::text(&script.name),
                 code_text::text(&script.runtime),
                 code_text::text(&script.description)
@@ -1337,6 +1359,7 @@ mod tests {
             digest: String::from("ab"),
             revises: true,
             created_ms: 0,
+            usage: None,
         };
         let script = ScriptEntry {
             name: String::from("walk-repo"),
@@ -1348,6 +1371,8 @@ mod tests {
             drifted: true,
             fault: Some(ScriptFault::Changed),
             accepted_ms: 0,
+            usage: None,
+            unnamed_exits: Vec::new(),
         };
         let run = ScriptRunEntry {
             name: String::from("walk-repo"),
@@ -1407,7 +1432,7 @@ mod tests {
         };
         let line = render_scripts("/s", &[], &[older], &[]);
         assert!(
-            line.ends_with("Walk a repository. (it does not run)"),
+            line.ends_with("Walk a repository. (it does not run) (no declared usage)"),
             "{line}"
         );
         let shown = render_script_draft(&draft);
@@ -1515,6 +1540,7 @@ mod tests {
             digest: String::from("ab"),
             revises: false,
             created_ms: 0,
+            usage: None,
         };
         let shown = render_script_draft(&draft);
         assert_eq!(
@@ -1537,9 +1563,11 @@ mod tests {
             drifted: false,
             fault: None,
             accepted_ms: 0,
+            usage: None,
+            unnamed_exits: Vec::new(),
         };
         let line = render_scripts("/s", &[], std::slice::from_ref(&script), &[]);
-        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi.");
+        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi. (no declared usage)");
         // A row in `memory.db` can skip the checks of `propose_script`. So
         // the name and the runtime show marks too.
         let hostile = ScriptDraftEntry {

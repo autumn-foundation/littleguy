@@ -138,3 +138,22 @@ littleguy today:
 - The paper used no Claude or GPT model. The soft mark and the hard mark
   are its defaults. ADR `the-harness-fits-the-model` measures them on
   the models of the owner.
+
+## Revision: no key sets the window (2026-12-13)
+
+The key `[model] window` is retired. A fleet agent once had `window = 1`
+in its config. The cap came out at 3 bytes, compaction turned off, and
+each op stopped full before any model call. The owner also read the key
+beside `window`, the transcript bound in messages, and the pair was
+confusing. The window is a fact of the model, so no key sets it now:
+
+- The window comes from the model list of OpenRouter or the table of lg.
+- A named model that neither knows gets one million tokens, as the
+  owner chose: most current models have that window. The engine payload
+  cap still bounds the request cap. A model with a smaller window that
+  neither list knows needs `max_request_bytes`.
+- `lg serve` still reads an old config with the key, so an agent starts.
+  It logs a warning and ignores the value.
+- The JSON Schema leaves the key out, so the config form of zerg no
+  longer shows it after a schema regen.
+- `max_request_bytes` still bounds the cap for a model that needs it.

@@ -173,15 +173,6 @@
             "string",
             "null"
           ]
-        },
-        "window": {
-          "description": "The context window of the main model, in tokens. With no\n`max_request_bytes`, the request cap is three bytes for each token\n(ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model\nlist of OpenRouter, then the table of lg. A model with no known\nwindow keeps the engine cap of 2 MiB.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "type": "object"

@@ -64,8 +64,11 @@ pub struct Exit {
     pub meaning: String,
 }
 
-/// The whole-match form of `pattern`.
+/// The whole-match form of `pattern`. The pattern compiles alone first.
+/// So its groups balance, and it cannot close the wrapper group and add
+/// an alternative outside the anchors, as `a)|(?:b` would.
 fn anchored(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(pattern)?;
     regex::Regex::new(&format!("^(?:{pattern})$"))
 }
 

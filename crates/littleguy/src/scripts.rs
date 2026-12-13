@@ -899,6 +899,7 @@ fn list_scripts(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                                 || String::from("not declared"),
                                 script_usage::line,
                             ),
+                            "args": usage.as_ref().map(|usage| usage.args.clone()).unwrap_or_default(),
                             "exits": usage.map(|usage| usage.exits).unwrap_or_default(),
                         })
                     })
@@ -928,7 +929,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     FnTool::new(
         "read_script",
         "Read the code of a script by name: the accepted one, and your draft of that name if \
-         one waits. Read it before you revise it, since a draft replaces the whole script.",
+         one waits. Read it, and its `usage`, before you revise it, since a draft replaces the whole script and its usage.",
         json!({
             "type": "object",
             "properties": {"name": {"type": "string"}},
@@ -952,6 +953,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                         "runtime": script.runtime,
                         "description": script.description,
                         "code": scripts.pinned_code(&script).unwrap_or_else(|fault| format!("<{fault}>")),
+                        "usage": usage_of(&script.usage).ok().flatten(),
                     })
                 });
                 let draft = draft.map(|draft| {
@@ -960,6 +962,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                         "runtime": draft.runtime,
                         "description": draft.description,
                         "code": draft.code,
+                        "usage": usage_of(&draft.usage).ok().flatten(),
                     })
                 });
                 Ok(json!({"name": name, "accepted": accepted, "draft": draft}))

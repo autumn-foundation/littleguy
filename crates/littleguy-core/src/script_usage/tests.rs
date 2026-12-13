@@ -69,6 +69,14 @@ fn a_bad_usage_is_refused() {
     let mut broken = walk();
     broken.args[0].pattern = String::from("(");
     assert!(refusal(&broken).unwrap().contains("does not compile"));
+    // A pattern that would close the wrapper group and match outside the
+    // anchors is refused, and a call never sees it.
+    let escape = Usage {
+        args: vec![arg("repo", "foo)|(?:bar", true)],
+        exits: Vec::new(),
+    };
+    assert!(refusal(&escape).unwrap().contains("does not compile"));
+    assert!(check(&escape, &[String::from("foobaz")]).is_err());
     let mut exits = walk();
     exits.exits[1].code = 0;
     assert!(refusal(&exits).unwrap().contains("declared twice"));

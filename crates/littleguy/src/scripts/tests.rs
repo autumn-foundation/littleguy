@@ -680,6 +680,9 @@ async fn read_and_list_show_the_accepted_code_and_the_drafts() {
         .unwrap();
     assert_eq!(read["accepted"]["code"], ECHO);
     assert_eq!(read["draft"]["code"], "echo next\n");
+    // Both carry the usage, so a revision can keep the interface.
+    assert_eq!(read["draft"]["usage"], open_usage());
+    assert_eq!(listed["scripts"][0]["args"][0]["pattern"], ".*");
     assert!(
         bench
             .call("read_script", json!({"name": "nope"}), "r2")

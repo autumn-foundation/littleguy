@@ -450,9 +450,10 @@ async fn a_long_conversation_resets_by_default_and_never_stops_full() {
         let response = daemon
             .handle_request(UID, request(&format!("m-{n}"), "tell me more"))
             .await;
+        // The message names no part of the response, so no reply text reaches the test log.
         assert!(
             !matches!(&response, Response::NoAnswer { .. }),
-            "message {n} got no answer: {response:?}"
+            "message {n} got no answer"
         );
     }
 }

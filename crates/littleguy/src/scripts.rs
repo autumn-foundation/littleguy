@@ -194,9 +194,36 @@ pub struct Scripts {
     pub runtime: Arc<SandboxRuntime>,
     /// The scripts folder.
     pub dir: Dir,
+    /// The skills folder, whose `## Script <name>` sections an accept, a
+    /// retire and a run with an undeclared exit code write again.
+    #[cfg(feature = "skills")]
+    pub skills: crate::plans::SkillsDir,
 }
 
 impl Scripts {
+    /// Writes the `## Script <name>` sections of the skills that mark
+    /// `name` again (ADR `skills-consolidate-before-accept`). A failure
+    /// shows in the log: the script change stands.
+    #[cfg(feature = "skills")]
+    fn refresh_docs(&self, name: &str) {
+        if let Some(dir) = self.skills.get() {
+            match crate::script_docs::refresh(&dir, &self.stores, name) {
+                Ok(changed) if !changed.is_empty() => {
+                    tracing::info!(script = %name, skills = ?changed, "wrote the script sections of skills");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(script = %name, "the script sections of skills did not write: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// A build with no skills has no sections to write.
+    #[cfg(not(feature = "skills"))]
+    #[expect(clippy::unused_self, reason = "this build has no skills to write")]
+    const fn refresh_docs(&self, _name: &str) {}
+
     /// The scripts folder, or why there is none.
     fn folder(&self) -> Result<PathBuf, String> {
         self.dir
@@ -317,6 +344,7 @@ impl Scripts {
             return Err(format!("{id} is not a script draft that waits"));
         }
         tracing::info!(script = %script.name, sha256 = %script.sha256, "the owner accepted a script");
+        self.refresh_docs(&script.name);
         Ok(script.name)
     }
 
@@ -364,6 +392,7 @@ impl Scripts {
             retire_files(&dir, name).map_err(|error| folder_failure(&dir, &error))?;
         }
         tracing::info!(script = %name, "the owner retired a script");
+        self.refresh_docs(name);
         Ok(())
     }
 
@@ -454,6 +483,7 @@ impl Scripts {
             .put_owner_script(&row)
             .map_err(|error| error.message().to_owned())?;
         tracing::info!(script = %row.name, sha256 = %row.sha256, "the owner added a script");
+        self.refresh_docs(&row.name);
         Ok(row.name)
     }
 
@@ -595,8 +625,8 @@ impl Scripts {
                 )));
             }
         };
-        if let Some(usage) = declared
-            && let Err(reason) = script_usage::check(&usage, &args)
+        if let Some(usage) = &declared
+            && let Err(reason) = script_usage::check(usage, &args)
         {
             log(&format!("refused: {reason}"), 0)?;
             return Err(refuse(reason));
@@ -639,6 +669,13 @@ impl Scripts {
             Ok(outcome) => {
                 let duration = i64::try_from(outcome.duration_ms).unwrap_or(i64::MAX);
                 log(&outcome_of(outcome.status), duration)?;
+                // A code that the usage does not name gets a warning in
+                // the sections of the skills that mark the script.
+                if let (Some(usage), RunStatus::Exited { code }) = (&declared, outcome.status)
+                    && !script_usage::names_exit(usage, code)
+                {
+                    self.refresh_docs(name);
+                }
                 let mut view = model_view(&outcome);
                 view["script"] = json!(name);
                 Ok(view)

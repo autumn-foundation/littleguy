@@ -25,6 +25,7 @@ use crate::sql_profile::{DbName, Profiled};
 
 #[cfg(feature = "history-find")]
 pub mod find;
+pub mod times;
 
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -222,9 +223,16 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
     let conversations = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| read_error(&e))?;
-    // The oldest run that the file keeps started with turns that it does
-    // not hold: a purge took the runs before it.
-    let partial: bool = conn
+    Ok(Listing {
+        conversations,
+        partial: purged(&conn, agent)?,
+    })
+}
+
+/// Whether the oldest run of `agent` that the file keeps started with
+/// turns that it does not hold: a purge took the runs before it.
+fn purged(conn: &Profiled, agent: Agent<'_>) -> Result<bool, AgentError> {
+    Ok(conn
         .query_row(
             "SELECT coalesce(json_array_length(input_json, '$.state.transcript'), 0) > 0 \
              FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 \
@@ -234,11 +242,7 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
         )
         .optional()
         .map_err(|e| read_error(&e))?
-        .unwrap_or(false);
-    Ok(Listing {
-        conversations,
-        partial,
-    })
+        .unwrap_or(false))
 }
 
 /// The op signals of `agent` that clear the transcript.

@@ -32,6 +32,8 @@ mod diary;
 mod find;
 #[cfg(feature = "lately")]
 mod lately;
+#[cfg(feature = "rhythm")]
+mod rhythm;
 mod scripts;
 mod sql;
 mod unread;
@@ -124,6 +126,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(ahead_routes())
     .chain(lately_routes())
     .chain(diary_routes())
+    .chain(rhythm_routes())
     .collect()
 }
 
@@ -160,6 +163,18 @@ fn diary_routes() -> Vec<autumn_web::Route> {
 /// No Diary page in a build without the diary.
 #[cfg(not(feature = "diary"))]
 const fn diary_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Rhythm page (ADR `the-owner-sees-when-they-write`).
+#[cfg(feature = "rhythm")]
+fn rhythm_routes() -> Vec<autumn_web::Route> {
+    routes![rhythm::rhythm_page]
+}
+
+/// No Rhythm page in a build without the rhythm.
+#[cfg(not(feature = "rhythm"))]
+const fn rhythm_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -500,6 +515,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/diary" { "What each day cost" }
                         ": the model calls and their cost for each day, beside the ticks \
                          that ran on their own."
+                    }
+                }
+            }
+            @if cfg!(feature = "rhythm") {
+                section {
+                    h2 { "Rhythm" }
+                    p {
+                        a href="/rhythm" { "When you write" }
+                        ": your turns by weekday and hour, and the quiet hours that the \
+                         heartbeat could keep."
                     }
                 }
             }

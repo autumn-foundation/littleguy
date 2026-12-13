@@ -276,6 +276,32 @@ impl View {
         })
     }
 
+    /// When the owner wrote in the last `days` days (ADR
+    /// `the-owner-sees-when-they-write`).
+    #[cfg(feature = "rhythm")]
+    fn rhythm(&self, days: Option<u32>) -> Result<Response> {
+        super::rhythm::answer(
+            &self.config,
+            &self.runtime,
+            &self.assistant,
+            days,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The rhythm is off in a build without it.
+    #[cfg(not(feature = "rhythm"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the rhythm reads the runtime database of the view, which can fail"
+    )]
+    fn rhythm(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the rhythm", "rhythm"),
+        })
+    }
+
     /// The look-ahead or the look-back list, for a request of either.
     /// `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
@@ -286,8 +312,8 @@ impl View {
         }
     }
 
-    /// The past conversations (ADR 0039): the list, one conversation, or
-    /// a find. `None` for any other request.
+    /// The past conversations (ADR 0039): the list, one conversation, a
+    /// find, or the rhythm of the turns. `None` for any other request.
     fn past(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             #[cfg(feature = "history")]
@@ -311,6 +337,7 @@ impl View {
                 message: crate::features::missing("past conversations", "history"),
             })),
             Request::FindPast { words } => Some(self.find_past(words)),
+            Request::Rhythm { days } => Some(self.rhythm(*days)),
             _ => None,
         }
     }
@@ -348,7 +375,10 @@ impl View {
                     Err(error) => Err(error),
                 }
             }
-            Request::Conversations | Request::Conversation { .. } | Request::FindPast { .. } => {
+            Request::Conversations
+            | Request::Conversation { .. }
+            | Request::FindPast { .. }
+            | Request::Rhythm { .. } => {
                 return self.past(request);
             }
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),

@@ -1019,3 +1019,49 @@ details.call pre {
 .merge-matrix tr.merged td {
   font-weight: 600;
 }
+
+/* The Rhythm page: a grid of weekdays by hours, shaded by turns. */
+table.rhythm {
+  border-collapse: separate;
+  border-spacing: 2px;
+  font-size: 0.75rem;
+}
+
+table.rhythm th,
+table.rhythm td {
+  padding: 0;
+  min-width: 1.6rem;
+  height: 1.6rem;
+  text-align: center;
+}
+
+table.rhythm thead th[data-quiet="true"] {
+  color: var(--accent);
+}
+
+td.heat {
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+td.heat[data-level="1"] {
+  background: color-mix(in srgb, var(--accent) 25%, var(--surface-2));
+}
+
+td.heat[data-level="2"] {
+  background: color-mix(in srgb, var(--accent) 50%, var(--surface-2));
+}
+
+td.heat[data-level="3"] {
+  background: color-mix(in srgb, var(--accent) 75%, var(--surface-2));
+}
+
+td.heat[data-level="4"] {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+#rhythm #snippet {
+  white-space: pre-wrap;
+}

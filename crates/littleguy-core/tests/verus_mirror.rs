@@ -319,3 +319,11 @@ fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/diary.rs",
     )
 }
+
+#[test]
+fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/rhythm.rs",
+        "formal/verus/src/rhythm.rs",
+    )
+}

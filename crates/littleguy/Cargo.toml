@@ -66,7 +66,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp", "op-plan", "diary"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "lately", "trajectory", "acp", "op-plan", "diary", "rhythm"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -217,6 +217,12 @@ history = ["littleguy-stores/history"]
 # each with a snippet and a link to its conversation (ADR
 # `the-owner-finds-a-past-conversation`). Needs `history`.
 history-find = ["history", "littleguy-stores/history-find"]
+# `lg rhythm` and the Rhythm page: when in the week the owner writes, on a
+# grid of local weekdays by hours from the turns of the web and the CLI,
+# and the longest stretch of hours when they never do, with the
+# `[heartbeat] quiet` line that keeps the heartbeat still then (ADR
+# `the-owner-sees-when-they-write`). It changes nothing. Needs `history`.
+rhythm = ["history"]
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs

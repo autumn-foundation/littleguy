@@ -310,6 +310,15 @@ pub enum Request {
         /// space, and ASCII letters match in either case.
         words: String,
     },
+    /// When in the week the owner wrote in the last `days` days, by local
+    /// weekday and hour, and the hours when they never did (ADR
+    /// `the-owner-sees-when-they-write`). It changes nothing. Only the
+    /// owner may.
+    Rhythm {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// Start a new conversation: the assistant forgets the transcript.
     /// Memory, notes and the workspace stay. Only the owner may.
     NewConversation,
@@ -1870,6 +1879,23 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
     },
+    /// When the owner wrote, on a grid of local weekdays by hours.
+    Rhythm {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The IANA zone of the weekdays and the hours.
+        zone: String,
+        /// The days of the window.
+        days: u32,
+        /// Whether a purge took turns of the window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The turns on the grid.
+        rhythm: littleguy_core::rhythm::Rhythm,
+        /// The heartbeat, when `lg.toml` has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat: Option<littleguy_core::rhythm::Heartbeat>,
+    },
     /// The text turns of the conversation, oldest first.
     History {
         /// The turns.
@@ -2728,6 +2754,29 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("more"), "a whole list leaves the flag out");
         assert!(!line.contains("live"), "a past conversation leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_rhythm_request_and_answer_round_trip() {
+        let request = Request::Rhythm { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"rhythm"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Rhythm { days: Some(60) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Rhythm {
+            now_ms: 1_000,
+            zone: String::from("UTC"),
+            days: 28,
+            partial: false,
+            rhythm: littleguy_core::rhythm::tally(&[(0, 9), (6, 23)], 7),
+            heartbeat: None,
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(!line.contains("heartbeat"), "no heartbeat leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

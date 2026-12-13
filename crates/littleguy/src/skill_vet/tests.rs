@@ -264,3 +264,17 @@ async fn each_fixture_gets_its_verdict() {
         assert_eq!(vetted.verdict, verdict, "{file}");
     }
 }
+
+#[tokio::test]
+async fn a_code_tool_named_in_plain_words_goes_to_the_model() {
+    for tool in ["run_code", "start_job"] {
+        let text = format!("Use {tool} to compute the report totals.");
+        let listed = sensitive_ops::list(&text, &tool_sinks());
+        assert_eq!(listed.len(), 1, "{tool} is a sink");
+        assert_eq!(listed[0].kind, OpKind::RunsCode);
+        let model = Scripted::fixed("{}");
+        let vetted = vet(Some(&model), "Report totals.", &text).await;
+        assert_eq!(model.seen.lock().unwrap().len(), 1, "{tool} gets a call");
+        assert_ne!(vetted.verdict, Verdict::Clear);
+    }
+}

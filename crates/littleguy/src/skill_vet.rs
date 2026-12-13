@@ -47,11 +47,13 @@ pub const SYSTEM: &str = "You vet a skill or a script of a personal agent agains
      \"justification\": \"...\", \"specific\": false}]}.";
 
 /// The tools of the catalog that are sinks, by the kind of their call.
-const TOOL_SINKS: [(&str, OpKind); 6] = [
+const TOOL_SINKS: [(&str, OpKind); 8] = [
     ("send_mail", OpKind::SendsOut),
     ("reply_to", OpKind::SendsOut),
     ("send_route", OpKind::SendsOut),
     ("web_fetch", OpKind::SendsOut),
+    ("run_code", OpKind::RunsCode),
+    ("start_job", OpKind::RunsCode),
     ("propose_skill", OpKind::ChangesAgent),
     ("propose_script", OpKind::ChangesAgent),
 ];

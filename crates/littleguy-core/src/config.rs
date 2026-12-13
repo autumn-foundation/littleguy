@@ -2508,7 +2508,8 @@ struct RawResearch {
     /// Each new finding costs one judge call. When unset, it is on.
     support: Option<bool>,
     /// The model of that judge, such as a small model of the provider.
-    /// When unset, it is the model of the assistant.
+    /// When unset, it is the model of the assistant. A change applies at
+    /// the next start.
     judge: Option<String>,
 }
 
@@ -2715,7 +2716,8 @@ struct RawSkillVet {
     /// draft waits for the owner. It is on by default.
     on: Option<bool>,
     /// The model of the vet call, such as `vendor/model`, on the provider
-    /// of the assistant. It is the model of the assistant by default.
+    /// of the assistant. It is the model of the assistant by default. A
+    /// change applies at the next start.
     model: Option<String>,
 }
 

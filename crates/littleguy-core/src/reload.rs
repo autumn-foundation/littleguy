@@ -48,6 +48,11 @@ impl Merge {
 /// `google` needs the San Mateo connections. `sandbox`, `scripts` and `jobs` start a backend,
 /// `mcp` starts the servers, `durability` opens the tenant database, and
 /// `telemetry` starts the exporters.
+///
+/// Two keys wait inside a live section: `[skills.vet] model` and
+/// `[research] judge`. Each one names a side model, and the daemon builds
+/// its client at start. A changed name keeps its old value until the
+/// next start, so the running model always matches the config.
 #[must_use]
 pub fn merge(current: &Config, mut next: Config) -> Merge {
     let mut applied = Vec::new();
@@ -76,6 +81,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         };
     }
     keep!(owner, model);
+    keep_side_models(current, &mut next, &mut restart);
     profile!(
         system,
         user,
@@ -101,6 +107,28 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         applied,
         restart,
         profile,
+    }
+}
+
+/// Keeps the side model names of `current` in `next`, and names each
+/// changed key in `restart`.
+fn keep_side_models(current: &Config, next: &mut Config, restart: &mut Vec<&'static str>) {
+    if current.skills.vet.model != next.skills.vet.model {
+        restart.push("skills.vet.model");
+        next.skills.vet.model.clone_from(&current.skills.vet.model);
+    }
+    let judge = |config: &Config| {
+        config
+            .research
+            .as_ref()
+            .and_then(|research| research.judge.clone())
+    };
+    let running = judge(current);
+    if running != judge(next)
+        && let Some(research) = next.research.as_mut()
+    {
+        restart.push("research.judge");
+        research.judge = running;
     }
 }
 
@@ -260,6 +288,28 @@ mod tests {
         assert!(merge.is_empty());
         assert_eq!(merge.restart, ["owner"]);
         assert_eq!(merge.config.owner, current.owner);
+    }
+
+    #[test]
+    fn a_side_model_name_waits_for_a_restart() {
+        let current = parse("[skills.vet]\nmodel = \"old\"\n[research]\njudge = \"old\"\n");
+        let next = parse("[skills.vet]\nmodel = \"new\"\n[research]\njudge = \"new\"\n");
+        let merge = merge(&current, next);
+        assert_eq!(merge.restart, ["skills.vet.model", "research.judge"]);
+        assert_eq!(merge.applied, [] as [&str; 0], "nothing else changed");
+        assert_eq!(merge.config.skills.vet.model.as_deref(), Some("old"));
+        let research = merge.config.research.unwrap();
+        assert_eq!(research.judge.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn the_vet_switch_applies_at_once() {
+        let current = parse("[skills.vet]\nmodel = \"old\"\n");
+        let next = parse("[skills.vet]\non = false\nmodel = \"old\"\n");
+        let merge = merge(&current, next);
+        assert_eq!(merge.applied, ["skills"]);
+        assert_eq!(merge.restart, [] as [&str; 0]);
+        assert!(!merge.config.skills.vet.on);
     }
 
     #[test]

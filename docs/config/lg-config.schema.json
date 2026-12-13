@@ -1745,7 +1745,7 @@
           ]
         },
         "judge": {
-          "description": "The model of that judge, such as a small model of the provider.\nWhen unset, it is the model of the assistant.",
+          "description": "The model of that judge, such as a small model of the provider.\nWhen unset, it is the model of the assistant. A change applies at\nthe next start.",
           "type": [
             "string",
             "null"
@@ -2154,7 +2154,7 @@
       "description": "The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).",
       "properties": {
         "model": {
-          "description": "The model of the vet call, such as `vendor/model`, on the provider\nof the assistant. It is the model of the assistant by default.",
+          "description": "The model of the vet call, such as `vendor/model`, on the provider\nof the assistant. It is the model of the assistant by default. A\nchange applies at the next start.",
           "type": [
             "string",
             "null"

@@ -249,4 +249,27 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   Scripts tab name each code since the accept that the usage does not
   declare.
 
-Part 3b writes the generated script sections into skills.
+Part 3b writes the generated script sections into skills:
+
+- **A skill marks a script with a line**, `<!-- lg:script <name> -->`.
+  A frontmatter key would not survive `skills::write`, which keeps only
+  the name, the description and the author. The line lives in the body.
+- littleguy writes the section after the marker, up to
+  `<!-- /lg:script <name> -->`: `## Script <name>`, the runtime, the
+  first 12 characters of the digest, the usage line, the argument table,
+  the exit code table and a warning for each undeclared code. A section of
+  a script that does not exist says that `run_script` refuses it.
+- `propose_skill` refuses a draft whose section differs from what
+  littleguy writes now, and stores the body with its sections filled. So
+  the trials measure the skill with its sections.
+- An accept of a skill draft fills the sections again, since a script may
+  have changed in between. So the refusal of a hand edit runs at the
+  proposal, not at the accept, and a stale section is never refused.
+- An accept, an owner add and a retire of a script rewrite the sections
+  of each kept skill that marks it, and so does a run that returns a code
+  that the usage does not name. A file whose text would not change is not
+  written. The rewrite keeps the rest of the file, frontmatter included.
+- `add_skill` of the owner keeps the body as sent. zerg tracks the digest
+  of the copies that it pushes, and a filled body would read as an edit.
+  A pushed skill that marks a script gets its section at the next script
+  accept, and zerg then sees it as edited. That is the honest state.

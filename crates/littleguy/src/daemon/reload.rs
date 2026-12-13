@@ -612,6 +612,8 @@ impl Kit {
             stores: self.stores()?,
             runtime,
             dir: self.scripts_dir.clone(),
+            #[cfg(feature = "skills")]
+            skills: self.skills_dir.clone(),
         })))
     }
 
@@ -1106,6 +1108,8 @@ impl Daemon {
         let table = routing(&config, self.owner_uid, &self.store, &self.kit.services)?;
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
+        // New code can block a run in a new place, so the next tick drives.
+        self.quiet = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

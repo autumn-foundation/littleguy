@@ -65,7 +65,7 @@ prefix at each op and cost more than it saves.
   per piece, all in one request. `url` is the full endpoint:
   `https://api.typesafe.ai/v1/systemone` by default. `OpenRouter` serves
   the same request and answer at `https://openrouter.ai/api/alpha/decisions`
-  with the model `typesafe/jev-latest`, so an owner with an `OpenRouter` key
+  with the model `~typesafe/jev-latest`, so an owner with an `OpenRouter` key
   needs no second account. The key is a house key, `TYPESAFE_API_KEY` by
   default (`OPENROUTER_API_KEY` through `OpenRouter`), never a config value. `words`
   counts shared words, with no network. It is the stand-in for tests and

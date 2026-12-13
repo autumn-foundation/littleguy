@@ -39,13 +39,15 @@ const DETAIL_CHARS: usize = 300;
 /// OpenAI-compatible endpoints refuse an empty input with an HTTP 400, and
 /// one empty text failed the whole batch. An op that ends with no answer
 /// logs an episode with no text, so empty texts do reach the embedder.
-pub const EMPTY_INPUT: &str = " ";
+/// OpenRouter trims an input before it checks the length, so a blank text
+/// fails too. This marker holds a word.
+pub const EMPTY_INPUT: &str = "(empty)";
 
-/// `text` cut to [`MAX_INPUT_CHARS`] characters. An empty text becomes
-/// [`EMPTY_INPUT`].
+/// `text` cut to [`MAX_INPUT_CHARS`] characters. An empty or blank text
+/// becomes [`EMPTY_INPUT`].
 #[must_use]
 pub fn clip_input(text: &str) -> String {
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return String::from(EMPTY_INPUT);
     }
     text.chars().take(MAX_INPUT_CHARS).collect()
@@ -274,6 +276,9 @@ mod tests {
         assert_eq!(clip_input("short"), "short");
         // An endpoint refuses an empty input, so it never goes empty.
         assert_eq!(clip_input(""), EMPTY_INPUT);
+        // OpenRouter trims, so a blank text is empty to it.
+        assert_eq!(clip_input(" \n\t"), EMPTY_INPUT);
+        assert!(!EMPTY_INPUT.trim().is_empty());
     }
 
     #[test]

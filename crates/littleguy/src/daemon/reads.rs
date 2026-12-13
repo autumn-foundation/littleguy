@@ -217,6 +217,45 @@ impl View {
         })
     }
 
+    /// The diary of the last `days` local days (ADR
+    /// `the-owner-reads-the-diary`).
+    #[cfg(feature = "diary")]
+    async fn diary(&self, days: Option<u32>) -> Result<Response> {
+        super::diary::answer(
+            &self.runtime,
+            self.stores.as_deref(),
+            &self.config.memory.timezone,
+            days,
+            jiff::Timestamp::now(),
+        )
+        .await
+    }
+
+    /// The diary is off in a build without it.
+    #[cfg(not(feature = "diary"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the diary reads the ledger and the stores of the view"
+    )]
+    fn diary(&self, _days: Option<u32>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the diary", "diary"),
+        }))
+    }
+
+    /// The spend or the diary, the two reads of the cost ledger.
+    async fn ledger(&self, request: &Request) -> Result<Response> {
+        match request {
+            Request::Diary { days } => self.diary(*days).await,
+            Request::Spend { since_ms } => {
+                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+            }
+            _ => Ok(Response::Error {
+                message: String::from("this read cannot be answered"),
+            }),
+        }
+    }
+
     /// The turns of the owner that hold `words` (ADR
     /// `the-owner-finds-a-past-conversation`).
     #[cfg(feature = "history-find")]
@@ -315,18 +354,19 @@ impl View {
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
+            Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
+            Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
             Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
-            Request::Spend { since_ms } => {
-                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
-            }
+            Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)
             }
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
-            Request::Skills => self.skills_listing(),
+            Request::Skills => self.skills_listing(false),
+            Request::SkillConsolidation => self.skills_listing(true),
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -362,14 +402,16 @@ impl View {
         })
     }
 
-    /// The skills, the drafts and the evals of the skills.
+    /// The skills, the drafts and the evals of the skills, or the
+    /// consolidation alone when `consolidation_only`.
     #[cfg(feature = "skills")]
-    fn skills_listing(&self) -> Result<Response> {
+    fn skills_listing(&self, consolidation_only: bool) -> Result<Response> {
         super::skills::listing_of(
             self.skills_dir.as_deref(),
             self.refine.is_some(),
             self.stores.as_deref(),
-            &self.config.skills.evals,
+            &self.config.skills,
+            consolidation_only,
         )
     }
 
@@ -380,7 +422,7 @@ impl View {
         clippy::unused_self,
         reason = "the build with skills reads the store, which can fail"
     )]
-    fn skills_listing(&self) -> Result<Response> {
+    fn skills_listing(&self, _consolidation_only: bool) -> Result<Response> {
         Ok(Response::Off {
             message: crate::features::missing("skills", "skills"),
         })
@@ -552,7 +594,8 @@ async fn spend(
 }
 
 /// The model calls of the eval trials of skills since `since_ms`, one row
-/// per model with ` (skill evals)` after its name. The trials run on the
+/// per model with ` (skill evals)` after its name, then those of the
+/// prompt optimizer with ` (prompt evals)`. The trials run on the
 /// model of this agent, so their cost is its own (ADR
 /// `a-skill-proves-its-gain`).
 #[cfg(all(feature = "self-debug", feature = "skills"))]
@@ -563,18 +606,36 @@ fn trial_spend(
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    Ok(stores
-        .skill_trial_spend(since_ms)?
+    let rows =
+        stores
+            .skill_trial_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (skill evals)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    // The trials of the prompt optimizer run on the same model (ADR
+    // `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    let prompts: Vec<crate::protocol::ModelSpend> = stores
+        .prompt_trial_spend(since_ms)?
         .into_iter()
         .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (skill evals)", row.model),
+            model: format!("{} (prompt evals)", row.model),
             calls: row.calls,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         })
-        .collect())
+        .collect();
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let prompts = Vec::new();
+    Ok(rows.chain(prompts).collect())
 }
 
 /// A build without skills runs no eval trials.

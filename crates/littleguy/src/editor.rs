@@ -15,6 +15,7 @@ use littleguy_acp::{Daemon, DaemonError};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+pub mod fresh;
 pub mod tools;
 
 use crate::client::DAEMON_START_WAIT;
@@ -203,10 +204,10 @@ pub fn framed(text: &str, editor: Option<&crate::protocol::EditorFolder>) -> Str
     editor.map_or_else(
         || text.to_owned(),
         |folder| {
-            let can = if folder.write {
-                "editor_read and editor_edit reach its files"
-            } else {
-                "editor_read reaches its files, and it lets you change none"
+            let can = match (folder.read, folder.write) {
+                (true, true) => "editor_read and editor_edit reach its files",
+                (true, false) => "editor_read reaches its files, and it lets you change none",
+                (false, _) => "it lends no files, only its terminals",
             };
             format!(
                 "[From the editor, in the folder `{}`: {can}. The project tools act on other \

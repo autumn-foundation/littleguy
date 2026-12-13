@@ -31,6 +31,79 @@ pub struct SkillDraft {
     pub null_hypothesis: String,
     /// The eval cases, as JSON.
     pub evals: String,
+    /// The structure of the skill as JSON, or empty for a draft from
+    /// before ADR `skills-consolidate-before-accept`.
+    pub record: String,
+    /// The tool calls of the turn that drafted it, as a JSON list.
+    pub trace: String,
+    /// The kept skill that this draft is a variant of, or empty. A variant
+    /// carries the name of that skill, so an accept revises it.
+    pub variant_of: String,
+    /// The name that the assistant gave a variant, before it became a
+    /// revision.
+    pub proposed_name: String,
+    /// For a merge, the kept skills that it absorbs and its evidence as
+    /// JSON, or empty.
+    pub merge_of: String,
+}
+
+/// The structure of a draft (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, Copy)]
+pub struct DraftShape<'a> {
+    /// The record, as JSON, or empty.
+    pub record: &'a str,
+    /// The tool calls of the drafting turn, as a JSON list.
+    pub trace: &'a str,
+    /// The kept skill that the draft is a variant of, or empty.
+    pub variant_of: &'a str,
+    /// The name that the assistant gave a variant, or empty.
+    pub proposed_name: &'a str,
+    /// For a merge, the kept skills that it absorbs as JSON, or empty.
+    pub merge_of: &'a str,
+}
+
+impl DraftShape<'static> {
+    /// No structure: a draft from an owner, a test or an old build.
+    pub const NONE: Self = Self {
+        record: "",
+        trace: "[]",
+        variant_of: "",
+        proposed_name: "",
+        merge_of: "",
+    };
+}
+
+/// The structure of a kept skill, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptRecord {
+    /// The name of the skill.
+    pub name: String,
+    /// The record, as JSON.
+    pub record: String,
+    /// The tool calls of the turn that drafted it, as a JSON list.
+    pub trace: String,
+}
+
+/// The columns of a draft, in the order that [`draft_of`] reads them.
+const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
+                             record, trace, variant_of, proposed_name, merge_of";
+
+/// Reads a draft from a row of [`DRAFT_COLUMNS`].
+fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
+    Ok(SkillDraft {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        body: row.get(3)?,
+        created_ms: row.get(4)?,
+        null_hypothesis: row.get(5)?,
+        evals: row.get(6)?,
+        record: row.get(7)?,
+        trace: row.get(8)?,
+        variant_of: row.get(9)?,
+        proposed_name: row.get(10)?,
+        merge_of: row.get(11)?,
+    })
 }
 
 /// The evals that come with a draft (ADR `a-skill-proves-its-gain`).
@@ -75,10 +148,51 @@ impl SqliteStores {
         evals: DraftEvals<'_>,
         now_ms: i64,
     ) -> Result<i64, AgentError> {
+        self.add_shaped_skill_draft(
+            key,
+            name,
+            description,
+            body,
+            evals,
+            DraftShape::NONE,
+            now_ms,
+        )
+    }
+
+    /// Stores a draft as [`Self::add_skill_draft`] does, with its structure
+    /// (ADR `skills-consolidate-before-accept`). A revision replaces the
+    /// structure too.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_skill_draft`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each part of a draft is its own column; a struct would only rename them"
+    )]
+    pub fn add_shaped_skill_draft(
+        &self,
+        key: &str,
+        name: &str,
+        description: &str,
+        body: &str,
+        evals: DraftEvals<'_>,
+        shape: DraftShape<'_>,
+        now_ms: i64,
+    ) -> Result<i64, AgentError> {
         let hypothesis = evals.null_hypothesis.trim();
         let (name, description, body) = (name.trim(), description.trim(), body.trim());
         autumn_harvest_agent::skill::check(name, &SkillText::new(description, body))
             .map_err(|reason| refuse(format!("the skill is not valid: {reason}")))?;
+        // A variant may take its proposed name later, so that name must be
+        // valid too.
+        if !shape.proposed_name.is_empty() {
+            autumn_harvest_agent::skill::check(
+                shape.proposed_name.trim(),
+                &SkillText::new(description, body),
+            )
+            .map_err(|reason| refuse(format!("the name is not valid: {reason}")))?;
+        }
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -102,8 +216,22 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE skill_drafts SET description = ?1, body = ?2, created_ms = ?3, \
-                     key = ?4, null_hypothesis = ?6, evals = ?7 WHERE id = ?5",
-                    params![description, body, now_ms, key, id, hypothesis, evals.evals],
+                     key = ?4, null_hypothesis = ?6, evals = ?7, record = ?8, trace = ?9, \
+                     variant_of = ?10, proposed_name = ?11, merge_of = ?12 WHERE id = ?5",
+                    params![
+                        description,
+                        body,
+                        now_ms,
+                        key,
+                        id,
+                        hypothesis,
+                        evals.evals,
+                        shape.record,
+                        shape.trace,
+                        shape.variant_of,
+                        shape.proposed_name,
+                        shape.merge_of
+                    ],
                 )?;
                 crate::skill_evals::queue_draft_run(tx, id, name, evals.evals, now_ms)?;
                 // New text needs a new mark: the op that wrote it may have
@@ -128,8 +256,9 @@ impl SqliteStores {
             }
             tx.execute(
                 "INSERT INTO skill_drafts \
-                 (name, description, body, created_ms, key, null_hypothesis, evals) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (name, description, body, created_ms, key, null_hypothesis, evals, \
+                 record, trace, variant_of, proposed_name, merge_of) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     name,
                     description,
@@ -137,7 +266,12 @@ impl SqliteStores {
                     now_ms,
                     key,
                     hypothesis,
-                    evals.evals
+                    evals.evals,
+                    shape.record,
+                    shape.trace,
+                    shape.variant_of,
+                    shape.proposed_name,
+                    shape.merge_of
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -153,21 +287,10 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn skill_drafts(&self) -> Result<Vec<SkillDraft>, AgentError> {
         self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, name, description, body, created_ms, null_hypothesis, evals \
-                 FROM skill_drafts WHERE status = 'draft' ORDER BY id",
-            )?;
-            let rows = statement.query_map([], |row| {
-                Ok(SkillDraft {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    description: row.get(2)?,
-                    body: row.get(3)?,
-                    created_ms: row.get(4)?,
-                    null_hypothesis: row.get(5)?,
-                    evals: row.get(6)?,
-                })
-            })?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts WHERE status = 'draft' ORDER BY id"
+            ))?;
+            let rows = statement.query_map([], draft_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -182,23 +305,49 @@ impl SqliteStores {
         self.read(|conn| {
             Ok(conn
                 .query_row(
-                    "SELECT id, name, description, body, created_ms, null_hypothesis, evals, status \
-                     FROM skill_drafts WHERE id = ?1 AND status IN ('draft', 'no_gain')",
+                    &format!(
+                        "SELECT {DRAFT_COLUMNS}, status FROM skill_drafts \
+                         WHERE id = ?1 AND status IN ('draft', 'no_gain')"
+                    ),
                     params![id],
-                    |row| {
-                        Ok((
-                            SkillDraft {
-                                id: row.get(0)?,
-                                name: row.get(1)?,
-                                description: row.get(2)?,
-                                body: row.get(3)?,
-                                created_ms: row.get(4)?,
-                                null_hypothesis: row.get(5)?,
-                                evals: row.get(6)?,
-                            },
-                            row.get(7)?,
-                        ))
-                    },
+                    |row| Ok((draft_of(row)?, row.get(12)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    /// The merge drafts that the gate closed as `no_gain`, newest first, at
+    /// most `limit`. The owner may still accept one, so its evidence stays
+    /// in view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn failed_skill_merges(&self, limit: i64) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'no_gain' AND merge_of <> '' ORDER BY id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map(params![limit], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The id of the draft that the tool call `key` stored, whatever its
+    /// status. A retried call reads it before any check that depends on
+    /// the drafts that wait now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_draft_by_key(&self, key: &str) -> Result<Option<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {DRAFT_COLUMNS} FROM skill_drafts WHERE key = ?1"),
+                    params![key],
+                    draft_of,
                 )
                 .optional()?)
         })
@@ -260,15 +409,303 @@ impl SqliteStores {
                      evals = excluded.evals, kept_ms = excluded.kept_ms",
                     params![id, now_ms],
                 )?;
+                // The kept skill keeps its structure, so a later draft is
+                // compared with it (ADR `skills-consolidate-before-accept`).
+                tx.execute(
+                    "INSERT INTO skill_records (name, record, trace, kept_ms) \
+                     SELECT name, record, trace, ?2 FROM skill_drafts \
+                     WHERE id = ?1 AND record <> '' \
+                     ON CONFLICT (name) DO UPDATE SET record = excluded.record, \
+                     trace = excluded.trace, kept_ms = excluded.kept_ms",
+                    params![id, now_ms],
+                )?;
             }
             Ok(closed)
         })
     }
+
+    /// The structure of each kept skill that has one, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_records(&self) -> Result<Vec<KeptRecord>, AgentError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT name, record, trace FROM skill_records ORDER BY name")?;
+            let rows = statement.query_map([], |row| {
+                Ok(KeptRecord {
+                    name: row.get(0)?,
+                    record: row.get(1)?,
+                    trace: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Forgets the structure of the kept skill `name`, as a retire does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn forget_skill_record(&self, name: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute("DELETE FROM skill_records WHERE name = ?1", params![name])? > 0)
+        })
+    }
+
+    /// Records that the owner declined a merge of the cluster `digest`,
+    /// with its `members`, so it is not proposed again until it changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn decline_skill_merge(
+        &self,
+        digest: &str,
+        members: &str,
+        now_ms: i64,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO skill_merge_declines (digest, members, declined_ms) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT (digest) DO NOTHING",
+                params![digest, members, now_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The digests of the clusters whose merge the owner declined.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn declined_skill_merges(&self) -> Result<Vec<String>, AgentError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT digest FROM skill_merge_declines ORDER BY digest")?;
+            let rows = statement.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The owner keeps the variant `id` as a new skill: it takes back the
+    /// name that the assistant gave it, waits again, and its evals run
+    /// again. A variant that found no gain as a revision may still gain as
+    /// a skill of its own, so it may be kept apart too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn keep_skill_variant_apart(
+        &self,
+        id: i64,
+        kept: &[&str],
+        now_ms: i64,
+    ) -> Result<KeepApart, AgentError> {
+        self.write(|tx| {
+            let Some((name, proposed, evals)) = tx
+                .query_row(
+                    "SELECT name, proposed_name, evals FROM skill_drafts \
+                     WHERE id = ?1 AND status IN ('draft', 'no_gain') AND variant_of <> ''",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+            else {
+                return Ok(KeepApart::NotAVariant);
+            };
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM skill_drafts \
+                 WHERE name = ?1 AND status = 'draft' AND id <> ?2)",
+                params![proposed, id],
+                |row| row.get(0),
+            )?;
+            // A kept skill with that name would make the draft its revision,
+            // and accepting it would replace that skill.
+            if proposed.is_empty() || proposed == name || taken || kept.contains(&proposed.as_str())
+            {
+                return Ok(KeepApart::NameTaken(proposed));
+            }
+            tx.execute(
+                "UPDATE skill_drafts SET name = ?2, variant_of = '', proposed_name = '', \
+                 status = 'draft' WHERE id = ?1",
+                params![id, proposed],
+            )?;
+            // A new skill asks another question than a revision: with it
+            // against without it, not new text against old text. So the
+            // evals run again.
+            crate::skill_evals::queue_draft_run(tx, id, &proposed, &evals, now_ms)?;
+            Ok(KeepApart::Kept(proposed))
+        })
+    }
+}
+
+/// What came of keeping a variant apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepApart {
+    /// The draft is a new skill now, under this name.
+    Kept(String),
+    /// No waiting variant has that id.
+    NotAVariant,
+    /// Its own name is empty, is the name it revises, or a waiting draft
+    /// has it.
+    NameTaken(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape<'a>(record: &'a str, variant_of: &'a str, proposed: &'a str) -> DraftShape<'a> {
+        DraftShape {
+            record,
+            trace: "[\"fetch\"]",
+            variant_of,
+            proposed_name: proposed,
+            merge_of: "",
+        }
+    }
+
+    #[test]
+    fn an_accept_keeps_the_record_and_a_retire_forgets_it() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{\"r\":1}", "", ""),
+                1,
+            )
+            .unwrap();
+        let draft = stores.skill_draft(id).unwrap().unwrap();
+        assert_eq!(draft.record, "{\"r\":1}");
+        assert_eq!(draft.trace, "[\"fetch\"]");
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        let kept = stores.skill_records().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "deploy");
+        assert_eq!(kept[0].record, "{\"r\":1}");
+        assert!(stores.forget_skill_record("deploy").unwrap());
+        assert_eq!(stores.skill_records().unwrap(), Vec::<KeptRecord>::new());
+    }
+
+    #[test]
+    fn a_draft_with_no_record_keeps_none() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_skill_draft("k1", "deploy", "Ship.", "1. Build.", DraftEvals::NONE, 1)
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        assert_eq!(stores.skill_records().unwrap(), Vec::<KeptRecord>::new());
+    }
+
+    #[test]
+    fn a_variant_kept_apart_takes_its_own_name_and_runs_again() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "ship-site"),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            stores.keep_skill_variant_apart(id, &[], 2).unwrap(),
+            KeepApart::Kept("ship-site".to_owned())
+        );
+        let draft = stores.skill_draft(id).unwrap().unwrap();
+        assert_eq!(draft.name, "ship-site");
+        assert_eq!(draft.variant_of, "");
+        assert_eq!(
+            stores.keep_skill_variant_apart(id, &[], 3).unwrap(),
+            KeepApart::NotAVariant
+        );
+    }
+
+    // Regression: a variant keeps a name that it may take later, so an
+    // invalid one is refused before it is stored.
+    #[test]
+    fn a_variant_with_an_invalid_proposed_name_is_refused() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let error = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "Ship Site"),
+                1,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not valid"), "{error}");
+        assert_eq!(stores.skill_drafts().unwrap().len(), 0);
+    }
+
+    // Regression (#312): a kept skill with the proposed name would make the
+    // draft its revision, so the variant keeps waiting as it is.
+    #[test]
+    fn a_variant_stays_when_a_kept_skill_has_its_own_name() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "ship-site"),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            stores
+                .keep_skill_variant_apart(id, &["deploy", "ship-site"], 2)
+                .unwrap(),
+            KeepApart::NameTaken("ship-site".to_owned())
+        );
+        assert_eq!(stores.skill_draft(id).unwrap().unwrap().name, "deploy");
+    }
+
+    #[test]
+    fn a_variant_stays_when_its_own_name_waits() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft("k0", "ship-site", "Other.", "1. X.", DraftEvals::NONE, 1)
+            .unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{}", "deploy", "ship-site"),
+                2,
+            )
+            .unwrap();
+        assert_eq!(
+            stores.keep_skill_variant_apart(id, &[], 3).unwrap(),
+            KeepApart::NameTaken("ship-site".to_owned())
+        );
+        assert_eq!(stores.skill_draft(id).unwrap().unwrap().name, "deploy");
+    }
 
     #[test]
     fn a_draft_with_the_name_of_a_waiting_draft_replaces_it() {

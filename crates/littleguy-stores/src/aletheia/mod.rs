@@ -41,6 +41,7 @@
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod edges;
+mod ends;
 mod fill;
 mod graph;
 pub mod health;
@@ -78,11 +79,11 @@ use self::graph::{
     Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
-pub use self::graph::{FROM, NEXT, REPLACES};
+pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
-pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
-pub use self::research::Learned;
+pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled};
+pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
@@ -608,15 +609,26 @@ impl AletheiaStores {
             false,
         );
         let _writer = self.writer.lock().await;
-        self.db
+        let unread = self
+            .db
             .write(move |tx| {
                 let at = now()?;
+                let mut unread = Vec::new();
                 for node in find_all(tx, SCOPE, "kind", SCOPE)? {
                     let Some(stored) = text(&node, "blocks") else {
                         continue;
                     };
-                    let mut blocks: Vec<MemoryBlock> =
-                        serde_json::from_str(&stored).map_err(decode_in_tx)?;
+                    // One scope that does not decode does not stop the
+                    // resize of the others (AletheiaDB#4021 could swap a
+                    // stored string for another one).
+                    let mut blocks: Vec<MemoryBlock> = match serde_json::from_str(&stored) {
+                        Ok(blocks) => blocks,
+                        Err(error) => {
+                            let scope = text(&node, "scope").unwrap_or_default();
+                            unread.push((scope, node.id, error.to_string()));
+                            continue;
+                        }
+                    };
                     let before = blocks.clone();
                     resize(&mut blocks, true);
                     if blocks == before {
@@ -633,10 +645,29 @@ impl AletheiaStores {
                         at,
                     )?;
                 }
-                Ok(())
+                Ok(unread)
             })
             .await
-            .map_err(|e| agent(&e))
+            .map_err(|e| agent(&e))?;
+        let Some((scope, node, error)) = unread.first() else {
+            return Ok(());
+        };
+        for (scope, node, error) in &unread {
+            tracing::warn!(
+                scope,
+                node,
+                error,
+                "the stored blocks of a scope do not decode"
+            );
+        }
+        let error = undecodable(format!(
+            "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
+            unread.len()
+        ));
+        // The write committed the readable scopes, so it counted as a
+        // success. Health still shows the scope that did not decode.
+        self.db.write_failed(error.to_string());
+        Err(error)
     }
 
     /// [`set_limits`](Self::set_limits) from code that cannot wait: a new
@@ -1601,6 +1632,8 @@ impl AletheiaStores {
 
 #[cfg(test)]
 mod edges_tests;
+#[cfg(test)]
+mod ends_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

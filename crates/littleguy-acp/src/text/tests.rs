@@ -44,6 +44,7 @@ fn a_title_names_what_the_call_acts_on() {
 #[test]
 fn a_kind_comes_from_the_tool_then_the_effect() {
     assert_eq!(kind("run_code", "external"), ToolKind::Execute);
+    assert_eq!(kind("editor_run", "external"), ToolKind::Execute);
     assert_eq!(kind("web_fetch", "read_only"), ToolKind::Fetch);
     assert_eq!(kind("web_search", "read_only"), ToolKind::Search);
     assert_eq!(kind("recall", "read_only"), ToolKind::Search);

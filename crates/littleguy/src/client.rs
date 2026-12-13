@@ -162,12 +162,88 @@ fn render_left(entries: &[crate::protocol::LeftEntry]) -> String {
         .join("\n")
 }
 
-/// What `lg recall` prints: one line per hit, best first.
-fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
-    if hits.is_empty() {
-        return String::from("nothing found");
+/// What `lg memory held` prints: each write that waits, oldest first.
+/// The text is outside text, so each line says so.
+fn render_held(entries: &[crate::protocol::HeldItem]) -> String {
+    if entries.is_empty() {
+        return String::from("no memory write waits for you");
     }
-    hits.iter()
+    entries
+        .iter()
+        .map(render_held_item)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One held entry: its id, block, edit and text.
+#[must_use]
+pub fn render_held_item(item: &crate::protocol::HeldItem) -> String {
+    let at = jiff::Timestamp::from_millisecond(item.at_ms)
+        .map(|at| at.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let mut line = format!(
+        "held {} ({}, {} from a {}, {at}): ",
+        item.id, item.block, item.edit, item.source
+    );
+    match (item.edit.as_str(), &item.old) {
+        ("remove", Some(old)) => line.push_str(old),
+        (_, Some(old)) => {
+            let _ = write!(line, "{old} -> {}", item.text);
+        }
+        _ => line.push_str(&item.text),
+    }
+    if !item.labels.is_empty() {
+        let _ = write!(line, " (labels: {})", item.labels.join(", "));
+    }
+    line
+}
+
+/// What `lg memory ended` prints: each end, newest first.
+fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
+    if ends.is_empty() {
+        return String::from("no fact ended in the last 30 days");
+    }
+    ends.iter()
+        .map(|end| {
+            let at = jiff::Timestamp::from_millisecond(end.at_ms)
+                .map(|at| at.strftime("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let restored = if end.restored { ", restored" } else { "" };
+            format!(
+                "end {} ({}, {at}{restored}): {} -- ended by: {}",
+                end.id, end.block, end.entry, end.ended_by
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What `lg recall` prints: one line per hit, best first.
+fn render_recalled(
+    hits: &[crate::protocol::RecallHit],
+    dropped: Option<&crate::protocol::RecallDropped>,
+) -> String {
+    let note = dropped
+        .filter(|dropped| dropped.floor + dropped.gate > 0 || dropped.skipped)
+        .map(|dropped| {
+            let skipped = if dropped.skipped {
+                "; the gate did not answer"
+            } else {
+                ""
+            };
+            format!(
+                "(dropped {} under the floor, {} that did not fit{skipped})",
+                dropped.floor, dropped.gate
+            )
+        });
+    if hits.is_empty() {
+        return note.map_or_else(
+            || String::from("nothing found"),
+            |note| format!("nothing found {note}"),
+        );
+    }
+    let rows = hits
+        .iter()
         .map(|hit| {
             let old = if hit.current { "" } else { " (not current)" };
             // An undated fact was added at or before its time.
@@ -179,7 +255,8 @@ fn render_recalled(hits: &[crate::protocol::RecallHit]) -> String {
             format!("[{}{at}{old}] {}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    note.map_or_else(|| rows.clone(), |note| format!("{rows}\n{note}"))
 }
 
 /// The text that `lg chat` prints, and whether the command succeeded.
@@ -251,6 +328,29 @@ pub fn render(response: &Response) -> (String, bool) {
             String::from("the proposer kept the active overlay. Nothing was stored"),
             true,
         ),
+        Response::PromptCases {
+            cases,
+            runs,
+            estimate,
+        } => (
+            crate::client_prompts::render_cases(cases, runs, estimate),
+            true,
+        ),
+        Response::PromptCaseDraft { task, checks } => {
+            (crate::client_prompts::render_draft(task, checks), true)
+        }
+        Response::PromptRunQueued { id } => (
+            format!(
+                "prompt run {id} waits. It runs beside the assistant. \
+                 Run `lg refine run {id}` to follow it"
+            ),
+            true,
+        ),
+        Response::PromptRun {
+            run,
+            report,
+            trials,
+        } => (crate::client_prompts::render_run(run, report, trials), true),
         Response::Overlays {
             active, entries, ..
         } => (render_overlays(*active, entries), true),
@@ -298,6 +398,8 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::Stopped { stopped: true } => (String::from("the op stops"), true),
+        Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,
@@ -333,6 +435,12 @@ pub fn render(response: &Response) -> (String, bool) {
             render_lately(*now_ms, *hours, *partial, tallies, ticks),
             true,
         ),
+        Response::Diary {
+            zone,
+            partial,
+            days,
+            ..
+        } => (render_diary(zone, *partial, days), true),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -346,7 +454,9 @@ pub fn render(response: &Response) -> (String, bool) {
             true,
         ),
         Response::MemoryLeft { entries } => (render_left(entries), true),
-        Response::Recalled { hits } => (render_recalled(hits), true),
+        Response::MemoryHeld { entries } => (render_held(entries), true),
+        Response::MemoryEnded { ends } => (render_ended(ends), true),
+        Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
@@ -362,6 +472,9 @@ pub fn render(response: &Response) -> (String, bool) {
             drafts,
             ..
         } => (render_skills(skills, invalid, drafts), true),
+        Response::SkillConsolidation { consolidation } => {
+            (render_consolidation(consolidation), true)
+        }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
@@ -383,6 +496,77 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Off { message } => (message.clone(), true),
         Response::Error { message } => (format!("error: {message}"), false),
     }
+}
+
+/// Each cluster with its links, then the categories over their cap and the
+/// skills with no record (ADR `skills-consolidate-before-accept`).
+fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!(
+        "consolidation {}: link at {}, merge at {} members, {} skills per category\n",
+        if found.on { "on" } else { "off" },
+        found.cluster_at,
+        found.cluster_min,
+        found.per_category
+    );
+    if found.clusters.is_empty() {
+        out.push_str("no clusters\n");
+    }
+    for cluster in &found.clusters {
+        let names: Vec<String> = cluster
+            .members
+            .iter()
+            .map(|member| {
+                if member.kept {
+                    member.name.clone()
+                } else {
+                    format!("{} (draft)", member.name)
+                }
+            })
+            .collect();
+        let due = match cluster.merge {
+            crate::protocol::MergeState::Short => "",
+            crate::protocol::MergeState::Due => "  merge due",
+            crate::protocol::MergeState::Waiting => "  merge drafted",
+            crate::protocol::MergeState::Declined => "  kept apart",
+        };
+        let _ = writeln!(out, "cluster: {}{due}", names.join(", "));
+        for link in &cluster.links {
+            let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
+        }
+    }
+    for merge in &found.merges {
+        let _ = writeln!(
+            out,
+            "merge {} (draft {}, evals {}):",
+            merge.name, merge.draft, merge.evals
+        );
+        for row in &merge.rows {
+            let score =
+                |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+            let _ = writeln!(
+                out,
+                "  {}: kept {}, merged {} (low {}) on {} cases{}",
+                row.name,
+                score(row.kept_mean),
+                score(row.merged_mean),
+                score(row.merged_low),
+                row.cases,
+                if row.regressed { ", fell" } else { "" }
+            );
+        }
+    }
+    for count in &found.over_cap {
+        let _ = writeln!(
+            out,
+            "over the cap: {} has {} kept skills",
+            count.category, count.kept
+        );
+    }
+    if !found.unrecorded.is_empty() {
+        let _ = writeln!(out, "no record yet: {}", found.unrecorded.join(", "));
+    }
+    out.trim_end().to_owned()
 }
 
 /// One line per skill, per file that does not load, and per draft.
@@ -431,8 +615,30 @@ fn render_scripts(
                 (None, true) => String::from(" (it does not run)"),
                 (None, false) => String::new(),
             };
+            let usage = script.usage.as_ref().map_or_else(
+                || String::from(" (no declared usage)"),
+                |usage| {
+                    format!(
+                        " usage: {}",
+                        code_text::text(&littleguy_core::script_usage::line(usage))
+                    )
+                },
+            );
+            let unnamed = if script.unnamed_exits.is_empty() {
+                String::new()
+            } else {
+                let codes: Vec<String> = script
+                    .unnamed_exits
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                format!(
+                    " (runs returned undeclared exit codes {})",
+                    codes.join(", ")
+                )
+            };
             format!(
-                "{} [{}]: {}{drift}",
+                "{} [{}]: {}{drift}{usage}{unnamed}",
                 code_text::text(&script.name),
                 code_text::text(&script.runtime),
                 code_text::text(&script.description)
@@ -489,17 +695,50 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
         ""
     };
     let description = draft.description.trim();
-    let warning = code_text::warning(&[&draft.name, &draft.runtime, description, &draft.code])
-        .map(|warning| format!("\nread with care: {warning}"))
-        .unwrap_or_default();
+    let usage = render_usage(draft.usage.as_ref());
+    let warning = code_text::warning(&[
+        &draft.name,
+        &draft.runtime,
+        description,
+        &usage,
+        &draft.code,
+    ])
+    .map(|warning| format!("\nread with care: {warning}"))
+    .unwrap_or_default();
     format!(
-        "draft {}: {} [{}]{revises}{warning}\n{}\n\n{}",
+        "draft {}: {} [{}]{revises}{warning}\n{}\n{}\n\n{}",
         draft.id,
         code_text::text(&draft.name),
         code_text::text(&draft.runtime),
         code_text::text(description),
+        code_text::text(&usage),
         code_text::text(&draft.code)
     )
+}
+
+/// The interface that an accept enforces: each argument with its pattern,
+/// and each exit code with its meaning. Two drafts with the same code and
+/// another usage read apart.
+fn render_usage(usage: Option<&littleguy_core::script_usage::Usage>) -> String {
+    let Some(usage) = usage else {
+        return String::from("usage: not declared, so run_script checks no argument");
+    };
+    let mut lines = vec![format!(
+        "usage: {}",
+        littleguy_core::script_usage::line(usage)
+    )];
+    for arg in &usage.args {
+        let need = if arg.required { "required" } else { "optional" };
+        lines.push(format!(
+            "  {}: {need}, matches {}",
+            arg.name.trim(),
+            arg.pattern
+        ));
+    }
+    for exit in &usage.exits {
+        lines.push(format!("  exit {}: {}", exit.code, exit.meaning.trim()));
+    }
+    lines.join("\n")
 }
 
 /// One line per patch, with its status and PR.
@@ -592,6 +831,31 @@ fn render_lately(
             tick.kind,
             tick.minutes(),
             tick.outcome
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The diary (ADR `the-owner-reads-the-diary`): one line for each day,
+/// today first, with a bar of up to ten blocks for its share of the
+/// busiest day.
+fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) -> String {
+    let mut lines = vec![format!("days in {zone}, today first")];
+    for day in days {
+        let blocks = usize::try_from(day.bar.div_ceil(10)).unwrap_or(10);
+        lines.push(format!(
+            "{}  {:<10} {:>4} calls  {:>9}  {} ticks, {} with a model call",
+            day.label,
+            "#".repeat(blocks),
+            day.calls,
+            day.cost(),
+            day.ticks,
+            day.spent_ticks()
+        ));
+    }
+    if partial {
+        lines.push(String::from(
+            "the tick log keeps its newest rows only, so older ticks are gone",
         ));
     }
     lines.join("\n")
@@ -964,7 +1228,7 @@ mod tests {
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
         let hit = |text: &str, current| crate::protocol::RecallHit {
             kind: String::from("fact"),
             text: text.to_owned(),
@@ -976,9 +1240,32 @@ mod tests {
             undated: false,
         };
         assert_eq!(
-            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)]),
+            render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)], None),
             "[fact 2026-12-08T09:00:00Z] Dr Costa\n\
              [fact 2026-12-08T09:00:00Z (not current)] Dr Silva"
+        );
+    }
+
+    #[test]
+    fn the_diary_shows_each_day_with_its_bar() {
+        use littleguy_core::diary::Day;
+        let mut today = Day::new(String::from("Thu 2026-12-10"), 0, 1);
+        today.calls = 12;
+        today.cost_usd_micros = 42_000;
+        today.unpriced_calls = 1;
+        today.ticks = 24;
+        today.quiet_ticks = 20;
+        today.bar = 100;
+        let mut yesterday = Day::new(String::from("Wed 2026-12-09"), 0, 1);
+        yesterday.calls = 1;
+        yesterday.cost_usd_micros = 1;
+        yesterday.bar = 1;
+        assert_eq!(
+            render_diary("UTC", true, &[today, yesterday]),
+            "days in UTC, today first\n\
+             Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
+             Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
+             the tick log keeps its newest rows only, so older ticks are gone"
         );
     }
 
@@ -1159,6 +1446,7 @@ mod tests {
             digest: String::from("ab"),
             revises: true,
             created_ms: 0,
+            usage: None,
         };
         let script = ScriptEntry {
             name: String::from("walk-repo"),
@@ -1170,6 +1458,8 @@ mod tests {
             drifted: true,
             fault: Some(ScriptFault::Changed),
             accepted_ms: 0,
+            usage: None,
+            unnamed_exits: Vec::new(),
         };
         let run = ScriptRunEntry {
             name: String::from("walk-repo"),
@@ -1229,7 +1519,7 @@ mod tests {
         };
         let line = render_scripts("/s", &[], &[older], &[]);
         assert!(
-            line.ends_with("Walk a repository. (it does not run)"),
+            line.ends_with("Walk a repository. (it does not run) (no declared usage)"),
             "{line}"
         );
         let shown = render_script_draft(&draft);
@@ -1238,6 +1528,40 @@ mod tests {
             "{shown}"
         );
         assert!(shown.ends_with("print(1)\n"), "{shown}");
+    }
+
+    /// The preview shows the interface that an accept enforces, so two
+    /// drafts with the same code and another usage read apart.
+    #[test]
+    fn the_draft_preview_shows_the_usage() {
+        let declared = ScriptDraftEntry {
+            usage: Some(littleguy_core::script_usage::Usage {
+                args: vec![littleguy_core::script_usage::Arg {
+                    name: String::from("repo"),
+                    pattern: String::from("[a-z]+/[a-z]+"),
+                    required: true,
+                }],
+                exits: vec![littleguy_core::script_usage::Exit {
+                    code: 3,
+                    meaning: String::from("no such repo"),
+                }],
+            }),
+            id: 2,
+            name: String::from("walk-repo"),
+            runtime: String::from("sh"),
+            description: String::from("Walk."),
+            code: String::from("echo hi\n"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+        };
+        let shown = render_script_draft(&declared);
+        assert!(
+            shown.contains(
+                "usage: <repo>\n  repo: required, matches [a-z]+/[a-z]+\n  exit 3: no such repo\n\n"
+            ),
+            "{shown}"
+        );
     }
 
     /// Issue 117: `lg scripts` writes the argv as the Scripts tab does. An
@@ -1280,6 +1604,7 @@ mod tests {
         };
         let (text, ok) = render(&Response::Recalled {
             hits: vec![moved.clone()],
+            dropped: None,
         });
         assert!(ok);
         assert_eq!(
@@ -1292,10 +1617,34 @@ mod tests {
             ..moved
         };
         assert_eq!(
-            render_recalled(&[dated]),
+            render_recalled(std::slice::from_ref(&dated), None),
             "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea"
         );
-        assert_eq!(render_recalled(&[]), "nothing found");
+        assert_eq!(render_recalled(&[], None), "nothing found");
+        // ADR `recall-drops-what-does-not-fit`: the owner sees what dropped.
+        let dropped = crate::protocol::RecallDropped {
+            floor: 2,
+            gate: 1,
+            skipped: false,
+        };
+        assert_eq!(
+            render_recalled(&[dated], Some(&dropped)),
+            "[fact 2026-03-01T00:00:00Z (not current)] I prefer green tea\n\
+             (dropped 2 under the floor, 1 that did not fit)"
+        );
+        let skipped = crate::protocol::RecallDropped {
+            skipped: true,
+            ..crate::protocol::RecallDropped::default()
+        };
+        assert_eq!(
+            render_recalled(&[], Some(&skipped)),
+            "nothing found (dropped 0 under the floor, 0 that did not fit; the gate did not answer)"
+        );
+        assert_eq!(
+            render_recalled(&[], Some(&crate::protocol::RecallDropped::default())),
+            "nothing found",
+            "a filter that dropped nothing adds no note"
+        );
     }
 
     /// Issue 119: `lg script show` and `lg script accept` mark each code
@@ -1312,6 +1661,7 @@ mod tests {
             digest: String::from("ab"),
             revises: false,
             created_ms: 0,
+            usage: None,
         };
         let shown = render_script_draft(&draft);
         assert_eq!(
@@ -1321,7 +1671,8 @@ mod tests {
              1 × U+000D, 1 × U+001B, 1 × U+202E. Each one has a <U+XXXX> mark. Such \
              characters can make code do a thing that you do not see. Accept the script \
              only if you expect them.\n\
-             Say <U+202E>ih.\n\n\
+             Say <U+202E>ih.\n\
+             usage: not declared, so run_script checks no argument\n\n\
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
         let script = ScriptEntry {
@@ -1334,9 +1685,11 @@ mod tests {
             drifted: false,
             fault: None,
             accepted_ms: 0,
+            usage: None,
+            unnamed_exits: Vec::new(),
         };
         let line = render_scripts("/s", &[], std::slice::from_ref(&script), &[]);
-        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi.");
+        assert_eq!(line, "wipe [bash]: Say<U+001B>[2J hi. (no declared usage)");
         // A row in `memory.db` can skip the checks of `propose_script`. So
         // the name and the runtime show marks too.
         let hostile = ScriptDraftEntry {

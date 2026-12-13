@@ -4349,6 +4349,8 @@ name = "littleguy-acp"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -4382,6 +4384,7 @@ dependencies = [
  "gungraun",
  "proptest",
  "rcgen",
+ "regex",
  "rustls",
  "schemars 1.2.3",
  "serde",
@@ -6061,6 +6064,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -8890,7 +8894,9 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "serde_json",
+ "sha2 0.11.1",
  "smop",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

@@ -7,6 +7,10 @@
 //! here. So the bridge checks each path again on this machine: the real
 //! path of the file, or of its nearest folder that exists, lies in the
 //! real path of the folder of the session.
+//!
+//! A command of `editor_run` runs in a terminal of the editor, in the
+//! folder of the session. It runs on this machine, outside every sandbox
+//! of littleguy. So the owner allows each one, in each mode.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,9 +19,11 @@ use serde_json::Value;
 
 use crate::rpc::{Peer, RpcError};
 use crate::schema::{
-    PermissionOption, PermissionOptionKind, ReadTextFileRequest, ReadTextFileResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate,
-    ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, WriteTextFileRequest,
+    CreateTerminalRequest, CreateTerminalResponse, PermissionOption, PermissionOptionKind,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionUpdate, TerminalExitStatus, TerminalOutputResponse,
+    TerminalRequest, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+    WriteTextFileRequest,
 };
 use crate::wire::{EditorAnswer, EditorCall, EditorOp, FileWrite};
 
@@ -26,6 +32,16 @@ pub const ALLOW: &str = "allow";
 
 /// The option id that refuses the edits.
 pub const REJECT: &str = "reject";
+
+/// How long a command may run. Then the bridge kills it. The daemon waits
+/// longer, so the owner has time to decide first.
+pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// The most bytes of output that the editor keeps for the assistant.
+pub const OUTPUT_LIMIT: u64 = 256 * 1024;
+
+/// The longest command line in the title of a permission, in characters.
+const MAX_TITLE_CHARS: usize = 200;
 
 /// The modes of a session, as `session/set_mode` names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +160,161 @@ pub async fn run(
             read(peer, session, &full, line, limit).await
         }
         EditorOp::Write { files } => write(peer, session, cwd, mode, &call.tool_call, &files).await,
+        EditorOp::Run { command, args } => {
+            let line = Command { command, args, cwd };
+            execute(peer, session, &call.tool_call, &line, RUN_LIMIT).await
+        }
+    }
+}
+
+/// A command of `editor_run`.
+#[derive(Debug)]
+pub struct Command<'a> {
+    /// The program.
+    pub command: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// The folder of the session.
+    pub cwd: &'a Path,
+}
+
+/// The command line as the permission shows it, cut to a short title.
+#[must_use]
+pub fn title(command: &str, args: &[String]) -> String {
+    let line = std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let short: String = line.chars().take(MAX_TITLE_CHARS).collect();
+    if short.len() < line.len() {
+        format!("Run `{short}…`")
+    } else {
+        format!("Run `{short}`")
+    }
+}
+
+/// Runs `line` in a terminal of the editor once the owner allows it, and
+/// kills it after `limit`.
+pub async fn execute(
+    peer: &Peer,
+    session: &str,
+    tool_call: &str,
+    line: &Command<'_>,
+    limit: std::time::Duration,
+) -> EditorAnswer {
+    let mut call = ToolCallUpdate::new(tool_call);
+    call.title = Some(title(&line.command, &line.args));
+    call.kind = Some(ToolKind::Execute);
+    // The tool of the assistant waits for permission and the run together.
+    // A late answer must not start a command that no one waits for.
+    match tokio::time::timeout(PERMISSION_LIMIT, permitted(peer, session, call)).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) | Err(_) => return EditorAnswer::Refused,
+        Ok(Err(error)) => return failed(error.message),
+    }
+    let create = CreateTerminalRequest {
+        session_id: session.to_owned(),
+        command: line.command.clone(),
+        args: line.args.clone(),
+        cwd: line.cwd.display().to_string(),
+        output_byte_limit: OUTPUT_LIMIT,
+    };
+    // A cancel may drop this wait after the editor started the command.
+    // The terminal that comes then is killed and released at once.
+    let owner = session.to_owned();
+    let orphan: crate::rpc::Orphan = Box::new(move |peer, made| {
+        let made = made
+            .ok()
+            .and_then(|value| serde_json::from_value::<CreateTerminalResponse>(value).ok());
+        if let Some(made) = made {
+            let this = TerminalRequest {
+                session_id: owner,
+                terminal_id: made.terminal_id,
+            };
+            peer.request_and_forget("terminal/kill", &this);
+            peer.request_and_forget("terminal/release", &this);
+        }
+    });
+    let terminal = match peer
+        .request_or_else("terminal/create", create, orphan)
+        .await
+    {
+        Ok(value) => match serde_json::from_value::<CreateTerminalResponse>(value) {
+            Ok(made) => made.terminal_id,
+            Err(error) => return failed(format!("the terminal does not parse: {error}")),
+        },
+        Err(error) => return failed(format!("the editor made no terminal: {}", error.message)),
+    };
+    let mut shown = ToolCallUpdate::new(tool_call);
+    shown.content = Some(vec![ToolCallContent::Terminal {
+        terminal_id: terminal.clone(),
+    }]);
+    peer.notify(
+        "session/update",
+        serde_json::json!({"sessionId": session, "update": SessionUpdate::ToolCallUpdate(shown)}),
+    );
+    let this = TerminalRequest {
+        session_id: session.to_owned(),
+        terminal_id: terminal,
+    };
+    let mut held = Held {
+        peer,
+        this: &this,
+        done: false,
+    };
+    let answer = finish(peer, &this, limit).await;
+    held.done = true;
+    // The terminal must be released, also after a failure.
+    let _ = peer.request("terminal/release", &this).await;
+    answer
+}
+
+/// A terminal that a run holds. A cancel drops the run before it ends,
+/// with its timeout. So the drop kills the command and releases the
+/// terminal, and no command outlives its prompt.
+struct Held<'a> {
+    peer: &'a Peer,
+    this: &'a TerminalRequest,
+    done: bool,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.peer.request_and_forget("terminal/kill", self.this);
+            self.peer.request_and_forget("terminal/release", self.this);
+        }
+    }
+}
+
+/// Waits for the command of `this` up to `limit`, kills it then, and reads
+/// its output.
+async fn finish(peer: &Peer, this: &TerminalRequest, limit: std::time::Duration) -> EditorAnswer {
+    let waited = tokio::time::timeout(limit, peer.request("terminal/wait_for_exit", this)).await;
+    let timed_out = match waited {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => return failed(format!("waiting for the command: {}", error.message)),
+        Err(_) => {
+            let _ = peer.request("terminal/kill", this).await;
+            true
+        }
+    };
+    match peer.request("terminal/output", this).await {
+        Ok(value) => match serde_json::from_value::<TerminalOutputResponse>(value) {
+            Ok(out) => {
+                let status = out.exit_status.unwrap_or_default();
+                let TerminalExitStatus { exit_code, signal } = status;
+                EditorAnswer::Ran {
+                    output: out.output,
+                    truncated: out.truncated,
+                    exit_code,
+                    signal,
+                    timed_out,
+                }
+            }
+            Err(error) => failed(format!("the output does not parse: {error}")),
+        },
+        Err(error) => failed(format!("reading the output: {}", error.message)),
     }
 }
 
@@ -310,6 +481,11 @@ async fn allowed(
         format!("Edit {count} files")
     });
     call.kind = Some(ToolKind::Edit);
+    permitted(peer, session, call).await
+}
+
+/// Asks the owner once about `call`: allow or reject, never always.
+async fn permitted(peer: &Peer, session: &str, mut call: ToolCallUpdate) -> Result<bool, RpcError> {
     call.status = Some(ToolCallStatus::Pending);
     let option = |id: &str, name: &str, kind| PermissionOption {
         option_id: id.to_owned(),

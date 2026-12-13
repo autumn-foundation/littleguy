@@ -69,6 +69,9 @@ pub struct EvalRun {
     /// waits, then `accepted`, `declined` or `no_gain`. A page tells the
     /// run of an accepted draft from that of a rejected revision.
     pub draft_status: Option<String>,
+    /// For a run of a variant, the name that it takes when the owner keeps
+    /// it apart.
+    pub keeps_apart_as: Option<String>,
 }
 
 impl EvalRun {
@@ -174,7 +177,9 @@ pub struct Ending<'a> {
 const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
                            with_mean, without_mean, note, created_ms, finished_ms, \
                            (SELECT d.status FROM skill_drafts d \
-                            WHERE d.id = skill_eval_runs.draft)";
+                            WHERE d.id = skill_eval_runs.draft), \
+                           (SELECT NULLIF(d.proposed_name, '') FROM skill_drafts d \
+                            WHERE d.id = skill_eval_runs.draft AND d.variant_of <> '')";
 
 /// The id of the newest run of each skill that keeps evals. A skill with
 /// no run of its own counts the run of its accepted draft. One run per
@@ -209,6 +214,7 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         created_ms: row.get(12)?,
         finished_ms: row.get(13)?,
         draft_status: row.get(14)?,
+        keeps_apart_as: row.get(15)?,
     })
 }
 
@@ -863,6 +869,32 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// The model calls of the trials since `since_ms` in slots of
+    /// `slot_ms`, the oldest first, as `(start_ms, calls, cost_usd_micros,
+    /// unpriced)`. The diary adds them to the days of the owner (ADR
+    /// `the-owner-reads-the-diary`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_trial_slots(
+        &self,
+        since_ms: i64,
+        slot_ms: i64,
+    ) -> Result<Vec<(i64, u64, u64, u64)>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT at_ms / ?2 * ?2, SUM(calls), SUM(cost_usd_micros), SUM(unpriced) \
+                 FROM skill_trial_usage WHERE at_ms >= ?1 GROUP BY 1 ORDER BY 1",
+            )?;
+            let rows = statement.query_map(params![since_ms, slot_ms.max(1)], |row| {
+                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
+                Ok((row.get(0)?, n(1)?, n(2)?, n(3)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -950,6 +982,53 @@ mod tests {
         let second = stores.next_eval_run().unwrap().unwrap();
         assert_ne!(second.id, first.id);
         assert_eq!(stores.draft_eval_run(draft).unwrap().unwrap().id, second.id);
+    }
+
+    // Regression: a variant that found no gain as a revision may still gain
+    // as a skill of its own, so the owner may keep it apart from the log.
+    #[test]
+    fn a_no_gain_variant_may_be_kept_apart_and_measured_again() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_shaped_skill_draft(
+                "k",
+                "deploy",
+                "Ship.",
+                "1. Build.",
+                evals(),
+                crate::skill_drafts::DraftShape {
+                    record: "{}",
+                    trace: "[]",
+                    variant_of: "deploy",
+                    proposed_name: "ship-site",
+                    merge_of: "",
+                },
+                10,
+            )
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let ending = Ending {
+            state: "no_gain",
+            with_mean: Some(0),
+            without_mean: Some(1000),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 12).unwrap());
+        assert_eq!(
+            stores.eval_runs(10).unwrap()[0].keeps_apart_as.as_deref(),
+            Some("ship-site")
+        );
+        assert_eq!(
+            stores.keep_skill_variant_apart(draft, &[], 13).unwrap(),
+            crate::skill_drafts::KeepApart::Kept("ship-site".to_owned())
+        );
+        let waiting = stores.skill_drafts().unwrap();
+        assert_eq!(waiting.len(), 1, "it waits again");
+        assert_eq!(waiting[0].name, "ship-site");
+        let again = stores.draft_eval_run(draft).unwrap().unwrap();
+        assert_eq!(again.state, "queued");
+        assert_eq!(again.keeps_apart_as, None);
     }
 
     #[test]
@@ -1168,6 +1247,15 @@ mod tests {
         assert_eq!(spend[0].calls, 4);
         assert_eq!(spend[0].cost_usd_micros, 600);
         assert_eq!(stores.skill_trial_spend(150).unwrap()[0].calls, 2);
+        // The diary reads the same rows in slots.
+        assert_eq!(
+            stores.skill_trial_slots(0, 100).unwrap(),
+            [(100, 2, 300, 0), (200, 2, 300, 0)]
+        );
+        assert_eq!(
+            stores.skill_trial_slots(150, 100).unwrap(),
+            [(200, 2, 300, 0)]
+        );
     }
 
     #[test]

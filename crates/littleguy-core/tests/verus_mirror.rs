@@ -295,3 +295,35 @@ fn the_ics_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/ics.rs",
     )
 }
+
+#[test]
+fn the_hold_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/held.rs",
+        "formal/verus/src/held.rs",
+    )
+}
+
+#[test]
+fn the_conflict_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/conflict.rs",
+        "formal/verus/src/conflict_gate.rs",
+    )
+}
+
+#[test]
+fn the_prompt_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/prompt_gate.rs",
+        "formal/verus/src/prompt_gate.rs",
+    )
+}
+
+#[test]
+fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/diary.rs",
+        "formal/verus/src/diary.rs",
+    )
+}

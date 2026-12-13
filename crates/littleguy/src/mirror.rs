@@ -390,6 +390,7 @@ mod tests {
             description: "Lists the files of a repository by size.".into(),
             code: "import os\nprint(sorted(os.listdir()))".into(),
             created_ms: 1,
+            usage: String::new(),
         };
         let id = record.add_script_draft("k1", &draft, 1).unwrap();
         let script = Script {
@@ -399,6 +400,7 @@ mod tests {
             file: "walk-repo.py".into(),
             sha256: "0".repeat(64),
             accepted_ms: 2,
+            usage: String::new(),
         };
         assert!(record.accept_script_draft(id, &script).unwrap());
         mirror.refresh().await;

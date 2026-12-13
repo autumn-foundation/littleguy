@@ -359,7 +359,9 @@ mod near_a_wake {
         // The reader goes in as the socket server puts it in for a stream.
         let folder = crate::protocol::EditorFolder {
             cwd: String::from("/w"),
+            read: true,
             write: true,
+            terminal: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(live::LIVE_PIECES);
         let taps = Arc::clone(&daemon.live);
@@ -473,6 +475,7 @@ mod near_a_wake {
             .map(|call| match &call.op {
                 crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
                 crate::protocol::EditorOp::Write { .. } => "a write",
+                crate::protocol::EditorOp::Run { .. } => "a run",
             })
             .collect();
         assert_eq!(paths, ["notes.txt"]);

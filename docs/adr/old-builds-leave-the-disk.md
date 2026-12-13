@@ -28,7 +28,9 @@ a button, not a command to type.
 1. **`lg serve` measures the disk.** Once an hour, and at each ask of the
    owner, a pass finds each cargo `target` folder under the project
    checkouts and `[disk] roots`, at most four levels deep. A folder is a
-   build when it holds `CACHEDIR.TAG` or `.rustc_info.json`. The pass
+   build when it holds `.rustc_info.json`, or `CACHEDIR.TAG` beside a
+   profile with a `.cargo-lock`. A tag alone is no build: cargo tags its
+   registry too. The search never enters the cargo home. The pass
    sums its bytes on the disk, with each hard-linked file once, and its
    last use: the later of the change
    time and the read time of each file. A build that cargo only reads

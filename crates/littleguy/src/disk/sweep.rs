@@ -461,15 +461,31 @@ fn builders_run() -> bool {
     })
 }
 
-/// Whether `dir` is a cargo `target` folder: cargo writes a `CACHEDIR.TAG`
-/// and a `.rustc_info.json` at its top.
+/// Whether `dir` is a cargo `target` folder. Cargo writes a
+/// `.rustc_info.json` at its top, and a `.cargo-lock` in each profile. A
+/// `CACHEDIR.TAG` alone is no proof: cargo also tags its registry, and
+/// other tools tag their caches.
 fn is_build(dir: &Path) -> bool {
-    dir.join("CACHEDIR.TAG").is_file() || dir.join(".rustc_info.json").is_file()
+    if dir.join(".rustc_info.json").is_file() {
+        return true;
+    }
+    dir.join("CACHEDIR.TAG").is_file()
+        && std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join(".cargo-lock").is_file())
+        })
 }
 
 /// Each build folder under `root`, at most [`MAX_DEPTH`] down. The search
-/// skips hidden folders, such as `.git`, and follows no link.
-pub fn find_builds(root: &Path, found: &mut Vec<PathBuf>) {
+/// skips hidden folders, such as `.git`, and the cargo home `skip`. It
+/// follows no link.
+pub fn find_builds(root: &Path, skip: Option<&Path>, found: &mut Vec<PathBuf>) {
+    // Only the cache rules may touch the cargo home, never the build rules.
+    let skipped = |dir: &Path| skip.is_some_and(|home| dir.starts_with(home));
+    if skipped(root) {
+        return;
+    }
     if is_build(root) {
         found.push(root.to_path_buf());
         return;
@@ -487,6 +503,7 @@ pub fn find_builds(root: &Path, found: &mut Vec<PathBuf>) {
                 let name = name.to_string_lossy();
                 !name.starts_with('.') && name != "node_modules"
             })
+            .filter(|entry| !skipped(&entry.path()))
             .map(|entry| entry.path())
             .collect();
         children.sort();
@@ -544,7 +561,7 @@ pub fn size_and_use(path: &Path) -> (u64, i64) {
 pub fn measure(settings: &Settings, now_ms: i64) -> Vec<Folder> {
     let mut builds = Vec::new();
     for root in &settings.roots {
-        find_builds(root, &mut builds);
+        find_builds(root, settings.cargo_home.as_deref(), &mut builds);
     }
     builds.sort();
     builds.dedup();

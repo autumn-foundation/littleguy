@@ -80,7 +80,7 @@ fn the_search_finds_each_build_and_skips_hidden_folders() {
     // A plain folder named target is no build.
     std::fs::create_dir_all(root.path().join("web/target")).unwrap();
     let mut found = Vec::new();
-    find_builds(root.path(), &mut found);
+    find_builds(root.path(), None, &mut found);
     found.sort();
     assert_eq!(
         found,
@@ -92,11 +92,41 @@ fn the_search_finds_each_build_and_skips_hidden_folders() {
 }
 
 #[test]
+fn a_cache_tag_alone_is_no_build() {
+    let root = tempfile::tempdir().unwrap();
+    // Cargo tags its registry with a CACHEDIR.TAG too.
+    let registry = root.path().join("cargo/registry");
+    std::fs::create_dir_all(registry.join("index")).unwrap();
+    std::fs::write(
+        registry.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    find_builds(root.path(), None, &mut found);
+    assert_eq!(found, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn the_search_skips_the_cargo_home() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("cargo");
+    build(&home.join("registry"));
+    build(&root.path().join("app/target"));
+    let mut found = Vec::new();
+    find_builds(root.path(), Some(&home), &mut found);
+    assert_eq!(found, [root.path().join("app/target")]);
+    let mut found = Vec::new();
+    find_builds(&home, Some(&home), &mut found);
+    assert_eq!(found, Vec::<PathBuf>::new());
+}
+
+#[test]
 fn a_root_that_is_a_build_counts_as_one() {
     let root = tempfile::tempdir().unwrap();
     build(root.path());
     let mut found = Vec::new();
-    find_builds(root.path(), &mut found);
+    find_builds(root.path(), None, &mut found);
     assert_eq!(found, [root.path().to_path_buf()]);
 }
 

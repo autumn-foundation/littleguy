@@ -1421,6 +1421,9 @@ impl Daemon {
         // writer. With durability, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         let waiting = first_open(built.approvals.as_deref())?;
+        // The runs live in the runtime file, which is the home file unless
+        // a durable runtime lives apart.
+        let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1470,7 +1473,7 @@ impl Daemon {
             reads: Arc::default(),
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
-            commits: littleguy_stores::runtime_state::Commits::new(db),
+            commits,
             quiet: None,
             #[cfg(test)]
             idle_drives: 0,

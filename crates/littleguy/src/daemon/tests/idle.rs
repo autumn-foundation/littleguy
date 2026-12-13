@@ -215,3 +215,43 @@ async fn a_signal_without_a_drive_reaches_the_run_at_the_next_tick() {
     let said = serde_json::to_string(&state.transcript).unwrap();
     assert!(said.contains("and cocoa"), "the tick drove the op");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_tick_counts_the_commits_of_a_runtime_apart_from_the_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home").join("lg.db");
+    let runtime = dir.path().join("fleet").join("mark.harvest.db");
+    // An old home file that no run uses any more. Its count never moves.
+    std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+    drop(autumn_harvest_sqlite::SqliteRuntime::open(&home).unwrap());
+    let extras = Extras {
+        runtime: Some(runtime.clone()),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &home,
+        &config(),
+        Arc::new(OfflineModel::new()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    daemon
+        .handle_request(UID, request("r-1", "I like tea"))
+        .await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let drives = daemon.idle_drives;
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.idle_drives, drives, "a quiet tick drives nothing");
+    // A commit to the runtime file leads to a drive.
+    let op = autumn_harvest_agent::AgentOp::message_with_id("and cocoa", "r-2");
+    sqlite::send(&mut daemon.rt, daemon.routing.assistant(), &op, Some("r-2")).unwrap();
+    daemon.tick().await.unwrap();
+    assert_eq!(
+        daemon.idle_drives,
+        drives + 1,
+        "the runtime commit leads to a drive"
+    );
+}

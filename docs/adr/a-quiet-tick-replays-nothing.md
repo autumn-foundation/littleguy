@@ -28,9 +28,10 @@ The outcome of a drive follows from the database, the clock and the code
 that the runtime registered. So the idle tick keeps the outcome of a
 drive, and the next idle tick reuses it, under these rules:
 
-- The tick reads the commit count of `lg.db`, the SQLite
+- The tick reads the commit count of the runtime database, the SQLite
   `data_version`, over a read-only connection of its own
-  (`runtime_state::Commits`). A commit of any other connection, the
+  (`runtime_state::Commits`). That is `lg.db`, or the file of a durable
+  runtime apart from the home (ADR 0048), never an old home file. A commit of any other connection, the
   runtime's included, changes it.
 - The tick keeps an outcome only when it is a wait on a signal or on a
   timer, and the count is the same before and after the drive. A drive

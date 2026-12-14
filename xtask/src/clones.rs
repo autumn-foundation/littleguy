@@ -10,9 +10,8 @@
 //! other place joins. The report ranks the classes by mass, the token count
 //! of the run times the copies beyond the first.
 //!
-//! The match is exact (a type-1 clone): a renamed variable ends a run. A
-//! test module from `#[cfg(test)]` to the end of its file is left out, and
-//! so is each file under a `tests/` folder and each `tests.rs` or
+//! The match is exact (a type-1 clone): a renamed variable ends a run. Each
+//! item under `#[cfg(test)]` is left out, and so is each file under a `tests/` folder and each `tests.rs` or
 //! `*_tests.rs` file, because tests repeat on purpose.
 //! The Verus mirrors in `formal/` are left out too: `cargo xtask mirror`
 //! keeps them equal to their kernels.
@@ -49,11 +48,15 @@ pub struct Token {
 }
 
 /// Splits Rust source into tokens. It drops whitespace and comments and
-/// keeps each identifier, literal and punctuation mark. It stops at a
-/// `#[cfg(test)]` attribute, because a test module ends the file in this
-/// workspace.
+/// keeps each identifier, literal and punctuation mark. It leaves out each
+/// item under `#[cfg(test)]`.
 #[must_use]
 pub fn tokenize(source: &str) -> Vec<Token> {
+    without_test_items(&lex(source))
+}
+
+/// The tokens of `source`, test items and all.
+fn lex(source: &str) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut line = 1;
@@ -79,9 +82,6 @@ pub fn tokenize(source: &str) -> Vec<Token> {
             at = skip_block_comment(source, at, &mut line);
             continue;
         }
-        if source[at..].starts_with("#[cfg(test)]") {
-            break;
-        }
         at = if byte == b'"' || source[at..].starts_with("b\"") {
             skip_string(bytes, at + usize::from(byte == b'b') + 1, &mut line)
         } else if let Some(end) = raw_string_end(source, at) {
@@ -100,6 +100,52 @@ pub fn tokenize(source: &str) -> Vec<Token> {
         });
     }
     tokens
+}
+
+/// The attribute that marks an item for tests only.
+const CFG_TEST: [&str; 7] = ["#", "[", "cfg", "(", "test", ")", "]"];
+
+/// `tokens` without each item under `#[cfg(test)]`: a test module, a test
+/// function, a field or a statement. An item ends at a `;` or `,` outside
+/// brackets, or at the brace that closes its body.
+fn without_test_items(tokens: &[Token]) -> Vec<Token> {
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut at = 0;
+    while at < tokens.len() {
+        let marked = tokens.len() - at >= CFG_TEST.len()
+            && tokens[at..at + CFG_TEST.len()]
+                .iter()
+                .zip(CFG_TEST)
+                .all(|(token, text)| token.text == text);
+        if !marked {
+            kept.push(tokens[at].clone());
+            at += 1;
+            continue;
+        }
+        at += CFG_TEST.len();
+        let mut depth = 0_usize;
+        while at < tokens.len() {
+            match tokens[at].text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
+                "}" if depth == 0 => break,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        at += 1;
+                        break;
+                    }
+                }
+                ";" | "," if depth == 0 => {
+                    at += 1;
+                    break;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    kept
 }
 
 /// The byte after the block comment that starts at `at`. Block comments
@@ -439,10 +485,28 @@ mod tests {
     }
 
     #[test]
-    fn the_tokenizer_stops_at_the_test_module() {
+    fn the_tokenizer_leaves_out_a_test_module_and_reads_on() {
         assert_eq!(
-            texts("fn a() {}\n#[cfg(test)]\nmod tests { fn b() {} }"),
-            ["fn", "a", "(", ")", "{", "}"]
+            texts("fn a() {}\n#[cfg(test)]\nmod tests { fn b() {} }\nfn c() {}"),
+            ["fn", "a", "(", ")", "{", "}", "fn", "c", "(", ")", "{", "}"]
+        );
+        assert_eq!(texts("#[cfg(test)]\nmod tests;\nuse x;"), ["use", "x", ";"]);
+    }
+
+    #[test]
+    fn the_tokenizer_leaves_out_a_test_method_field_and_statement() {
+        let source = "impl A { #[cfg(test)] #[must_use] fn t(&self) -> B<C> { x() } fn k() {} }";
+        assert_eq!(
+            texts(source),
+            ["impl", "A", "{", "fn", "k", "(", ")", "{", "}", "}"]
+        );
+        assert_eq!(
+            texts("struct S { a: u8, #[cfg(test)] b: Vec<u8>, c: u8 }"),
+            ["struct", "S", "{", "a", ":", "u8", ",", "c", ":", "u8", "}"]
+        );
+        assert_eq!(
+            texts("fn f() { #[cfg(test)] { y(); } z(); }"),
+            ["fn", "f", "(", ")", "{", "z", "(", ")", ";", "}"]
         );
     }
 

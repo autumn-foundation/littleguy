@@ -13,14 +13,17 @@ use smop::prelude::*;
 mod ablation;
 mod container;
 mod deps;
+mod drift;
 mod features;
 mod mirror;
 mod onramp;
 mod profile;
 mod release;
+mod reruns;
 mod roadmap;
 mod runner;
 mod sql;
+mod store_seam;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -62,12 +65,16 @@ enum Command {
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
-    /// Run fmt, the feature docs check, the roadmap check, clippy and
-    /// test, in that order. The pre-push gate.
+    /// Run fmt, the feature docs check, the roadmap check, the docs drift
+    /// check, the mirror check, clippy and test, in that order. The
+    /// pre-push gate.
     Ci,
     /// Check the roadmap entries and the ADR names, then print the roadmap
     /// table from `docs/roadmap/`.
     Roadmap,
+    /// Check that each `LG_` environment variable that the docs name is in
+    /// the code. A page that names a dropped variable fails.
+    Drift,
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
@@ -94,6 +101,10 @@ enum Command {
     /// sources, and each crate locked at more than one version. A change
     /// to the graph states it before and after.
     Deps,
+    /// Build the test binaries once and run each of them N times, in order
+    /// or shuffled, and report each test that failed with its rate and the
+    /// place of each panic. It never retries. CI does not run it.
+    Reruns(reruns::RerunsArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -394,13 +405,17 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Deps => deps::print(&repo_root()),
+        Command::Drift => drift::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
+        Command::Reruns(args) => reruns::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
+            drift::check(&repo_root())?;
             mirror::check(&repo_root())?;
+            store_seam::check(&repo_root())?;
             clippy()?;
             test()
         }
@@ -477,6 +492,7 @@ mod tests {
             "config-schema",
             "container",
             "roadmap",
+            "drift",
             "onramp",
             "dist-acp",
         ] {

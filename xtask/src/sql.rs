@@ -15,7 +15,8 @@
 //! ideas of a long-lived agent, through the public calls of the store
 //! (`littleguy-stores/examples/plans_fixture.rs`). Their count grows with
 //! the turns. Then it reads the plans once, as the plans page, the plans
-//! tool, a recall and each heartbeat precheck do.
+//! tool, a recall and each heartbeat precheck do. After the daemon stops,
+//! it runs the heartbeat precheck once on the same file.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -503,6 +504,37 @@ fn plans(socket: &Path, turns: u32, report: &mut String) -> Result<()> {
     phase(report, &title, &before, &after)
 }
 
+/// Runs the heartbeat precheck once on the `memory.db` of `home`, and
+/// reports it. The daemon runs the precheck only when the engine fires a
+/// heartbeat, so an example of the store runs it on the same file after
+/// the daemon stops (`littleguy-stores/examples/heartbeat_precheck.rs`).
+fn precheck(root: &Path, home: &Path, report: &mut String) -> Result<()> {
+    let output = sh::cargo()
+        .args([
+            "run",
+            "--quiet",
+            "--profile",
+            "profiling",
+            "--locked",
+            "-p",
+            "littleguy-stores",
+            "--features",
+            "plans",
+            "--example",
+            "heartbeat_precheck",
+            "--",
+        ])
+        .arg(home.join("memory.db"))
+        .dir(root)
+        .output()?;
+    let answer: Value = serde_json::from_str(output.trim()).context("reading the precheck")?;
+    let title = format!(
+        "Run the heartbeat precheck between two goal checks (research on, work: {})",
+        answer["work"]
+    );
+    phase(report, &title, &answer["before"], &answer["after"])
+}
+
 /// The finds of the harness: a phrase in every turn, a phrase in one
 /// turn, and a phrase in none.
 const FINDS: [&str; 3] = ["Lisbon trip", "Turn 7:", "dentist"];
@@ -596,6 +628,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         println!("{} answers: {}", all.len(), path.display());
     }
     daemon.stop()?;
+    precheck(root, &home, &mut report)?;
 
     let file = out.join(format!("sql.{}.md", args.turns));
     fs::write_string(&file, &report)?;

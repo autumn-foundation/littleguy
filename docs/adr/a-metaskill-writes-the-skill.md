@@ -168,3 +168,34 @@ experiment: it runs on the agent's own cases, not on a benchmark.
 4. `scope` on `propose_skill`, `[skills] mode` and
    `compare_skill_modes`. zerg renders the switch and the comparison
    (zerg ADR `skills-merge-with-evidence`).
+
+## Build notes
+
+Step 1, the metaskill file (2026-12-14):
+
+- `littleguy_core::metaskill::parse` reads the six sections and names
+  every problem of a text: a section missing, moved or added, a section
+  that is empty or over 1,500 characters, a line before the first
+  section other than a `# ` title, and a line that names a path or a
+  file. The path rule finds an absolute, home, drive or relative path, a
+  path of folders, and a file name with a known extension. It leaves
+  words like "and/or" alone. A rule cannot find every column or person,
+  so those stay with the owner and the eval gate.
+- `crates/littleguy/src/metaskill/METASKILL.md` is the starting text,
+  written by hand from the fleet's skill authoring guide and the paper's
+  six parts. A test checks that it passes its own check.
+- `crate::metaskill` reads `<skills dir>/.metaskill/METASKILL.md` at
+  each use, so an edit counts at the next use with no reload. With no
+  file, the starting text counts. A file that the check refuses is shown
+  with its problems, and the starting text counts until it is fixed. A
+  write checks the text first, turns Windows line ends into Unix ones,
+  and moves the last file into `.metaskill/.retired/`. The digest of the
+  text in use names its version, for the `task_skills` rows of step 2.
+- The owner requests are `Metaskill` and `SetMetaskill { text }`. The
+  skills listing carries the metaskill too. The Skills tab shows it as
+  the item "Metaskill" with a form, and a refused save keeps the text
+  that the owner sent. `lg skills metaskill` prints it, and
+  `lg skills metaskill --write FILE` writes it.
+
+Left for step 2: `write_task_skill`, the `procedure` need kind of the
+gate, and the `task_skills` table.

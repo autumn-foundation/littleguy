@@ -534,6 +534,25 @@ pub enum Request {
         /// The skill.
         name: String,
     },
+    /// Vet each kept skill and script now, or the one named `name`, and
+    /// answer with each verdict (ADR `a-skill-is-vetted-for-its-use`). A
+    /// dry run: no listing shows these vets, and no item changes. Only
+    /// the cost of the calls is kept. Only the owner may.
+    VetKept {
+        /// One skill or script, or every kept item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// The metaskill of the agent: the guide that a task skill is written
+    /// from (ADR `a-metaskill-writes-the-skill`). Only the owner may.
+    Metaskill,
+    /// Write `text` as the metaskill, after its check. The last version
+    /// goes to the retired folder. Answers with the skills listing, or
+    /// with each problem of a refused text. Only the owner may.
+    SetMetaskill {
+        /// The whole text: a `# ` title, then the six sections.
+        text: String,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -899,6 +918,69 @@ pub struct EvalGate {
     /// first (ADR `a-skill-is-vetted-for-its-use`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The metaskill of the agent (ADR `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaskillEntry {
+    /// The text of the file, or the starting text with no file.
+    pub text: String,
+    /// Whether it is the starting text that lg ships.
+    pub shipped: bool,
+    /// The digest of the text in use, which names its version.
+    pub digest: String,
+    /// The problems of a file that the check refuses. The agent then uses
+    /// the starting text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// The headings of the six sections, in their order.
+    pub sections: Vec<String>,
+    /// The most characters in one section.
+    pub max_section_chars: usize,
+}
+
+/// The dry-run vet of one kept skill or script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptVetEntry {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The vet of its text now.
+    pub vet: VetEntry,
+}
+
+/// One risky path of two or three kept items (ADR
+/// `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    /// Each item of the path, in order.
+    pub steps: Vec<ChainStep>,
+}
+
+impl ChainEntry {
+    /// The path in one line, such as `skill deploy (reads_secret@3) ->
+    /// script post (sends_out@2)`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        self.steps
+            .iter()
+            .map(|step| format!("{} {} ({})", step.subject, step.name, step.ops.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    }
+}
+
+/// One item of a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStep {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The operations of its vet that link it, by label, such as
+    /// `reads_secret@3`.
+    pub ops: Vec<String>,
 }
 
 /// The owner labels of one version of the vet prompt. The two rates stay
@@ -2268,6 +2350,29 @@ pub enum Response {
         /// sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consolidation: Option<Box<SkillConsolidation>>,
+        /// Each risky path through the kept skills and scripts: a secret
+        /// read or a download that reaches a send out or a run (ADR
+        /// `a-skill-is-vetted-for-its-use`). It never blocks a kept item.
+        /// An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chains: Vec<ChainEntry>,
+        /// The metaskill of the agent. An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metaskill: Option<Box<MetaskillEntry>>,
+    },
+    /// The metaskill of the agent.
+    Metaskill {
+        /// The text, and whether it is the one that lg ships.
+        metaskill: Box<MetaskillEntry>,
+    },
+    /// The verdicts of a dry-run vet of the kept library.
+    KeptVets {
+        /// Each kept item that the dry run vetted.
+        vets: Vec<KeptVetEntry>,
+        /// The kept scripts whose file did not read, so the dry run could
+        /// not vet them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<String>,
     },
     /// The consolidation of the skills alone.
     SkillConsolidation {

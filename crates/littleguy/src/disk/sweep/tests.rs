@@ -445,9 +445,31 @@ fn a_pass_with_the_sweep_off_only_measures() {
 
 #[test]
 fn the_process_scan_reads_this_machine() {
-    // This test runs under cargo, and a machine with no `/proc` counts as
-    // building, so either way a builder runs.
-    assert!(builders_run());
+    // The test starts its own builder: `sleep` through a link named
+    // `cargo`. The kernel names a process after the path that it runs, and
+    // a link needs no write, so no other test can hold the file open.
+    // A test binary may run with no cargo above it, such as under a rerun
+    // harness, so the scan must not lean on the runner. A machine with no
+    // `/proc` counts as building, so the assert holds there too.
+    let dir = tempfile::tempdir().unwrap();
+    let cargo = dir.path().join("cargo");
+    std::os::unix::fs::symlink("/bin/sleep", &cargo).unwrap();
+    let mut builder = std::process::Command::new(&cargo)
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let seen = builders_run();
+    // A miss says what the table held for the builder, so a rare miss
+    // names its cause.
+    let pid = builder.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    let again = builders_run();
+    builder.kill().unwrap();
+    builder.wait().unwrap();
+    assert!(
+        seen,
+        "the scan missed the running `cargo` {pid}: stat {stat:?}, a second scan saw it: {again}"
+    );
 }
 
 #[test]

@@ -16,8 +16,8 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{
-    AgentError, AgentModel, ChatMessage, ChatRequest, ChatRole, ContentPart, ErrorKind, FnTool,
-    Tool, ToolEffect,
+    AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
+    ContentPart, ErrorKind, FnTool, TokenUsage, Tool, ToolEffect,
 };
 use littleguy_stores::SqliteStores;
 use littleguy_stores::task_skills::{NewTaskSkill, WriteUsage};
@@ -283,6 +283,136 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
     )
     .effect(ToolEffect::Internal)
     .shared()
+}
+
+/// What a dropped result of `write_task_skill` says to the model.
+const DROPPED_RESULT: &str = "[littleguy dropped this task skill: it was for an earlier task \
+     only. Write a new one for a new task.]";
+
+/// The index of the last assistant message with no tool call: the answer
+/// that ended the last finished message.
+fn boundary(messages: &[ChatMessage]) -> Option<usize> {
+    messages.iter().rposition(|message| {
+        message.role == ChatRole::Assistant
+            && !message
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::ToolCall { .. }))
+    })
+}
+
+/// `message` with its task skill dropped: the block at the head of a user
+/// message, or each result of a call in `writes`. `None` when nothing
+/// changes.
+fn without_skill(message: &ChatMessage, writes: &[&str]) -> Option<ChatMessage> {
+    let mut out: Option<ChatMessage> = None;
+    for (slot, part) in message.content.iter().enumerate() {
+        let changed = match part {
+            ContentPart::Text(text) if message.role == ChatRole::User => {
+                littleguy_core::task_skill::dropped(text).map(ContentPart::Text)
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+            } if writes.contains(&tool_call_id.as_str()) && content != DROPPED_RESULT => {
+                Some(ContentPart::ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    content: String::from(DROPPED_RESULT),
+                })
+            }
+            _ => None,
+        };
+        if let Some(part) = changed {
+            out.get_or_insert_with(|| message.clone()).content[slot] = part;
+        }
+    }
+    out
+}
+
+/// `messages` with each task skill of a finished message dropped, or `None`
+/// when nothing changes (ADR `a-metaskill-writes-the-skill`).
+///
+/// A task skill is for its own task. Its message ends at the last answer
+/// with no tool call, so each block and each `write_task_skill` result
+/// before that answer goes. Inside a message nothing moves, so each
+/// request of the op sends the same prefix, and the provider cache holds.
+#[must_use]
+pub fn dropped(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+    let end = boundary(messages)?;
+    let writes: Vec<&str> = messages[..end]
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|part| match part {
+            ContentPart::ToolCall { id, name, .. } if name == TOOL => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut out: Option<Vec<ChatMessage>> = None;
+    for (index, message) in messages[..end].iter().enumerate() {
+        if let Some(message) = without_skill(message, &writes) {
+            out.get_or_insert_with(|| messages.to_vec())[index] = message;
+        }
+    }
+    out
+}
+
+/// `model` with the task skills of finished messages dropped from each
+/// request. The engine keeps them in its history and transcript.
+#[must_use]
+pub fn wrap(model: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    Arc::new(Dropping { inner: model })
+}
+
+/// A model that drops the task skills of finished messages.
+#[derive(Debug)]
+struct Dropping {
+    /// The model that answers.
+    inner: Arc<dyn AgentModel>,
+}
+
+impl Dropping {
+    /// `request` without old task skills, or `None` when nothing changes.
+    fn dropped(request: &ChatRequest) -> Option<ChatRequest> {
+        dropped(&request.messages).map(|messages| ChatRequest {
+            messages,
+            ..request.clone()
+        })
+    }
+}
+
+impl AgentModel for Dropping {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            match Self::dropped(request) {
+                Some(request) => self.inner.chat(&request).await,
+                None => self.inner.chat(request).await,
+            }
+        })
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        self.inner.model_id()
+    }
+
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.inner.cost_usd_micros(usage)
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async move {
+            match Self::dropped(request) {
+                Some(request) => self.inner.chat_stream(&request, on_delta).await,
+                None => self.inner.chat_stream(request, on_delta).await,
+            }
+        })
+    }
 }
 
 #[cfg(test)]

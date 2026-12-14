@@ -66,6 +66,27 @@ pub fn strip(text: &str) -> &str {
     text
 }
 
+/// `text` with the block of a task skill taken out of its head, or `None`
+/// when the head holds no block.
+///
+/// The clock line and the gate line stay, so
+/// a later request keeps the time and the context of the message. Only the
+/// skill goes, since it was for that task only.
+#[must_use]
+pub fn dropped(text: &str) -> Option<String> {
+    let mut head = 0;
+    for line in text.split_inclusive('\n') {
+        if line.starts_with(crate::clock::CLOCK_MARK) || line.starts_with(crate::gate::GATE_MARK) {
+            head += line.len();
+        } else {
+            break;
+        }
+    }
+    let rest = &text[head..];
+    let after = strip(rest);
+    (after.len() < rest.len()).then(|| format!("{}{after}", &text[..head]))
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -91,6 +112,21 @@ mod tests {
         // A head line with no end line is not a block.
         let open = "[littleguy task skill] mine\nno end";
         assert_eq!(strip(open), open);
+    }
+
+    #[test]
+    fn a_dropped_block_keeps_the_clock_and_the_gate_lines() {
+        let block = block("1. Sort.").unwrap();
+        let sent =
+            format!("[littleguy clock] Monday\n[littleguy context] Skills: `a`.\n{block}\nhi");
+        assert_eq!(
+            dropped(&sent).as_deref(),
+            Some("[littleguy clock] Monday\n[littleguy context] Skills: `a`.\nhi")
+        );
+        assert_eq!(dropped(&format!("{block}\nhi")).as_deref(), Some("hi"));
+        assert_eq!(dropped("[littleguy clock] Monday\nhi"), None);
+        // A block that a person writes later in a message is not a head.
+        assert_eq!(dropped(&format!("hi\n{block}")), None);
     }
 
     #[test]

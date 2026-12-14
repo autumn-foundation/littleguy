@@ -221,6 +221,14 @@ Step 2, task skills (2026-12-14):
   text at 6,000 characters and drops any end line inside it, and
   `clock::unstamped` takes the block off for the pages and the answer
   lookup.
+- The engine keeps the block in its history. So a model wrapper,
+  `task_skill::wrap`, drops it from each request once its message ends:
+  the block at the head of a user message goes, and each result of
+  `write_task_skill` becomes a short note. The clock and gate lines stay.
+  The message ends at the last answer with no tool call, as for the mask
+  of old results, so the requests of one op keep one prefix. The wrapper
+  runs in each mode, so a switch back to `shelf` drops what the history
+  still holds.
 - `task_skills` (schema 27) keeps the key of the call or the op, the
   source (`gate` or `tool`), the task digest, the metaskill digest, the
   text, the model and the usage. A retry with the same key reads the row

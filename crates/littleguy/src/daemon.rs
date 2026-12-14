@@ -186,6 +186,7 @@ fn stacked(
         provider
     };
     let provider = planned(provider, config, plan_budget);
+    let provider = task_skilled(provider);
     skilled(
         recapped(
             masked(
@@ -203,6 +204,21 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `provider` without the task skills of finished messages (ADR
+/// `a-metaskill-writes-the-skill`). A task skill is for its own task, so a
+/// later message never reads it. It wraps in each mode, so a switch back to
+/// `shelf` drops the skills that the history still holds.
+#[cfg(feature = "skills")]
+fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    crate::task_skill::wrap(provider)
+}
+
+/// A build without skills writes no task skill.
+#[cfg(not(feature = "skills"))]
+const fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    provider
 }
 
 /// `provider` with the rule that a note of a failed call is a dated note

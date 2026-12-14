@@ -134,3 +134,89 @@ fn the_listing_leaves_the_writer_out() {
     let tools = vec![tool(&writer)];
     assert_eq!(listed(&tools), Vec::<(String, String)>::new());
 }
+
+fn text(role: ChatRole, text: &str) -> ChatMessage {
+    ChatMessage::text(role, text)
+}
+
+fn write_call(id: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::Assistant,
+        content: vec![ContentPart::ToolCall {
+            id: id.to_owned(),
+            name: TOOL.to_owned(),
+            arguments: json!({"task": "t"}),
+        }],
+    }
+}
+
+fn result(id: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: ChatRole::Tool,
+        content: vec![ContentPart::ToolResult {
+            tool_call_id: id.to_owned(),
+            content: content.to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn a_finished_message_drops_its_task_skill_and_the_op_keeps_its_own() {
+    let block = littleguy_core::task_skill::block("1. Sort.").unwrap();
+    let first = format!("[littleguy clock] Mon\n{block}\nsort my inbox");
+    let second = format!("[littleguy clock] Tue\n{block}\nfile the report");
+    // Inside the first op, its block and its tool result stay.
+    let op = vec![
+        text(ChatRole::System, "sys"),
+        text(ChatRole::User, &first),
+        write_call("w1"),
+        result("w1", "{\"task_skill\":\"1. Sort.\"}"),
+    ];
+    assert_eq!(dropped(&op), None);
+    // After its answer, the next op sends neither.
+    let mut later = op;
+    later.push(text(ChatRole::Assistant, "sorted"));
+    later.push(text(ChatRole::User, &second));
+    let sent = dropped(&later).unwrap();
+    assert_eq!(
+        sent[1],
+        text(ChatRole::User, "[littleguy clock] Mon\nsort my inbox")
+    );
+    assert_eq!(sent[3], result("w1", DROPPED_RESULT));
+    // The skill of the op that runs now stays.
+    assert_eq!(sent[5], later[5]);
+    assert_eq!(sent.len(), later.len());
+    // A second pass changes nothing more.
+    assert_eq!(dropped(&sent), None);
+}
+
+#[test]
+fn a_history_with_no_task_skill_is_sent_as_it_is() {
+    let messages = vec![
+        text(ChatRole::User, "hi"),
+        text(ChatRole::Assistant, "hello"),
+        text(ChatRole::User, "again"),
+    ];
+    assert_eq!(dropped(&messages), None);
+}
+
+#[tokio::test]
+async fn the_wrapper_sends_the_dropped_history() {
+    let inner = Arc::new(Scripted::new(|user| Some(user.to_owned())));
+    let model = wrap(Arc::clone(&inner) as Arc<dyn AgentModel>);
+    let block = littleguy_core::task_skill::block("1. Sort.").unwrap();
+    let request = ChatRequest {
+        messages: vec![
+            text(ChatRole::User, &format!("{block}\nsort")),
+            text(ChatRole::Assistant, "done"),
+            text(ChatRole::User, "next"),
+        ],
+        tools: Vec::new(),
+        max_tokens: None,
+        temperature: None,
+        draw: None,
+    };
+    model.chat(&request).await.unwrap();
+    assert_eq!(model.model_id(), Some("vetter-1"));
+    assert_eq!(inner.seen.lock().unwrap().as_slice(), ["next"]);
+}

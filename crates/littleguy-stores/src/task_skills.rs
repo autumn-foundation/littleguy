@@ -18,6 +18,10 @@ pub const FROM_GATE: &str = "gate";
 /// A task skill that the assistant asked for with `write_task_skill`.
 pub const FROM_TOOL: &str = "tool";
 
+/// A task skill of an eval trial of the metaskill, which writes one for
+/// each op.
+pub const FROM_TRIAL: &str = "trial";
+
 /// The most rows that the log keeps. An older row goes when a row is
 /// added.
 pub const MAX_TASK_SKILLS: i64 = 1_000;

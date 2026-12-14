@@ -717,6 +717,7 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         config,
         overlay: None,
         trajectory: false,
+        task_skill: false,
     };
     let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);
@@ -735,6 +736,15 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         !sent.contains(&copy.display().to_string()),
         "a trial reads its own copy: {sent}"
     );
+    assert!(!sent.contains("--task-skill"), "{sent}");
+    // A trial of the metaskill asks for a task skill in each op.
+    let metaskill = TrialSpec {
+        task_skill: true,
+        ..spec(&pinned)
+    };
+    runner.run(metaskill).await;
+    let sent = std::fs::read_to_string(&args).unwrap();
+    assert!(sent.contains("--task-skill --trial --skills-dir"), "{sent}");
     assert_eq!(
         std::fs::read_to_string(&seen).unwrap(),
         "system = \"old\"\n"
@@ -1059,4 +1069,106 @@ fn two_fresh_folders_never_collide() {
     for dir in dirs {
         std::fs::remove_dir(dir).unwrap();
     }
+}
+
+/// A runner that answers "done" when the metaskill of the arm holds
+/// "twice", and "nope" when it does not. Each trial must write its task
+/// skill (ADR `a-metaskill-writes-the-skill`).
+#[derive(Default)]
+struct MetaskillFake {
+    seen: Mutex<Vec<bool>>,
+}
+
+impl Trials for MetaskillFake {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            self.seen.lock().unwrap().push(spec.task_skill);
+            let metaskill = crate::metaskill::load(spec.skills).unwrap();
+            let edited = metaskill.in_use().contains("twice");
+            TrialResult {
+                answer: String::from(if edited { "done" } else { "nope" }),
+                status: 0,
+                ..TrialResult::default()
+            }
+        })
+    }
+}
+
+/// Keeps an edit of the section "Check the result" of the metaskill in
+/// `dir`, with the cases of [`CASES`], and returns its number.
+fn edit_of(dir: &Path, stores: &SqliteStores) -> i64 {
+    let in_use = crate::metaskill::load(dir).unwrap();
+    let text = littleguy_core::metaskill::with_section(
+        in_use.in_use(),
+        "Check the result",
+        "Run each check twice.",
+    )
+    .unwrap();
+    stores
+        .add_metaskill_edit(&littleguy_stores::metaskill_edits::NewEdit {
+            key: "k",
+            section: "Check the result",
+            body: "Run each check twice.",
+            text: &text,
+            base: &in_use.digest,
+            null_hypothesis: "Checks ran once.",
+            evals: CASES,
+            run_evals: CASES,
+            at_ms: 1,
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_edit_of_the_metaskill_that_fixes_its_cases_gains() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = edit_of(dir.path(), &stores);
+    let fake = MetaskillFake::default();
+    let settings = settings(dir.path());
+    let ended = pass(&stores, &settings, &fixed(&settings), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(ended, Pass::Ended);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 20, "five trials per arm per case, two cases");
+    assert!(
+        seen.iter().all(|&task_skill| task_skill),
+        "each trial writes its task skill"
+    );
+    let edit = stores.metaskill_edit(id).unwrap().unwrap();
+    assert_eq!(edit.run_state.as_deref(), Some("gain"));
+    assert_eq!(edit.with_mean, Some(1000));
+    // Case 2 passes its `absent` check either way, so it rises from 500.
+    assert_eq!(
+        edit.note.as_deref(),
+        Some("fixed 2, broken 0, held 0 of 2 cases")
+    );
+    assert_eq!(edit.status, "draft", "a gain waits for the owner");
+    assert!(
+        dir.path().read_dir().unwrap().next().is_none(),
+        "the agent's folder is untouched"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_of_an_old_metaskill_goes_stale_unmeasured() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = edit_of(dir.path(), &stores);
+    let changed = crate::metaskill::STARTING.replace("one sentence", "a sentence");
+    assert_eq!(
+        crate::metaskill::write(dir.path(), &changed).unwrap(),
+        Vec::<String>::new()
+    );
+    let fake = MetaskillFake::default();
+    let settings = settings(dir.path());
+    let ended = pass(&stores, &settings, &fixed(&settings), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(ended, Pass::Ended);
+    assert!(fake.seen.lock().unwrap().is_empty(), "no trial ran");
+    let edit = stores.metaskill_edit(id).unwrap().unwrap();
+    assert_eq!(edit.status, "stale");
+    assert_eq!(stores.next_eval_run().unwrap(), None);
 }

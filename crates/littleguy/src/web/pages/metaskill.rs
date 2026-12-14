@@ -13,8 +13,17 @@ use autumn_web::session::Session;
 use maud::{Markup, html};
 use serde::Deserialize;
 
-use super::{Answer, Counts, Request, Tab, ask, note, signed, skills_view, tabs};
-use crate::protocol::MetaskillEntry;
+use super::{Answer, Counts, Request, Tab, ask, note, signed, skill_button, skills_view, tabs};
+use crate::protocol::{MetaskillEditEntry, MetaskillEntry};
+
+/// The action that accepts an edit with a gain.
+pub(super) const ACCEPT_EDIT: &str = "metaskill-accept";
+
+/// The action that accepts an edit with no gain.
+pub(super) const ACCEPT_EDIT_ANYWAY: &str = "metaskill-accept-anyway";
+
+/// The action that declines an edit.
+pub(super) const DECLINE_EDIT: &str = "metaskill-decline";
 
 /// The id that opens the metaskill. No draft has a negative id.
 pub(super) const METASKILL_ID: i64 = -3;
@@ -63,6 +72,7 @@ pub(super) fn doc(metaskill: &MetaskillEntry) -> Markup {
                 ul.problems { @for problem in &metaskill.problems { li { (problem) } } }
             }
             (task_skills(metaskill))
+            (edits(&metaskill.edits))
             form.skill-form hx-post="/skills/metaskill" hx-target="#plan-view" hx-swap="outerHTML" {
                 label {
                     span { "METASKILL.md" }
@@ -116,6 +126,59 @@ fn task_skills(metaskill: &MetaskillEntry) -> Markup {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The edits that the agent proposed, each with its verdict, and Accept
+/// and Decline while it waits.
+fn edits(edits: &[MetaskillEditEntry]) -> Markup {
+    html! {
+        section.metaskill-edits {
+            h3 { "Edits" }
+            p.meta {
+                "The agent proposes a new text for one section with "
+                code { "propose_metaskill_edit" } ". "
+                "The harness runs each case with task skills from the edited metaskill and from the one in use. "
+                "An edit gains when it fixes more than twice as many cases as it breaks."
+            }
+            @if edits.is_empty() {
+                p.meta { "No edit yet." }
+            }
+            @for edit in edits {
+                (edit_item(edit))
+            }
+        }
+    }
+}
+
+/// One edit of the metaskill.
+fn edit_item(edit: &MetaskillEditEntry) -> Markup {
+    let waits = matches!(edit.status.as_str(), "draft" | "no_gain");
+    let verdict = edit.verdict.as_deref().unwrap_or("not run");
+    let id = edit.id.to_string();
+    html! {
+        details.metaskill-edit open[waits] {
+            summary {
+                "#" (edit.id) " · " (edit.section) " · " (edit.status) " · evals " (verdict)
+                @if let (Some(with), Some(without)) = (edit.with_mean, edit.without_mean) {
+                    " · " (with) " with, " (without) " without, of 1000"
+                }
+            }
+            @if let Some(note) = &edit.note { p.meta { (note) } }
+            p { strong { "Null hypothesis: " } (edit.null_hypothesis) }
+            pre { (edit.body) }
+            @if waits {
+                div.actions {
+                    @if verdict == "gain" {
+                        (skill_button(ACCEPT_EDIT, &id, "Accept"))
+                    } @else {
+                        (skill_button(ACCEPT_EDIT_ANYWAY, &id, "Accept anyway"))
+                    }
+                    (skill_button(DECLINE_EDIT, &id, "Decline"))
+                    span.meta { "An accept writes the edited metaskill. The last version goes to the retired folder." }
                 }
             }
         }
@@ -192,7 +255,55 @@ mod tests {
             max_section_chars: 1500,
             mode: String::from("shelf"),
             task_skills: Vec::new(),
+            edits: Vec::new(),
         }
+    }
+
+    fn edit(status: &str, verdict: Option<&str>) -> MetaskillEditEntry {
+        MetaskillEditEntry {
+            id: 7,
+            section: String::from("Check the result"),
+            body: String::from("Run each <check> twice."),
+            null_hypothesis: String::from("Checks ran once."),
+            status: status.to_owned(),
+            verdict: verdict.map(str::to_owned),
+            with_mean: Some(800),
+            without_mean: Some(500),
+            note: Some(String::from("fixed 3, broken 1, held 1 of 5 cases")),
+            created_ms: 1,
+        }
+    }
+
+    #[test]
+    fn an_edit_with_a_gain_shows_accept_and_one_without_shows_accept_anyway() {
+        let mut found = entry(Vec::new());
+        found.edits = vec![edit("draft", Some("gain"))];
+        let page = doc(&found).into_string();
+        assert!(
+            page.contains("#7 · Check the result · draft · evals gain · 800 with, 500 without")
+        );
+        assert!(page.contains("fixed 3, broken 1, held 1 of 5 cases"));
+        assert!(
+            page.contains("Run each &lt;check&gt; twice."),
+            "the text is escaped"
+        );
+        assert!(page.contains(r#"hx-post="/skills/metaskill-accept/7""#));
+        assert!(page.contains(r#"hx-post="/skills/metaskill-decline/7""#));
+        assert!(!page.contains("Accept anyway"));
+        found.edits = vec![edit("no_gain", Some("no_gain"))];
+        let page = doc(&found).into_string();
+        assert!(page.contains(r#"hx-post="/skills/metaskill-accept-anyway/7""#));
+        found.edits = vec![edit("accepted", Some("gain"))];
+        let page = doc(&found).into_string();
+        assert!(
+            !page.contains("metaskill-accept"),
+            "a decided edit has no buttons"
+        );
+        assert!(
+            doc(&entry(Vec::new()))
+                .into_string()
+                .contains("No edit yet.")
+        );
     }
 
     #[test]

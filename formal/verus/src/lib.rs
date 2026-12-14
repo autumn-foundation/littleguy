@@ -40,6 +40,7 @@ pub mod run_key;
 pub mod script_name;
 pub mod prompt_gate;
 pub mod skill_chain;
+pub mod metaskill_gate;
 pub mod skill_gate;
 pub mod slot_watch;
 pub mod sprite_hold;

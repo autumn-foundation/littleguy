@@ -29,6 +29,7 @@ pub mod lately;
 pub mod latency;
 pub mod memory_room;
 pub mod metaskill;
+pub mod metaskill_gate;
 pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;

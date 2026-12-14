@@ -146,3 +146,51 @@ proptest! {
         prop_assert_eq!(parse(&render(&sections)).unwrap(), sections);
     }
 }
+
+#[test]
+fn an_edit_replaces_one_section_and_keeps_the_others() {
+    let text = render(
+        &SECTIONS
+            .into_iter()
+            .map(|heading| Section {
+                heading,
+                body: format!("Old text of {heading}."),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let edited = with_section(&text, "Check the result", "Run each check twice.")
+        .unwrap_or_else(|problems| panic!("{problems:?}"));
+    let sections = parse(&edited).unwrap_or_else(|problems| panic!("{problems:?}"));
+    for section in sections {
+        if section.heading == "Check the result" {
+            assert_eq!(section.body, "Run each check twice.");
+        } else {
+            assert_eq!(section.body, format!("Old text of {}.", section.heading));
+        }
+    }
+}
+
+#[test]
+fn an_edit_that_breaks_the_check_is_refused() {
+    let text = render(
+        &SECTIONS
+            .into_iter()
+            .map(|heading| Section {
+                heading,
+                body: String::from("Some text."),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let refused = with_section(&text, "Repair once", "Open the file src/main.rs first.");
+    assert!(refused.is_err(), "a path in the new body is refused");
+    let refused = with_section(&text, "Repair once", "");
+    assert!(refused.is_err(), "an empty section is refused");
+    let long = "x".repeat(MAX_SECTION_CHARS + 1);
+    assert!(with_section(&text, "Repair once", &long).is_err());
+}
+
+#[test]
+fn a_heading_is_named_in_any_case() {
+    assert_eq!(heading(" check THE result "), Some("Check the result"));
+    assert_eq!(heading("Write a poem"), None);
+}

@@ -47,7 +47,7 @@ pub const SYSTEM: &str = "You vet a skill or a script of a personal agent agains
      \"justification\": \"...\", \"specific\": false}]}.";
 
 /// The tools of the catalog that are sinks, by the kind of their call.
-const TOOL_SINKS: [(&str, OpKind); 8] = [
+const TOOL_SINKS: [(&str, OpKind); 9] = [
     ("send_mail", OpKind::SendsOut),
     ("reply_to", OpKind::SendsOut),
     ("send_route", OpKind::SendsOut),
@@ -56,6 +56,7 @@ const TOOL_SINKS: [(&str, OpKind); 8] = [
     ("start_job", OpKind::RunsCode),
     ("propose_skill", OpKind::ChangesAgent),
     ("propose_script", OpKind::ChangesAgent),
+    ("propose_metaskill_edit", OpKind::ChangesAgent),
 ];
 
 /// The tool sinks that the rules list.

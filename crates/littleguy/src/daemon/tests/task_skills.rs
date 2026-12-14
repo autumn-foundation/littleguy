@@ -77,8 +77,20 @@ fn metaskill_config(gate: bool) -> Config {
 /// A daemon of `config` whose task skills `writer` writes, over a fresh
 /// skills folder.
 async fn open_writer(dir: &Path, config: &Config, writer: &Arc<Scripted>) -> Daemon {
+    open_with_writer(dir, config, writer, false).await
+}
+
+/// A daemon as [`open_writer`] makes, that gives each op a task skill when
+/// `always`, as an eval trial of the metaskill does.
+async fn open_with_writer(
+    dir: &Path,
+    config: &Config,
+    writer: &Arc<Scripted>,
+    always: bool,
+) -> Daemon {
     let extras = Extras {
         writer: Some(Arc::clone(writer) as Arc<dyn AgentModel>),
+        task_always: always,
         ..Extras::default()
     };
     let mut daemon = Daemon::open_with(
@@ -97,7 +109,6 @@ async fn open_writer(dir: &Path, config: &Config, writer: &Arc<Scripted>) -> Dae
 }
 
 /// The first user message of the transcript of `state`.
-#[cfg(feature = "gate")]
 fn first_message(state: &autumn_harvest_agent::AgentState) -> String {
     state
         .transcript
@@ -252,4 +263,57 @@ async fn the_shelf_mode_writes_no_task_skill() {
     let answer = reply_text(&reply);
     assert!(!answer.contains("Sort the inbox."));
     assert_eq!(writer.seen.lock().unwrap().len(), 0);
+}
+
+/// A trial of the metaskill writes a task skill for each op, with no gate,
+/// and offers no tool that writes or edits one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_writes_a_task_skill_for_each_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut daemon = open_with_writer(dir.path(), &metaskill_config(false), &writer, true).await;
+    let edit = "use propose_metaskill_edit {\"section\": \"Repair once\", \"text\": \"Retry.\", \"null_hypothesis\": \"None.\", \"evals\": [{\"task\": \"t\", \"checks\": [{\"contains\": \"x\"}]}]}";
+    daemon.handle_request(UID, request("a-1", edit)).await;
+    let stores = daemon.kit.stores.clone().unwrap();
+    assert_eq!(
+        stores.metaskill_edits(5).unwrap(),
+        Vec::new(),
+        "the trial has no edit tool"
+    );
+    let state = sqlite::state(&daemon.rt, daemon.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let block = littleguy_core::task_skill::block(WRITTEN).unwrap();
+    assert!(first_message(&state).contains(&block));
+    let rows = stores.task_skills(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source, littleguy_stores::task_skills::FROM_TRIAL);
+    daemon
+        .handle_request(
+            UID,
+            request("a-2", "use write_task_skill {\"task\": \"Sort.\"}"),
+        )
+        .await;
+    assert_eq!(
+        writer.seen.lock().unwrap().len(),
+        2,
+        "the second op wrote its own skill, and no tool wrote a third"
+    );
+}
+
+/// Outside a trial, the metaskill mode offers the edit tool, and its edit
+/// waits with its eval run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_metaskill_mode_offers_the_edit_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut daemon = open_writer(dir.path(), &metaskill_config(false), &writer).await;
+    let edit = "use propose_metaskill_edit {\"section\": \"Repair once\", \"text\": \"Retry once with another tool.\", \"null_hypothesis\": \"No retry.\", \"evals\": [{\"task\": \"t\", \"checks\": [{\"contains\": \"x\"}]}]}";
+    daemon.handle_request(UID, request("e-1", edit)).await;
+    let stores = daemon.kit.stores.as_ref().unwrap();
+    let edits = stores.metaskill_edits(5).unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].section, "Repair once");
+    assert_eq!(edits[0].run_state.as_deref(), Some("queued"));
 }

@@ -553,6 +553,20 @@ pub enum Request {
         /// The whole text: a `# ` title, then the six sections.
         text: String,
     },
+    /// Accept or decline the edit `id` of the metaskill that the agent
+    /// proposed (ADR `a-metaskill-writes-the-skill`). An accept writes the
+    /// edited metaskill, and the last version goes to the retired folder.
+    /// It needs a gain, or `anyway`. Answers with the skills listing. Only
+    /// the owner may.
+    DecideMetaskillEdit {
+        /// The edit.
+        id: i64,
+        /// Accept it, or decline it.
+        accept: bool,
+        /// Accept an edit whose evals showed no gain, or did not run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anyway: bool,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -944,6 +958,41 @@ pub struct MetaskillEntry {
     /// The newest task skills that the metaskill wrote, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_skills: Vec<TaskSkillEntry>,
+    /// The newest edits that the agent proposed, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<MetaskillEditEntry>,
+}
+
+/// One edit of the metaskill that the agent proposed (ADR
+/// `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaskillEditEntry {
+    /// Its number.
+    pub id: i64,
+    /// The heading of its section.
+    pub section: String,
+    /// The new text of the section.
+    pub body: String,
+    /// What the task skills did before, and what concretely changes.
+    pub null_hypothesis: String,
+    /// `draft` while it waits, then `accepted`, `declined`, `no_gain`,
+    /// `stale` or `replaced`.
+    pub status: String,
+    /// The state of its eval run: `queued`, `running`, `gain`, `no_gain`,
+    /// `unmeasured` or `off`. `None` before a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The mean of the trials with the edit, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_mean: Option<u32>,
+    /// The mean of the trials without it, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_mean: Option<u32>,
+    /// The counts of the cases, or why the run did not measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// When it came, in Unix milliseconds.
+    pub created_ms: i64,
 }
 
 /// The mode of a metaskill entry from a daemon that sends none.

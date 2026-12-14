@@ -61,6 +61,8 @@ pub mod held;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
+#[cfg(feature = "skills")]
+pub mod metaskill_edits;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -98,7 +100,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -280,6 +282,19 @@ CREATE TABLE IF NOT EXISTS task_skills (
     cost_usd_micros INTEGER,
     at_ms           INTEGER NOT NULL,
     key             TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metaskill_edits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    key             TEXT NOT NULL,
+    section         TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    base            TEXT NOT NULL,
+    null_hypothesis TEXT NOT NULL,
+    evals           TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'draft',
+    created_ms      INTEGER NOT NULL,
+    decided_ms      INTEGER
 );
 CREATE TABLE IF NOT EXISTS vet_queue (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -566,6 +581,7 @@ CREATE INDEX IF NOT EXISTS skill_vets_name ON skill_vets (subject, name, id);
 CREATE INDEX IF NOT EXISTS vet_queue_name ON vet_queue (subject, name);
 CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
 CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
+CREATE INDEX IF NOT EXISTS metaskill_edits_key ON metaskill_edits (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
@@ -614,7 +630,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 36] = [
+const TABLES: [&str; 37] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -635,6 +651,7 @@ const TABLES: [&str; 36] = [
     "skill_vets",
     "vet_queue",
     "task_skills",
+    "metaskill_edits",
     "tick_log",
     "council_marks",
     "council_log",

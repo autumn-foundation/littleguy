@@ -543,6 +543,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// The metaskill of the agent: the guide that a task skill is written
+    /// from (ADR `a-metaskill-writes-the-skill`). Only the owner may.
+    Metaskill,
+    /// Write `text` as the metaskill, after its check. The last version
+    /// goes to the retired folder. Answers with the skills listing, or
+    /// with each problem of a refused text. Only the owner may.
+    SetMetaskill {
+        /// The whole text: a `# ` title, then the six sections.
+        text: String,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -908,6 +918,25 @@ pub struct EvalGate {
     /// first (ADR `a-skill-is-vetted-for-its-use`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The metaskill of the agent (ADR `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaskillEntry {
+    /// The text of the file, or the starting text with no file.
+    pub text: String,
+    /// Whether it is the starting text that lg ships.
+    pub shipped: bool,
+    /// The digest of the text in use, which names its version.
+    pub digest: String,
+    /// The problems of a file that the check refuses. The agent then uses
+    /// the starting text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// The headings of the six sections, in their order.
+    pub sections: Vec<String>,
+    /// The most characters in one section.
+    pub max_section_chars: usize,
 }
 
 /// The dry-run vet of one kept skill or script.
@@ -2327,6 +2356,14 @@ pub enum Response {
         /// An older daemon sends none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chains: Vec<ChainEntry>,
+        /// The metaskill of the agent. An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metaskill: Option<Box<MetaskillEntry>>,
+    },
+    /// The metaskill of the agent.
+    Metaskill {
+        /// The text, and whether it is the one that lg ships.
+        metaskill: Box<MetaskillEntry>,
     },
     /// The verdicts of a dry-run vet of the kept library.
     KeptVets {

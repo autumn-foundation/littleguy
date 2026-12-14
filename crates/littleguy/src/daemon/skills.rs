@@ -346,6 +346,9 @@ impl Daemon {
         if let Request::VetKept { name } = request {
             return vet_dry_run(self.kept_to_vet(&dir, name.as_deref())?).await;
         }
+        if let Some(answer) = metaskill_request(&dir, &request)? {
+            return Ok(answer);
+        }
         match request {
             Request::AcceptSkill {
                 draft,
@@ -412,16 +415,9 @@ impl Daemon {
                 }
             }
             Request::RetireSkill { name } => {
-                if !skills::retire(&dir, &name)? {
-                    return refused(format!("no skill is named {name}"));
+                if let Some(reason) = retire_owner_skill(self.kit.stores.as_deref(), &dir, &name)? {
+                    return refused(reason);
                 }
-                // A retired skill is never measured again, and a later
-                // draft is not its variant.
-                if let Some(stores) = self.kit.stores.as_ref() {
-                    stores.forget_skill_evals(&name, jiff::Timestamp::now().as_millisecond())?;
-                    stores.forget_skill_record(&name)?;
-                }
-                tracing::info!(skill = %name, "the owner retired a skill");
             }
             _ => {}
         }
@@ -943,6 +939,7 @@ fn listing(
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
         chains: Vec::new(),
+        metaskill: Some(Box::new(metaskill_entry(dir)?)),
     })
 }
 
@@ -952,18 +949,8 @@ const MAX_CHAINS: usize = 50;
 /// `listed` with the chains of its kept skills and of the kept scripts of
 /// `scripts`, the scripts listing (ADR `a-skill-is-vetted-for-its-use`).
 /// A listing of another kind stays as it is.
-pub(super) fn with_chains(listed: Response, scripts: Option<&Response>) -> Response {
-    let Response::Skills {
-        skills,
-        invalid,
-        drafts,
-        gate,
-        eval_runs,
-        kept_evals,
-        consolidation,
-        ..
-    } = listed
-    else {
+pub(super) fn with_chains(mut listed: Response, scripts: Option<&Response>) -> Response {
+    let Response::Skills { skills, chains, .. } = &mut listed else {
         return listed;
     };
     let mut items: Vec<(&str, &str, &crate::protocol::VetEntry)> = skills
@@ -977,17 +964,79 @@ pub(super) fn with_chains(listed: Response, scripts: Option<&Response>) -> Respo
                 .filter_map(|script| Some(("script", script.name.as_str(), script.vet.as_ref()?))),
         );
     }
-    let chains = chains_of(&items);
-    Response::Skills {
-        skills,
-        invalid,
-        drafts,
-        gate,
-        eval_runs,
-        kept_evals,
-        consolidation,
-        chains,
+    *chains = chains_of(&items);
+    listed
+}
+
+/// Retires the skill `name` for the owner. Returns why not, when no skill
+/// has the name.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn retire_owner_skill(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<String>> {
+    if !skills::retire(dir, name)? {
+        return Ok(Some(format!("no skill is named {name}")));
     }
+    // A retired skill is never measured again, and a later draft is not
+    // its variant.
+    if let Some(stores) = stores {
+        stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
+        stores.forget_skill_record(name)?;
+    }
+    tracing::info!(skill = %name, "the owner retired a skill");
+    Ok(None)
+}
+
+/// The answer to a metaskill request of the owner: the metaskill, or the
+/// problems of a text that the check refuses. A written text answers
+/// `None`, so the request answers with the listing like each change.
+///
+/// # Errors
+///
+/// Returns an error when a file cannot be read, moved or written.
+fn metaskill_request(dir: &std::path::Path, request: &Request) -> Result<Option<Response>> {
+    match request {
+        Request::Metaskill => Ok(Some(Response::Metaskill {
+            metaskill: Box::new(metaskill_entry(dir)?),
+        })),
+        Request::SetMetaskill { text } => {
+            let problems = crate::metaskill::write(dir, text)?;
+            if problems.is_empty() {
+                tracing::info!("the owner wrote the metaskill");
+                return Ok(None);
+            }
+            Ok(Some(Response::Error {
+                message: format!("the metaskill is not written: {}", problems.join("; ")),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The metaskill of the skills folder `dir`, as the protocol carries it
+/// (ADR `a-metaskill-writes-the-skill`).
+///
+/// # Errors
+///
+/// Returns an error when the file is there and cannot be read.
+pub(super) fn metaskill_entry(dir: &std::path::Path) -> Result<crate::protocol::MetaskillEntry> {
+    let found = crate::metaskill::load(dir)?;
+    Ok(crate::protocol::MetaskillEntry {
+        text: found.text,
+        shipped: found.shipped,
+        digest: found.digest,
+        problems: found.problems,
+        sections: littleguy_core::metaskill::SECTIONS
+            .iter()
+            .map(|&heading| heading.to_owned())
+            .collect(),
+        max_section_chars: littleguy_core::metaskill::MAX_SECTION_CHARS,
+    })
 }
 
 /// The chains among `items`: each kept item by subject and name, with its
@@ -1375,6 +1424,7 @@ mod tests {
             kept_evals: Vec::new(),
             consolidation: None,
             chains: Vec::new(),
+            metaskill: None,
         };
         let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
             panic!("not a listing");
@@ -1398,6 +1448,40 @@ mod tests {
         assert_eq!(
             chains[0].words(),
             "skill rotate (reads_secret@3) -> script post (sends_out@2)"
+        );
+    }
+
+    /// The owner reads the metaskill, a refused text writes nothing, and a
+    /// written text answers with the listing that carries it.
+    #[test]
+    fn the_owner_reads_and_writes_the_metaskill_after_its_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(Response::Metaskill { metaskill }) =
+            metaskill_request(dir.path(), &Request::Metaskill).unwrap()
+        else {
+            panic!("not the metaskill");
+        };
+        assert!(metaskill.shipped);
+        assert_eq!(metaskill.sections.len(), 6);
+
+        let bad = Request::SetMetaskill {
+            text: String::from("## Read the task\n\nOpen /etc/hosts.\n"),
+        };
+        let Some(Response::Error { message }) = metaskill_request(dir.path(), &bad).unwrap() else {
+            panic!("not refused");
+        };
+        assert!(message.starts_with("the metaskill is not written: line 3 names a path"));
+        assert!(!crate::metaskill::path(dir.path()).exists());
+
+        let text = crate::metaskill::STARTING.replace("one sentence", "a sentence");
+        let good = Request::SetMetaskill { text: text.clone() };
+        assert_eq!(metaskill_request(dir.path(), &good).unwrap(), None);
+        let found = metaskill_entry(dir.path()).unwrap();
+        assert!(!found.shipped);
+        assert_eq!(found.text, text);
+        assert_eq!(
+            metaskill_request(dir.path(), &Request::Patches).unwrap(),
+            None
         );
     }
 

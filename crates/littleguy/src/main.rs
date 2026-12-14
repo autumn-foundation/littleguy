@@ -87,6 +87,8 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+#[cfg(feature = "skills")]
+mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
 #[cfg(feature = "notes")]
@@ -733,17 +735,32 @@ enum SkillsCommand {
         #[arg(long, required = true)]
         dry_run: bool,
     },
+    /// Print the metaskill: the guide that a task skill is written from
+    /// (ADR `a-metaskill-writes-the-skill`). With `--write`, check the
+    /// text of a file and write it as the metaskill. The last version
+    /// goes to the retired folder.
+    Metaskill {
+        /// The file to write as the metaskill.
+        #[arg(long, value_name = "FILE")]
+        write: Option<PathBuf>,
+    },
 }
 
 /// Sends one skills command of the owner, and prints its answer.
 ///
 /// # Errors
 ///
-/// Returns an error when the daemon is down.
+/// Returns an error when a file does not read or the daemon is down.
 async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
     match command {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+        SkillsCommand::Metaskill { write: None } => ask(socket, &Request::Metaskill).await,
+        SkillsCommand::Metaskill { write: Some(file) } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            ask(socket, &Request::SetMetaskill { text }).await
+        }
     }
 }
 
@@ -2806,6 +2823,12 @@ mod tests {
         assert!(parse(&["lg", "skills", "vet", "--all"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--write", "guide"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { write }) => {
+                assert_eq!(write, Some(PathBuf::from("guide")));
+            }
+            _ => panic!("not the metaskill"),
+        }
     }
 
     #[test]

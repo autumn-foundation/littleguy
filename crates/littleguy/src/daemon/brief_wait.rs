@@ -57,21 +57,15 @@ pub(super) fn answer(
     let tz = TimeZone::get(&brief.timezone).unwrap_or(TimeZone::UTC);
     let zone = tz.iana_name().unwrap_or("UTC").to_owned();
     let slots = first_slots(&brief.schedule, &zone, &tz, since_ms, now);
-    let found = times::since(db, super::history::agent(assistant), since_ms)?;
-    let mut turns: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
-    for &at_ms in &found.at_ms {
-        if let Some((date, minute)) = local(at_ms, &tz) {
-            turns.entry(date).or_default().push(minute);
-        }
-    }
-    let mornings: Vec<Day> = slots
-        .into_iter()
-        .map(|(date, minute)| Day {
-            date: date.to_string(),
-            brief: minute,
-            turns: turns.remove(&date).unwrap_or_default(),
-        })
-        .collect();
+    // The window may start between 04:00 and the first brief it keeps,
+    // so the read takes the turns of one more day. A turn of that day
+    // counts only on the date of a kept brief.
+    let found = times::since(
+        db,
+        super::history::agent(assistant),
+        since_ms.saturating_sub(DAY_MS),
+    )?;
+    let mornings = mornings(slots, &found.at_ms, &tz);
     Ok(Response::BriefWait {
         now_ms,
         days,
@@ -82,6 +76,25 @@ pub(super) fn answer(
         }),
         wait: tally(&mornings),
     })
+}
+
+/// The mornings of the brief `slots`, each with the turns at `at_ms` on
+/// its local date in `tz`. A turn on a date with no slot counts nowhere.
+fn mornings(slots: BTreeMap<Date, u32>, at_ms: &[i64], tz: &TimeZone) -> Vec<Day> {
+    let mut turns: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
+    for &at_ms in at_ms {
+        if let Some((date, minute)) = local(at_ms, tz) {
+            turns.entry(date).or_default().push(minute);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|(date, minute)| Day {
+            date: date.to_string(),
+            brief: minute,
+            turns: turns.remove(&date).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// The local date and the minute of the day of `at_ms` in `tz`.
@@ -174,6 +187,22 @@ mod tests {
             first_slots("not cron", "UTC", &tz, NOW - DAY_MS, at(NOW)),
             BTreeMap::new()
         );
+    }
+
+    #[test]
+    fn a_turn_before_the_window_still_opens_its_first_morning() {
+        use littleguy_core::brief_wait::tally;
+        let tz = TimeZone::UTC;
+        // A one-day window read at 06:00 keeps the brief of 07:30 the day
+        // before. The turn at 05:00 that day is older than the window, and
+        // it is still the first turn of that morning.
+        let since = NOW - DAY_MS;
+        let slots = first_slots("30 7 * * *", "UTC", &tz, since, at(NOW));
+        assert_eq!(slots.len(), 1);
+        let turn = since - 3_600_000;
+        let wait = tally(&mornings(slots, &[turn, NOW - 60_000], &tz));
+        assert_eq!(wait.mornings[0].first, Some(5 * 60));
+        assert_eq!((wait.after, wait.before, wait.silent), (0, 1, 0));
     }
 
     #[test]

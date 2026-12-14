@@ -30,7 +30,9 @@ Nothing sets them beside the brief.
 - **The first turn.** The first turn of a morning is the earliest turn
   of the web or the CLI on that local date at or after 04:00, or at or
   after the brief when the brief comes earlier. A turn at 01:00 belongs
-  to the night before. A turn is what History calls one, as in the
+  to the night before. The read takes the turns of one day more than
+  the window, so a window that starts between 04:00 and its first brief
+  still sees the turns of that morning. A turn is what History calls one, as in the
   rhythm.
 - **The wait.** A first turn after the brief waits the gap. A first
   turn before it means the owner wrote first. A morning with no turn is

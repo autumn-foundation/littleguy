@@ -528,13 +528,22 @@ impl SqliteStores {
         })
     }
 
-    /// Forgets the structure of the kept skill `name`, as a retire does.
+    /// Forgets the structure of the kept skill `name`, as a retire or an
+    /// owner add does. Its scope goes too (ADR
+    /// `a-metaskill-writes-the-skill`): a skill that the owner writes over
+    /// it, or adds again later, has no scope. Returns whether it had a
+    /// record.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn forget_skill_record(&self, name: &str) -> Result<bool, AgentError> {
         self.write(|tx| {
+            tx.execute(
+                "UPDATE skill_drafts SET scope = '' \
+                 WHERE status = 'accepted' AND name = ?1 AND scope <> ''",
+                params![name],
+            )?;
             Ok(tx.execute("DELETE FROM skill_records WHERE name = ?1", params![name])? > 0)
         })
     }
@@ -736,6 +745,10 @@ mod tests {
             stores.skill_scopes().unwrap(),
             vec![(String::from("deploy"), String::from(INVARIANT))]
         );
+        // An owner add or a retire forgets the scope, so a skill that the
+        // owner writes under the name is in both arms of a comparison.
+        stores.forget_skill_record("deploy").unwrap();
+        assert_eq!(stores.skill_scopes().unwrap(), Vec::new());
     }
 
     #[test]

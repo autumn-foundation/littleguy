@@ -374,6 +374,11 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                 (unread::poller(&mark, 0, false))
             }
             div.composer-wrap {
+                // A send that fails says why here, and the text goes back
+                // in the box. htmx swaps no failed answer, so the chat
+                // script fills it. It stays empty, and so in place, for
+                // the alert to read out its text.
+                p #send-error.error role="alert" {}
                 // The chat script shows the dots and locks the button until
                 // the answer settles.
                 form #composer hx-post="/chat" hx-target="#thread" hx-swap="beforeend" {

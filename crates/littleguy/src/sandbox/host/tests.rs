@@ -561,16 +561,41 @@ fn the_host_dir_is_the_work_dir_or_the_current_dir() {
 }
 
 #[cfg(feature = "jobs")]
-#[test]
-fn the_host_backend_runs_no_jobs() {
+#[tokio::test]
+async fn a_job_runs_on_the_host_in_the_work_folder_with_the_job_clock() {
+    // An agent on a Sprite could not run `cargo test` in a checkout: one
+    // call ends after its clock, and its process group dies with it (ADR
+    // `jobs-run-on-the-host`).
     let work = tempfile::tempdir().unwrap();
-    let error = crate::sandbox::job_runtime(
-        &config(work.path(), RunLimits::default()),
-        &RunLimits::default(),
-        1,
-    )
-    .unwrap_err();
-    assert!(error.to_string().contains("no jobs"), "{error}");
+    let settings = config(work.path(), RunLimits::default());
+    let calls = crate::sandbox::runtime(&settings, &[]).unwrap();
+    // `HOME` stands in for a secret that the config names.
+    let jobs =
+        crate::sandbox::job_runtime(&settings, &[String::from("HOME")], &RunLimits::default(), 1)
+            .unwrap();
+    let clock = jobs.policy().max_limits.wall_clock_ms;
+    assert_eq!(clock, crate::sandbox::JOB_LIMITS.wall_clock_ms);
+    assert!(clock > calls.policy().max_limits.wall_clock_ms);
+    let out = jobs
+        .run(
+            &SandboxRequest::new(
+                "sh",
+                "mkdir -p target && echo built > target/mark && pwd -P && echo ${HOME-hidden}",
+            ),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, RunStatus::Exited { code: 0 }, "{out:?}");
+    let work_dir = work.path().canonicalize().unwrap();
+    assert_eq!(
+        out.stdout,
+        format!("{}\nhidden\n", work_dir.display()),
+        "{out:?}"
+    );
+    // The build output stays in the work folder for the next job.
+    let kept = std::fs::read_to_string(work.path().join("target/mark")).unwrap();
+    assert_eq!(kept, "built\n");
 }
 
 #[tokio::test]

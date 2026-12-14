@@ -80,8 +80,10 @@ of `lg`, behind the `host-code` feature:
 
 The config refuses what the host cannot keep: `network = false`, `approve =
 "local"` (it hides nothing), `files`, `read_only` and `toolchains` (the
-host `PATH` already has them), `[scripts]` (a tick would run code as the
-owner) and `[jobs]` (a job outlives its turn as the owner).
+host `PATH` already has them) and `[scripts]` (a tick would run code as
+the owner). It refused `[jobs]` too, until
+[ADR: Jobs run on the host](jobs-run-on-the-host.md) let a job run there
+under the approval of `run_code`.
 
 **A `run_code` tool of its own for the host.** The engine tool says that
 each call starts clean in an isolated sandbox, cuts each stream to 2000

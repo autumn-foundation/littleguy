@@ -29,7 +29,7 @@ The gates on the day of this ADR:
 | `open_pr` tick cap | zerg base config (3) | Draft PRs a day on ticks | Gone. A project that is on opens PRs. An owner may still set `[permissions.caps] open_pr` |
 | `[sandbox] backend` | lg config | Where code runs: `firecracker`, `process`, `host` | A fact of the agent, not a permission. The view shows it |
 | `[sandbox] approve` | lg config | When an attended `run_code` waits | The attended answer for `code` |
-| host backend refuses `[jobs]`, `[scripts]` | lg config, zerg#190 | No code outlives its turn as the owner | Unchanged config rule. A boundary |
+| host backend refuses `[scripts]` | lg config, zerg#190 | No tick runs code as the owner | Unchanged config rule. A boundary. `[jobs]` runs there since ADR `jobs-run-on-the-host` |
 | `[skills.vet]`, accept by naming flags | lg | A drafted skill is checked before it is offered | A quality gate on a proposal, not a permission. Unchanged |
 | Skill evals gate | lg | A skill must beat no skill | A quality gate. Unchanged |
 | `[memory] outside` hold | lg | A memory write after outside text waits | The `notes` row: "asks after outside text". Unchanged |
@@ -127,7 +127,7 @@ These guards stay, because each one bounds harm, not count: loop
 detection on identical repeats (engine LoopGuard), the spend pages, the
 fleet quota for raising agents, the daily trial budget of the skill evals
 (model spend), Mark's approval of a retire or a destroy, the git ref
-guard, token sealing and the host backend refusing jobs and scripts.
+guard, token sealing and the host backend refusing scripts.
 
 The board server's own flood bounds go the same way: 10 threads, 60
 replies and 120 votes an hour, and 3 new boards a day, for every author.

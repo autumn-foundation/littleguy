@@ -138,6 +138,8 @@ mod skill_vet;
 #[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
+#[cfg(feature = "stale-notes")]
+mod stale_notes;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;

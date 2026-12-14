@@ -84,8 +84,9 @@ impl Tally {
 /// The signature of a failure whose output names no panic.
 const NO_PANIC: &str = "(no panic in the output)";
 
-/// The signature of a binary that ended without the summary of libtest:
-/// a crash, an abort or a signal.
+/// The signature of a failed run of a binary that ended without the
+/// summary of libtest: a custom harness that failed, a crash, an abort or
+/// a signal.
 const CRASH: &str = "(the binary ended with no test summary)";
 
 /// The test binaries in the JSON lines of `cargo test --no-run
@@ -170,6 +171,20 @@ fn panic_place(line: &str) -> Option<String> {
 /// Whether the output of one run holds the summary line of libtest.
 fn has_summary(output: &str) -> bool {
     output.lines().any(|line| line.starts_with("test result: "))
+}
+
+/// The verdict of a whole binary whose output has no libtest summary: a
+/// custom harness (`harness = false`), or a binary that crashed. Each run
+/// of it counts, a pass too, so its rate covers every run. A binary with a
+/// summary has its verdicts per test instead.
+fn binary_verdict(success: bool, summary: bool) -> Option<Verdict> {
+    if summary {
+        None
+    } else if success {
+        Some(Verdict::Passed)
+    } else {
+        Some(Verdict::Failed(Some(CRASH.to_string())))
+    }
 }
 
 /// Adds the verdicts of run `seed` of `binary` to `tallies`.
@@ -259,11 +274,8 @@ fn run_once(
     }
     let captured = command.capture()?;
     let mut verdicts = parse_run(captured.stdout());
-    if !captured.success() && !has_summary(captured.stdout()) {
-        verdicts.insert(
-            String::from("(binary)"),
-            Verdict::Failed(Some(CRASH.to_string())),
-        );
+    if let Some(verdict) = binary_verdict(captured.success(), has_summary(captured.stdout())) {
+        verdicts.insert(String::from("(binary)"), verdict);
     }
     if verdicts.values().any(|v| matches!(v, Verdict::Failed(_))) {
         let name = format!("{}-run{seed}.log", binary.name.replace('/', "-"));
@@ -426,6 +438,27 @@ thread 'a::two' panicked at src/two.rs:7:9:
                 executable: PathBuf::from("/t/deps/lg-1"),
                 dir: PathBuf::from("/r/crates/littleguy"),
             }]
+        );
+    }
+
+    #[test]
+    fn each_run_of_a_custom_harness_counts_a_pass_too() {
+        let mut tallies = BTreeMap::new();
+        for (seed, success) in [(1, true), (2, false), (3, true)] {
+            let mut verdicts = BTreeMap::new();
+            if let Some(verdict) = binary_verdict(success, false) {
+                verdicts.insert(String::from("(binary)"), verdict);
+            }
+            record(&mut tallies, "tools/mcp_stdio", seed, &verdicts);
+        }
+        assert_eq!(binary_verdict(true, true), None);
+        assert_eq!(binary_verdict(false, true), None);
+        let text = report(&tallies, 3, false);
+        assert!(
+            text.contains(&format!(
+                "flaky 1/3 tools/mcp_stdio::(binary)\n    {CRASH} (runs 2)\n"
+            )),
+            "{text}"
         );
     }
 

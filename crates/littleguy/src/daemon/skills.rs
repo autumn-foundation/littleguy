@@ -324,18 +324,14 @@ impl Daemon {
             .into_iter()
             .filter(|skill| name.is_none_or(|name| name == skill.name))
             .map(|skill| {
-                let subject = crate::skill_vet::Subject::of_skill(
-                    &skill.name,
-                    &skill.description,
-                    &skill.body,
-                );
-                (
+                let subject = kept_skill_subject(&stores, &skill)?;
+                Ok((
                     littleguy_stores::skill_vets::SKILL_DRY_RUN,
                     skill.name,
                     subject,
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         #[cfg(feature = "scripts")]
         let (scripted, unread) = match self.kit.scripts.as_deref() {
             Some(scripts) => scripts.kept_subjects(name)?,
@@ -1116,6 +1112,32 @@ fn eval_gate(
     })
 }
 
+/// The subject of a dry-run vet of the kept `skill`: its kept text, with
+/// the declared use of its accepted draft for a skill of the assistant or
+/// the council. That use names its trigger and its null hypothesis, which
+/// the kept text drops, so a vet without it would flag a justified op.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn kept_skill_subject(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<crate::skill_vet::Subject> {
+    let kept = crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
+    let drafted = matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    );
+    if drafted && let Some(draft) = stores.accepted_skill_draft(&skill.name)? {
+        return Ok(crate::skill_vet::Subject {
+            declared_use: crate::skill_vet::Subject::of_draft(&draft).declared_use,
+            text: kept.text,
+        });
+    }
+    Ok(kept)
+}
+
 /// The vet of the kept text of `skill`: the vet of its own digest, or,
 /// for a skill of the assistant or the council, the vet of its accepted
 /// draft. A draft declares more in its use, and an accept fills the
@@ -1481,6 +1503,45 @@ mod tests {
         assert_eq!(kept(ASSISTANT_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(COUNCIL_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(OWNER_AUTHOR), None);
+    }
+
+    /// The dry run of a kept skill of the assistant reads the declared use
+    /// of its accepted draft, and the kept text as it is now.
+    #[test]
+    fn a_dry_run_keeps_the_declared_use_of_the_accepted_draft() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let evals = littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: "I shipped by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 1)
+            .unwrap();
+        assert!(stores.accept_skill_draft(draft, 2).unwrap());
+        let subject = |author: &str| {
+            let skill = skills::Skill {
+                name: String::from("deploy"),
+                description: String::from("Ship."),
+                body: String::from("1. Build.\n2. Push."),
+                author: Some(author.to_owned()),
+                category: None,
+                path: PathBuf::from("deploy/SKILL.md"),
+            };
+            kept_skill_subject(&stores, &skill).unwrap()
+        };
+        let drafted = subject(ASSISTANT_AUTHOR);
+        assert!(
+            drafted
+                .declared_use
+                .ends_with("Before it: I shipped by hand.")
+        );
+        assert!(
+            drafted.text.ends_with("2. Push."),
+            "the kept text is the one vetted"
+        );
+        let owned = subject(OWNER_AUTHOR);
+        assert_eq!(owned.declared_use, "Skill deploy: Ship.");
+        assert_eq!(owned.text, drafted.text);
     }
 
     /// A shelf of `count` skills named `s0`, `s1`, and so on.

@@ -378,6 +378,7 @@ impl Kit {
     #[cfg(feature = "skills")]
     fn share_skill_context(&self, config: &Config) {
         self.skills_dir.set_consolidate(config.skills.consolidate);
+        self.skills_dir.set_mode(config.skills.mode);
         #[cfg(feature = "self-debug")]
         {
             let traces = std::sync::Arc::clone(self.live.traces());

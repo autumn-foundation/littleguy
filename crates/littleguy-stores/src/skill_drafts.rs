@@ -45,6 +45,9 @@ pub struct SkillDraft {
     /// For a merge, the kept skills that it absorbs and its evidence as
     /// JSON, or empty.
     pub merge_of: String,
+    /// [`INVARIANT`] or [`PROCEDURE`], or empty for a draft that did not
+    /// say (ADR `a-metaskill-writes-the-skill`).
+    pub scope: String,
 }
 
 /// The structure of a draft (ADR `skills-consolidate-before-accept`).
@@ -60,7 +63,16 @@ pub struct DraftShape<'a> {
     pub proposed_name: &'a str,
     /// For a merge, the kept skills that it absorbs as JSON, or empty.
     pub merge_of: &'a str,
+    /// [`INVARIANT`] or [`PROCEDURE`], or empty when the draft did not say
+    /// (ADR `a-metaskill-writes-the-skill`).
+    pub scope: &'a str,
 }
+
+/// The scope of a skill that holds for every task of the agent.
+pub const INVARIANT: &str = "invariant";
+
+/// The scope of a skill that gives the steps of a kind of task.
+pub const PROCEDURE: &str = "procedure";
 
 impl DraftShape<'static> {
     /// No structure: a draft from an owner, a test or an old build.
@@ -70,6 +82,7 @@ impl DraftShape<'static> {
         variant_of: "",
         proposed_name: "",
         merge_of: "",
+        scope: "",
     };
 }
 
@@ -86,7 +99,7 @@ pub struct KeptRecord {
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
 const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
-                             record, trace, variant_of, proposed_name, merge_of";
+                             record, trace, variant_of, proposed_name, merge_of, scope";
 
 /// Reads a draft from a row of [`DRAFT_COLUMNS`].
 fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
@@ -103,6 +116,7 @@ fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
         variant_of: row.get(9)?,
         proposed_name: row.get(10)?,
         merge_of: row.get(11)?,
+        scope: row.get(12)?,
     })
 }
 
@@ -217,7 +231,8 @@ impl SqliteStores {
                 tx.execute(
                     "UPDATE skill_drafts SET description = ?1, body = ?2, created_ms = ?3, \
                      key = ?4, null_hypothesis = ?6, evals = ?7, record = ?8, trace = ?9, \
-                     variant_of = ?10, proposed_name = ?11, merge_of = ?12 WHERE id = ?5",
+                     variant_of = ?10, proposed_name = ?11, merge_of = ?12, scope = ?13 \
+                     WHERE id = ?5",
                     params![
                         description,
                         body,
@@ -230,7 +245,8 @@ impl SqliteStores {
                         shape.trace,
                         shape.variant_of,
                         shape.proposed_name,
-                        shape.merge_of
+                        shape.merge_of,
+                        shape.scope
                     ],
                 )?;
                 crate::skill_evals::queue_draft_run(tx, id, name, evals.evals, now_ms)?;
@@ -257,8 +273,8 @@ impl SqliteStores {
             tx.execute(
                 "INSERT INTO skill_drafts \
                  (name, description, body, created_ms, key, null_hypothesis, evals, \
-                 record, trace, variant_of, proposed_name, merge_of) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 record, trace, variant_of, proposed_name, merge_of, scope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     name,
                     description,
@@ -271,13 +287,35 @@ impl SqliteStores {
                     shape.trace,
                     shape.variant_of,
                     shape.proposed_name,
-                    shape.merge_of
+                    shape.merge_of,
+                    shape.scope
                 ],
             )?;
             let id = tx.last_insert_rowid();
             crate::skill_evals::queue_draft_run(tx, id, name, evals.evals, now_ms)?;
             Ok(Ok(id))
         })?
+    }
+
+    /// The scope of each kept skill whose accepted draft said one, by
+    /// name: the scope of its newest accepted draft (ADR
+    /// `a-metaskill-writes-the-skill`). A skill that the owner added, or
+    /// that came before the scope, has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_scopes(&self) -> Result<Vec<(String, String)>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT d.name, d.scope FROM skill_drafts d \
+                 WHERE d.status = 'accepted' AND d.scope <> '' AND d.id = \
+                 (SELECT MAX(x.id) FROM skill_drafts x \
+                  WHERE x.status = 'accepted' AND x.name = d.name) ORDER BY d.name",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// The drafts that wait, oldest first.
@@ -310,7 +348,7 @@ impl SqliteStores {
                          WHERE id = ?1 AND status IN ('draft', 'no_gain')"
                     ),
                     params![id],
-                    |row| Ok((draft_of(row)?, row.get(12)?)),
+                    |row| Ok((draft_of(row)?, row.get(13)?)),
                 )
                 .optional()?)
         })
@@ -636,6 +674,7 @@ mod tests {
             variant_of,
             proposed_name: proposed,
             merge_of: "",
+            scope: "",
         }
     }
 
@@ -663,6 +702,40 @@ mod tests {
         assert_eq!(kept[0].record, "{\"r\":1}");
         assert!(stores.forget_skill_record("deploy").unwrap());
         assert_eq!(stores.skill_records().unwrap(), Vec::<KeptRecord>::new());
+    }
+
+    /// ADR `a-metaskill-writes-the-skill`, step 4: the scope of a name is
+    /// the scope of its newest accepted draft, and a draft with none says
+    /// nothing.
+    #[test]
+    fn the_scope_of_a_skill_is_its_newest_accepted_draft() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let add = |key: &str, name: &str, scope: &'static str, at: i64| {
+            let id = stores
+                .add_shaped_skill_draft(
+                    key,
+                    name,
+                    "Ship the site.",
+                    "1. Build.",
+                    DraftEvals::NONE,
+                    DraftShape {
+                        scope,
+                        ..shape("{}", "", "")
+                    },
+                    at,
+                )
+                .unwrap();
+            assert!(stores.accept_skill_draft(id, at).unwrap());
+        };
+        add("k1", "deploy", PROCEDURE, 1);
+        add("k2", "deploy", INVARIANT, 2);
+        add("k3", "tone", PROCEDURE, 3);
+        add("k4", "tone", "", 4);
+        add("k5", "plain", "", 5);
+        assert_eq!(
+            stores.skill_scopes().unwrap(),
+            vec![(String::from("deploy"), String::from(INVARIANT))]
+        );
     }
 
     #[test]

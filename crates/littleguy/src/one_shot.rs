@@ -77,6 +77,12 @@ pub struct RunArgs {
     #[cfg(feature = "skills")]
     #[arg(long)]
     pub task_skill: bool,
+    /// Keep the shelf of skills and write no task skill, whatever the mode
+    /// of the agent. The shelf arm of a comparison of the skill modes uses
+    /// it (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[arg(long, conflicts_with = "task_skill")]
+    pub shelf: bool,
     /// Run the task under this overlay JSON file, with the skills of the
     /// skills folder. A trial of the prompt optimizer uses it (ADR
     /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
@@ -240,6 +246,8 @@ fn apply_flags(config: &mut Config, args: &RunArgs) {
     #[cfg(feature = "skills")]
     if args.task_skill {
         config.skills.mode = littleguy_core::config::SkillMode::Metaskill;
+    } else if args.shelf {
+        config.skills.mode = littleguy_core::config::SkillMode::Shelf;
     }
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);

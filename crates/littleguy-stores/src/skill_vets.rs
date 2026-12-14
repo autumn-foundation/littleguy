@@ -446,7 +446,9 @@ impl SqliteStores {
 }
 
 /// Inserts `vet` in `tx` and returns its number. The log keeps the newest
-/// [`MAX_VETS`], and every vet of a draft that still waits.
+/// [`MAX_VETS`], and every vet of a draft that still waits. The dry-run
+/// rows stand outside that budget: they never count in it, and the prune
+/// never deletes one. A dry run keeps one row per kept item instead.
 fn insert_vet(tx: &rusqlite::Transaction<'_>, vet: &NewVet<'_>) -> Result<i64, crate::Failure> {
     let usage = vet.usage;
     tx.execute(
@@ -472,12 +474,13 @@ fn insert_vet(tx: &rusqlite::Transaction<'_>, vet: &NewVet<'_>) -> Result<i64, c
     let id = tx.last_insert_rowid();
     tx.execute(
         "DELETE FROM skill_vets WHERE id <= (SELECT id FROM skill_vets \
-         ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+         WHERE subject NOT IN (?2, ?3) ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+         AND subject NOT IN (?2, ?3) \
          AND NOT EXISTS (SELECT 1 FROM skill_drafts d WHERE d.id = skill_vets.draft \
            AND skill_vets.subject = 'skill' AND d.status IN ('draft', 'no_gain')) \
          AND NOT EXISTS (SELECT 1 FROM script_drafts s WHERE s.id = skill_vets.draft \
            AND skill_vets.subject = 'script' AND s.status = 'draft')",
-        params![MAX_VETS],
+        params![MAX_VETS, SKILL_DRY_RUN, SCRIPT_DRY_RUN],
     )?;
     Ok(id)
 }

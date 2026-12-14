@@ -224,11 +224,17 @@ fn char_or_lifetime_end(bytes: &[u8], at: usize) -> usize {
 }
 
 /// The byte after the word or number that starts at `at`.
+///
+/// Any char past ASCII that is not whitespace continues a word, so a
+/// combining mark stays in its identifier. A word always holds at least
+/// its first char, so each step of the lexer moves on.
 fn word_end(source: &str, at: usize) -> usize {
-    source[at..]
+    let word = |c: char| c == '_' || c.is_alphanumeric() || (!c.is_ascii() && !c.is_whitespace());
+    let first = source[at..].chars().next().map_or(1, char::len_utf8);
+    source[at + first..]
         .char_indices()
-        .find(|&(_, c)| !(c == '_' || c.is_alphanumeric()))
-        .map_or(source.len(), |(end, _)| at + end)
+        .find(|&(_, c)| !word(c))
+        .map_or(source.len(), |(end, _)| at + first + end)
 }
 
 /// One copy of a clone class: a span of lines in one file.
@@ -550,6 +556,20 @@ mod tests {
             file("c.rs", "c d e"),
         ];
         assert_eq!(detect(&files, 3), Vec::new());
+    }
+
+    #[test]
+    fn the_tokenizer_moves_past_each_char_past_ascii() {
+        // A combining mark continues the identifier before it.
+        assert_eq!(
+            texts("let cafe\u{301} = 1;"),
+            ["let", "cafe\u{301}", "=", "1", ";"]
+        );
+        // A lone mark or symbol is a token of its own, never a stall.
+        assert_eq!(
+            texts("a \u{301} \u{2192} b"),
+            ["a", "\u{301}", "\u{2192}", "b"]
+        );
     }
 
     #[test]

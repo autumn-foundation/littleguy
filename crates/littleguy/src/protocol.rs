@@ -937,6 +937,43 @@ pub struct MetaskillEntry {
     pub sections: Vec<String>,
     /// The most characters in one section.
     pub max_section_chars: usize,
+    /// The mode of `[skills]`: `shelf`, or `metaskill` when the metaskill
+    /// writes a skill for each task.
+    #[serde(default = "shelf_mode")]
+    pub mode: String,
+    /// The newest task skills that the metaskill wrote, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_skills: Vec<TaskSkillEntry>,
+}
+
+/// The mode of a metaskill entry from a daemon that sends none.
+fn shelf_mode() -> String {
+    String::from("shelf")
+}
+
+/// One task skill that the metaskill wrote (ADR
+/// `a-metaskill-writes-the-skill`). It was read in one turn and dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSkillEntry {
+    /// Its number.
+    pub id: i64,
+    /// `gate` when the gate asked for it, `tool` when the assistant did.
+    pub source: String,
+    /// The digest of the metaskill that wrote it.
+    pub metaskill: String,
+    /// The text of the skill.
+    pub text: String,
+    /// The outcome of its turn: `answered`, `no_answer`, `waiting` or
+    /// `failed`. `None` until the turn ends, and for a tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The model that wrote it.
+    pub model: String,
+    /// The cost of the call in micro dollars, or `None` with no price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_micros: Option<u64>,
+    /// When it was written, in Unix milliseconds.
+    pub at_ms: i64,
 }
 
 /// The dry-run vet of one kept skill or script.

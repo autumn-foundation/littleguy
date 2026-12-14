@@ -84,6 +84,8 @@ pub mod skill_evals;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
+#[cfg(feature = "skills")]
+pub mod task_skills;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
@@ -96,7 +98,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -264,6 +266,20 @@ CREATE TABLE IF NOT EXISTS skill_vets (
     cost_usd_micros INTEGER,
     at_ms           INTEGER NOT NULL,
     owner           TEXT
+);
+CREATE TABLE IF NOT EXISTS task_skills (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source          TEXT NOT NULL,
+    task_digest     TEXT NOT NULL,
+    metaskill       TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    outcome         TEXT,
+    model           TEXT NOT NULL,
+    input_tokens    INTEGER,
+    output_tokens   INTEGER,
+    cost_usd_micros INTEGER,
+    at_ms           INTEGER NOT NULL,
+    key             TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS vet_queue (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -548,6 +564,8 @@ CREATE INDEX IF NOT EXISTS skill_vets_draft ON skill_vets (subject, draft, id);
 CREATE INDEX IF NOT EXISTS skill_vets_at ON skill_vets (at_ms);
 CREATE INDEX IF NOT EXISTS skill_vets_name ON skill_vets (subject, name, id);
 CREATE INDEX IF NOT EXISTS vet_queue_name ON vet_queue (subject, name);
+CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
+CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
@@ -596,7 +614,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 35] = [
+const TABLES: [&str; 36] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -616,6 +634,7 @@ const TABLES: [&str; 35] = [
     "skill_merge_declines",
     "skill_vets",
     "vet_queue",
+    "task_skills",
     "tick_log",
     "council_marks",
     "council_log",

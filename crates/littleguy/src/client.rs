@@ -665,18 +665,34 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
         "the file is refused, so the starting text counts"
     };
     let version: String = metaskill.digest.chars().take(12).collect();
-    format!("metaskill · {source} · version {version}")
+    format!(
+        "metaskill · {source} · version {version} · mode {}",
+        metaskill.mode
+    )
 }
 
 /// The metaskill, its version line first, and each problem of a refused
 /// file last.
 fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    use std::fmt::Write as _;
     let mut out = metaskill_line(metaskill);
     out.push_str("\n\n");
     out.push_str(metaskill.text.trim_end());
     for problem in &metaskill.problems {
         out.push_str("\nproblem: ");
         out.push_str(problem);
+    }
+    for skill in &metaskill.task_skills {
+        let version: String = skill.metaskill.chars().take(12).collect();
+        let _ = write!(
+            out,
+            "\n\ntask skill #{} · {} · {} · version {version} · {}\n{}",
+            skill.id,
+            skill.source,
+            skill.outcome.as_deref().unwrap_or("no outcome"),
+            skill.model,
+            skill.text.trim_end()
+        );
     }
     out
 }
@@ -1428,7 +1444,7 @@ mod tests {
         let (text, ok) = render(&response);
         assert!(ok);
         assert!(
-            text.ends_with("metaskill · the starting text · version 0123456789ab"),
+            text.ends_with("metaskill · the starting text · version 0123456789ab · mode shelf"),
             "{text}"
         );
         let refused: Response = serde_json::from_value(serde_json::json!({
@@ -1440,9 +1456,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             render(&refused).0,
-            "metaskill · the file is refused, so the starting text counts · version d\n\n\
+            "metaskill · the file is refused, so the starting text counts · version d · mode shelf\n\n\
              ## Read\n\
              problem: the section \"Read\" is empty"
+        );
+        let written: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500, "mode": "metaskill",
+                          "task_skills": [{"id": 2, "source": "tool", "metaskill": "d",
+                                           "text": "1. Do.\n", "model": "m", "at_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&written)
+                .0
+                .ends_with("mode metaskill\n\n## Read\n\ntask skill #2 · tool · no outcome · version d · m\n1. Do."),
+            "{}",
+            render(&written).0
         );
     }
 

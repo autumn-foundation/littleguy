@@ -115,6 +115,22 @@ pub struct Routed {
     pub named: Vec<usize>,
     /// The routing fingerprint, or [`NO_GATE`].
     pub fingerprint: String,
+    /// Whether the gate said that the message is a task with steps (ADR
+    /// `a-metaskill-writes-the-skill`). It is `false` when it was not
+    /// asked.
+    pub procedure: bool,
+}
+
+impl Routed {
+    /// Whether the line names a skill. A named kept skill wins over a task
+    /// skill.
+    #[must_use]
+    pub fn names_a_skill(&self) -> bool {
+        self.named
+            .iter()
+            .filter_map(|&at| self.scored.get(at))
+            .any(|(piece, _)| piece.kind == Kind::Skill)
+    }
 }
 
 impl Routed {
@@ -128,18 +144,26 @@ impl Routed {
     }
 }
 
-/// Asks `gate` about `text`. A gate that fails or runs past the timeout of
-/// `config` names nothing.
+/// Asks `gate` about `text`. With `procedure`, it also asks whether the
+/// message is a task with steps, when the gate asks coarse questions. A
+/// gate that fails or runs past the timeout of `config` names nothing.
 pub async fn route(
     gate: &dyn Gate,
     config: &GateConfig,
     text: &str,
     questions: Vec<Question>,
+    procedure: bool,
 ) -> Routed {
-    if questions.is_empty() {
+    // A gate that answers no coarse question cannot judge a task, and the
+    // words gate answers every need with a sure yes.
+    let procedure = procedure && gate.coarse();
+    if questions.is_empty() && !procedure {
         return Routed::none();
     }
-    let asks = gate::asks(&questions, gate.coarse());
+    let mut asks = gate::asks(&questions, gate.coarse());
+    if procedure {
+        asks.push(gate::Ask::Need(Kind::Procedure));
+    }
     let answered = tokio::time::timeout(config.timeout, gate.ask(text, &asks, &questions)).await;
     let answers = match answered {
         Ok(Ok(answers)) if answers.scores.len() == asks.len() => answers,
@@ -169,6 +193,7 @@ pub async fn route(
         at_least: config.at_least,
     };
     let named = gate::choose(&questions, &asks, &answers.scores, limits);
+    let procedure = gate::needs(Kind::Procedure, &asks, &answers.scores, config.threshold);
     let line = gate::line(&named.iter().map(|&at| &questions[at]).collect::<Vec<_>>());
     let fingerprint = fingerprint(gate.name(), &answers.model, config, &questions);
     let scored = questions
@@ -188,6 +213,7 @@ pub async fn route(
         scored,
         named,
         fingerprint,
+        procedure,
     }
 }
 

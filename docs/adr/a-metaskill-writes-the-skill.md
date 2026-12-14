@@ -197,5 +197,52 @@ Step 1, the metaskill file (2026-12-14):
   that the owner sent. `lg skills metaskill` prints it, and
   `lg skills metaskill --write FILE` writes it.
 
-Left for step 2: `write_task_skill`, the `procedure` need kind of the
-gate, and the `task_skills` table.
+Step 2, task skills (2026-12-14):
+
+- `[skills] mode` comes in this step, not in step 4, so task skills are
+  off until the owner sets `mode = "metaskill"`. Each task skill is one
+  more model call, and the default stays `shelf` as decided above. The
+  `scope` rule and `compare_skill_modes` stay in step 4.
+- `Kind::Procedure` is a need with no pieces. With `mode = "metaskill"`,
+  the gate asks it last: "Is this message a task with several steps, one
+  that a written procedure would help the assistant to do well?" Only a
+  gate that asks coarse questions asks it. The words gate answers every
+  need with a sure yes, so it never asks. A yes, with no kept skill in the
+  gate line, writes a task skill before the op.
+- `write_task_skill` (`Internal`) is offered when no gate can ask: no
+  `[gate]`, the words backend, or a Jev gate with no key. Its answer is the
+  skill, inside the turn.
+- One call of the model of the assistant writes the skill. It reads the
+  metaskill in use, the task, the name and first sentence of each tool of
+  the run, and the names of the kept skills. It never reads the
+  transcript or an earlier task skill.
+- The block goes under the gate line, between `[littleguy task skill]`
+  and `[/littleguy task skill]`. `littleguy_core::task_skill` cuts the
+  text at 6,000 characters and drops any end line inside it, and
+  `clock::unstamped` takes the block off for the pages and the answer
+  lookup.
+- The engine keeps the block in its history. So a model wrapper,
+  `task_skill::wrap`, drops it from each request once its message ends:
+  the block at the head of a user message goes, and each result of
+  `write_task_skill` becomes a short note. The clock and gate lines stay.
+  The message ends at the last answer with no tool call, as for the mask
+  of old results, so the requests of one op keep one prefix. The wrapper
+  sits outside the lens of the tool catalog, so it reads the real name of
+  a call that went through `execute_tool`. The wrapper
+  runs in each mode, so a switch back to `shelf` drops what the history
+  still holds.
+- `task_skills` (schema 27) keeps the key of the call or the op, the
+  source (`gate` or `tool`), the task digest, the metaskill digest, the
+  text, the model and the usage. A retry with the same key reads the row
+  and calls no model. After the op, each row of the op gets its outcome:
+  `answered`, `no_answer`, `waiting` or `failed`. A row of the op is its
+  gate row, or a call of its run: a call key starts with the run id. The
+  op notes the newest row after the ticks that ran first. So a tick before
+  or after the op leaves its rows empty.
+  The log keeps the newest 1,000 rows.
+- The Spend answer shows the calls as "(task skills)". The metaskill item
+  of the Skills tab, and `lg skills metaskill`, show the mode and the
+  newest 10 task skills with their outcome and version.
+
+Left for step 3: `propose_metaskill_edit` and the `metaskill_gate`
+kernel.

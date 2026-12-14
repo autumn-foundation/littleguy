@@ -89,6 +89,9 @@ const NO_PANIC: &str = "(no panic in the output)";
 /// a signal.
 const CRASH: &str = "(the binary ended with no test summary)";
 
+/// The signature of a failed run of a binary in which no test failed.
+const UNEXPLAINED: &str = "(the binary failed, and no test of it did)";
+
 /// The test binaries in the JSON lines of `cargo test --no-run
 /// --message-format=json`, in the order of the build.
 ///
@@ -174,12 +177,16 @@ fn has_summary(output: &str) -> bool {
 }
 
 /// The verdict of a whole run of a binary, kept under `(binary)` beside
-/// the verdicts per test. A run with no libtest summary that failed is a
-/// crash, or a failed custom harness (`harness = false`). Every other run
-/// passes, so the rate of a crash counts every run.
-fn binary_verdict(success: bool, summary: bool) -> Verdict {
-    if success || summary {
+/// the verdicts per test. A run that failed with no libtest summary is a
+/// crash, or a failed custom harness (`harness = false`). A run that failed
+/// while no test of it failed is unexplained, and fails too, so a failed
+/// exit never reads as a pass. Every other run passes, so the rate of a
+/// crash counts every run.
+fn binary_verdict(success: bool, summary: bool, a_test_failed: bool) -> Verdict {
+    if success || a_test_failed {
         Verdict::Passed
+    } else if summary {
+        Verdict::Failed(Some(UNEXPLAINED.to_string()))
     } else {
         Verdict::Failed(Some(CRASH.to_string()))
     }
@@ -260,6 +267,9 @@ fn run_once(
         .dir(&binary.dir)
         .env("LG_SQL_STRICT", "1")
         .env("CARGO_MANIFEST_DIR", &binary.dir)
+        // Under no-capture, libtest prints the name of a test before its
+        // output, and a panic splits the name from its verdict.
+        .env_remove("RUST_TEST_NOCAPTURE")
         .stderr_to_stdout();
     if let Some(filter) = &args.filter {
         command = command.arg(filter);
@@ -272,9 +282,14 @@ fn run_once(
     }
     let captured = command.capture()?;
     let mut verdicts = parse_run(captured.stdout());
+    let a_test_failed = verdicts.values().any(|v| matches!(v, Verdict::Failed(_)));
     verdicts.insert(
         String::from("(binary)"),
-        binary_verdict(captured.success(), has_summary(captured.stdout())),
+        binary_verdict(
+            captured.success(),
+            has_summary(captured.stdout()),
+            a_test_failed,
+        ),
     );
     if verdicts.values().any(|v| matches!(v, Verdict::Failed(_))) {
         let name = format!("{}-run{seed}.log", binary.name.replace('/', "-"));
@@ -448,15 +463,26 @@ thread 'a::two' panicked at src/two.rs:7:9:
         let runs = [(1, true, false), (2, false, false), (3, true, false)];
         for (seed, success, summary) in runs {
             let mut verdicts = BTreeMap::new();
-            verdicts.insert(String::from("(binary)"), binary_verdict(success, summary));
+            verdicts.insert(
+                String::from("(binary)"),
+                binary_verdict(success, summary, false),
+            );
             record(&mut tallies, "tools/mcp_stdio", seed, &verdicts);
         }
         let runs = [(1, true, true), (2, false, false), (3, false, true)];
         for (seed, success, summary) in runs {
             let mut verdicts = BTreeMap::new();
-            verdicts.insert(String::from("(binary)"), binary_verdict(success, summary));
+            verdicts.insert(
+                String::from("(binary)"),
+                binary_verdict(success, summary, !success && summary),
+            );
             record(&mut tallies, "littleguy/lg", seed, &verdicts);
         }
+        assert_eq!(binary_verdict(false, true, true), Verdict::Passed);
+        assert_eq!(
+            binary_verdict(false, true, false),
+            Verdict::Failed(Some(UNEXPLAINED.to_string()))
+        );
         let text = report(&tallies, 3, false);
         for binary in ["tools/mcp_stdio", "littleguy/lg"] {
             assert!(

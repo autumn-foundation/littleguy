@@ -519,6 +519,19 @@ impl SqliteStores {
         })
     }
 
+    /// Whether a heartbeat at `now_ms` has work: a goal is due, or, with
+    /// `research`, an idea is open. This is the precheck of each heartbeat,
+    /// so it runs at every tick of an idle daemon.
+    ///
+    /// A failed read of the due goals answers `true`, so the tick runs and
+    /// says why.
+    #[must_use]
+    pub fn heartbeat_has_work(&self, now_ms: i64, research: bool) -> bool {
+        let due = self.due_goals(now_ms).map(|due| !due.is_empty());
+        let ideas = || self.plans().is_ok_and(|plans| !plans.ideas.is_empty());
+        due.unwrap_or(true) || (research && ideas())
+    }
+
     /// The active and proposed goals, the open ideas and the newest
     /// answered ones, each with its newest notes.
     ///

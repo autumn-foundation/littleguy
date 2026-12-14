@@ -28,6 +28,13 @@
 //! Each integration is a cargo feature ([`features`]). A config that needs
 //! a feature that this build leaves out fails at start.
 
+// The allocator of each `lg` process (ADR `lg-allocates-with-mimalloc`).
+// Valgrind tools that replace malloc, such as DHAT and memcheck, see no
+// call of it. `cargo xtask profile` builds those runs without the feature.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "ahead-ics")]
 mod ahead_ics;
 mod approvals;

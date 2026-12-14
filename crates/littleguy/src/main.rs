@@ -780,9 +780,30 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
         println!("draft {id} still waits");
         return Ok(false);
     }
+    // A flagged draft needs each flag named (ADR
+    // `a-skill-is-vetted-for-its-use`).
+    let flags = found
+        .vet
+        .as_ref()
+        .map(|vet| vet.flags.clone())
+        .unwrap_or_default();
+    if !flags.is_empty() {
+        print!(
+            "The vet flagged {}. Type `accept flagged` to accept it all the same: ",
+            flags.join(", ")
+        );
+        std::io::Write::flush(&mut std::io::stdout())?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim() != "accept flagged" {
+            println!("draft {id} still waits");
+            return Ok(false);
+        }
+    }
     let request = Request::AcceptScript {
         id,
         digest: found.digest.clone(),
+        clear_flags: flags,
     };
     ask(socket, &request).await
 }

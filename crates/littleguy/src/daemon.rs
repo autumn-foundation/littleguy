@@ -1923,6 +1923,7 @@ impl Daemon {
             | Request::Diary { .. }
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
+            | Request::BriefWait { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -4937,6 +4938,8 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+#[cfg(feature = "brief-wait")]
+mod brief_wait;
 mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
@@ -9617,6 +9620,33 @@ mod tests {
         assert_eq!(heartbeat, None, "the config has no heartbeat");
         assert!(matches!(
             daemon.handle_request(UID + 1, rhythm).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "brief-wait")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_how_long_the_brief_waited_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let wait = Request::BriefWait { days: Some(3) };
+        let Response::BriefWait {
+            days,
+            partial,
+            brief,
+            wait: found,
+            ..
+        } = daemon.handle_request(UID, wait.clone()).await
+        else {
+            panic!("no brief wait");
+        };
+        assert_eq!(days, 3);
+        assert!(!partial);
+        assert_eq!(brief, None, "the config has no brief");
+        assert_eq!(found.mornings, Vec::new());
+        assert!(matches!(
+            daemon.handle_request(UID + 1, wait).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

@@ -285,6 +285,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::rhythm::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show how long the morning brief waited each day before you first
+    /// wrote, and the `[brief] schedule` line that has it ready a quarter
+    /// hour before you (ADR `the-brief-meets-the-owner`).
+    BriefWait {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::brief_wait::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -2701,6 +2709,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
+        Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2841,6 +2850,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brief_wait_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "brief-wait", "--days", "14"])
+            .unwrap()
+            .command
+        {
+            Command::BriefWait { days } => assert_eq!(days, 14),
+            _ => panic!("not the brief wait"),
+        }
+        match Cli::try_parse_from(["lg", "brief-wait"]).unwrap().command {
+            Command::BriefWait { days } => assert_eq!(days, 28),
+            _ => panic!("not the brief wait"),
+        }
+    }
+
     #[test]
     fn the_vet_of_the_kept_library_runs_only_as_a_dry_run() {
         let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);

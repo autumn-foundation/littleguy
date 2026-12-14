@@ -80,7 +80,7 @@ pub(super) fn answer(
 /// older window lost turns when the oldest op that is left came after its
 /// start, or when no op is left. A clear of the transcript leaves no mark
 /// of a purge, so the read never asks the transcript.
-fn lost(since_ms: i64, now_ms: i64, keep_days: u32, first_ms: Option<i64>) -> bool {
+pub(super) fn lost(since_ms: i64, now_ms: i64, keep_days: u32, first_ms: Option<i64>) -> bool {
     let horizon_ms = now_ms.saturating_sub(i64::from(keep_days).saturating_mul(DAY_MS));
     since_ms < horizon_ms && first_ms.is_none_or(|first| first > since_ms)
 }

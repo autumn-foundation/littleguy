@@ -308,6 +308,32 @@ impl View {
         })
     }
 
+    /// How long the brief waited for the owner in the last `days` days
+    /// (ADR `the-brief-meets-the-owner`).
+    #[cfg(feature = "brief-wait")]
+    fn brief_wait(&self, days: Option<u32>) -> Result<Response> {
+        super::brief_wait::answer(
+            &self.config,
+            &self.runtime,
+            &self.assistant,
+            days,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The brief wait is off in a build without it.
+    #[cfg(not(feature = "brief-wait"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the brief wait reads the runtime database of the view, which can fail"
+    )]
+    fn brief_wait(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the brief wait", "brief-wait"),
+        })
+    }
+
     /// The look-ahead or the look-back list, for a request of either.
     /// `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
@@ -319,7 +345,8 @@ impl View {
     }
 
     /// The past conversations (ADR 0039): the list, one conversation, a
-    /// find, or the rhythm of the turns. `None` for any other request.
+    /// find, the rhythm of the turns, or the wait of the brief. `None` for
+    /// any other request.
     fn past(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             #[cfg(feature = "history")]
@@ -344,6 +371,7 @@ impl View {
             })),
             Request::FindPast { words } => Some(self.find_past(words)),
             Request::Rhythm { days } => Some(self.rhythm(*days)),
+            Request::BriefWait { days } => Some(self.brief_wait(*days)),
             _ => None,
         }
     }
@@ -384,7 +412,8 @@ impl View {
             Request::Conversations
             | Request::Conversation { .. }
             | Request::FindPast { .. }
-            | Request::Rhythm { .. } => {
+            | Request::Rhythm { .. }
+            | Request::BriefWait { .. } => {
                 return self.past(request);
             }
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),

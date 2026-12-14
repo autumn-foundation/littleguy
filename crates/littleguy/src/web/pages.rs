@@ -26,6 +26,8 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "brief-wait")]
+mod brief_wait;
 #[cfg(feature = "diary")]
 mod diary;
 #[cfg(feature = "history-find")]
@@ -131,6 +133,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(lately_routes())
     .chain(diary_routes())
     .chain(rhythm_routes())
+    .chain(brief_wait_routes())
     .collect()
 }
 
@@ -185,6 +188,18 @@ fn rhythm_routes() -> Vec<autumn_web::Route> {
 /// No Rhythm page in a build without the rhythm.
 #[cfg(not(feature = "rhythm"))]
 const fn rhythm_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Brief wait page (ADR `the-brief-meets-the-owner`).
+#[cfg(feature = "brief-wait")]
+fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    routes![brief_wait::brief_wait_page]
+}
+
+/// No Brief wait page in a build without the brief wait.
+#[cfg(not(feature = "brief-wait"))]
+const fn brief_wait_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -540,6 +555,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/rhythm" { "When you write" }
                         ": your turns by weekday and hour, and the quiet hours that the \
                          heartbeat could keep."
+                    }
+                }
+            }
+            @if cfg!(feature = "brief-wait") {
+                section {
+                    h2 { "Brief wait" }
+                    p {
+                        a href="/brief-wait" { "How long the brief waits" }
+                        ": each morning, the brief beside your first turn, and the time \
+                         that has it ready just before you."
                     }
                 }
             }

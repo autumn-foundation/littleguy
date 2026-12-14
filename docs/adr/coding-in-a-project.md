@@ -228,8 +228,11 @@ PR is not a destructive action."
   kernel of ADR 0042. A path never leaves the checkout, never names
   `.git` and never passes a link. Each git call also sets
   `core.symlinks=false`, so git makes no link in a checkout.
-- **The tools and their effects**: `project_status` and `project_read`
-  read. `project_sync`, `project_edit` and `project_drop` write.
+- **The tools and their effects**: `project_status`, `project_read` and
+  `project_checks` read. `project_checks` reads the CI of a branch of
+  the agent through `/sm`: the check runs of its head, the annotations of
+  each failed one, and the tail of its Actions job log (zerg ADR
+  `ci-wakes-its-agent`). A CI wake from zerg names it. `project_sync`, `project_edit` and `project_drop` write.
   `propose_branch` and `open_pr` are external. `propose_branch` pushes
   with force, since the branch belongs to the agent, and refuses a range
   that changes `.github/` or holds a house key.

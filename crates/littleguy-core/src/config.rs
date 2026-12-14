@@ -75,12 +75,12 @@
 //! runs = true
 //! plans = true
 //! fetch_max_chars = 20000
-//! tick_writes = "workspace"
 //! catalog = true
 //! catalog_keep = ["run_log"]
 //!
-//! [tools.tick_calls]
-//! fleet__fleet_chat = 6
+//! [permissions]
+//! unattended = ["workspace"]
+//! tools = ["fleet__fleet_chat"]
 //!
 //! [approvals]
 //! approver = "123456789012345678"
@@ -316,6 +316,7 @@ mod disk;
 mod editor;
 mod gate;
 mod jobs;
+mod permissions;
 mod plan;
 mod projects;
 mod run_env;
@@ -533,18 +534,22 @@ pub enum ConfigError {
     /// The page size of the fetch tool is zero.
     #[error("tools.fetch_max_chars must be at least 1")]
     FetchMaxChars,
-    /// A tick may write the workspace, but the file tools are off.
-    #[error("tools.tick_writes = \"workspace\" needs tools.files = true")]
+    /// An unattended run may write the workspace, but the file tools are
+    /// off.
+    #[error("permissions.unattended holds \"workspace\", which needs tools.files = true")]
     TickWritesNoFiles,
-    /// A tick may call a named tool, but ticks run read-only.
-    #[error("tools.tick_calls needs tools.tick_writes = \"workspace\"")]
-    TickCallsNoWrites,
-    /// A name in `[tools.tick_calls]` cannot be a tool name.
+    /// A name in `[permissions] tools` cannot be a tool name.
     #[error(
-        "tools.tick_calls: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`, \
+        "permissions.tools: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`, \
          such as fleet__fleet_chat"
     )]
     TickCallName(String),
+    /// A cap in `[permissions.caps]` names a tool that no grant names.
+    #[error(
+        "permissions.caps.{0} caps a tool that [permissions] tools does not name, so no \
+         unattended run calls it"
+    )]
+    CapUnnamed(String),
     /// A name in `[tools] catalog_keep` cannot be a tool name.
     #[error(
         "tools.catalog_keep: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`"
@@ -573,8 +578,8 @@ pub enum ConfigError {
         /// The highest value.
         high: u64,
     },
-    /// A cap in `[tools.tick_calls]` is out of range.
-    #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
+    /// A cap in `[permissions.caps]` is out of range.
+    #[error("permissions.caps.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
     /// The sandbox section is not valid.
     #[error("the sandbox section is not valid: {0}")]
@@ -1917,11 +1922,6 @@ pub struct ToolsConfig {
     pub plans: bool,
     /// The most characters of one fetched page.
     pub fetch_max_chars: usize,
-    /// What a tick may change (ADR `a-tick-writes-its-workspace`).
-    pub tick_writes: TickWrites,
-    /// The tools that a tick may call beyond its workspace, each with the
-    /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
-    pub tick_calls: BTreeMap<String, u32>,
     /// Whether the tools that are not core wait behind the meta tools (ADR
     /// `tools-behind-a-catalog`). `None` means on.
     pub catalog: Option<bool>,
@@ -1961,8 +1961,6 @@ impl Default for ToolsConfig {
             runs: true,
             plans: true,
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
-            tick_writes: TickWrites::None,
-            tick_calls: BTreeMap::new(),
             catalog: None,
             catalog_keep: Vec::new(),
         }
@@ -1993,13 +1991,14 @@ struct RawTools {
     plans: Option<bool>,
     /// The most characters of one fetched page.
     fetch_max_chars: Option<usize>,
-    /// What a tick may change: "none", or "workspace" for the files of its
-    /// own workspace. Each other tool that writes or acts outside stays
-    /// refused on a tick.
+    /// A retired key: `[permissions] unattended` holds "workspace" now
+    /// (ADR `one-permission-model`). lg still reads it, with a note. The
+    /// schema leaves it out, so no form shows it.
+    #[schemars(skip)]
     tick_writes: Option<TickWrites>,
-    /// Tools that a tick may call beyond its workspace, each with the most
-    /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
-    /// needs `tick_writes = "workspace"`.
+    /// A retired key: `[permissions] tools` and `[permissions.caps]` now.
+    /// lg still reads it, with a note. The schema leaves it out.
+    #[schemars(skip)]
     tick_calls: Option<BTreeMap<String, u32>>,
     /// Whether the tools that are not core wait behind `discover_tools`,
     /// `describe_tool` and `execute_tool`. It is on by default.
@@ -2009,29 +2008,6 @@ struct RawTools {
     catalog_keep: Option<Vec<String>>,
 }
 
-/// Checks `[tools.tick_calls]`. A name is one that a tool can have, and a
-/// cap is from 1 to the proved bound.
-fn tick_calls(
-    raw: Option<&BTreeMap<String, u32>>,
-    writes: TickWrites,
-) -> Result<BTreeMap<String, u32>, ConfigError> {
-    let calls = raw.cloned().unwrap_or_default();
-    // Without actions on a tick, the engine refuses each call that writes.
-    // The key would then promise what it cannot keep.
-    if !calls.is_empty() && !writes.workspace() {
-        return Err(ConfigError::TickCallsNoWrites);
-    }
-    for (name, cap) in &calls {
-        if !crate::catalog::is_tool_name(name) {
-            return Err(ConfigError::TickCallName(name.clone()));
-        }
-        if !(1..=crate::tick_calls::MAX_TICK_CALLS).contains(cap) {
-            return Err(ConfigError::TickCallCap(name.clone()));
-        }
-    }
-    Ok(calls)
-}
-
 fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
     let defaults = ToolsConfig::default();
     let fetch_max_chars = raw.fetch_max_chars.unwrap_or(defaults.fetch_max_chars);
@@ -2039,13 +2015,6 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         return Err(ConfigError::FetchMaxChars);
     }
     let files = raw.files.unwrap_or(defaults.files);
-    let tick_writes = raw.tick_writes.unwrap_or(defaults.tick_writes);
-    // With no file tools, nothing on a tick can change the workspace. The
-    // key would then promise what it cannot keep.
-    if tick_writes.workspace() && !files {
-        return Err(ConfigError::TickWritesNoFiles);
-    }
-    let tick_calls = tick_calls(raw.tick_calls.as_ref(), tick_writes)?;
     Ok(ToolsConfig {
         web_fetch: raw.web_fetch.unwrap_or(defaults.web_fetch),
         web_search: raw.web_search.unwrap_or(defaults.web_search),
@@ -2053,8 +2022,6 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         runs: raw.runs.unwrap_or(defaults.runs),
         plans: raw.plans.unwrap_or(defaults.plans),
         fetch_max_chars,
-        tick_writes,
-        tick_calls,
         catalog: raw.catalog,
         catalog_keep: catalog_keep(raw.catalog_keep.as_ref())?,
     })
@@ -3944,6 +3911,9 @@ struct Raw {
     /// The tools of the assistant.
     #[serde(default)]
     tools: RawTools,
+    /// What the owner grants to the runs that no person watches (ADR
+    /// `one-permission-model`).
+    permissions: Option<permissions::RawPermissions>,
     /// The `run_code` tool, when the config has the section.
     sandbox: Option<RawSandbox>,
     /// The saved scripts, when the config has the section.
@@ -4670,6 +4640,12 @@ pub struct Config {
     pub plan: Option<PlanConfig>,
     /// The tools of the assistant.
     pub tools: ToolsConfig,
+    /// What the owner grants to the runs that no person watches (ADR
+    /// `one-permission-model`).
+    pub permissions: crate::permissions::PermissionsConfig,
+    /// A note for each retired key that the file still sets. The daemon
+    /// logs each one at start.
+    pub retired: Vec<String>,
     /// The `run_code` tool, when the config has the section.
     pub sandbox: Option<SandboxConfig>,
     /// The saved scripts, when the config has the section.
@@ -4706,6 +4682,39 @@ pub struct Config {
     /// Traces, metrics and logs over OTLP, when the config has the section
     /// (ADR `opentelemetry`).
     pub telemetry: Option<TelemetryConfig>,
+}
+
+/// Refuses the old `[fleet]` section, which is `[durability]` now.
+fn no_fleet<T>(fleet: Option<&T>) -> Result<(), ConfigError> {
+    if fleet.is_some() {
+        return Err(ConfigError::Durability(String::from(
+            "[fleet] is now [durability], with the same keys less tenants. Rename the section",
+        )));
+    }
+    Ok(())
+}
+
+/// The tools, the projects and the permissions, with a note for each
+/// retired key (ADR `one-permission-model`).
+fn grants(
+    raw_tools: &RawTools,
+    raw_projects: Option<projects::RawProjects>,
+    raw_permissions: Option<permissions::RawPermissions>,
+    san_mateo: Option<&SanMateoConfig>,
+) -> Result<
+    (
+        ToolsConfig,
+        Option<ProjectsConfig>,
+        crate::permissions::PermissionsConfig,
+        Vec<String>,
+    ),
+    ConfigError,
+> {
+    let mut retired = Vec::new();
+    let (tools, projects) = projects::with_tools(raw_tools, raw_projects, san_mateo, &mut retired)?;
+    let permissions =
+        permissions::permissions(raw_permissions, raw_tools, tools.files, &mut retired)?;
+    Ok((tools, projects, permissions, retired))
 }
 
 /// The transcript bound and the step bound of `raw`.
@@ -4780,6 +4789,26 @@ impl Config {
         self.steady_window != Some(false)
     }
 
+    /// Whether a project lets the runs that no person watches code in it
+    /// (ADR `one-permission-model`).
+    #[must_use]
+    pub fn projects_on(&self) -> bool {
+        self.projects
+            .as_ref()
+            .is_some_and(|section| section.projects.iter().any(|p| p.unattended))
+    }
+
+    /// Whether the tick rule decides the runs that no person watches. Then
+    /// the engine runs a tick with actions, and the rule narrows them to
+    /// the grants (ADR `one-permission-model`). It decides when a grant
+    /// lets a tick do more than read and keep notes. It also decides for
+    /// an agent with projects, so a heartbeat there reads why it may not
+    /// code, not a refusal of the engine.
+    #[must_use]
+    pub fn unattended_acts(&self) -> bool {
+        self.permissions.acts(self.projects_on()) || self.projects.is_some()
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -4812,6 +4841,8 @@ impl Config {
             gate: None,
             plan: None,
             tools: ToolsConfig::default(),
+            permissions: crate::permissions::PermissionsConfig::default(),
+            retired: Vec::new(),
             sandbox: None,
             scripts: None,
             jobs: None,
@@ -4867,16 +4898,16 @@ impl Config {
                 )
             })
             .transpose()?;
-        let (tools_section, projects_section) =
-            projects::with_tools(&raw.tools, raw.projects, san_mateo_section.as_ref())?;
+        let (tools_section, projects_section, permissions_section, retired) = grants(
+            &raw.tools,
+            raw.projects,
+            raw.permissions,
+            san_mateo_section.as_ref(),
+        )?;
         let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
         let (sandbox_section, scripts_section, jobs_section) =
             sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
-        if raw.fleet.is_some() {
-            return Err(ConfigError::Durability(String::from(
-                "[fleet] is now [durability], with the same keys less tenants. Rename the section",
-            )));
-        }
+        no_fleet(raw.fleet.as_ref())?;
         let owner = durable_owner(OwnerName::new(raw.owner)?, raw.durability.is_some())?;
         let (hooks_section, chat_relay_section) =
             chat_relay::with_hooks(raw.hooks, raw.chat_relay)?;
@@ -4915,6 +4946,8 @@ impl Config {
             gate: raw.gate.map(gate::gate).transpose()?,
             plan: raw.plan.map(plan::plan),
             tools: tools_section,
+            permissions: permissions_section,
+            retired,
             sandbox: sandbox_section,
             scripts: scripts_section,
             jobs: jobs_section,
@@ -5005,18 +5038,15 @@ mod tests {
                 runs: false,
                 plans: false,
                 fetch_max_chars: 500,
-                tick_writes: TickWrites::None,
-                tick_calls: BTreeMap::new(),
                 catalog: None,
                 catalog_keep: Vec::new(),
             }
         );
         let ticks =
             Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"workspace\"").unwrap();
-        assert_eq!(ticks.tools.tick_writes, TickWrites::Workspace);
-        assert!(ticks.tools.tick_writes.workspace());
+        assert!(ticks.permissions.workspace);
         let read = Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"none\"").unwrap();
-        assert!(!read.tools.tick_writes.workspace());
+        assert!(!read.permissions.workspace);
     }
 
     #[test]
@@ -5036,14 +5066,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            config.tools.tick_calls,
+            config.permissions.caps,
             BTreeMap::from([
                 (String::from("board__board_post"), 1000),
                 (String::from("fleet__fleet_chat"), 6),
             ])
         );
         let none = Config::parse("owner = \"mark\"").unwrap();
-        assert!(none.tools.tick_calls.is_empty());
+        assert!(none.permissions.tools.is_empty());
     }
 
     #[test]
@@ -5213,13 +5243,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_call_needs_a_tick_that_writes() {
+    fn a_named_tool_needs_no_other_grant() {
+        // Before ADR `one-permission-model`, a named tool needed a tick
+        // that writes. Now a name is a grant of its own.
         let read =
-            Config::parse("owner = \"mark\"\n[tools]\n[tools.tick_calls]\nfleet__fleet_chat = 6");
-        assert!(matches!(read, Err(ConfigError::TickCallsNoWrites)));
-        // An empty table names no tool, so it needs nothing.
+            Config::parse("owner = \"mark\"\n[tools]\n[tools.tick_calls]\nfleet__fleet_chat = 6")
+                .unwrap();
+        assert!(read.permissions.tools.contains("fleet__fleet_chat"));
+        assert!(!read.permissions.workspace);
         let empty = Config::parse("owner = \"mark\"\n[tools.tick_calls]\n").unwrap();
-        assert!(empty.tools.tick_calls.is_empty());
+        assert!(empty.permissions.tools.is_empty());
     }
 
     #[test]
@@ -6475,7 +6508,7 @@ mod tests {
                 integration: String::from("github"),
                 repo: String::from("acme/app"),
                 base: String::from("main"),
-                ticks: false,
+                unattended: false,
             })
         );
         let bad = |rest: &str| match parse(rest) {
@@ -6488,12 +6521,18 @@ mod tests {
                  repo = \"a/b\"\n{extra}"
             )
         };
-        assert!(bad(&format!("{}ticks = true\n", one(""))).contains("tick_writes"));
-        let ticking = format!(
-            "[tools]\ntick_writes = \"workspace\"\n{}ticks = true\n",
-            one("")
+        // A project on needs no other key (ADR `one-permission-model`).
+        let on = parse(&format!("{}unattended = true\n", one(""))).unwrap();
+        assert!(on.projects.unwrap().projects[0].unattended);
+        assert_eq!(on.retired, Vec::<String>::new());
+        // The retired key still turns it on, with a note.
+        let ticking = parse(&format!("{}ticks = true\n", one(""))).unwrap();
+        assert!(ticking.projects.unwrap().projects[0].unattended);
+        assert!(
+            ticking.retired[0].contains("unattended"),
+            "{:?}",
+            ticking.retired
         );
-        assert!(parse(&ticking).unwrap().projects.unwrap().projects[0].ticks);
         assert!(bad(&format!("{}{}", one(""), one(""))).contains("two projects"));
         assert!(bad(&one("base = \"a..b/../c\"\n")).contains("branch"));
         assert!(bad("[projects]\ngit_url = \"http://zerg.example/git\"\n").contains("https"));

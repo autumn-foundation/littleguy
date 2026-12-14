@@ -797,7 +797,7 @@ impl Kit {
         let approvals = stores.clone().filter(|_| asks);
         let calls = stores
             .clone()
-            .and_then(|log| crate::ticks::TickCalls::new(&config.tools.tick_calls, log));
+            .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
         let guard = approvals
             .clone()
             .map(|stores| self.guard(config, stores, flow, runtime, always));
@@ -848,6 +848,7 @@ impl Kit {
                 mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
                 tick_calls: calls,
+                grants: config.permissions.clone(),
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),
             },
         );
@@ -926,7 +927,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         || config.brief.is_some()
         || asks
         || config.tools.plans
-        || !config.tools.tick_calls.is_empty()
+        || !config.permissions.caps.is_empty()
         || config.model.batches()
 }
 

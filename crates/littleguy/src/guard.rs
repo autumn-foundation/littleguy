@@ -364,9 +364,13 @@ pub struct Holds {
     pub mark: Arc<Untrusted>,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
-    /// The tools that a tick may call beyond its workspace.
+    /// The daily caps of the tools that the owner capped.
     pub tick_calls: Option<crate::ticks::TickCalls>,
-    /// The projects where a tick may work (ADR `coding-in-a-project`).
+    /// What the owner grants to unattended runs (ADR
+    /// `one-permission-model`).
+    pub grants: littleguy_core::permissions::PermissionsConfig,
+    /// The projects where an unattended run may code (ADR
+    /// `one-permission-model`).
     pub project_ticks: crate::ticks::ProjectTicks,
 }
 

@@ -13,8 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
-    ConfigError, RawTools, SanMateoConfig, TickWrites, ToolsConfig, chat_relay::service_url,
-    is_name, is_repo,
+    ConfigError, RawTools, SanMateoConfig, ToolsConfig, chat_relay::service_url, is_name, is_repo,
 };
 
 /// The longest project name.
@@ -74,11 +73,15 @@ struct RawProject {
     /// The branch that work starts from and each PR targets. The default
     /// is `main`.
     base: Option<String>,
-    /// Whether a tick may code in the project: sync, edit, push a branch
-    /// and open a draft PR. The default is false. The owner turns it on
-    /// (ADR `coding-in-a-project`).
-    #[serde(default)]
-    ticks: bool,
+    /// Whether a heartbeat, a wake or another run that no person watches
+    /// may code in the project: sync, edit, run code, push a branch and
+    /// open a draft PR. The default is false. The owner turns it on (ADR
+    /// `one-permission-model`).
+    unattended: Option<bool>,
+    /// A retired key: `unattended` now. lg still reads it, with a note.
+    /// The schema leaves it out.
+    #[schemars(skip)]
+    ticks: Option<bool>,
 }
 
 /// The checkouts that the assistant codes in.
@@ -113,8 +116,8 @@ pub struct Project {
     pub repo: String,
     /// The branch that work starts from and each PR targets.
     pub base: String,
-    /// Whether a tick may code in the project.
-    pub ticks: bool,
+    /// Whether a run that no person watches may code in the project.
+    pub unattended: bool,
 }
 
 /// Whether `name` is a project name.
@@ -150,16 +153,17 @@ pub(super) fn with_tools(
     raw_tools: &RawTools,
     raw: Option<RawProjects>,
     san_mateo: Option<&SanMateoConfig>,
+    retired: &mut Vec<String>,
 ) -> Result<(ToolsConfig, Option<ProjectsConfig>), ConfigError> {
     let tools = super::tools(raw_tools)?;
     let section = raw
-        .map(|raw| projects(raw, san_mateo, tools.tick_writes))
+        .map(|raw| projects(raw, san_mateo, retired))
         .transpose()?;
     Ok((tools, section))
 }
 
-/// Checks the `[projects]` section against the San Mateo remote and the
-/// tick rule.
+/// Checks the `[projects]` section against the San Mateo remote. A
+/// retired key adds a note to `retired`.
 ///
 /// # Errors
 ///
@@ -167,7 +171,7 @@ pub(super) fn with_tools(
 fn projects(
     raw: RawProjects,
     san_mateo: Option<&SanMateoConfig>,
-    tick_writes: TickWrites,
+    retired: &mut Vec<String>,
 ) -> Result<ProjectsConfig, ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
     let tools = raw.tools.unwrap_or_default();
@@ -241,19 +245,21 @@ fn projects(
                 project.name
             )));
         }
-        // A tick runs read-only in the engine unless ticks write.
-        if project.ticks && !tick_writes.workspace() {
-            return Err(bad(format!(
-                "project `{}` sets ticks = true, which needs [tools] tick_writes = \"workspace\"",
+        if project.ticks.is_some() {
+            retired.push(format!(
+                "project `{}` sets ticks, which is retired: write unattended \
+                 (ADR one-permission-model)",
                 project.name
-            )));
+            ));
         }
+        // The new key wins over the old one.
+        let unattended = project.unattended.or(project.ticks).unwrap_or(false);
         projects.push(Project {
             name: project.name,
             integration: project.integration,
             repo: project.repo.to_ascii_lowercase(),
             base,
-            ticks: project.ticks,
+            unattended,
         });
     }
     Ok(ProjectsConfig {

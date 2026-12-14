@@ -13,7 +13,7 @@ image runs it whatever its libc"). Decider: Mark.
 ## ⚖️ Pre-registration
 
 [PREREGISTRATION.md](PREREGISTRATION.md), commit 81e71ee, pushed before the
-first musl build (09:1x UTC 2026-12-14). Lines unchanged since.
+first musl build (09:10 UTC 2026-12-14; first musl build began after it). Lines unchanged since.
 
 ## 🔍 Prior art
 

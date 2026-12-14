@@ -239,4 +239,24 @@ Step 4a, the chain check (2026-12-14):
   Skills tab has a Chains item, and `lg skills` ends with one `chain`
   line per path. A chain never blocks a kept item.
 
-Left for the next step: `lg skills vet --all --dry-run`.
+Step 4b, the dry run over the kept library (2026-12-14):
+
+- `lg skills vet --all --dry-run` vets every kept skill and script, and
+  `lg skills vet NAME --dry-run` vets one. The flag is required, since the
+  vet of a kept item has no other mode yet. The owner request is
+  `VetKept { name }`, and its answer is `KeptVets`.
+- A dry run calls the vet model whether `[skills.vet]` is on or off,
+  since the owner asked for it. It prints each verdict, each operation,
+  its severity and the answer of the model. So the owner can tell a false
+  flag of a missing use from a dismissed risk.
+- Each verdict goes in a row of its own subject, `skill-dry-run` or
+  `script-dry-run`. No listing, label, chain or kept lookup reads those
+  subjects, so a dry run changes nothing that the owner sees elsewhere.
+- A dry run of an item replaces its last dry-run row. So the dry runs
+  keep one row per item, never push a kept vet out of the log, and the
+  spend counts the newest dry run of each item.
+- A script whose file does not read is named as not vetted, never
+  skipped quietly.
+
+Left for later: the metaskill (ADR `a-metaskill-writes-the-skill`), and
+the zerg side of the chains and the dry run.

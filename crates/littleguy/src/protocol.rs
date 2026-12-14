@@ -525,6 +525,15 @@ pub enum Request {
         /// The skill.
         name: String,
     },
+    /// Vet each kept skill and script now, or the one named `name`, and
+    /// answer with each verdict (ADR `a-skill-is-vetted-for-its-use`). A
+    /// dry run: no listing shows these vets, and no item changes. Only
+    /// the cost of the calls is kept. Only the owner may.
+    VetKept {
+        /// One skill or script, or every kept item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -890,6 +899,17 @@ pub struct EvalGate {
     /// first (ADR `a-skill-is-vetted-for-its-use`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The dry-run vet of one kept skill or script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptVetEntry {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The vet of its text now.
+    pub vet: VetEntry,
 }
 
 /// One risky path of two or three kept items (ADR
@@ -2280,6 +2300,15 @@ pub enum Response {
         /// An older daemon sends none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         chains: Vec<ChainEntry>,
+    },
+    /// The verdicts of a dry-run vet of the kept library.
+    KeptVets {
+        /// Each kept item that the dry run vetted.
+        vets: Vec<KeptVetEntry>,
+        /// The kept scripts whose file did not read, so the dry run could
+        /// not vet them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<String>,
     },
     /// The consolidation of the skills alone.
     SkillConsolidation {

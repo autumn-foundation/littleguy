@@ -1924,7 +1924,8 @@ impl Daemon {
             | Request::KeepSkillApart { .. }
             | Request::DeclineSkillMerge { .. }
             | Request::AddSkill { .. }
-            | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
+            | Request::RetireSkill { .. }
+            | Request::VetKept { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,

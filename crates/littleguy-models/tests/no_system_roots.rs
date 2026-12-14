@@ -65,7 +65,9 @@ async fn serve_once(body: &'static str) -> TestResult<String> {
 #[ignore = "runs only in the child process of the test above"]
 async fn inner_models_start_and_answer() -> TestResult {
     if std::env::var_os(CHILD).is_none() {
-        return Err("run this test through each_remote_model_starts_on_a_machine_with_no_ca_bundle".into());
+        return Err(
+            "run this test through each_remote_model_starts_on_a_machine_with_no_ca_bundle".into(),
+        );
     }
     // Each constructor builds its HTTP clients. None may panic.
     let _claude = ClaudeModel::new("sk-ant-test");

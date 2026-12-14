@@ -108,18 +108,23 @@ impl FetchTool {
     async fn get(&self, url: &Url) -> Result<reqwest::Response, AgentError> {
         let addrs = self.check(url).await?;
         tls();
-        let mut client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("littleguy/", env!("CARGO_PKG_VERSION")));
-        if let Some(Host::Domain(domain)) = url.host() {
-            client = client.resolve_to_addrs(domain, &addrs);
-        }
-        let client = client
-            .build()
-            .map_err(|e| refuse(format!("the HTTP client did not start: {e}")))?;
+        // A machine with no CA bundle gets the bundled roots (issue #378).
+        let client = littleguy_core::tls::with_roots(|tls| {
+            let mut client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(TIMEOUT)
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(concat!("littleguy/", env!("CARGO_PKG_VERSION")));
+            if let Some(Host::Domain(domain)) = url.host() {
+                client = client.resolve_to_addrs(domain, &addrs);
+            }
+            if let Some(config) = tls {
+                client = client.tls_backend_preconfigured(config);
+            }
+            client.build()
+        })
+        .map_err(|e| refuse(format!("the HTTP client did not start: {e}")))?;
         client
             .get(url.clone())
             .send()

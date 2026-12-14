@@ -16,7 +16,7 @@ use crate::chat::{Button, ButtonStyle, ChannelError, Service, http_client};
 pub struct RelayApi {
     base: String,
     bearer: String,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, ChannelError>,
 }
 
 impl std::fmt::Debug for RelayApi {
@@ -113,6 +113,8 @@ impl RelayApi {
     async fn call(&self, path: &str, body: &Value) -> Result<Value, ChannelError> {
         let response = self
             .client
+            .as_ref()
+            .map_err(Clone::clone)?
             .post(format!("{}/{path}", self.base))
             .bearer_auth(&self.bearer)
             .json(body)

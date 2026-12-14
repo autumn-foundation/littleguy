@@ -52,24 +52,24 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, at every time, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
 | `api` | no | `[api]`: `api_get` and `api_send` on any San Mateo integration (ADR 0031). Needs `oauth`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `url`, `uuid` |
 | `auto-approve` | yes | `[sandbox] approve = "auto"`: a reviewer model decides each call that waits, and asks the owner only when it is unsure (ADR 0037). | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
-| `batch` | yes | `[model] batch = "unattended"`: the heartbeat, each reflection, each memory pass and the council go through the batch API of OpenRouter, at about half the price. A person who writes sends a waiting call live (ADR `unhurried-turns-go-by-batch`). | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
+| `batch` | yes | `[model] batch = "unattended"`: the heartbeat, each reflection, each memory pass and the council go through the batch API of OpenRouter, at about half the price. A person who writes sends a waiting call live (ADR `unhurried-turns-go-by-batch`). | `littleguy-core`, `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing`, `webpki-roots` |
 | `camel` | no | `[[camel.route]]`: Apache Camel routes that feed the assistant. A route with `reply` waits for the answer and returns it (ADR 0054). A route with `tool` is a route that the assistant calls (ADR 0055). | `autumn-harvest-plugin`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `harvest-camel`, `tower` |
 | `camel-san-mateo` | no | `san-mateo:` steps in `[[camel.route]]`: a route calls a provider API through San Mateo, with the stored credential (ADR 0055). Needs `camel` and `oauth`. | `async-trait`, `autumn-harvest-plugin`, `axum`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `harvest-camel`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `tokio`, `tower`, `url`, `uuid` |
 | `catalog` | yes | Each model call sends the core tools and three meta tools: `discover_tools`, `describe_tool` and `execute_tool`. A model lens hides the other tools and unwraps each `execute_tool` call before the engine (ADR `tools-behind-a-catalog`). | none |
-| `chat-relay` | yes | `[chat_relay]`: Discord and Slack through the chat relay of zerg, which holds the one bot of a fleet and calls the relay hooks (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
-| `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `chat-relay` | yes | `[chat_relay]`: Discord and Slack through the chat relay of zerg, which holds the one bot of a fleet and calls the relay hooks (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing`, `webpki-roots` |
+| `claude` | yes | `--model claude`: Claude over the Messages API. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
 | `clock` | yes | The current time: a clock line at the head of each message and wake, in the `[memory] timezone` of the owner, `clock = false` to turn it off, and the `now` tool (ADR 0065). | none |
 | `compaction` | yes | Compaction, on with its defaults unless `[compaction] enabled = false`: near the request cap, the assistant saves progress notes, and the engine resets the window to the task and the notes (ADR 0043). The notes keep what failed (ADR `a-recap-keeps-what-failed`). At a soft mark the mask of old results also moves inside a long op (ADR `the-window-of-the-model-bounds-the-op`). It adds no crate. | none |
 | `council` | yes | `[council]`: model calls that decide proposals of goals, skills and scripts for the owner (ADR 0027, ADR 0057). | `sha2` |
 | `diary` | yes | `lg diary` and the Diary page: what each local day of the owner cost, from the cost ledger, beside the ticks that ran on their own that day, from the tick log, with a bar for the busiest day (ADR `the-owner-reads-the-diary`). It reads the ledger and the tick log of `self-debug`. | none |
-| `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
+| `discord` | yes | Discord direct messages over the gateway. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing`, `webpki-roots` |
 | `disk` | yes | `[disk]`: the build sweep. `lg serve` measures each Rust build folder and cargo cache once an hour, removes a build that nobody used for a week, and removes the oldest builds when the disk runs low. It never removes a build that cargo holds (ADR `old-builds-leave-the-disk`). | none |
 | `durability` | no | `[durability]`: the memory, the episodes, the approvals, the refine overlays and the OAuth connections live in a tenant database. It ships with the runtime to a directory or an S3-compatible store, and comes back on a new disk (ADR `durability`). With `[durability.ownership]`, the host claims its slots in zerg and ships under the epoch (ADR 0053). It needs the `sqlite` backend of autumn-web. The plugin of `camel` then needs it too. With `aletheia`, the memory directory ships as generations on the fleet of the AletheiaDB plugin (ADR `aletheiadb-memory-is-durable`). | `tokio-util`, `autumn-harvest-plugin/sqlite`, `autumn-plugin-aletheiadb/fleet`, `autumn-web/http-client`, `autumn-web/sqlite` |
 | `fact-conflicts` | yes | A fact ends what it makes false: each memory entry takes its date, and a check after each consolidation pass ends an older entry that a new fact makes false, with a model call only over a similarity floor (ADR `a-fact-ends-what-it-makes-false`). It needs the fact keys of `fact-overwrite` and the held list of `held-memory`. | none |
 | `fact-overwrite` | yes | A newer memory fact replaces the older one of the same subject and relation. The AletheiaDB store keeps the older one as history (ADR `a-newer-fact-replaces-the-older`). It adds no crate. | none |
 | `followups` | yes | `wake`: the assistant books a wake to look at something again later, or cancels one. | none |
-| `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-acp`, `littleguy-core`, `mimalloc`, `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `regex`, `reqwest`, `reqwest_otlp`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `thiserror`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `tracing-opentelemetry`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/fleet`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite`, `autumn-web/telemetry-otlp`, `tokio/process` |
-| `gate` | yes | `[gate]`: before each message op, a fast decision model (the Jev model of TypeSafe, or a word gate with no network) picks the skills and catalog tools that fit the message, and one line at its head names them. `gate_log` records which pieces the line named and which ones the run loaded (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `full` | no | Every integration. | `async-trait`, `autumn-harvest-plugin`, `autumn-plugin-aletheiadb`, `autumn-plugin-discord`, `autumn-plugin-slack`, `axum`, `base64`, `camel-api`, `camel-builder`, `camel-component-api`, `camel-component-direct`, `camel-component-file`, `camel-component-timer`, `camel-core`, `chrono`, `futures-util`, `harvest-camel`, `littleguy-acp`, `littleguy-core`, `mimalloc`, `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `regex`, `reqwest`, `reqwest_otlp`, `rmcp`, `rustix`, `rustls`, `san-mateo`, `san-mateo-camel`, `san-mateo-sqlite`, `sha2`, `similar`, `thiserror`, `tokio`, `tokio-tungstenite`, `tokio-util`, `tower`, `tracing`, `tracing-opentelemetry`, `url`, `uuid`, `webpki-roots`, `autumn-harvest-agent/sandbox`, `autumn-harvest-plugin/sqlite`, `autumn-harvest/sandbox-activities`, `autumn-plugin-aletheiadb/fleet`, `autumn-plugin-aletheiadb/semantic-reasoning`, `autumn-web/http-client`, `autumn-web/sqlite`, `autumn-web/telemetry-otlp`, `tokio/process` |
+| `gate` | yes | `[gate]`: before each message op, a fast decision model (the Jev model of TypeSafe, or a word gate with no network) picks the skills and catalog tools that fit the message, and one line at its head names them. `gate_log` records which pieces the line named and which ones the run loaded (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
 | `google` | no | `[google]`: the Gmail and Google Calendar tools. Needs `oauth`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `grep-files` | yes | `grep_files`: the assistant finds the lines of its workspace that match a pattern. | `regex` |
 | `heartbeat` | yes | `[heartbeat]`: the assistant wakes on its own every so often. Its precheck skips a tick with no model call when no goal is due and no idea waits. | none |
@@ -80,14 +80,14 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `jobs` | yes | `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job runs code outside the turn, with the limits of `[jobs]`, holds the Sprite while it runs, and books a wake when it ends (ADR `background-jobs`). Needs `sandbox`. | `base64`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `lately` | yes | `lg lately` and the Lately page: what the assistant did on its own in a window, from the tick log. A tally of each kind of tick, how many ended with no model call, and the newest ticks with their outcomes (ADR `the-owner-looks-back`). It reads the tick log of `self-debug`. | none |
 | `masking` | yes | Old tool results leave each model call: a result of more than `mask_tool_results_over` characters becomes a placeholder once the model answered its message (ADR `old-tool-results-are-masked`). | none |
-| `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing` |
+| `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `mimalloc` | yes | `lg` allocates with mimalloc, not the allocator of the C library. Each thread keeps its own free lists, so the many small JSON values of a replay cost about a third fewer instructions, for about 36 MB more peak memory after 200 messages (ADR `lg-allocates-with-mimalloc`). | `mimalloc` |
 | `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | none |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `op-plan` | yes | `update_plan`: an op keeps one plan, shown at the tail of each request, and a context reset keeps it (ADR `the-harness-fits-the-model`). | none |
-| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `sha2`, `tracing` |
-| `otel` | yes | `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or any collector. Each hook, chat and wake is one trace, through the engine and each model and tool call (ADR `opentelemetry`). | `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `reqwest_otlp`, `rustls`, `tracing`, `tracing-opentelemetry`, `autumn-web/telemetry-otlp` |
+| `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
+| `otel` | yes | `[telemetry]`: traces, metrics and logs over OTLP, to the relay of zerg or any collector. Each hook, chat and wake is one trace, through the engine and each model and tool call (ADR `opentelemetry`). | `opentelemetry`, `opentelemetry-appender-tracing`, `opentelemetry-otlp`, `opentelemetry_sdk`, `reqwest_otlp`, `rustls`, `tracing`, `tracing-opentelemetry`, `webpki-roots`, `autumn-web/telemetry-otlp` |
 | `patches` | no | `[patches]`: `propose_patch` and the Patches tab. littleguy proposes a change to its repository, and the owner opens it as a draft PR (ADR 0042). Needs `api`. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `plans` | yes | Goals and ideas: the tools that file, research and propose them, the Goals and Ideas tabs, and the heartbeat precheck that looks at them. | none |
 | `projects` | no | `[projects]`: checkouts that littleguy codes in. The daemon clones and pushes through the git proxy of zerg, the model reads and edits the files, pushes `lg/<agent>/` branches and opens draft PRs (ADR `coding-in-a-project`). Needs `patches` for its edit kernel. | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
@@ -104,11 +104,11 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skill-catalog` | yes | `[skills] catalog`: only the core skills (`catalog_keep`) stay in the skill listing of the system prompt, and `discover_skills` finds the others. A new skill then leaves the system prompt as it was, and the prompt cache holds (ADR `skills-behind-a-catalog`). | `sha2` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. | `sha2` |
-| `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
+| `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing`, `webpki-roots` |
 | `stale-notes` | yes | A rule first in each model call: a note that a tool failed records one past attempt, so the agent calls the tool once before it trusts the note (ADR `a-failed-call-is-a-dated-note`). | none |
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
-| `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url` |
+| `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 
 ### `littleguy-acp`
 
@@ -120,25 +120,25 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `discord` | yes | Discord over the gateway, with its REST client. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing` |
-| `relay` | yes | Discord and Slack through the chat relay of zerg (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing` |
-| `slack` | yes | Slack over Socket Mode, with its Web API client. | `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing` |
+| `discord` | yes | Discord over the gateway, with its REST client. | `autumn-plugin-discord`, `littleguy-core`, `reqwest`, `rustls`, `tracing`, `webpki-roots` |
+| `relay` | yes | Discord and Slack through the chat relay of zerg (ADR `chat-through-zerg`). | `littleguy-core`, `reqwest`, `rustls`, `tracing`, `webpki-roots` |
+| `slack` | yes | Slack over Socket Mode, with its Web API client. | `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing`, `webpki-roots` |
 | `testing` | no | The fake Discord and the fake Slack that the tests run against. | `futures-util`, `tokio-tungstenite` |
 
 ### `littleguy-core`
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `pq-tls` | no | The post-quantum TLS provider that every outbound client of littleguy installs (issue #158). Each crate with a TLS client turns it on. | `rustls`, `tracing` |
+| `pq-tls` | no | The post-quantum TLS provider that every outbound client of littleguy installs (issue #158). Each crate with a TLS client turns it on. It bundles the Mozilla roots for a machine with no CA bundle (issue #378). | `rustls`, `tracing`, `webpki-roots` |
 
 ### `littleguy-models`
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
-| `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing` |
-| `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing` |
-| `jev` | yes | The context gate over the Jev decision model of TypeSafe (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `tracing` |
-| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `sha2`, `tracing` |
+| `batch` | yes | Unattended calls over the batch API of OpenRouter, at about half the price (ADR `unhurried-turns-go-by-batch`). | `reqwest`, `rustls`, `sha2`, `thiserror`, `tokio`, `tracing`, `webpki-roots` |
+| `claude` | yes | Claude over the Messages API, with its turn store. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
+| `jev` | yes | The context gate over the Jev decision model of TypeSafe (ADR `a-gate-picks-the-context`). | `reqwest`, `rustls`, `tracing`, `webpki-roots` |
+| `openai` | yes | OpenAI, OpenRouter and any Chat Completions server, and the embeddings API of the same servers. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
 
 ### `littleguy-stores`
 
@@ -169,10 +169,10 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `api` | no | `api_get` and `api_send`: the API of any connected provider, through a token proxy. | `url` |
 | `google` | yes | Gmail and Google Calendar, through a token proxy. | `base64` |
 | `grep-files` | yes | `grep_files`: find the lines of the workspace that match a pattern. | `regex` |
-| `mcp` | yes | The tools of each MCP server in the config. | `rmcp`, `rustls`, `tracing` |
+| `mcp` | yes | The tools of each MCP server in the config. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
 | `search-notes` | yes | `search_notes`: find the files of the workspace that hold some words. | none |
-| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
-| `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url` |
+| `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `webpki-roots`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
+| `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 
 <!-- features:end -->
 

@@ -60,16 +60,14 @@ pub(super) fn answer(
     // The window may start between 04:00 and the first brief it keeps,
     // so the read takes the turns of one more day. A turn of that day
     // counts only on the date of a kept brief.
-    let found = times::since(
-        db,
-        super::history::agent(assistant),
-        since_ms.saturating_sub(DAY_MS),
-    )?;
+    let turns_ms = since_ms.saturating_sub(DAY_MS);
+    let found = times::since(db, super::history::agent(assistant), turns_ms)?;
     let mornings = mornings(slots, &found.at_ms, &tz);
     Ok(Response::BriefWait {
         now_ms,
         days,
-        partial: super::rhythm::lost(since_ms, now_ms, config.runs.keep_days, found.first_ms),
+        // The read reaches back to `turns_ms`, so a purge of that day counts too.
+        partial: super::rhythm::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms),
         brief: Some(Brief {
             schedule: brief.schedule.clone(),
             zone,

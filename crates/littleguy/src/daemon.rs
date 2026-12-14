@@ -190,7 +190,10 @@ fn stacked(
         recapped(
             masked(
                 steady(
-                    lensed(crate::owner_profile::wrap(provider, &config.user), tools),
+                    lensed(
+                        ruled(crate::owner_profile::wrap(provider, &config.user)),
+                        tools,
+                    ),
                     config,
                 ),
                 config,
@@ -200,6 +203,20 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `provider` with the rule that a note of a failed call is a dated note
+/// (ADR `a-failed-call-is-a-dated-note`). The rule goes before the memory
+/// snapshot, so the system prompt or the pass prompt stays first.
+#[cfg(feature = "stale-notes")]
+fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    crate::stale_notes::wrap(provider)
+}
+
+/// `provider` as it is: this build has no rule of stale notes.
+#[cfg(not(feature = "stale-notes"))]
+const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    provider
 }
 
 /// `model` with the plan of each op at the tail of its requests, when the
@@ -1105,6 +1122,11 @@ pub struct Extras {
     /// `a-finding-quotes-its-source`).
     #[cfg(all(feature = "research", feature = "aletheia"))]
     pub judge: Option<Arc<dyn AgentModel>>,
+    /// The model of the vet of skill drafts, from `[skills.vet] model`.
+    /// `None` takes the model of the assistant (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[cfg(feature = "skills")]
+    pub vet: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1256,12 +1278,25 @@ pub struct Daemon {
     conflicts_seen: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
+    /// The disk report and the build sweep, once the loop starts it (ADR
+    /// `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    disk: Option<Arc<crate::disk::sweep::Disk>>,
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The commit count of the runtime database (ADR
+    /// `a-quiet-tick-replays-nothing`).
+    commits: littleguy_stores::runtime_state::Commits,
+    /// The wait that the last idle drive ended in, while no connection
+    /// committed since.
+    quiet: Option<Quiet>,
+    /// How many idle ticks drove the assistant. A test seam.
+    #[cfg(test)]
+    idle_drives: u64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1343,6 +1378,8 @@ impl Daemon {
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(all(feature = "research", feature = "aletheia"))]
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1417,6 +1454,9 @@ impl Daemon {
         // writer. With durability, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
         let waiting = first_open(built.approvals.as_deref())?;
+        // The runs live in the runtime file, which is the home file unless
+        // a durable runtime lives apart.
+        let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1464,8 +1504,14 @@ impl Daemon {
             #[cfg(feature = "fact-conflicts")]
             conflicts_seen: None,
             reads: Arc::default(),
+            #[cfg(feature = "disk")]
+            disk: None,
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            commits,
+            quiet: None,
+            #[cfg(test)]
+            idle_drives: 0,
         })
     }
 
@@ -1535,11 +1581,51 @@ impl Daemon {
             memory: self.kit.aletheia.clone(),
             #[cfg(feature = "aletheia")]
             memory_down: self.kit.memory_down.clone(),
+            #[cfg(feature = "disk")]
+            disk: self.disk.clone(),
         }
+    }
+
+    /// The settings of the build sweep for the config now.
+    #[cfg(feature = "disk")]
+    fn disk_settings(&self) -> crate::disk::sweep::Settings {
+        let base = self
+            .config_file()
+            .and_then(std::path::Path::parent)
+            .map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            );
+        #[cfg(feature = "projects")]
+        let projects = self
+            .kit
+            .config
+            .projects
+            .is_some()
+            .then(|| self.kit.projects_dir.get());
+        #[cfg(not(feature = "projects"))]
+        let projects = None;
+        disk::settings(&self.kit.config, &base, projects, &self.kit.db)
+    }
+
+    /// Starts the build sweep beside the loop (ADR
+    /// `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    fn start_disk(&mut self, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+        let disk = crate::disk::sweep::Disk::new(self.disk_settings());
+        self.disk = Some(Arc::clone(&disk));
+        tasks.push(tokio::spawn(disk.run_forever()));
+        // The view of the reads gains the sweep.
+        self.publish();
     }
 
     /// Publishes what a read needs now, for the reads beside the loop.
     fn publish(&self) {
+        // A reload or a move of the checkouts reaches the next pass.
+        #[cfg(feature = "disk")]
+        if let Some(disk) = &self.disk {
+            disk.configure(self.disk_settings());
+        }
         self.reads.publish(self.view());
     }
 
@@ -1802,6 +1888,8 @@ impl Daemon {
             | Request::MemoryHealth
             | Request::MemoryNodes { .. }
             | Request::MemoryNode { .. }
+            | Request::Disk
+            | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -3070,7 +3158,14 @@ impl Daemon {
         #[cfg(feature = "council")]
         let kinds = self.kit.config.council.as_ref().map_or_else(
             littleguy_stores::waiting::CouncilKinds::default,
-            |council| council::kinds(council, self.skills_dir().is_some(), self.has_scripts()),
+            |council| {
+                council::kinds(
+                    council,
+                    self.skills_dir().is_some(),
+                    self.has_scripts(),
+                    self.vets_scripts(),
+                )
+            },
         );
         #[cfg(not(feature = "council"))]
         let kinds = littleguy_stores::waiting::CouncilKinds::default();
@@ -3166,6 +3261,67 @@ impl Daemon {
         )))
     }
 
+    /// Drives the run `run` of an idle tick until it blocks, unless the
+    /// tick may reuse the wait of its last drive (ADR
+    /// `a-quiet-tick-replays-nothing`).
+    ///
+    /// A drive replays the whole history of the run. A blocked run that
+    /// nothing changed blocks again in the same place, so a quiet tick
+    /// replays nothing. A commit of any connection, a wake that fell due
+    /// or another run leads to a drive. A count that fails leads to a
+    /// drive too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes or drive
+    /// the run.
+    async fn idle_drive(&mut self, run: Option<ExecutionId>) -> Result<Option<RunState>> {
+        let Some(exec) = run else {
+            self.quiet = None;
+            return Ok(None);
+        };
+        let before = self.commit_count();
+        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+            let now = (self.clock)().as_millisecond();
+            let due = self
+                .rt
+                .next_wake_since(quiet.started)?
+                .is_some_and(|at| at <= now);
+            if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
+                return Ok(Some(quiet.wait.state()));
+            }
+        }
+        self.quiet = None;
+        let started = (self.clock)().as_millisecond();
+        #[cfg(test)]
+        {
+            self.idle_drives += 1;
+        }
+        let state = drive_run(&mut self.rt, Some(exec)).await?;
+        let after = self.commit_count();
+        let wait = state.as_ref().and_then(Wait::of);
+        if let (Some(wait), Some(before), Some(after)) = (wait, before, after)
+            && littleguy_core::quiet::keeps(true, before, after)
+        {
+            self.quiet = Some(Quiet {
+                exec,
+                count: after,
+                started,
+                wait,
+            });
+        }
+        Ok(state)
+    }
+
+    /// The commit count of the runtime database, or `None` when it cannot
+    /// be read. A tick without a count drives.
+    fn commit_count(&mut self) -> Option<i64> {
+        self.commits
+            .count()
+            .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
+            .ok()
+    }
+
     /// Drives the assistant until it blocks, so a due timer fires. Then it
     /// arms the next brief slot.
     ///
@@ -3188,7 +3344,7 @@ impl Daemon {
                 self.rt.poll_once().await?;
                 sqlite::drive(&mut self.rt, self.routing.assistant()).await?
             }
-            Poll::Idle(run) => drive_run(&mut self.rt, run).await?,
+            Poll::Idle(run) => self.idle_drive(run).await?,
         };
         // A consolidation pass that just ended plans a reflection.
         #[cfg(feature = "reflection")]
@@ -3243,6 +3399,49 @@ enum Poll {
     Needed,
     /// Only the assistant runs, if anything: its run, as the check found it.
     Idle(Option<ExecutionId>),
+}
+
+/// The wait that an idle drive ended in, kept with the commit count of the
+/// runtime database after that drive (ADR `a-quiet-tick-replays-nothing`).
+#[derive(Debug)]
+struct Quiet {
+    /// The run that the drive drove.
+    exec: ExecutionId,
+    /// The commit count before and after the drive.
+    count: i64,
+    /// When the drive started, in epoch milliseconds. A wake after it is
+    /// one that the drive did not see.
+    started: i64,
+    /// The wait that the drive ended in.
+    wait: Wait,
+}
+
+/// A wait that an idle tick may reuse: on a signal or on a timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Wait {
+    /// The run waits on the signal of this name.
+    Signal(String),
+    /// The run waits on a timer.
+    Timer,
+}
+
+impl Wait {
+    /// The wait of `state`, when it is one that a tick may reuse.
+    fn of(state: &RunState) -> Option<Self> {
+        match state {
+            RunState::WaitingSignal(name) => Some(Self::Signal(name.clone())),
+            RunState::WaitingTimer => Some(Self::Timer),
+            _ => None,
+        }
+    }
+
+    /// The outcome that a drive returns for this wait.
+    fn state(&self) -> RunState {
+        match self {
+            Self::Signal(name) => RunState::WaitingSignal(name.clone()),
+            Self::Timer => RunState::WaitingTimer,
+        }
+    }
 }
 
 /// Drives the run `exec` until it blocks, as `sqlite::drive` does. Each
@@ -4020,6 +4219,20 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// Starts the upkeep beside the loop: the memory upkeep, and the build
+/// sweep (ADR `old-builds-leave-the-disk`).
+#[cfg(any(feature = "aletheia", feature = "disk"))]
+fn start_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    #[cfg(feature = "aletheia")]
+    start_memory_upkeep(daemon, tasks);
+    #[cfg(feature = "disk")]
+    daemon.start_disk(tasks);
+}
+
+/// A build with neither the memory store nor the sweep keeps no upkeep.
+#[cfg(not(any(feature = "aletheia", feature = "disk")))]
+const fn start_upkeep(_daemon: &mut Daemon, _tasks: &mut Vec<tokio::task::JoinHandle<()>>) {}
+
 /// Starts the upkeep of the memory beside the loop, when the memory lives
 /// in AletheiaDB: the hourly samples of its health (ADR `memory-health`)
 /// and the fill of the vectors that wait (ADR
@@ -4120,8 +4333,7 @@ async fn serve(
         )),
     ];
     start_chats(&daemon, links, &tx, &mut tasks);
-    #[cfg(feature = "aletheia")]
-    start_memory_upkeep(&mut daemon, &mut tasks);
+    start_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "skills")]
     tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "prompt-optimizer")]
@@ -4649,6 +4861,7 @@ mod council;
 mod diary;
 #[cfg(feature = "discord")]
 mod discord;
+mod disk;
 mod gate;
 mod held;
 #[cfg(feature = "history")]
@@ -6557,6 +6770,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await;
@@ -6659,6 +6873,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6714,6 +6929,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6817,6 +7033,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -10389,6 +10606,7 @@ mod tests {
         let accept = |anyway| Request::AcceptSkill {
             draft: drafts[0].id,
             anyway,
+            clear_flags: Vec::new(),
         };
         assert!(matches!(
             daemon.handle_request(UID, accept(false)).await,
@@ -10493,6 +10711,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: drafts[0].id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,
@@ -10507,6 +10726,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await
@@ -10539,6 +10759,39 @@ mod tests {
                 .await,
             Response::Error { .. }
         ));
+    }
+
+    /// Keeps the vet `verdict` of the queued text `queued`, as a pass
+    /// would.
+    #[cfg(feature = "skills")]
+    fn finish_vet(
+        stores: &littleguy_stores::SqliteStores,
+        queued: &littleguy_stores::skill_vets::QueuedVet,
+        verdict: &str,
+    ) {
+        let digest = crate::skill_vet::Subject {
+            declared_use: queued.declared_use.clone(),
+            text: queued.text.clone(),
+        }
+        .digest();
+        stores
+            .finish_queued_vet(
+                queued.id,
+                &littleguy_stores::skill_vets::NewVet {
+                    subject: &queued.subject,
+                    name: &queued.name,
+                    draft: None,
+                    digest: &digest,
+                    verdict,
+                    ops: "[]",
+                    note: None,
+                    prompt: crate::skill_vet::PROMPT,
+                    model: "m",
+                    usage: None,
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
     }
 
     /// ADR 0067: the owner adds a skill through the socket. It is live at
@@ -10574,14 +10827,40 @@ mod tests {
             daemon.handle_request(UID + 1, add("1. Build.", false)).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
-        let Response::Skills { skills, .. } =
-            daemon.handle_request(UID, add("1. Build.", false)).await
+        // A web form sends CRLF line ends and stray space.
+        let Response::Skills { skills, .. } = daemon
+            .handle_request(UID, add("\r\n1. Build.\r\n2. Test.\r\n  ", false))
+            .await
         else {
             panic!("the add failed");
         };
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].author.as_deref(), Some("owner"));
-        assert_eq!(skills[0].body, "1. Build.");
+        assert_eq!(skills[0].body, "1. Build.\n2. Test.");
+        // The add waits for its vet, which never refuses it (ADR
+        // `a-skill-is-vetted-for-its-use`).
+        let queued = daemon
+            .kit
+            .stores
+            .as_ref()
+            .and_then(|stores| stores.next_queued_vet().unwrap())
+            .expect("the add is queued for its vet");
+        assert_eq!(
+            (queued.subject.as_str(), queued.name.as_str()),
+            ("skill", "deploy")
+        );
+        assert!(queued.text.ends_with("1. Build.\n2. Test."));
+        // The vet of the queued text is the vet of the listed skill.
+        finish_vet(daemon.kit.stores.as_ref().unwrap(), &queued, "flag");
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(
+            skills[0].vet.as_ref().map(|vet| vet.verdict.as_str()),
+            Some("flag"),
+            "the listing finds the vet of the normalized text"
+        );
         // The add syncs the overlay, so no tick is needed.
         let recall = daemon.handle_request(UID, request("a-1", "recall")).await;
         assert!(reply_text(&recall).contains("`deploy`: Ship the site."));
@@ -10650,6 +10929,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: 1,
                         anyway: false,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,

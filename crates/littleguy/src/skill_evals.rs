@@ -32,13 +32,14 @@ use littleguy_core::config::SkillEvalsConfig;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
 /// How often the task looks for a run that waits.
 pub const POLL: Duration = Duration::from_secs(20);
 
 /// The meta key of the model that the last runs used.
-const MODEL_KEY: &str = "model";
+pub const MODEL_KEY: &str = "model";
 
 /// The reason of the re-runs that a change of the model queues.
 pub const MODEL_CHANGED: &str = "model changed";
@@ -69,7 +70,58 @@ pub struct Settings {
     /// A run pins it with its skills folder, so no run mixes trials of two
     /// configs.
     pub config: String,
+    /// The vet of each draft before its evals (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    pub vet: VetSettings,
 }
+
+/// The state of a run that the vet flagged. The draft waits for the owner,
+/// and no trial runs.
+pub const FLAGGED: &str = "flagged";
+
+/// The vet settings of the eval task.
+#[derive(Clone)]
+pub struct VetSettings {
+    /// `[skills.vet] on`.
+    pub on: bool,
+    /// The model of the vet call. `None` flags every draft that has a
+    /// sensitive operation.
+    pub model: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
+}
+
+impl Default for VetSettings {
+    fn default() -> Self {
+        Self {
+            on: true,
+            model: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for VetSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VetSettings")
+            .field("on", &self.on)
+            .field(
+                "model",
+                &self.model.as_ref().and_then(|model| model.model_id()),
+            )
+            .finish()
+    }
+}
+
+impl PartialEq for VetSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.on == other.on
+            && match (&self.model, &other.model) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for VetSettings {}
 
 /// The copy of the running config that the trials read. A reload writes
 /// it again: the text that the reload accepted, with each section that
@@ -125,6 +177,24 @@ pub fn digest<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
             let _ = write!(hex, "{byte:02x}");
             hex
         })
+}
+
+/// The digest of the text of one skill: its description and its body. A
+/// gain validates the text that its trials measured, so a later edit of
+/// the skill, by the owner or by a script refresh, ends the validation.
+#[must_use]
+pub fn text_digest(description: &str, body: &str) -> String {
+    digest([description.as_bytes(), body.as_bytes()])
+}
+
+/// The text digest of the skill `name` in `dir`, or empty when it does not
+/// load.
+fn measured_text(dir: &Path, name: &str) -> String {
+    crate::skills::load(dir)
+        .ok()
+        .and_then(|shelf| shelf.skills.into_iter().find(|skill| skill.name == name))
+        .map(|skill| text_digest(&skill.description, &skill.body))
+        .unwrap_or_default()
 }
 
 /// The digest of the skills in `dir`, by name: each name, description,
@@ -298,6 +368,7 @@ impl Link {
             skills_dir: None,
             model: String::new(),
             config: String::new(),
+            vet: VetSettings::default(),
         });
         Self {
             launch,
@@ -332,19 +403,24 @@ impl Link {
     }
 
     /// Writes the config copy from `accepted`, the text that the last
-    /// reload accepted, and sends the settings of `config` and the skills
-    /// folder `dir`, when they changed.
+    /// reload accepted, and sends the settings of `config`, the skills
+    /// folder `dir` and the model of the vet, when they changed.
     pub fn update(
         &self,
         config: &littleguy_core::Config,
         accepted: Option<&str>,
         dir: Option<PathBuf>,
+        vet: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
     ) {
         let settings = Settings {
             evals: config.skills.evals,
             skills_dir: dir,
             model: (self.label)(&config.model),
             config: self.config_digest(accepted),
+            vet: VetSettings {
+                on: config.skills.vet.on,
+                model: vet,
+            },
         };
         #[cfg(feature = "prompt-optimizer")]
         {
@@ -491,10 +567,12 @@ pub async fn pass(
     trials: &dyn Trials,
     now: fn() -> i64,
 ) -> Result<Pass> {
-    note_model(stores, &settings.model, now())?;
-    let Some(run) = stores.next_eval_run()? else {
+    let Some(run) = next_run(stores, settings, now).await? else {
         return Ok(Pass::Idle);
     };
+    if let Some(stop) = vet_draft(stores, &run, settings, now).await? {
+        return Ok(stop);
+    }
     if !settings.evals.on {
         stores.skip_eval_run(run.id, now())?;
         return Ok(Pass::Ended);
@@ -576,14 +654,14 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let by_case = scores(&done, cases.len());
-    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
-    let fell = merge_regression(stores, &run, &by_case, config.margin())?;
-    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
-        skill_gate::Verdict::NoGain
-    } else {
-        judged.verdict
-    };
+    let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
+    // A run restarts on a model change, so its trials ran on this model.
+    // The `with` arm holds the text that they measured.
+    stores.set_eval_run_model(
+        run.id,
+        &settings.model,
+        &measured_text(arms.dir(Arm::With), &run.name),
+    )?;
     let ending = Ending {
         state: verdict.label(),
         with_mean: judged.with_mean,
@@ -594,6 +672,206 @@ pub async fn pass(
         tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
     }
     Ok(Pass::Ended)
+}
+
+/// The judgement of the trials `done` of `run` over its `cases`, the
+/// verdict, and why a merge fell below one of its sources. A merge that
+/// fell is no gain, whatever its means say.
+fn verdict_of(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    done: &[Trial],
+    cases: usize,
+    config: SkillEvalsConfig,
+) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
+    let by_case = scores(done, cases);
+    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
+    let fell = merge_regression(stores, run, &by_case, config.margin())?;
+    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
+        skill_gate::Verdict::NoGain
+    } else {
+        judged.verdict
+    };
+    Ok((judged, verdict, fell))
+}
+
+/// Vets the draft of `run` before its trials (ADR
+/// `a-skill-is-vetted-for-its-use`). A vet of the same use and text is
+/// kept, so a run that starts again makes no second call. A flag ends the
+/// run as [`FLAGGED`] with no trial, and the draft waits for the owner.
+/// Returns the end of the pass, or `None` when the trials go on.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_draft(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<Pass>> {
+    use littleguy_stores::skill_vets::{FLAG, SKILL};
+    let Some(draft) = run.draft.filter(|_| settings.vet.on) else {
+        return Ok(None);
+    };
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(None);
+    };
+    let subject = crate::skill_vet::Subject::of_draft(&found);
+    let (verdict, flags) =
+        vet_kept_or_new(stores, settings, SKILL, &found.name, draft, &subject, now).await?;
+    if verdict != FLAG {
+        return Ok(None);
+    }
+    if !stores.start_eval_run(run.id, settings.evals.trials, settings.evals.margin())? {
+        return Ok(Some(Pass::Superseded));
+    }
+    let note = format!("the vet flagged {}", flags.join(", "));
+    let ending = Ending {
+        state: FLAGGED,
+        with_mean: None,
+        without_mean: None,
+        note: Some(&note),
+    };
+    stores.finish_eval_run(run.id, ending, now())?;
+    Ok(Some(Pass::Ended))
+}
+
+/// The work of a pass before its run: a re-run of the kept skills on a new
+/// model, and the vet of what waits for it. Returns the oldest run that
+/// waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn next_run(
+    stores: &SqliteStores,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<EvalRun>> {
+    note_model(stores, &settings.model, now())?;
+    vet_waiting(stores, settings, now).await?;
+    Ok(stores.next_eval_run()?)
+}
+
+/// The verdict and the flag labels of the draft `draft` of `subject_kind`
+/// for `subject`: from a kept vet of the same digest, or from a new vet
+/// that this call keeps.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_kept_or_new(
+    stores: &SqliteStores,
+    settings: &Settings,
+    subject_kind: &str,
+    name: &str,
+    draft: i64,
+    subject: &crate::skill_vet::Subject,
+    now: fn() -> i64,
+) -> Result<(String, Vec<String>)> {
+    let digest = subject.digest();
+    if let Some(vet) = stores
+        .draft_vet(subject_kind, draft)?
+        .filter(|vet| vet.digest == digest)
+    {
+        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
+        return Ok((vet.verdict, flags));
+    }
+    let vetted = vet_subject(settings, subject).await;
+    let ops = serde_json::to_string(&vetted.ops)?;
+    stores.add_vet(&NewVet {
+        subject: subject_kind,
+        name,
+        draft: Some(draft),
+        digest: &digest,
+        verdict: vetted.verdict.label(),
+        ops: &ops,
+        note: vetted.note.as_deref(),
+        prompt: crate::skill_vet::PROMPT,
+        model: &vetted.model,
+        usage: vetted.usage,
+        at_ms: now(),
+    })?;
+    tracing::info!(
+        subject = subject_kind,
+        name,
+        verdict = vetted.verdict.label(),
+        "the vet judged a draft"
+    );
+    Ok((vetted.verdict.label().to_owned(), vetted.flag_labels()))
+}
+
+/// The vet of `subject` on the vet model of `settings`.
+async fn vet_subject(
+    settings: &Settings,
+    subject: &crate::skill_vet::Subject,
+) -> crate::skill_vet::Vetted {
+    crate::skill_vet::vet(
+        settings.vet.model.as_deref(),
+        &subject.declared_use,
+        &subject.text,
+    )
+    .await
+}
+
+/// Vets each script draft that waits with no vet of its text, and each
+/// text that the owner or zerg added (ADR `a-skill-is-vetted-for-its-use`).
+/// A script draft that flags waits for the owner. An added text is never
+/// refused: its vet is only kept to show. With the vet off, nothing is
+/// vetted, and the queue waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i64) -> Result<()> {
+    if !settings.vet.on {
+        return Ok(());
+    }
+    #[cfg(feature = "scripts")]
+    for draft in stores.script_drafts()? {
+        let subject = crate::skill_vet::Subject::of_script_draft(&draft);
+        let (verdict, _) = vet_kept_or_new(
+            stores,
+            settings,
+            littleguy_stores::skill_vets::SCRIPT,
+            &draft.name,
+            draft.id,
+            &subject,
+            now,
+        )
+        .await?;
+        // The council reads this verdict. A revision during the call
+        // cleared it, and the text no longer matches, so nothing is
+        // recorded and the next pass vets the new text.
+        stores.set_script_vet(&draft, &verdict)?;
+    }
+    while let Some(queued) = stores.next_queued_vet()? {
+        let subject = crate::skill_vet::Subject {
+            declared_use: queued.declared_use,
+            text: queued.text,
+        };
+        let vetted = vet_subject(settings, &subject).await;
+        let ops = serde_json::to_string(&vetted.ops)?;
+        stores.finish_queued_vet(
+            queued.id,
+            &NewVet {
+                subject: &queued.subject,
+                name: &queued.name,
+                draft: None,
+                digest: &subject.digest(),
+                verdict: vetted.verdict.label(),
+                ops: &ops,
+                note: vetted.note.as_deref(),
+                prompt: crate::skill_vet::PROMPT,
+                model: &vetted.model,
+                usage: vetted.usage,
+                at_ms: now(),
+            },
+        )?;
+        tracing::info!(subject = %queued.subject, name = %queued.name, verdict = vetted.verdict.label(), "the vet judged an added text");
+    }
+    Ok(())
 }
 
 /// For the run of a merge draft, why the merge fell below one of its
@@ -885,12 +1163,17 @@ impl Drop for Arms {
     }
 }
 
-/// A new private folder `<prefix>-<pid>-<nanos>` under the temp folder.
+/// A new private folder `<prefix>-<pid>-<nanos>-<count>` under the temp
+/// folder.
 fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+    // Two passes in one process can read the same clock tick, as parallel
+    // tests on a coarse clock do. The count keeps their folders apart.
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{made}", std::process::id()));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

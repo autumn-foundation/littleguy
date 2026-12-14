@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 59] = [
+pub const ALL: [Feature; 62] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -141,6 +141,10 @@ pub const ALL: [Feature; 59] = [
         on: cfg!(feature = "acp"),
     },
     Feature {
+        name: "disk",
+        on: cfg!(feature = "disk"),
+    },
+    Feature {
         name: "op-plan",
         on: cfg!(feature = "op-plan"),
     },
@@ -163,6 +167,10 @@ pub const ALL: [Feature; 59] = [
     Feature {
         name: "clock",
         on: cfg!(feature = "clock"),
+    },
+    Feature {
+        name: "stale-notes",
+        on: cfg!(feature = "stale-notes"),
     },
     Feature {
         name: "masking",
@@ -203,6 +211,10 @@ pub const ALL: [Feature; 59] = [
     Feature {
         name: "otel",
         on: cfg!(feature = "otel"),
+    },
+    Feature {
+        name: "mimalloc",
+        on: cfg!(feature = "mimalloc"),
     },
     Feature {
         name: "compaction",
@@ -320,6 +332,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),
         (config.jobs.is_some(), "[jobs]", "jobs"),
+        (config.disk.is_some(), "[disk]", "disk"),
         (
             config
                 .sandbox
@@ -547,6 +560,7 @@ mod tests {
                 "compaction",
             ),
             ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
+            ("owner = \"mark\"\n[disk]", "[disk]", "disk"),
             (
                 "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
                 "[research]",

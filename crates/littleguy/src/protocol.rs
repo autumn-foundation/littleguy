@@ -438,6 +438,17 @@ pub enum Request {
         /// The node id.
         id: u64,
     },
+    /// The disk of the assistant: its free space, its Rust build folders
+    /// and its sweeps (ADR `old-builds-leave-the-disk`). Only the owner may.
+    Disk,
+    /// Sweeps the Rust build folders now, under the rules of the hourly
+    /// sweep, or every idle build with `scope: "idle"`. It answers the
+    /// disk at once, while the sweep runs. Only the owner may.
+    DiskSweep {
+        /// What the sweep removes. `stale` when left out.
+        #[serde(default)]
+        scope: crate::disk::SweepScope,
+    },
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
@@ -456,6 +467,11 @@ pub enum Request {
         /// Accept it without a gain.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         anyway: bool,
+        /// The flags of the vet that the owner clears, by label, such as
+        /// `reads_secret@3` (ADR `a-skill-is-vetted-for-its-use`). A
+        /// flagged draft is accepted only when this names each flag.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clear_flags: Vec<String>,
     },
     /// Run the kept evals of the accepted skill `skill` again, or of every
     /// skill that keeps evals when it is `None`, for `reason`, such as
@@ -547,6 +563,11 @@ pub enum Request {
         id: i64,
         /// The digest of the draft that the owner read.
         digest: String,
+        /// The label of each flag of its vet that the owner accepts all
+        /// the same (ADR `a-skill-is-vetted-for-its-use`). A flagged draft
+        /// needs each one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clear_flags: Vec<String>,
     },
     /// Decline the waiting draft `id`. Only the owner may.
     DeclineScript {
@@ -607,6 +628,74 @@ pub struct SkillEntry {
     pub author: Option<String>,
     /// The `SKILL.md` file.
     pub path: String,
+    /// The model and the cases that last showed its gain, if a run did.
+    /// An older daemon sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated: Option<SkillValidation>,
+    /// The vet of its kept text: the newest vet of its own digest, from an
+    /// add of the owner or zerg or an accepted draft, or for a skill of the
+    /// assistant the vet of its accepted draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    /// An add is never refused, so a flag here only asks the owner to read
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
+}
+
+/// The run that last showed the gain of a kept skill (ADR
+/// `skills-consolidate-before-accept`). The owner sees it, the model does
+/// not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillValidation {
+    /// The model of its trials.
+    pub model: String,
+    /// When it ended, in epoch milliseconds.
+    pub at_ms: i64,
+    /// Whether the kept cases differ from the cases of that run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cases_changed: bool,
+    /// Whether the text of the skill differs from the text that the run
+    /// measured, such as after an edit of the owner or a script refresh.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_changed: bool,
+}
+
+impl SkillValidation {
+    /// What the owner reads of `validated` when the trials run on
+    /// `current`, and whether it holds: a skill is validated only on the
+    /// model of its last gain.
+    #[must_use]
+    pub fn note(validated: Option<&Self>, current: Option<&str>) -> (String, bool) {
+        match (validated, current) {
+            (Some(validated), Some(current)) if validated.model != current => (
+                format!(
+                    "not validated on {current}: last validated on {}",
+                    validated.model
+                ),
+                false,
+            ),
+            (Some(validated), _) if validated.text_changed => (
+                format!(
+                    "not validated: its text changed since it was validated on {}",
+                    validated.model
+                ),
+                false,
+            ),
+            (Some(validated), _) => {
+                let changed = if validated.cases_changed {
+                    ", before its cases changed"
+                } else {
+                    ""
+                };
+                (
+                    format!("validated on {}{changed}", validated.model),
+                    !validated.cases_changed,
+                )
+            }
+            (None, Some(current)) => (format!("not validated on {current}"), false),
+            (None, None) => (String::from("not validated"), false),
+        }
+    }
 }
 
 /// A `SKILL.md` that does not load, and why.
@@ -801,6 +890,44 @@ pub struct EvalGate {
     pub fired: u32,
     /// The finished runs of drafts.
     pub finished: u32,
+    /// The model that the trials run on now. A kept skill whose
+    /// validation names another model is not validated on it. An older
+    /// daemon sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The owner labels of each version of the vet prompt, the newest
+    /// first (ADR `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The owner labels of one version of the vet prompt. The two rates stay
+/// apart, because they have different causes and costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetLabelsEntry {
+    /// The version of the vet prompt, such as `vet-1`.
+    pub prompt: String,
+    /// The drafts whose vet flagged.
+    pub flags: u32,
+    /// The flagged drafts that the owner accepted all the same: false
+    /// positives.
+    pub cleared: u32,
+    /// The drafts whose vet cleared or noted.
+    pub passed: u32,
+    /// The passed drafts that the owner declined: possible misses.
+    pub declined: u32,
+}
+
+impl VetLabelsEntry {
+    /// The two rates in words, such as `vet-1: the owner cleared 1 of 4
+    /// flags, and declined 0 of 9 passed drafts`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!(
+            "{}: the owner cleared {} of {} flags, and declined {} of {} passed drafts",
+            self.prompt, self.cleared, self.flags, self.declined, self.passed
+        )
+    }
 }
 
 /// A skill that the assistant drafted, which waits for the owner.
@@ -841,6 +968,61 @@ pub struct SkillDraftEntry {
     /// section.
     #[serde(default)]
     pub variant_diff: Vec<SectionChange>,
+    /// The vet of the draft as it reads now (ADR
+    /// `a-skill-is-vetted-for-its-use`). `None` before it ran, and from
+    /// an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
+}
+
+/// The vet of a draft (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetEntry {
+    /// `clear`, `note` or `flag`.
+    pub verdict: String,
+    /// Each operation that the rules listed, then each that the model
+    /// added, with the answer of the model.
+    #[serde(default)]
+    pub ops: Vec<VetOpEntry>,
+    /// The label of each operation that flags. An accept names each one.
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Why the vet flagged with no usable answer, such as a failed call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The model of the vet call, or empty when no call ran.
+    #[serde(default)]
+    pub model: String,
+    /// When the vet ran, in epoch milliseconds.
+    pub at_ms: i64,
+}
+
+/// One operation of a vet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetOpEntry {
+    /// The kind, such as `reads_secret`.
+    pub kind: String,
+    /// The line of the vetted text: for a skill its description, then its
+    /// body, and for a script its code.
+    pub line: usize,
+    /// The words that the rule matched, or that the model named.
+    pub matched: String,
+    /// Whether the model added it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
+    /// `low`, `medium` or `high`, or `None` when the model gave no answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    /// Why the declared use needs it, in the words of the model.
+    #[serde(default)]
+    pub justification: String,
+    /// Whether the justification names the declared task.
+    #[serde(default)]
+    pub specific: bool,
+    /// Whether it flags: no answer, a committed high, or no specific
+    /// justification.
+    #[serde(default)]
+    pub flags: bool,
 }
 
 /// One section of a skill, compared with the same section of another.
@@ -1046,6 +1228,13 @@ pub struct ScriptDraftEntry {
     /// Its declared interface, or `None` for a draft that declares none.
     #[serde(default)]
     pub usage: Option<littleguy_core::script_usage::Usage>,
+    /// The task that it serves, or empty for an older draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
+    /// The vet of the draft as it reads now. `None` before it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// A script that the owner accepted (ADR 0046).
@@ -1078,6 +1267,11 @@ pub struct ScriptEntry {
     /// its usage does not name.
     #[serde(default)]
     pub unnamed_exits: Vec<i32>,
+    /// The vet of its kept text: the vet of the draft that it came from,
+    /// or for an add the newest vet of its own digest (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// Why the file of an accepted script does not run (ADR 0046).
@@ -2036,6 +2230,11 @@ pub enum Response {
         /// The node, or `None` when no current node has the id.
         node: Option<Box<littleguy_stores::memory_health::NodeDetail>>,
     },
+    /// The disk of the assistant.
+    Disk {
+        /// The space, the build folders and the last sweep.
+        disk: Box<crate::disk::DiskHealth>,
+    },
     /// The goals and the ideas of the assistant.
     Plans {
         /// The active goals, then the proposed ones.
@@ -2058,7 +2257,7 @@ pub enum Response {
         drafts: Vec<SkillDraftEntry>,
         /// How the gate stands, when this build has it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        gate: Option<EvalGate>,
+        gate: Option<Box<EvalGate>>,
         /// The newest eval runs, newest first: the log of the gate.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         eval_runs: Vec<EvalRunEntry>,
@@ -2464,6 +2663,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: 2,
                     anyway: false,
+                    clear_flags: Vec::new(),
                 },
                 serde_json::json!({"kind": "accept_skill", "draft": 2}),
             ),
@@ -2471,6 +2671,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: 2,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
                 serde_json::json!({"kind": "accept_skill", "draft": 2, "anyway": true}),
             ),
@@ -2520,6 +2721,63 @@ mod tests {
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
         );
+    }
+
+    /// ADR `skills-consolidate-before-accept`, step 4: a kept skill is
+    /// validated only on the model of its last gain, and an older daemon
+    /// sends no validation.
+    #[test]
+    fn a_skill_is_validated_on_the_model_of_its_last_gain() {
+        let on = |model: &str, cases_changed| SkillValidation {
+            model: model.to_owned(),
+            at_ms: 1,
+            cases_changed,
+            text_changed: false,
+        };
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", false)), Some("m1")),
+            (String::from("validated on m1"), true)
+        );
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", false)), Some("m2")),
+            (
+                String::from("not validated on m2: last validated on m1"),
+                false
+            )
+        );
+        assert_eq!(
+            SkillValidation::note(Some(&on("m1", true)), Some("m1")),
+            (
+                String::from("validated on m1, before its cases changed"),
+                false
+            )
+        );
+        let edited = SkillValidation {
+            text_changed: true,
+            ..on("m1", false)
+        };
+        assert_eq!(
+            SkillValidation::note(Some(&edited), Some("m1")),
+            (
+                String::from("not validated: its text changed since it was validated on m1"),
+                false
+            )
+        );
+        assert_eq!(
+            SkillValidation::note(None, Some("m2")),
+            (String::from("not validated on m2"), false)
+        );
+        assert_eq!(
+            SkillValidation::note(None, None),
+            (String::from("not validated"), false)
+        );
+        let older: SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "a", "description": "b", "body": "c", "author": null, "path": "p"
+        }))
+        .unwrap();
+        assert_eq!(older.validated, None);
+        let json = serde_json::to_value(on("m1", false)).unwrap();
+        assert_eq!(json, serde_json::json!({"model": "m1", "at_ms": 1}));
     }
 
     #[test]
@@ -2631,10 +2889,6 @@ mod tests {
                 reason: None,
             },
             Request::Scripts,
-            Request::AcceptScript {
-                id: 5,
-                digest: String::from("cd34"),
-            },
             Request::DeclineScript { id: 5 },
             Request::RetireScript {
                 name: String::from("walk-repo"),
@@ -2646,6 +2900,28 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    /// An accept of a script names each flag that the owner clears, and
+    /// an older client that sends none still parses (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn an_accept_script_round_trips_its_flags() {
+        let flagged = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: vec![String::from("sends_out@2")],
+        };
+        let line = serde_json::to_string(&flagged).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), flagged);
+        let older = r#"{"kind":"accept_script","id":5,"digest":"cd34"}"#;
+        let plain = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: Vec::new(),
+        };
+        assert_eq!(serde_json::from_str::<Request>(older).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), older);
     }
 
     #[test]
@@ -2835,6 +3111,27 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryHealth).unwrap(),
             serde_json::json!({"kind": "memory_health"})
+        );
+    }
+
+    #[test]
+    fn the_disk_requests_keep_their_wire() {
+        assert_eq!(
+            serde_json::to_value(Request::Disk).unwrap(),
+            serde_json::json!({"kind": "disk"})
+        );
+        assert_eq!(
+            serde_json::from_value::<Request>(serde_json::json!({"kind": "disk_sweep"})).unwrap(),
+            Request::DiskSweep {
+                scope: crate::disk::SweepScope::Stale
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(Request::DiskSweep {
+                scope: crate::disk::SweepScope::Idle
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "disk_sweep", "scope": "idle"})
         );
     }
 

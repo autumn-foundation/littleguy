@@ -158,6 +158,8 @@ impl SqliteStores {
                    WHERE ?2 AND d.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
                      AND (SELECT r.state FROM skill_eval_runs r WHERE r.draft = d.id \
                           AND r.state <> 'superseded' ORDER BY r.id DESC LIMIT 1) IN ('gain', 'off') \
+                     AND COALESCE((SELECT v.verdict FROM skill_vets v WHERE v.subject = 'skill' \
+                          AND v.draft = d.id ORDER BY v.id DESC LIMIT 1), '') <> 'flag' \
                    UNION ALL \
                    SELECT 'script', s.id, s.name, \
                           'runtime: ' || s.runtime || char(10) || s.description \
@@ -166,8 +168,15 @@ impl SqliteStores {
                           || char(10) || char(10) || s.code, s.created_ms, m.tainted \
                    FROM script_drafts s JOIN council_marks m ON m.kind = 'script' AND m.item = s.id \
                    WHERE ?3 AND s.status = 'draft' AND m.tainted = 0 AND m.decided = 0 \
+                     AND (NOT ?5 OR COALESCE(s.vet_verdict, 'flag') <> 'flag') \
                  ) ORDER BY created_ms, kind, id LIMIT 1",
-                params![kinds.goals, kinds.skills, kinds.scripts, kinds.tainted_goals],
+                params![
+                    kinds.goals,
+                    kinds.skills,
+                    kinds.scripts,
+                    kinds.tainted_goals,
+                    kinds.vetted_scripts
+                ],
                 |row| {
                     let kind: String = row.get(0)?;
                     Ok(Proposal {
@@ -265,6 +274,7 @@ mod tests {
         skills: true,
         scripts: true,
         tainted_goals: false,
+        vetted_scripts: false,
     };
 
     #[test]
@@ -374,6 +384,44 @@ mod tests {
         let next = stores.next_for_council(ALL).unwrap().unwrap();
         assert_eq!((next.kind, next.id), (ProposalKind::Skill, other));
         let _ = draft;
+    }
+
+    /// The council never accepts a draft that the vet flagged (ADR
+    /// `a-skill-is-vetted-for-its-use`). It waits for the owner.
+    #[test]
+    fn the_council_never_takes_a_flagged_draft() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft(
+                "s1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                crate::skill_drafts::DraftEvals::NONE,
+                10,
+            )
+            .unwrap();
+        stores.mark_proposals(5, false).unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.skip_eval_run(run.id, 11).unwrap());
+        let vet = |verdict| crate::skill_vets::NewVet {
+            subject: crate::skill_vets::SKILL,
+            name: "deploy",
+            draft: Some(draft),
+            digest: "d",
+            verdict,
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model: "m",
+            usage: None,
+            at_ms: 12,
+        };
+        stores.add_vet(&vet("flag")).unwrap();
+        assert_eq!(stores.next_for_council(ALL).unwrap(), None);
+        stores.add_vet(&vet("note")).unwrap();
+        let next = stores.next_for_council(ALL).unwrap().unwrap();
+        assert_eq!((next.kind, next.id), (ProposalKind::Skill, draft));
     }
 
     #[test]

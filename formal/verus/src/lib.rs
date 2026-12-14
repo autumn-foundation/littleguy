@@ -9,6 +9,7 @@ use vstd::prelude::*;
 pub mod addr;
 pub mod ahead;
 pub mod argv;
+pub mod build_sweep;
 pub mod as_of;
 pub mod batch_wait;
 pub mod catalog;
@@ -28,6 +29,7 @@ pub mod latency;
 pub mod memory_room;
 pub mod pairing;
 pub mod patch_path;
+pub mod quiet;
 pub mod recall_window;
 pub mod reembed;
 pub mod resend;
@@ -42,6 +44,7 @@ pub mod sprite_hold;
 pub mod tenant_name;
 pub mod tick_calls;
 pub mod unread;
+pub mod vet_verdict;
 
 verus! {
 

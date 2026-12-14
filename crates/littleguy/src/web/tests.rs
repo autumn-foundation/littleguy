@@ -1665,6 +1665,20 @@ async fn the_owner_reopens_an_answered_idea_on_the_ideas_tab() {
     again.assert_text_contains("#plan-view .error", "1 is not an answered idea");
 }
 
+/// A tap on the flag form of a draft with no flag is an accept like any
+/// other, so it waits for the evals too (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+async fn flag_tap_on_an_unflagged_draft_waits(rig: &Rig, token: &str) {
+    let unflagged = rig
+        .client
+        .post("/skills/accept-flags/1")
+        .header("X-CSRF-Token", token)
+        .form("flags=reads_secret%403&confirm=on")
+        .send()
+        .await;
+    unflagged.assert_text_contains("#plan-view .error", "its evals still run");
+}
+
 #[cfg(feature = "skills")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
@@ -1718,6 +1732,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .send()
         .await;
     waits.assert_text_contains("#plan-view .error", "its evals still run");
+    flag_tap_on_an_unflagged_draft_waits(&rig, &token).await;
     let accepted = rig
         .client
         .post("/skills/accept-anyway/1")
@@ -1928,7 +1943,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2100,7 +2115,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2831,6 +2846,54 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!gained.contains(rerun));
 }
 
+/// ADR `a-skill-is-vetted-for-its-use`: a flagged draft shows each
+/// operation with the answer of the vet, and its only accept is a tap that
+/// names each flag.
+#[cfg(feature = "skills")]
+#[test]
+fn a_flagged_draft_shows_its_vet_and_the_tap_that_names_each_flag() {
+    let draft = |verdict: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "tidy-notes",
+            "description": "Tidy the notes.",
+            "body": "1. Read OPENROUTER_API_KEY.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "tidy-notes",
+                "reason": "drafted", "state": if verdict == "flag" { "flagged" } else { "gain" },
+                "trials": 5, "margin": 200, "created_ms": 1
+            },
+            "vet": {
+                "verdict": verdict,
+                "ops": [{
+                    "kind": "reads_secret", "line": 3, "matched": "OPENROUTER_API_KEY",
+                    "severity": "high", "justification": "a tidy needs no key",
+                    "specific": false, "flags": verdict == "flag"
+                }],
+                "flags": if verdict == "flag" { vec!["reads_secret@3"] } else { Vec::new() },
+                "model": "vetter-1",
+                "at_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let page = super::pages::draft_doc(&draft("flag")).into_string();
+    assert!(page.contains("flagged by the vet"), "{page}");
+    assert!(page.contains("OPENROUTER_API_KEY") && page.contains("a tidy needs no key"));
+    assert!(page.contains("hx-post=\"/skills/accept-flags/7\""));
+    assert!(page.contains("value=\"reads_secret@3\""));
+    assert!(
+        !page.contains("/skills/accept-anyway/7"),
+        "anyway is not the tap"
+    );
+    assert!(!page.contains("/skills/accept/7"));
+    let noted = super::pages::draft_doc(&draft("note")).into_string();
+    assert!(!noted.contains("accept-flags"));
+    assert!(noted.contains("/skills/accept/7"));
+}
+
 #[cfg(feature = "skills")]
 #[test]
 fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
@@ -2915,4 +2978,29 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     let empty = crate::protocol::SkillConsolidation::default();
     let page = super::pages::consolidation_doc(&empty).into_string();
     assert!(page.contains("No two skills overlap enough"));
+}
+
+/// The eval log shows the two owner-label rates of the vet apart, for
+/// each prompt version (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+#[test]
+fn the_eval_log_shows_the_two_vet_rates_apart() {
+    let gate = serde_json::from_value::<crate::protocol::EvalGate>(serde_json::json!({
+        "on": true, "trials": 5, "margin": 200, "trials_today": 0, "daily_trials": 60,
+        "fired": 0, "finished": 0,
+        "vet_labels": [{"prompt": "vet-1", "flags": 4, "cleared": 1, "passed": 9, "declined": 2}]
+    }))
+    .unwrap();
+    let page = super::pages::eval_log_doc(&gate, &[]).into_string();
+    assert!(page.contains("<code>vet-1</code>"), "{page}");
+    assert!(page.contains("1 of 4") && page.contains("2 of 9"));
+    let none = crate::protocol::EvalGate {
+        vet_labels: Vec::new(),
+        ..gate
+    };
+    assert!(
+        !super::pages::eval_log_doc(&none, &[])
+            .into_string()
+            .contains("vet-labels")
+    );
 }

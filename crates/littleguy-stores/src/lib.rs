@@ -81,6 +81,8 @@ pub mod seen;
 pub mod skill_drafts;
 #[cfg(feature = "skills")]
 pub mod skill_evals;
+#[cfg(feature = "skills")]
+pub mod skill_vets;
 pub mod sql_profile;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
@@ -94,7 +96,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 26;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -204,7 +206,9 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     note         TEXT,
     created_ms   INTEGER NOT NULL,
     finished_ms  INTEGER,
-    basis        TEXT
+    basis        TEXT,
+    model        TEXT,
+    text_digest  TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -232,13 +236,42 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     name            TEXT PRIMARY KEY,
     null_hypothesis TEXT NOT NULL,
     evals           TEXT NOT NULL,
-    kept_ms         INTEGER NOT NULL
+    kept_ms         INTEGER NOT NULL,
+    validated_model TEXT NOT NULL DEFAULT '',
+    validated_evals TEXT NOT NULL DEFAULT '',
+    validated_ms    INTEGER,
+    validated_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_records (
     name    TEXT PRIMARY KEY,
     record  TEXT NOT NULL,
     trace   TEXT NOT NULL,
     kept_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_vets (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject         TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    draft           INTEGER,
+    digest          TEXT NOT NULL,
+    verdict         TEXT NOT NULL,
+    ops             TEXT NOT NULL,
+    note            TEXT,
+    prompt          TEXT NOT NULL,
+    model           TEXT NOT NULL,
+    input_tokens    INTEGER,
+    output_tokens   INTEGER,
+    cost_usd_micros INTEGER,
+    at_ms           INTEGER NOT NULL,
+    owner           TEXT
+);
+CREATE TABLE IF NOT EXISTS vet_queue (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject   TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    use_text  TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    queued_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS skill_merge_declines (
     digest      TEXT PRIMARY KEY,
@@ -382,7 +415,9 @@ CREATE TABLE IF NOT EXISTS script_drafts (
     status      TEXT NOT NULL DEFAULT 'draft',
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
-    usage       TEXT NOT NULL DEFAULT ''
+    usage       TEXT NOT NULL DEFAULT '',
+    purpose     TEXT NOT NULL DEFAULT '',
+    vet_verdict TEXT
 );
 CREATE TABLE IF NOT EXISTS scripts (
     name        TEXT PRIMARY KEY,
@@ -509,6 +544,10 @@ CREATE INDEX IF NOT EXISTS skill_eval_runs_name ON skill_eval_runs (name, id);
 CREATE INDEX IF NOT EXISTS skill_trials_run ON skill_trials (run, case_no, arm);
 CREATE INDEX IF NOT EXISTS skill_trials_started ON skill_trials (started_ms);
 CREATE INDEX IF NOT EXISTS skill_trial_usage_at ON skill_trial_usage (at_ms);
+CREATE INDEX IF NOT EXISTS skill_vets_draft ON skill_vets (subject, draft, id);
+CREATE INDEX IF NOT EXISTS skill_vets_at ON skill_vets (at_ms);
+CREATE INDEX IF NOT EXISTS skill_vets_name ON skill_vets (subject, name, id);
+CREATE INDEX IF NOT EXISTS vet_queue_name ON vet_queue (subject, name);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
@@ -557,7 +596,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 33] = [
+const TABLES: [&str; 35] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -575,6 +614,8 @@ const TABLES: [&str; 33] = [
     "skill_evals",
     "skill_records",
     "skill_merge_declines",
+    "skill_vets",
+    "vet_queue",
     "tick_log",
     "council_marks",
     "council_log",
@@ -1211,6 +1252,19 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // interface of a script.
     ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),
     ("scripts", "usage", "TEXT NOT NULL DEFAULT ''"),
+    // Version 24 (ADR `skills-consolidate-before-accept`): the model that a
+    // run measured on, and the model, the cases and the digest of the text
+    // that last showed the gain of a kept skill.
+    ("skill_eval_runs", "model", "TEXT"),
+    ("skill_evals", "validated_model", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_evals", "validated_evals", "TEXT NOT NULL DEFAULT ''"),
+    ("skill_evals", "validated_ms", "INTEGER"),
+    ("skill_eval_runs", "text_digest", "TEXT"),
+    ("skill_evals", "validated_text", "TEXT NOT NULL DEFAULT ''"),
+    // Version 26 (ADR `a-skill-is-vetted-for-its-use`): the task that a
+    // script draft serves.
+    ("script_drafts", "purpose", "TEXT NOT NULL DEFAULT ''"),
+    ("script_drafts", "vet_verdict", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

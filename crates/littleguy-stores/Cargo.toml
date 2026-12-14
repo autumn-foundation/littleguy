@@ -81,6 +81,10 @@ proptest = { workspace = true }
 tempfile = { workspace = true }
 
 # The test reads the global SQL profiler, so it runs alone in its binary.
+[[example]]
+name = "plans_fixture"
+required-features = ["plans"]
+
 [[test]]
 name = "conversation_open"
 required-features = ["history"]
@@ -96,6 +100,10 @@ required-features = ["history-find"]
 [[test]]
 name = "listing_reads_each_op_once"
 required-features = ["history"]
+
+[[test]]
+name = "plans_read_notes_at_once"
+required-features = ["plans"]
 
 [lints]
 workspace = true

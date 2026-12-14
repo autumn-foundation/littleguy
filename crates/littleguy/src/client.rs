@@ -469,6 +469,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::MemoryEnded { ends } => (render_ended(ends), true),
         Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
+        Response::Disk { disk } => (crate::disk::render(disk), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
         }
@@ -481,8 +482,12 @@ pub fn render(response: &Response) -> (String, bool) {
             skills,
             invalid,
             drafts,
+            gate,
             ..
-        } => (render_skills(skills, invalid, drafts), true),
+        } => (
+            render_skills(skills, invalid, drafts, gate.as_deref()),
+            true,
+        ),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -581,33 +586,66 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
 }
 
 /// One line per skill, per file that does not load, and per draft.
+/// With the gate, each skill says the model that it is validated on.
 fn render_skills(
     skills: &[SkillEntry],
     invalid: &[InvalidSkill],
     drafts: &[SkillDraftEntry],
+    gate: Option<&crate::protocol::EvalGate>,
 ) -> String {
     let mut lines: Vec<String> = skills
         .iter()
-        .map(|skill| format!("{}: {}", skill.name, skill.description))
+        .map(|skill| {
+            let validated = gate.map_or_else(String::new, |gate| {
+                let (note, _) = crate::protocol::SkillValidation::note(
+                    skill.validated.as_ref(),
+                    gate.model.as_deref(),
+                );
+                format!(" ({note})")
+            });
+            format!(
+                "{}: {}{validated}{}",
+                skill.name,
+                skill.description,
+                vet_words(skill.vet.as_ref())
+            )
+        })
         .collect();
     lines.extend(
         invalid
             .iter()
             .map(|file| format!("does not load: {} ({})", file.path, file.reason)),
     );
-    lines.extend(drafts.iter().map(
-        |draft| match draft.evals.as_ref().map(|run| run.state.as_str()) {
+    lines.extend(drafts.iter().map(|draft| {
+        let line = match draft.evals.as_ref().map(|run| run.state.as_str()) {
             Some(state @ ("queued" | "running")) => {
                 format!("draft {}: {} is measured ({state})", draft.id, draft.name)
             }
             Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
             None => format!("draft {}: {} waits for you", draft.id, draft.name),
-        },
-    ));
+        };
+        format!("{line}{}", vet_words(draft.vet.as_ref()))
+    }));
     if lines.is_empty() {
-        return String::from("no skills yet");
+        lines.push(String::from("no skills yet"));
     }
+    // The owner labels of the vet (ADR `a-skill-is-vetted-for-its-use`).
+    lines.extend(
+        gate.into_iter()
+            .flat_map(|gate| &gate.vet_labels)
+            .map(|labels| format!("vet {}", labels.words())),
+    );
     lines.join("\n")
+}
+
+/// The words of a vet after a listing line (ADR
+/// `a-skill-is-vetted-for-its-use`), or none before a vet ran.
+fn vet_words(vet: Option<&crate::protocol::VetEntry>) -> String {
+    match vet {
+        Some(vet) if vet.flags.is_empty() => format!(" · vet {}", vet.verdict),
+        Some(vet) => format!(" · vet {}: {}", vet.verdict, vet.flags.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// One line per accepted script, per draft and per recent run.
@@ -649,10 +687,11 @@ fn render_scripts(
                 )
             };
             format!(
-                "{} [{}]: {}{drift}{usage}{unnamed}",
+                "{} [{}]: {}{drift}{usage}{unnamed}{}",
                 code_text::text(&script.name),
                 code_text::text(&script.runtime),
-                code_text::text(&script.description)
+                code_text::text(&script.description),
+                vet_words(script.vet.as_ref())
             )
         })
         .collect();
@@ -663,9 +702,10 @@ fn render_scripts(
             ""
         };
         format!(
-            "draft {}: {} waits for you{revises}",
+            "draft {}: {} waits for you{revises}{}",
             draft.id,
-            code_text::text(&draft.name)
+            code_text::text(&draft.name),
+            vet_words(draft.vet.as_ref())
         )
     }));
     if lines.is_empty() {
@@ -1511,9 +1551,54 @@ mod tests {
         );
     }
 
+    /// `lg scripts` names the vet of each draft and script, with each
+    /// flag (ADR `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn the_scripts_listing_names_each_vet() {
+        let vet = |verdict: &str, flags: &[&str]| crate::protocol::VetEntry {
+            verdict: verdict.to_owned(),
+            ops: Vec::new(),
+            flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            note: None,
+            model: String::from("m"),
+            at_ms: 0,
+        };
+        let draft = ScriptDraftEntry {
+            purpose: String::from("Rotate the token."),
+            vet: Some(vet("flag", &["sends_out@2"])),
+            id: 2,
+            name: String::from("rotate"),
+            runtime: String::from("sh"),
+            description: String::from("Rotate."),
+            code: String::from("echo\n"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+            usage: None,
+        };
+        assert_eq!(
+            render_scripts("/s", &[draft], &[], &[]),
+            "draft 2: rotate waits for you · vet flag: sends_out@2"
+        );
+        assert_eq!(vet_words(Some(&vet("note", &[]))), " · vet note");
+        assert_eq!(vet_words(None), "");
+        // A kept skill shows its vet too: an add is never refused.
+        let skill: SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "deploy", "description": "Ship.", "body": "b", "path": "p",
+            "vet": {"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            render_skills(&[skill], &[], &[], None),
+            "deploy: Ship. · vet flag: reads_secret@3"
+        );
+    }
+
     #[test]
     fn the_scripts_listing_names_drafts_drift_and_runs() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 2,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
@@ -1525,6 +1610,7 @@ mod tests {
             usage: None,
         };
         let script = ScriptEntry {
+            vet: None,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
             description: String::from("Walk a repository."),
@@ -1606,11 +1692,92 @@ mod tests {
         assert!(shown.ends_with("print(1)\n"), "{shown}");
     }
 
+    /// `lg skills` names the vet of each draft, with each flag.
+    #[test]
+    fn the_skills_listing_names_the_vet_of_each_draft() {
+        let draft = |id: i64, vet: serde_json::Value| {
+            serde_json::from_value::<SkillDraftEntry>(serde_json::json!({
+                "id": id, "name": "tidy", "description": "d", "body": "b",
+                "created_ms": 1, "revises": false, "vet": vet
+            }))
+            .unwrap()
+        };
+        let drafts = [
+            draft(
+                1,
+                serde_json::json!({"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 1}),
+            ),
+            draft(2, serde_json::json!({"verdict": "note", "at_ms": 1})),
+            draft(3, serde_json::Value::Null),
+        ];
+        assert_eq!(
+            render_skills(&[], &[], &drafts, None),
+            "draft 1: tidy waits for you · vet flag: reads_secret@3\n\
+             draft 2: tidy waits for you · vet note\n\
+             draft 3: tidy waits for you"
+        );
+    }
+
+    /// With the gate, `lg skills` names the model that each skill is
+    /// validated on. Without it, the line stays as it was.
+    #[test]
+    fn the_skills_listing_names_the_model_of_each_validation() {
+        let skill = SkillEntry {
+            vet: None,
+            name: String::from("deploy"),
+            description: String::from("Ship."),
+            body: String::new(),
+            author: None,
+            path: String::from("/s/deploy/SKILL.md"),
+            validated: Some(crate::protocol::SkillValidation {
+                model: String::from("m1"),
+                at_ms: 1,
+                cases_changed: false,
+                text_changed: false,
+            }),
+        };
+        let gate = crate::protocol::EvalGate {
+            on: true,
+            trials: 5,
+            margin: 200,
+            trials_today: 0,
+            daily_trials: 60,
+            fired: 0,
+            finished: 0,
+            model: Some(String::from("m2")),
+            vet_labels: Vec::new(),
+        };
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], Some(&gate)),
+            "deploy: Ship. (not validated on m2: last validated on m1)"
+        );
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], None),
+            "deploy: Ship."
+        );
+        let labelled = crate::protocol::EvalGate {
+            vet_labels: vec![crate::protocol::VetLabelsEntry {
+                prompt: String::from("vet-1"),
+                flags: 4,
+                cleared: 1,
+                passed: 9,
+                declined: 0,
+            }],
+            ..gate
+        };
+        assert_eq!(
+            render_skills(&[], &[], &[], Some(&labelled)),
+            "no skills yet\nvet vet-1: the owner cleared 1 of 4 flags, and declined 0 of 9 passed drafts"
+        );
+    }
+
     /// The preview shows the interface that an accept enforces, so two
     /// drafts with the same code and another usage read apart.
     #[test]
     fn the_draft_preview_shows_the_usage() {
         let declared = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             usage: Some(littleguy_core::script_usage::Usage {
                 args: vec![littleguy_core::script_usage::Arg {
                     name: String::from("repo"),
@@ -1753,6 +1920,8 @@ mod tests {
     #[test]
     fn the_draft_marks_each_code_point_that_does_not_show() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 4,
             name: String::from("wipe"),
             runtime: String::from("bash"),
@@ -1776,6 +1945,7 @@ mod tests {
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
         let script = ScriptEntry {
+            vet: None,
             name: String::from("wipe"),
             runtime: String::from("bash"),
             description: String::from("Say\u{1b}[2J hi."),

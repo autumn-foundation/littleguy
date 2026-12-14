@@ -40,6 +40,10 @@ pub struct ScriptDraft {
     /// Its declared interface as JSON, or empty for a draft from before
     /// ADR `skills-consolidate-before-accept`.
     pub usage: String,
+    /// The task that it serves, in one sentence, or empty for a draft from
+    /// before ADR `a-skill-is-vetted-for-its-use`. The vet reads it as the
+    /// declared use.
+    pub purpose: String,
 }
 
 /// One script that the owner accepted.
@@ -117,6 +121,7 @@ fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
         code: row.get(4)?,
         created_ms: row.get(5)?,
         usage: row.get(6)?,
+        purpose: row.get(7)?,
     })
 }
 
@@ -132,7 +137,7 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
     })
 }
 
-const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage";
+const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage, purpose";
 const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
 impl SqliteStores {
@@ -158,7 +163,11 @@ impl SqliteStores {
         if draft.code.trim().is_empty() {
             return Err(refuse("the script has no code"));
         }
-        let (code, usage) = (draft.code.as_str(), draft.usage.as_str());
+        let (code, usage, purpose) = (
+            draft.code.as_str(),
+            draft.usage.as_str(),
+            draft.purpose.trim(),
+        );
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -180,8 +189,9 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE script_drafts SET runtime = ?1, description = ?2, code = ?3, \
-                     created_ms = ?4, key = ?5, usage = ?7 WHERE id = ?6",
-                    params![runtime, description, code, now_ms, key, id, usage],
+                     created_ms = ?4, key = ?5, usage = ?7, purpose = ?8, vet_verdict = NULL \
+                     WHERE id = ?6",
+                    params![runtime, description, code, now_ms, key, id, usage, purpose],
                 )?;
                 // New code needs a new mark, as for a skill draft: the op
                 // that wrote it may have read a page (ADR 0057).
@@ -203,12 +213,48 @@ impl SqliteStores {
             }
             tx.execute(
                 "INSERT INTO script_drafts \
-                 (name, runtime, description, code, created_ms, key, usage) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![name, runtime, description, code, now_ms, key, usage],
+                 (name, runtime, description, code, created_ms, key, usage, purpose) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    name,
+                    runtime,
+                    description,
+                    code,
+                    now_ms,
+                    key,
+                    usage,
+                    purpose
+                ],
             )?;
             Ok(Ok(tx.last_insert_rowid()))
         })?
+    }
+
+    /// Records `verdict` as the vet of the waiting draft `draft`, only
+    /// while the draft still holds the text that was vetted (ADR
+    /// `a-skill-is-vetted-for-its-use`). A revision clears the verdict, so
+    /// a vet that ends after a revision records nothing. The council reads
+    /// this verdict. Returns whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_script_vet(&self, draft: &ScriptDraft, verdict: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE script_drafts SET vet_verdict = ?1 WHERE id = ?2 AND status = 'draft' \
+                 AND name = ?3 AND description = ?4 AND code = ?5 AND purpose = ?6 \
+                 AND vet_verdict IS NOT ?1",
+                params![
+                    verdict,
+                    draft.id,
+                    draft.name,
+                    draft.description,
+                    draft.code,
+                    draft.purpose
+                ],
+            )? == 1)
+        })
     }
 
     /// The drafts that wait, oldest first.
@@ -341,6 +387,25 @@ impl SqliteStores {
             ))?;
             let rows = statement.query_map([], script_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The accepted draft that the kept script `name` came from, or `None`
+    /// for an add of the owner or zerg or no script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_script_draft(&self, name: &str) -> Result<Option<i64>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT NULLIF(draft, 0) FROM scripts WHERE name = ?1",
+                    params![name],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
         })
     }
 
@@ -487,6 +552,7 @@ mod tests {
             code: code.to_owned(),
             created_ms: 0,
             usage: String::new(),
+            purpose: String::new(),
         }
     }
 
@@ -643,5 +709,126 @@ mod tests {
         let runs = stores.script_runs(u32::MAX).unwrap();
         assert_eq!(i64::try_from(runs.len()).unwrap(), MAX_RUNS);
         assert_eq!(runs[0].at_ms, MAX_RUNS);
+    }
+
+    /// The vet verdict holds only for the text that was vetted. A
+    /// revision clears it, and a vet of the old text records nothing (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_revision_clears_the_vet_and_a_late_vet_records_nothing() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        let vetted = ScriptDraft {
+            id,
+            ..draft("walk", "echo 1")
+        };
+        let kinds = crate::waiting::CouncilKinds {
+            scripts: true,
+            vetted_scripts: true,
+            ..crate::waiting::CouncilKinds::default()
+        };
+        assert!(stores.set_script_vet(&vetted, "flag").unwrap());
+        assert!(
+            !stores.set_script_vet(&vetted, "flag").unwrap(),
+            "no change"
+        );
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            1,
+            "a flag waits for the owner"
+        );
+        stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 2)
+            .unwrap();
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            0,
+            "the revision waits for its vet"
+        );
+        assert!(
+            !stores.set_script_vet(&vetted, "clear").unwrap(),
+            "a vet of the old text records nothing"
+        );
+    }
+
+    /// The vet of a kept script is the vet of its installed text. A
+    /// revision that waits or that the owner declined never hides it, and
+    /// a newer vet of an add never hides a draft accepted over the add.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_kept_script_keeps_the_vet_of_its_installed_text() {
+        use crate::skill_vets::{KeptText, NewVet, SCRIPT};
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let vet = |draft: Option<i64>, digest: &'static str, verdict: &'static str| NewVet {
+            subject: SCRIPT,
+            name: "walk",
+            draft,
+            digest,
+            verdict,
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model: "m",
+            usage: None,
+            at_ms: 1,
+        };
+        let kept = |stores: &SqliteStores, digest: &str| {
+            let draft = stores.kept_script_draft("walk").unwrap();
+            stores
+                .kept_vet(SCRIPT, "walk", &KeptText { digest, draft })
+                .unwrap()
+                .map(|vet| vet.verdict)
+        };
+        let script = |accepted_ms: i64| Script {
+            name: String::from("walk"),
+            runtime: String::from("sh"),
+            description: String::from("d"),
+            file: String::from("walk.sh"),
+            sha256: String::from("ab"),
+            accepted_ms,
+            usage: String::new(),
+        };
+        let first = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        stores.add_vet(&vet(Some(first), "d1", "flag")).unwrap();
+        assert_eq!(kept(&stores, "d1"), None, "a waiting draft is not kept");
+        assert!(stores.accept_script_draft(first, &script(2)).unwrap());
+        assert_eq!(kept(&stores, "d1").as_deref(), Some("flag"));
+        let revision = stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 3)
+            .unwrap();
+        stores.add_vet(&vet(Some(revision), "d2", "clear")).unwrap();
+        assert_eq!(
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a waiting revision hides nothing"
+        );
+        assert!(stores.decline_script_draft(revision).unwrap());
+        assert_eq!(
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a declined revision hides nothing"
+        );
+
+        // A flagged draft waits while the owner adds a clear text.
+        let flagged = stores
+            .add_script_draft("k3", &draft("walk", "echo 3"), 4)
+            .unwrap();
+        stores.add_vet(&vet(Some(flagged), "d3", "flag")).unwrap();
+        stores.put_owner_script(&script(5)).unwrap();
+        assert_eq!(kept(&stores, "add"), None, "the add waits for its vet");
+        stores.add_vet(&vet(None, "add", "clear")).unwrap();
+        assert_eq!(kept(&stores, "add").as_deref(), Some("clear"));
+
+        // The owner then accepts the flagged draft over the add.
+        assert!(stores.accept_script_draft(flagged, &script(6)).unwrap());
+        assert_eq!(
+            kept(&stores, "d3").as_deref(),
+            Some("flag"),
+            "the installed draft shows its own vet, not the newer add"
+        );
     }
 }

@@ -273,3 +273,21 @@ Part 3b writes the generated script sections into skills:
   of the copies that it pushes, and a filled body would read as an edit.
   A pushed skill that marks a script gets its section at the next script
   accept, and zerg then sees it as edited. That is the honest state.
+
+Step 4 stores `validated_on` on the kept evals:
+
+- A run that ends with a verdict records the model of its trials. A run
+  restarts on a model change, so one run has one model.
+- An accept copies the model and the cases of the newest `gain` of the
+  draft to the kept skill. A draft accepted without a gain, `no_gain`
+  accepted anyway included, keeps no validation. So a revision drops the
+  validation of the text that it replaces.
+- A re-run of a kept skill that ends `gain` validates it on its model. One
+  that ends otherwise keeps the old validation, so the skill reads as not
+  validated on the new model.
+- The kept evals hold the model and the cases themselves, not a run id:
+  the run log prunes old runs.
+- The owner reads it on the Skills tab and in `lg skills`: "validated on
+  <model>", "not validated on <model>: last validated on <other>", or
+  "before its cases changed" when the kept cases differ from the validated
+  ones. The model never sees it.

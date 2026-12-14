@@ -89,18 +89,37 @@ mod tests {
 
     proptest! {
         #[test]
-        fn no_time_keeps_what_any_window_keeps(
-            then in any::<i64>(),
-            at in any::<i64>(),
-            undated in any::<bool>(),
-            ended in any::<Option<i64>>(),
+        fn a_dated_node_fills_exactly_its_half_open_lifetime(
+            at in 0..20_i64,
+            end in proptest::option::of(0..20_i64),
         ) {
-            for window in [Window::Now, Window::Then(then)] {
-                prop_assert!(
-                    !fits(window, at, undated, ended) || fits(Window::Ever, at, undated, ended)
+            for then in 0..20 {
+                let held = at <= then && end.is_none_or(|end| end > then);
+                prop_assert_eq!(fits(Window::Then(then), at, false, end), held);
+            }
+        }
+
+        #[test]
+        fn an_undated_node_fills_every_time_before_its_end(
+            at in any::<i64>(),
+            end in proptest::option::of(0..20_i64),
+        ) {
+            for then in 0..20 {
+                prop_assert_eq!(
+                    fits(Window::Then(then), at, true, end),
+                    end.is_none_or(|end| end > then)
                 );
             }
-            prop_assert_eq!(fits(Window::Then(then), at, undated, ended), held(then, at, undated, ended));
+        }
+
+        #[test]
+        fn now_never_keeps_an_ended_node(
+            at in any::<i64>(),
+            undated in any::<bool>(),
+            end in any::<i64>(),
+        ) {
+            assert!(fits(Window::Ever, at, undated, Some(end)));
+            prop_assert!(!fits(Window::Now, at, undated, Some(end)));
         }
     }
 }

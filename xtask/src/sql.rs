@@ -11,6 +11,12 @@
 //! the live one. Then it opens the conversation of the most turns alone,
 //! and finds a phrase of every turn, of one turn and of none.
 //!
+//! Before the daemon starts, the run fills `memory.db` with the goals and
+//! ideas of a long-lived agent, through the public calls of the store
+//! (`littleguy-stores/examples/plans_fixture.rs`). Their count grows with
+//! the turns. Then it reads the plans once, as the plans page, the plans
+//! tool, a recall and each heartbeat precheck do.
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -30,7 +36,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use smop::prelude::*;
 
-use crate::profile::{Daemon, build_lg, out_dir, path_env, wait_for};
+use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
@@ -51,6 +57,10 @@ pub struct SqlArgs {
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
 /// conversations are short. A few are long, as a working session is.
 const LENGTHS: [u32; 12] = [2, 5, 1, 9, 3, 40, 4, 2, 14, 1, 6, 90];
+
+/// The ideas of the fixture for each 40 turns, and the turns for each goal.
+const IDEAS_PER_40_TURNS: u32 = 3;
+const TURNS_PER_GOAL: u32 = 100;
 
 /// One message in this many comes from another source.
 const OTHER_SOURCE_EVERY: u32 = 4;
@@ -298,12 +308,47 @@ fn seed(lg_bin: &Path, home: &Path, turns: u32) -> Result<u32> {
     Ok(conversations)
 }
 
-/// Starts `lg serve` with the offline model in a fresh `home`.
-fn serve(lg_bin: &Path, home: &Path, log: &Path) -> Result<Daemon> {
+/// The counts of ideas and goals of the fixture at `turns` turns.
+const fn plan_counts(turns: u32) -> (u32, u32) {
+    (turns * IDEAS_PER_40_TURNS / 40, turns / TURNS_PER_GOAL)
+}
+
+/// Fills `memory.db` of `home` with the goals and ideas of a long-lived
+/// agent, through the public calls of the store.
+fn seed_plans(root: &Path, home: &Path, turns: u32) -> Result<()> {
+    let (ideas, goals) = plan_counts(turns);
+    sh::cargo()
+        .args([
+            "run",
+            "--quiet",
+            "--profile",
+            "profiling",
+            "--locked",
+            "-p",
+            "littleguy-stores",
+            "--features",
+            "plans",
+            "--example",
+            "plans_fixture",
+            "--",
+        ])
+        .arg(home.join("memory.db"))
+        .arg(ideas.to_string())
+        .arg(goals.to_string())
+        .dir(root)
+        .echo()
+        .run()?;
+    Ok(())
+}
+
+/// Starts `lg serve` with the offline model in a fresh `home`, with the
+/// goals and ideas of `turns` turns.
+fn serve(root: &Path, lg_bin: &Path, home: &Path, log: &Path, turns: u32) -> Result<Daemon> {
     if home.exists() {
         std::fs::remove_dir_all(home).context("clearing the last home")?;
     }
     fs::create_dir_all(home)?;
+    seed_plans(root, home, turns)?;
     let config = home.join("lg.toml");
     fs::write_string(&config, crate::profile::DAEMON_CONFIG)?;
     let socket = home.join("lg.sock");
@@ -409,11 +454,10 @@ fn longest(socket: &Path, listing: &Value, report: &mut String) -> Result<()> {
 }
 
 /// The other owner reads of the web pages and the CLI, each once.
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 8] = [
     r#"{"kind": "history"}"#,
     r#"{"kind": "unread"}"#,
     r#"{"kind": "approvals"}"#,
-    r#"{"kind": "plans"}"#,
     r#"{"kind": "notes"}"#,
     r#"{"kind": "memory_left"}"#,
     r#"{"kind": "spend", "since_ms": 0}"#,
@@ -438,6 +482,25 @@ fn pages(socket: &Path, report: &mut String) -> Result<()> {
         &before,
         &after,
     )
+}
+
+/// Reads the goals and ideas once, and reports it.
+fn plans(socket: &Path, turns: u32, report: &mut String) -> Result<()> {
+    let before = snapshot(socket)?;
+    let answer = ask(socket, &serde_json::json!({"kind": "plans"}))?;
+    let count = |key: &str| answer[key].as_array().map_or(0, Vec::len);
+    if answer["kind"] != "plans" {
+        bail!("the plans read failed: {answer}");
+    }
+    let after = snapshot(socket)?;
+    let (ideas, goals) = plan_counts(turns);
+    let title = format!(
+        "Read the plans ({ideas} ideas and {goals} goals filed; {} goals, {} open and {} answered ideas shown)",
+        count("goals"),
+        count("ideas"),
+        count("answered")
+    );
+    phase(report, &title, &before, &after)
 }
 
 /// The finds of the harness: a phrase in every turn, a phrase in one
@@ -470,11 +533,13 @@ fn finds(socket: &Path, report: &mut String) -> Result<()> {
 
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
-    let lg_bin = build_lg(root)?;
+    // The harness counts SQLite statements, not heap calls, so it runs the
+    // build that an owner runs.
+    let lg_bin = build_lg(root, Tool::Callgrind)?;
     let out = out_dir(root);
     let home = out.join("sql-home");
     let socket = home.join("lg.sock");
-    let daemon = serve(&lg_bin, &home, &out.join("sql.stderr"))?;
+    let daemon = serve(root, &lg_bin, &home, &out.join("sql.stderr"), args.turns)?;
 
     let started = Instant::now();
     let before_seed = snapshot(&socket)?;
@@ -500,6 +565,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     )?;
     let ids = reads(&socket, &mut report)?;
     finds(&socket, &mut report)?;
+    plans(&socket, args.turns, &mut report)?;
     pages(&socket, &mut report)?;
     phase(
         &mut report,
@@ -525,6 +591,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
                 &serde_json::json!({"kind": "find_past", "words": words}),
             )?);
         }
+        all.push(ask(&socket, &serde_json::json!({"kind": "plans"}))?);
         fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;
         println!("{} answers: {}", all.len(), path.display());
     }

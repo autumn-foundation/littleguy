@@ -55,6 +55,10 @@ pub(super) struct Kit {
     /// `a-finding-quotes-its-source`).
     #[cfg(all(feature = "research", feature = "aletheia"))]
     pub(super) judge: Arc<dyn AgentModel>,
+    /// The model of the vet of skill drafts (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[cfg(feature = "skills")]
+    pub(super) vet: Arc<dyn AgentModel>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.
@@ -1108,6 +1112,8 @@ impl Daemon {
         let table = routing(&config, self.owner_uid, &self.store, &self.kit.services)?;
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
+        // New code can block a run in a new place, so the next tick drives.
+        self.quiet = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

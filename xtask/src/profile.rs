@@ -187,8 +187,48 @@ pub const DAEMON_CONFIG: &str = "owner = \"profile\"\n\n\
      [tools]\nweb_fetch = false\nweb_search = false\n\n\
      [ui]\nbind = \"127.0.0.1:0\"\n";
 
-/// Builds `lg` in the `profiling` profile and returns its path.
-pub fn build_lg(root: &Path) -> Result<PathBuf> {
+/// The cargo feature of `lg` that swaps its allocator for mimalloc (ADR
+/// `lg-allocates-with-mimalloc`).
+pub const ALLOCATOR_FEATURE: &str = "mimalloc";
+
+/// The feature arguments of a build of `lg` for `tool`, from the default
+/// features of the crate. DHAT and memcheck replace the allocator of the C
+/// library, so they see no call of mimalloc. Their build keeps each default
+/// feature but the allocator. Callgrind counts any allocator, so its build
+/// is the build that an owner runs.
+pub fn feature_args(tool: Tool, defaults: &[String]) -> Vec<String> {
+    match tool {
+        Tool::Callgrind => Vec::new(),
+        Tool::Dhat | Tool::Memcheck => {
+            let kept: Vec<&str> = defaults
+                .iter()
+                .map(String::as_str)
+                .filter(|feature| *feature != ALLOCATOR_FEATURE)
+                .collect();
+            vec![
+                String::from("--no-default-features"),
+                String::from("--features"),
+                kept.join(","),
+            ]
+        }
+    }
+}
+
+/// The default features of the `littleguy` crate.
+fn lg_defaults(root: &Path) -> Result<Vec<String>> {
+    crate::features::workspace(root)?
+        .into_iter()
+        .find(|krate| krate.name == "littleguy")
+        .and_then(|krate| krate.features.get("default").cloned())
+        .context("the littleguy crate has no default features")
+}
+
+/// Builds `lg` in the `profiling` profile for `tool` and returns its path.
+pub fn build_lg(root: &Path, tool: Tool) -> Result<PathBuf> {
+    let features = match tool {
+        Tool::Callgrind => Vec::new(),
+        Tool::Dhat | Tool::Memcheck => feature_args(tool, &lg_defaults(root)?),
+    };
     sh::cargo()
         .args([
             "build",
@@ -200,6 +240,7 @@ pub fn build_lg(root: &Path) -> Result<PathBuf> {
             "--bin",
             "lg",
         ])
+        .args(features)
         .dir(root)
         .echo()
         .run()?;
@@ -275,7 +316,7 @@ pub fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<(
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
-    let lg = build_lg(root)?;
+    let lg = build_lg(root, args.tool)?;
     let out = out_dir(root);
     fs::create_dir_all(&out)?;
     let home = out.join("home");
@@ -571,6 +612,56 @@ pub fn dhat_summary(dhat: &serde_json::Value, top: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn defaults() -> Vec<String> {
+        ["web", ALLOCATOR_FEATURE, "skills"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    #[test]
+    fn callgrind_builds_the_lg_that_an_owner_runs() {
+        assert_eq!(
+            feature_args(Tool::Callgrind, &defaults()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn dhat_and_memcheck_build_lg_on_the_allocator_of_the_c_library() {
+        for tool in [Tool::Dhat, Tool::Memcheck] {
+            assert_eq!(
+                feature_args(tool, &defaults()),
+                ["--no-default-features", "--features", "web,skills"],
+                "{}",
+                tool.name()
+            );
+        }
+    }
+
+    #[test]
+    fn lg_allocates_with_mimalloc_by_default() -> Result<()> {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("crates")
+            .join("littleguy")
+            .join("Cargo.toml");
+        let text = std::fs::read_to_string(manifest)?;
+        let default = text
+            .lines()
+            .find(|line| line.starts_with("default = ["))
+            .context("no default features")?;
+        assert!(
+            default.contains(&format!("\"{ALLOCATOR_FEATURE}\"")),
+            "{default}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line == format!("{ALLOCATOR_FEATURE} = [\"dep:mimalloc\"]")),
+            "the feature turns on the crate"
+        );
+        Ok(())
+    }
 
     fn bench_args(tools: Vec<Tool>) -> BenchArgs {
         BenchArgs {

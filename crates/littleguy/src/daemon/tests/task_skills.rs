@@ -1,0 +1,255 @@
+//! Task skills on the daemon (ADR `a-metaskill-writes-the-skill`).
+//!
+//! With `[skills] mode = "metaskill"`, a gate that says a message is a
+//! task with steps writes a task skill into the message, under the gate
+//! line. With no such gate, the assistant has `write_task_skill`. Each
+//! task skill gets the outcome of its op.
+
+#[cfg(feature = "gate")]
+use autumn_harvest_agent::model::BoxFuture;
+#[cfg(feature = "gate")]
+use littleguy_core::gate::{Answers, Ask, Gate, Kind, Question, SURE};
+#[cfg(feature = "gate")]
+use littleguy_stores::task_skills::FROM_GATE;
+use littleguy_stores::task_skills::FROM_TOOL;
+
+use super::*;
+use crate::skill_vet::tests::Scripted;
+
+/// The text that the writer answers.
+const WRITTEN: &str = "1. Sort the inbox.\n2. Check the order.";
+
+/// A gate that asks coarse questions. It says yes to the procedure need
+/// when `procedure`, and to each piece named in `fits`.
+#[cfg(feature = "gate")]
+#[derive(Debug)]
+struct Coarse {
+    procedure: bool,
+    fits: Vec<&'static str>,
+}
+
+#[cfg(feature = "gate")]
+impl Gate for Coarse {
+    fn name(&self) -> &'static str {
+        "coarse"
+    }
+
+    fn ask<'a>(
+        &'a self,
+        _state: &'a str,
+        asks: &'a [Ask],
+        questions: &'a [Question],
+    ) -> BoxFuture<'a, Result<Answers, autumn_harvest_agent::AgentError>> {
+        let yes = |hit: bool| if hit { SURE } else { 0 };
+        let scores = asks
+            .iter()
+            .map(|ask| match ask {
+                Ask::Need(Kind::Procedure) => yes(self.procedure),
+                Ask::Need(_) | Ask::Group(..) => SURE,
+                Ask::Piece(at) => yes(questions
+                    .get(*at)
+                    .is_some_and(|piece| self.fits.contains(&piece.name.as_str()))),
+            })
+            .collect();
+        Box::pin(async move {
+            Ok(Answers {
+                scores,
+                model: String::from("coarse-1"),
+            })
+        })
+    }
+}
+
+/// A config with the metaskill mode, `[refine]` for skills, and a gate.
+fn metaskill_config(gate: bool) -> Config {
+    let mut config = config();
+    config.refine = Some(littleguy_core::RefineConfig::default());
+    config.memory.enabled = true;
+    config.skills.mode = littleguy_core::config::SkillMode::Metaskill;
+    if gate {
+        config.gate = Config::parse("owner = \"mark\"\n[gate]\nbackend = \"words\"")
+            .unwrap()
+            .gate;
+    }
+    config
+}
+
+/// A daemon of `config` whose task skills `writer` writes, over a fresh
+/// skills folder.
+async fn open_writer(dir: &Path, config: &Config, writer: &Arc<Scripted>) -> Daemon {
+    let extras = Extras {
+        writer: Some(Arc::clone(writer) as Arc<dyn AgentModel>),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.join("lg.db"),
+        config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap()
+    .with_skills_dir(dir.join("skills"));
+    std::fs::create_dir_all(dir.join("skills")).unwrap();
+    daemon.tick().await.unwrap();
+    daemon
+}
+
+/// The first user message of the transcript of `state`.
+#[cfg(feature = "gate")]
+fn first_message(state: &autumn_harvest_agent::AgentState) -> String {
+    state
+        .transcript
+        .iter()
+        .find_map(|message| match message.content.first() {
+            Some(autumn_harvest_agent::ContentPart::Text(text))
+                if message.role == autumn_harvest_agent::ChatRole::User =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[cfg(feature = "gate")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_gets_a_written_skill_under_the_gate_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut daemon = open_writer(dir.path(), &metaskill_config(true), &writer).await;
+    daemon.kit.gate = Some(Arc::new(Coarse {
+        procedure: true,
+        fits: Vec::new(),
+    }));
+    let reply = daemon
+        .handle_request(UID, request("t-1", "sort my inbox"))
+        .await;
+    assert_eq!(reply_text(&reply), "ok: sort my inbox");
+    let state = sqlite::state(&daemon.rt, daemon.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = first_message(&state);
+    let block = littleguy_core::task_skill::block(WRITTEN).unwrap();
+    assert!(sent.contains(&format!("{block}\nsort my inbox")), "{sent}");
+    assert_eq!(crate::clock::unstamped(&sent), "sort my inbox");
+    // The writer read the metaskill and the task, never the transcript.
+    let seen = writer.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("# Task\n\nsort my inbox"), "{}", seen[0]);
+    assert!(seen[0].contains("## Read the task"));
+    let rows = daemon.kit.stores.as_ref().unwrap().task_skills(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source, FROM_GATE);
+    assert_eq!(rows[0].outcome.as_deref(), Some("answered"));
+
+    // A message that is no task writes nothing.
+    daemon.kit.gate = Some(Arc::new(Coarse {
+        procedure: false,
+        fits: Vec::new(),
+    }));
+    daemon.handle_request(UID, request("t-2", "hello")).await;
+    assert_eq!(writer.seen.lock().unwrap().len(), 1);
+}
+
+#[cfg(feature = "gate")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_kept_skill_wins_over_a_task_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut daemon = open_writer(dir.path(), &metaskill_config(true), &writer).await;
+    crate::skills::write(
+        &dir.path().join("skills"),
+        "triage-inbox",
+        "Sort the inbox.",
+        "\"Oldest first.\"",
+        "mark",
+    )
+    .unwrap();
+    daemon.kit.gate = Some(Arc::new(Coarse {
+        procedure: true,
+        fits: vec!["triage-inbox"],
+    }));
+    daemon
+        .handle_request(UID, request("k-1", "sort my inbox"))
+        .await;
+    let state = sqlite::state(&daemon.rt, daemon.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = first_message(&state);
+    assert!(sent.contains("`triage-inbox`"), "{sent}");
+    assert!(!sent.contains(littleguy_core::task_skill::TASK_SKILL_MARK));
+    assert_eq!(writer.seen.lock().unwrap().len(), 0);
+}
+
+#[cfg(feature = "gate")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_writer_sends_the_message_without_a_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| None));
+    let mut daemon = open_writer(dir.path(), &metaskill_config(true), &writer).await;
+    daemon.kit.gate = Some(Arc::new(Coarse {
+        procedure: true,
+        fits: Vec::new(),
+    }));
+    let reply = daemon
+        .handle_request(UID, request("f-1", "sort my inbox"))
+        .await;
+    assert_eq!(reply_text(&reply), "ok: sort my inbox");
+    let state = sqlite::state(&daemon.rt, daemon.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    let sent = first_message(&state);
+    assert!(!sent.contains(littleguy_core::task_skill::TASK_SKILL_MARK));
+    let rows = daemon.kit.stores.as_ref().unwrap().task_skills(5).unwrap();
+    assert_eq!(rows, Vec::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_gate_the_assistant_writes_its_own_task_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut daemon = open_writer(dir.path(), &metaskill_config(false), &writer).await;
+    let reply = daemon
+        .handle_request(
+            UID,
+            request(
+                "w-1",
+                "use write_task_skill {\"task\": \"Sort the inbox by date.\"}",
+            ),
+        )
+        .await;
+    let answer = reply_text(&reply);
+    assert!(answer.contains("Sort the inbox."));
+    let seen = writer.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    // The writer lists the tools of the run, not itself.
+    assert!(!seen[0].contains("- write_task_skill:"), "{}", seen[0]);
+    let rows = daemon.kit.stores.as_ref().unwrap().task_skills(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source, FROM_TOOL);
+    assert_eq!(rows[0].outcome.as_deref(), Some("answered"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shelf_mode_writes_no_task_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut shelf = metaskill_config(false);
+    shelf.skills.mode = littleguy_core::config::SkillMode::Shelf;
+    let mut daemon = open_writer(dir.path(), &shelf, &writer).await;
+    assert!(daemon.kit.task_writer.is_none());
+    let reply = daemon
+        .handle_request(
+            UID,
+            request("s-1", "use write_task_skill {\"task\": \"Sort.\"}"),
+        )
+        .await;
+    let answer = reply_text(&reply);
+    assert!(!answer.contains("Sort the inbox."));
+    assert_eq!(writer.seen.lock().unwrap().len(), 0);
+}

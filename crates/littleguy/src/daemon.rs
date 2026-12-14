@@ -190,10 +190,13 @@ fn stacked(
         recapped(
             masked(
                 steady(
-                    lensed(
+                    // The task skill filter reads the real tool names, so
+                    // it sits outside the lens that turns a catalog call
+                    // into `execute_tool`.
+                    task_skilled(lensed(
                         ruled(crate::owner_profile::wrap(provider, &config.user)),
                         tools,
-                    ),
+                    )),
                     config,
                 ),
                 config,
@@ -203,6 +206,21 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `provider` without the task skills of finished messages (ADR
+/// `a-metaskill-writes-the-skill`). A task skill is for its own task, so a
+/// later message never reads it. It wraps in each mode, so a switch back to
+/// `shelf` drops the skills that the history still holds.
+#[cfg(feature = "skills")]
+fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    crate::task_skill::wrap(provider)
+}
+
+/// A build without skills writes no task skill.
+#[cfg(not(feature = "skills"))]
+const fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    provider
 }
 
 /// `provider` with the rule that a note of a failed call is a dated note
@@ -1129,6 +1147,10 @@ pub struct Extras {
     /// `a-skill-is-vetted-for-its-use`).
     #[cfg(feature = "skills")]
     pub vet: Option<Arc<dyn AgentModel>>,
+    /// The model that writes task skills. `None` takes the model of the
+    /// assistant (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub writer: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1382,6 +1404,14 @@ impl Daemon {
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "skills")]
             vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            writer_model: extras.writer.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            task_writer: None,
+            #[cfg(all(feature = "skills", feature = "gate"))]
+            task_block: None,
+            #[cfg(feature = "skills")]
+            task_op: None,
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -2085,11 +2115,21 @@ impl Daemon {
         // The gate line of `route_gate` goes under the clock line (ADR
         // `a-gate-picks-the-context`). A send takes it, so it names the
         // context of one message only.
-        #[cfg(feature = "gate")]
-        let headed = self.kit.gate_line.take().map_or_else(
+        // The block of a task skill goes under the gate line (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(all(feature = "gate", feature = "skills"))]
+        let body = self.kit.task_block.take().map_or_else(
             || inbound.text.clone(),
-            |line| format!("{line}\n{}", inbound.text),
+            |block| format!("{block}\n{}", inbound.text),
         );
+        #[cfg(all(feature = "gate", not(feature = "skills")))]
+        let body = inbound.text.clone();
+        #[cfg(feature = "gate")]
+        let headed = self
+            .kit
+            .gate_line
+            .take()
+            .map_or_else(|| body.clone(), |line| format!("{line}\n{body}"));
         #[cfg(not(feature = "gate"))]
         let headed = inbound.text.clone();
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
@@ -2152,11 +2192,30 @@ impl Daemon {
 
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
+    async fn handle_op(
+        &mut self,
+        inbound: &Inbound,
+        reply_to: &str,
+        held: bool,
+    ) -> Result<Response> {
+        // Each task skill that the op writes gets its outcome (ADR
+        // `a-metaskill-writes-the-skill`). The steps note the op.
+        #[cfg(feature = "skills")]
+        {
+            self.kit.task_op = None;
+        }
+        let response = self.op_steps(inbound, reply_to, held).await;
+        #[cfg(feature = "skills")]
+        self.settle_task_skills(&response);
+        response
+    }
+
+    /// The steps of [`Self::handle_op`].
     #[expect(
         clippy::too_many_lines,
         reason = "the op runs its steps in one order: route, send, drive, settle, record"
     )]
-    async fn handle_op(
+    async fn op_steps(
         &mut self,
         inbound: &Inbound,
         reply_to: &str,
@@ -2191,6 +2250,13 @@ impl Daemon {
         let before = sqlite::state(&self.rt, &id).await?;
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
         self.mark_input(before.as_ref(), inbound);
+        // The task skills of this op come after the ticks that ran first.
+        // A tick keeps its own rows (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        self.mark_task_op(
+            inbound,
+            before.as_ref().map(|state| run_id(state, state.segments)),
+        );
         // The gate names the context that fits the message (ADR
         // `a-gate-picks-the-context`). It may ask a model, which takes
         // time. So the run of the op is named after it.
@@ -4878,6 +4944,8 @@ mod history;
 mod lately;
 pub mod live;
 mod one_shot;
+#[cfg(feature = "skills")]
+mod task_skills;
 pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
@@ -7284,6 +7352,7 @@ mod tests {
                 "route",
                 "job",
                 "jobs",
+                "task_skill",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -11088,6 +11157,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(feature = "skills")]
+    mod task_skills;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

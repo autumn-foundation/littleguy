@@ -324,6 +324,17 @@ impl Daemon {
         )
     }
 
+    /// The answer to a metaskill request of the owner, or `None` for
+    /// another request or a written text.
+    fn metaskill_of(&self, dir: &std::path::Path, request: &Request) -> Result<Option<Response>> {
+        metaskill_request(
+            dir,
+            self.kit.stores.as_deref(),
+            self.kit.config.skills.mode,
+            request,
+        )
+    }
+
     /// Handles one skills request of the owner. Each change answers with the
     /// listing after it, and syncs the overlay at once.
     pub(super) async fn skills_request(&mut self, request: Request) -> Result<Response> {
@@ -346,7 +357,7 @@ impl Daemon {
         if let Request::VetKept { name } = request {
             return vet_dry_run(self.kept_to_vet(&dir, name.as_deref())?).await;
         }
-        if let Some(answer) = metaskill_request(&dir, &request)? {
+        if let Some(answer) = self.metaskill_of(&dir, &request)? {
             return Ok(answer);
         }
         match request {
@@ -939,7 +950,7 @@ fn listing(
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
         chains: Vec::new(),
-        metaskill: Some(Box::new(metaskill_entry(dir)?)),
+        metaskill: Some(Box::new(metaskill_entry(dir, stores, config.mode)?)),
     })
 }
 
@@ -992,6 +1003,9 @@ fn retire_owner_skill(
     Ok(None)
 }
 
+/// The most task skills that a metaskill entry shows.
+const MAX_TASK_SKILLS_SHOWN: u32 = 10;
+
 /// The answer to a metaskill request of the owner: the metaskill, or the
 /// problems of a text that the check refuses. A written text answers
 /// `None`, so the request answers with the listing like each change.
@@ -999,10 +1013,15 @@ fn retire_owner_skill(
 /// # Errors
 ///
 /// Returns an error when a file cannot be read, moved or written.
-fn metaskill_request(dir: &std::path::Path, request: &Request) -> Result<Option<Response>> {
+fn metaskill_request(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    mode: littleguy_core::config::SkillMode,
+    request: &Request,
+) -> Result<Option<Response>> {
     match request {
         Request::Metaskill => Ok(Some(Response::Metaskill {
-            metaskill: Box::new(metaskill_entry(dir)?),
+            metaskill: Box::new(metaskill_entry(dir, stores, mode)?),
         })),
         Request::SetMetaskill { text } => {
             let problems = crate::metaskill::write(dir, text)?;
@@ -1024,9 +1043,32 @@ fn metaskill_request(dir: &std::path::Path, request: &Request) -> Result<Option<
 /// # Errors
 ///
 /// Returns an error when the file is there and cannot be read.
-pub(super) fn metaskill_entry(dir: &std::path::Path) -> Result<crate::protocol::MetaskillEntry> {
+pub(super) fn metaskill_entry(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    mode: littleguy_core::config::SkillMode,
+) -> Result<crate::protocol::MetaskillEntry> {
     let found = crate::metaskill::load(dir)?;
+    let task_skills = match stores {
+        Some(stores) => stores
+            .task_skills(MAX_TASK_SKILLS_SHOWN)?
+            .into_iter()
+            .map(|row| crate::protocol::TaskSkillEntry {
+                id: row.id,
+                source: row.source,
+                metaskill: row.metaskill,
+                text: row.text,
+                outcome: row.outcome,
+                model: row.model,
+                cost_usd_micros: row.cost_usd_micros,
+                at_ms: row.at_ms,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     Ok(crate::protocol::MetaskillEntry {
+        mode: mode.name().to_owned(),
+        task_skills,
         text: found.text,
         shipped: found.shipped,
         digest: found.digest,
@@ -1397,6 +1439,8 @@ pub(super) async fn vet_dry_run(run: std::result::Result<DryRun, Response>) -> R
 mod tests {
     use std::path::PathBuf;
 
+    use littleguy_core::config::SkillMode;
+
     use super::*;
 
     /// A skill that reads a secret and a script that sends out form a
@@ -1457,7 +1501,7 @@ mod tests {
     fn the_owner_reads_and_writes_the_metaskill_after_its_check() {
         let dir = tempfile::tempdir().unwrap();
         let Some(Response::Metaskill { metaskill }) =
-            metaskill_request(dir.path(), &Request::Metaskill).unwrap()
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Metaskill).unwrap()
         else {
             panic!("not the metaskill");
         };
@@ -1467,7 +1511,9 @@ mod tests {
         let bad = Request::SetMetaskill {
             text: String::from("## Read the task\n\nOpen /etc/hosts.\n"),
         };
-        let Some(Response::Error { message }) = metaskill_request(dir.path(), &bad).unwrap() else {
+        let Some(Response::Error { message }) =
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &bad).unwrap()
+        else {
             panic!("not refused");
         };
         assert!(message.starts_with("the metaskill is not written: line 3 names a path"));
@@ -1475,12 +1521,15 @@ mod tests {
 
         let text = crate::metaskill::STARTING.replace("one sentence", "a sentence");
         let good = Request::SetMetaskill { text: text.clone() };
-        assert_eq!(metaskill_request(dir.path(), &good).unwrap(), None);
-        let found = metaskill_entry(dir.path()).unwrap();
+        assert_eq!(
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &good).unwrap(),
+            None
+        );
+        let found = metaskill_entry(dir.path(), None, SkillMode::Shelf).unwrap();
         assert!(!found.shipped);
         assert_eq!(found.text, text);
         assert_eq!(
-            metaskill_request(dir.path(), &Request::Patches).unwrap(),
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Patches).unwrap(),
             None
         );
     }

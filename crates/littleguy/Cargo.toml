@@ -148,6 +148,8 @@ reflection = ["plans"]
 memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab.
+# With `mode = "metaskill"`, a skill written for each task from the metaskill
+# too, dropped after the task (ADR `a-metaskill-writes-the-skill`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots and the armed

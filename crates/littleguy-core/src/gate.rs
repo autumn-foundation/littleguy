@@ -39,6 +39,11 @@ pub enum Kind {
     /// A hit of `recall` (ADR `recall-drops-what-does-not-fit`). It never
     /// goes into the gate line: the recall tool asks about its own hits.
     Recall,
+    /// A procedure written for the task of the message (ADR
+    /// `a-metaskill-writes-the-skill`). It has no pieces: only its need is
+    /// asked, and a yes writes a task skill. It never goes into the gate
+    /// line.
+    Procedure,
 }
 
 impl Kind {
@@ -49,6 +54,7 @@ impl Kind {
             Self::Skill => "skill",
             Self::Tool => "tool",
             Self::Recall => "memory",
+            Self::Procedure => "procedure",
         }
     }
 }
@@ -84,6 +90,10 @@ impl Ask {
     #[must_use]
     pub fn text(&self, questions: &[Question]) -> String {
         match self {
+            Self::Need(Kind::Procedure) => String::from(
+                "Is this message a task with several steps, one that a written procedure \
+                 would help the assistant to do well?",
+            ),
             Self::Need(kind) => format!(
                 "Does the assistant need a {} to answer this message well?",
                 kind.word()
@@ -235,6 +245,17 @@ pub fn choose(questions: &[Question], asks: &[Ask], scores: &[u16], limits: Limi
         );
     }
     out
+}
+
+/// Whether the answer to [`Ask::Need`] of `kind` reaches `threshold`.
+/// A need that `asks` does not hold is a no, so a gate that asks no coarse
+/// question never says yes to [`Kind::Procedure`].
+#[must_use]
+pub fn needs(kind: Kind, asks: &[Ask], scores: &[u16], threshold: u16) -> bool {
+    asks.iter()
+        .position(|ask| *ask == Ask::Need(kind))
+        .and_then(|at| scores.get(at))
+        .is_some_and(|&p| p >= threshold)
 }
 
 /// `p` in thousandths. A value out of range is clamped, and a value that
@@ -504,6 +525,32 @@ mod tests {
                 .contains("skill about `mail`")
         );
         assert_eq!(Ask::Piece(9).text(&questions), "");
+        assert!(
+            Ask::Need(Kind::Procedure)
+                .text(&questions)
+                .contains("task with several steps")
+        );
+    }
+
+    #[test]
+    fn a_procedure_need_is_read_alone_and_names_no_piece() {
+        let questions = [question(Kind::Skill, "triage-inbox", "Sort the inbox.")];
+        let mut asked = asks(&questions, true);
+        asked.push(Ask::Need(Kind::Procedure));
+        let scores = [900, 900, 800];
+        assert!(needs(Kind::Procedure, &asked, &scores, 500));
+        assert!(!needs(Kind::Procedure, &asked, &[900, 900, 400], 500));
+        // A need that was not asked is a no.
+        assert!(!needs(Kind::Procedure, &asks(&questions, true), &scores, 0));
+        let limits = Limits {
+            threshold: 500,
+            max: 4,
+            at_least: 0,
+        };
+        let named = choose(&questions, &asked, &scores, limits);
+        assert_eq!(named, [0]);
+        let line = line(&[&questions[0]]).unwrap();
+        assert!(!line.contains("procedure"), "{line}");
     }
 
     #[test]

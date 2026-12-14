@@ -2550,6 +2550,32 @@ pub struct SkillsConfig {
     /// The vet of each draft for its declared use (ADR
     /// `a-skill-is-vetted-for-its-use`).
     pub vet: SkillVetConfig,
+    /// Where the procedures of a task come from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    pub mode: SkillMode,
+}
+
+/// Where the procedures of a task come from (ADR
+/// `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillMode {
+    /// The kept skills only, as before the metaskill.
+    #[default]
+    Shelf,
+    /// A task skill written for each task from the metaskill, beside the
+    /// kept skills. A routed kept skill wins.
+    Metaskill,
+}
+
+impl SkillMode {
+    /// The name of the mode in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shelf => "shelf",
+            Self::Metaskill => "metaskill",
+        }
+    }
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2673,6 +2699,21 @@ struct RawSkills {
     /// use that it declares.
     #[serde(default)]
     vet: RawSkillVet,
+    /// Where the steps of a task come from. `shelf` uses the kept skills
+    /// only. `metaskill` also writes a skill for each task from the
+    /// metaskill, and drops it after the task. Each written skill is one
+    /// more model call. It is `shelf` by default.
+    mode: Option<RawSkillMode>,
+}
+
+/// The name of a skill mode.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RawSkillMode {
+    /// The kept skills only.
+    Shelf,
+    /// A skill written for each task from the metaskill, too.
+    Metaskill,
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2725,6 +2766,10 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
                 .filter(|model| !model.is_empty()),
         },
         dir: raw.dir.map(std::path::PathBuf::from),
+        mode: match raw.mode {
+            None | Some(RawSkillMode::Shelf) => SkillMode::Shelf,
+            Some(RawSkillMode::Metaskill) => SkillMode::Metaskill,
+        },
     })
 }
 
@@ -5133,6 +5178,16 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn the_skill_mode_is_the_shelf_until_the_owner_switches() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.mode, SkillMode::Shelf);
+        let set = Config::parse("owner = \"mark\"\n[skills]\nmode = \"metaskill\"").unwrap();
+        assert_eq!(set.skills.mode, SkillMode::Metaskill);
+        assert_eq!(set.skills.mode.name(), "metaskill");
+        assert!(Config::parse("owner = \"mark\"\n[skills]\nmode = \"both\"").is_err());
     }
 
     #[test]

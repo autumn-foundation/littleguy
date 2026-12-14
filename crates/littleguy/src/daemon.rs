@@ -186,15 +186,17 @@ fn stacked(
         provider
     };
     let provider = planned(provider, config, plan_budget);
-    let provider = task_skilled(provider);
     skilled(
         recapped(
             masked(
                 steady(
-                    lensed(
+                    // The task skill filter reads the real tool names, so
+                    // it sits outside the lens that turns a catalog call
+                    // into `execute_tool`.
+                    task_skilled(lensed(
                         ruled(crate::owner_profile::wrap(provider, &config.user)),
                         tools,
-                    ),
+                    )),
                     config,
                 ),
                 config,

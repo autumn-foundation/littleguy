@@ -285,6 +285,9 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
     .shared()
 }
 
+/// The tool that calls a catalog tool by its name.
+const CATALOG_CALL: &str = littleguy_core::catalog::EXECUTE_TOOL;
+
 /// What a dropped result of `write_task_skill` says to the model.
 const DROPPED_RESULT: &str = "[littleguy dropped this task skill: it was for an earlier task \
      only. Write a new one for a new task.]";
@@ -344,6 +347,12 @@ pub fn dropped(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
         .flat_map(|message| &message.content)
         .filter_map(|part| match part {
             ContentPart::ToolCall { id, name, .. } if name == TOOL => Some(id.as_str()),
+            // A call through the catalog names the tool in its arguments.
+            ContentPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } if name == CATALOG_CALL && arguments["name"] == TOOL => Some(id.as_str()),
             _ => None,
         })
         .collect();

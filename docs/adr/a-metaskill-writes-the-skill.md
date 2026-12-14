@@ -227,6 +227,8 @@ Step 2, task skills (2026-12-14):
   `write_task_skill` becomes a short note. The clock and gate lines stay.
   The message ends at the last answer with no tool call, as for the mask
   of old results, so the requests of one op keep one prefix. The wrapper
+  sits outside the lens of the tool catalog, so it reads the real name of
+  a call that went through `execute_tool`. The wrapper
   runs in each mode, so a switch back to `shelf` drops what the history
   still holds.
 - `task_skills` (schema 27) keeps the key of the call or the op, the

@@ -191,6 +191,27 @@ fn a_finished_message_drops_its_task_skill_and_the_op_keeps_its_own() {
 }
 
 #[test]
+fn a_call_through_the_catalog_drops_its_result_too() {
+    let call = ChatMessage {
+        role: ChatRole::Assistant,
+        content: vec![ContentPart::ToolCall {
+            id: String::from("c1"),
+            name: String::from(CATALOG_CALL),
+            arguments: json!({"name": TOOL, "arguments": {"task": "t"}}),
+        }],
+    };
+    let messages = vec![
+        text(ChatRole::User, "sort"),
+        call,
+        result("c1", "{\"task_skill\":\"1. Sort.\"}"),
+        text(ChatRole::Assistant, "sorted"),
+        text(ChatRole::User, "next"),
+    ];
+    let sent = dropped(&messages).unwrap();
+    assert_eq!(sent[2], result("c1", DROPPED_RESULT));
+}
+
+#[test]
 fn a_history_with_no_task_skill_is_sent_as_it_is() {
     let messages = vec![
         text(ChatRole::User, "hi"),

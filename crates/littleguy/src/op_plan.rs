@@ -38,7 +38,9 @@ const PROJECT_TOOL_PREFIX: &str = "project_";
 /// Whether `name` is a project tool: a name with the project prefix, or
 /// one of the project tools without it, such as `open_pr`.
 fn is_project_tool(name: &str) -> bool {
-    name.starts_with(PROJECT_TOOL_PREFIX) || crate::ticks::PROJECT_TOOLS.contains(&name)
+    name.starts_with(PROJECT_TOOL_PREFIX)
+        || name == littleguy_core::permissions::PR_TOOL
+        || littleguy_core::permissions::PROJECT_TOOLS.contains(&name)
 }
 
 /// The `update_plan` tool.

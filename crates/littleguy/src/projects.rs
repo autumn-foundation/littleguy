@@ -287,7 +287,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
             "project": project.name,
             "repo": project.repo,
             "base": project.base,
-            "ticks": project.ticks,
+            "unattended": project.unattended,
             "checked_out": false,
         }));
     }
@@ -326,7 +326,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         "project": project.name,
         "repo": project.repo,
         "base": project.base,
-        "ticks": project.ticks,
+        "unattended": project.unattended,
         "checked_out": true,
         "head": head.trim(),
         "commits_past_base": ahead.trim().parse::<u64>().unwrap_or(0),

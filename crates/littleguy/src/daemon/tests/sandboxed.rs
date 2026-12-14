@@ -1697,3 +1697,109 @@ async fn a_stopped_op_that_waits_for_a_decision_ends_at_once() {
         "the next op did not reply"
     );
 }
+
+/// The config of an agent that codes in a project on its heartbeats, as
+/// Mark set up autumn-coder: code with the network that asks the owner
+/// each time while the owner is there, and the project `app`. With `on`,
+/// the owner turned on unattended coding for it (ADR
+/// `one-permission-model`).
+#[cfg(feature = "heartbeat")]
+fn coding_config(on: bool) -> Config {
+    let mut config = heartbeat_config();
+    config.tools.files = false;
+    if let Some(beat) = config.heartbeat.as_mut() {
+        beat.prompt = String::from("run cargo test");
+    }
+    config.sandbox = Some(SandboxConfig {
+        backend: BackendKind::Process,
+        network: true,
+        approve: littleguy_core::SandboxApprove::Always,
+        files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
+    });
+    config.projects = Some(littleguy_core::ProjectsConfig {
+        dir: None,
+        git_url: String::from("https://zerg.example/git"),
+        tools: littleguy_core::ProjectTools::Typed,
+        projects: vec![littleguy_core::Project {
+            name: String::from("app"),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: String::from("main"),
+            unattended: on,
+        }],
+    });
+    config
+}
+
+/// Runs the heartbeat of `config` that falls due at 13:00, and returns the
+/// daemon and the outcome of the tick.
+#[cfg(feature = "heartbeat")]
+async fn heartbeat_of(dir: &Path, config: &Config, backend: &Arc<CountingBackend>) -> String {
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let hand = clock.clone();
+    let mut daemon =
+        open_sandboxed(&dir.join("lg.db"), config, backend).with_clock(move || hand.now());
+    daemon.tick().await.unwrap();
+    // An idea gives the heartbeat work, so it calls the model.
+    daemon
+        .handle_request(
+            UID,
+            request(
+                "p-1",
+                r#"use plan {"action": "add_idea", "title": "Build", "body": "Tests rot."}"#,
+            ),
+        )
+        .await;
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    clock.set("2026-11-14T13:00:01Z");
+    for _ in 0..20 {
+        daemon.tick().await.unwrap();
+        if !stores.recent_ticks(1).unwrap().is_empty() {
+            break;
+        }
+    }
+    stores
+        .recent_ticks(1)
+        .unwrap()
+        .first()
+        .map(|tick| tick.outcome.clone())
+        .unwrap_or_default()
+}
+
+/// The acceptance test of Mark: once he turns on unattended coding for a
+/// project, a heartbeat builds its code with no other key, no approval
+/// and no cap.
+#[cfg(feature = "heartbeat")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_in_a_project_that_is_on_runs_its_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend {
+        network: true,
+        ..CountingBackend::default()
+    });
+    let outcome = heartbeat_of(dir.path(), &coding_config(true), &backend).await;
+    assert_eq!(
+        backend.runs.load(Ordering::SeqCst),
+        1,
+        "the build ran: {outcome}"
+    );
+}
+
+/// With the project off, the heartbeat does not build, and the model reads
+/// what the owner turns on to change that.
+#[cfg(feature = "heartbeat")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_in_a_project_that_is_off_says_why_it_cannot_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend {
+        network: true,
+        ..CountingBackend::default()
+    });
+    let outcome = heartbeat_of(dir.path(), &coding_config(false), &backend).await;
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+    #[cfg(feature = "self-debug")]
+    assert!(outcome.contains("unattended coding"), "{outcome}");
+    let _ = outcome;
+}

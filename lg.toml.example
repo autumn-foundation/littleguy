@@ -150,10 +150,6 @@ runs = true
 ## Goals, ideas, wakes and skill proposals.
 plans = true
 fetch_max_chars = 20000
-## What a tick (a heartbeat, a brief, a reflection or a booked wake) may
-## change: "none", or "workspace" for the files of its own workspace. A
-## tick never sends, drafts or acts outside.
-tick_writes = "none"
 ## Each model call sends the core tools and three meta tools:
 ## discover_tools, describe_tool and execute_tool. The other tools wait in a
 ## catalog, so a long list of MCP tools uses no space in the model call
@@ -163,6 +159,21 @@ tick_writes = "none"
 ## More tools that stay in each call, in addition to the core tools. The
 ## start warns of a name that matches no tool.
 # catalog_keep = ["run_log"]
+
+## What a run that no person watches (a heartbeat, a brief, a reflection, a
+## booked wake or a hook) may do beyond read and keep notes (ADR
+## one-permission-model). Each grant is off by default. A project with
+## `unattended = true` lets those runs code in it, builds included.
+# [permissions]
+## "workspace" changes the files of its workspace. "code" runs code even
+## outside a project.
+# unattended = ["workspace"]
+## More tools that those runs may call, as the model names them. A call
+## that always asks, such as a mail, still waits for you.
+# tools = ["board__board_post"]
+## Optional daily caps. There is none unless you set one.
+# [permissions.caps]
+# board__board_post = 10
 
 ## ------------------------------------------------------------ flow rules
 

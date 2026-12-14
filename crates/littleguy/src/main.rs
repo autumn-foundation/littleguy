@@ -2170,6 +2170,11 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
         ),
         _ => args.model_name.as_deref(),
     };
+    // An old key still loads, so the agent starts (ADR
+    // `one-permission-model`). Each note says what to write instead.
+    for note in &config.retired {
+        tracing::warn!("{note}");
+    }
     if let Some(key) = config.model.window {
         tracing::warn!(
             window = key,

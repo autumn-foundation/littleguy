@@ -31,6 +31,7 @@ pub mod memory_room;
 pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
+pub mod permissions;
 pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;

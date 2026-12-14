@@ -104,7 +104,7 @@ fn rig(ticks: bool) -> Rig {
             integration: String::from("github"),
             repo: String::from("acme/app"),
             base: String::from("main"),
-            ticks,
+            unattended: ticks,
         }],
     };
     let api = Arc::new(Remote::default());
@@ -559,7 +559,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
             integration: String::from("github"),
             repo: String::from("acme/app"),
             base: String::from("main"),
-            ticks: false,
+            unattended: false,
         }],
     };
     let dir = super::Dir::new(PathBuf::from("projects"));

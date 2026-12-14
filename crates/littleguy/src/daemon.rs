@@ -536,7 +536,7 @@ pub fn harness(
             .as_ref()
             .map(littleguy_core::CompactionConfig::context_reset)
     });
-    let writes = config.tools.tick_writes.workspace();
+    let writes = config.unattended_acts();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {
         profile = profile.context_reset(reset);
@@ -606,7 +606,9 @@ pub fn harness(
     if writes {
         policy = Arc::new(
             crate::ticks::TickRuns::new(policy, Arc::clone(&holds.runs.attended), holds.tick_calls)
-                .with_projects(holds.project_ticks),
+                .with_grants(holds.grants)
+                .with_projects(holds.project_ticks)
+                .with_preapproved(holds.preapproved),
         );
     }
     let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
@@ -2034,7 +2036,7 @@ impl Daemon {
         before: Option<&autumn_harvest_agent::AgentState>,
     ) -> crate::ticks::Attendance {
         use crate::ticks::Attendance;
-        if !self.kit.config.tools.tick_writes.workspace() {
+        if !self.kit.config.unattended_acts() {
             return Attendance::None;
         }
         let Some(state) = before else {
@@ -2739,9 +2741,10 @@ impl Daemon {
                 .clock_on()
                 .then(|| crate::clock::zone(&self.kit.config.memory.timezone)),
         );
-        // A tick may change its workspace when the owner lets it (ADR
-        // `a-tick-writes-its-workspace`).
-        wake.set_actions(self.kit.config.tools.tick_writes.workspace());
+        // A tick acts when the owner grants it anything beyond reads and
+        // notes. The tick rule narrows it to the grants (ADR
+        // `one-permission-model`).
+        wake.set_actions(self.kit.config.unattended_acts());
         // The same flag keeps the notes of a tick and writes the memory.
         wake.set_keep_notes(keeps_notes(&self.kit.config));
         wake.set_unattended(unattended);

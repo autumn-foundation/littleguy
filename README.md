@@ -522,10 +522,11 @@ files = true                    # read_file, write_file, list_files, delete_file
 runs = true                     # run_log, model_usage
 plans = true                    # goals and ideas; see below
 fetch_max_chars = 20000         # one page of text; `offset` reads on
-tick_writes = "none"            # "workspace": a heartbeat may change its files
 
-[tools.tick_calls]              # needs tick_writes = "workspace"
-# fleet__fleet_chat = 6         # a tick may call this tool 6 times a day
+[permissions]                   # what a heartbeat may do with no one present
+unattended = []                 # "workspace", "code"
+tools = []                      # more tools, such as "fleet__fleet_chat"
+# caps = { fleet__fleet_chat = 6 }   # optional; no cap by default
 ```
 
 - `web_fetch` resolves the host first and refuses a private, loopback,
@@ -701,18 +702,20 @@ deliver = "web"                 # where news goes: the web chat, for now
 A tick runs with no one present. Its own bookkeeping persists: it can
 file ideas, add notes to them, conclude them, propose goals and book wakes. By
 default the workspace is read-only on a tick: `write_file` and `delete_file` are
-refused there with "this run may only read data", rather than answering
-success for a change that the engine would not keep. With
-`[tools] tick_writes = "workspace"`, a tick may change the files of its
-workspace too, so a heartbeat can keep a file of findings or a draft
-([ADR](docs/adr/a-tick-writes-its-workspace.md)). Either way, a tick cannot act
-outside or write anything that people see: a mail draft, a calendar
-event, an API send, an MCP tool that writes and code with the network stay
-refused. The one exception is a tool that you name in
-`[tools.tick_calls]`, with a cap of calls in a day. A coordinator can then
-ask its children how the work goes on each heartbeat, and a heartbeat can
-post to the board, up to the cap
-([ADR](docs/adr/a-tick-calls-named-tools.md)). When it has news, the answer waits in the web chat, labelled
+refused there, and the refusal says which grant would allow them. One
+table decides what a run with no one present may do
+([ADR](docs/adr/one-permission-model.md)). With
+`[permissions] unattended = ["workspace"]`, a tick may change the files of its
+workspace too, so a heartbeat can keep a file of findings or a draft.
+With `"code"`, it may run code. A project with `unattended = true` lets a
+tick sync, edit, build, push and open a draft PR in it. Beyond that, a
+tick cannot act outside or write anything that people see, save a tool
+that you name in `[permissions] tools`. A coordinator can then ask its
+children how the work goes on each heartbeat, and a heartbeat can post to
+the board. A mail or another send still waits for you. There is no cap
+unless you set one in `[permissions.caps]`. The old keys
+`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
+load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
@@ -1663,7 +1666,7 @@ name = "app"
 integration = "github"
 repo = "acme/app"
 # base = "main"
-# ticks = false     # true lets a heartbeat code here; needs tick_writes
+# unattended = false   # true lets a heartbeat code here, builds included
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -1674,10 +1677,11 @@ and `project_drop`. No tool merges, marks a PR ready or pushes another
 branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
-A heartbeat works in a project only with `ticks = true`. On a tick,
-`open_pr` also needs a cap in `[tools.tick_calls]`, such as
-`open_pr = 3`. `run_code` in a checkout waits for the next engine
-release (ADR `coding-in-a-project`).
+A heartbeat works in a project only with `unattended = true`. Then it
+may sync, edit, run code, push and open draft PRs there, with no
+approval and no cap (ADR `one-permission-model`). On the `host` backend
+that code runs as `lg`, with no isolation. `run_code` in an isolated
+checkout waits for the next engine release (ADR `coding-in-a-project`).
 
 `tools = "shell"` will hide `project_read` and `project_edit` and leave
 `run_code` in the checkout. A strong model can do better with fewer,

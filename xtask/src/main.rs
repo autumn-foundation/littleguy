@@ -22,6 +22,7 @@ mod reruns;
 mod roadmap;
 mod runner;
 mod sql;
+mod store_seam;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -408,6 +409,7 @@ fn run(command: &Command) -> Result<()> {
             roadmap::check(&repo_root())?;
             drift::check(&repo_root())?;
             mirror::check(&repo_root())?;
+            store_seam::check(&repo_root())?;
             clippy()?;
             test()
         }

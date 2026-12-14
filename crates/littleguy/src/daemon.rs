@@ -206,8 +206,8 @@ fn stacked(
 }
 
 /// `provider` with the rule that a note of a failed call is a dated note
-/// (ADR `a-failed-call-is-a-dated-note`). The rule goes after the leading
-/// system messages, so the system prompt or the pass prompt stays first.
+/// (ADR `a-failed-call-is-a-dated-note`). The rule goes before the memory
+/// snapshot, so the system prompt or the pass prompt stays first.
 #[cfg(feature = "stale-notes")]
 fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
     crate::stale_notes::wrap(provider)

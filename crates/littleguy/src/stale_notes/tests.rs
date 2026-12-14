@@ -2,6 +2,8 @@ use std::sync::Mutex;
 
 use autumn_harvest_agent::{ContentPart, StopReason};
 
+use littleguy_models::prefix::MEMORY_HEAD;
+
 use super::*;
 
 /// A model that keeps each request it gets.
@@ -99,4 +101,37 @@ fn the_rule_tells_the_agent_to_try_the_tool_again() {
     for tool in ["open_pr", "run_code", "start_job"] {
         assert!(!RULE.contains(tool), "{tool}");
     }
+}
+
+#[tokio::test]
+async fn the_rule_goes_before_the_memory_snapshot_so_the_cache_keeps_it() {
+    let seen = Arc::new(Seen::default());
+    let model = wrap(seen.clone());
+    let mut asked = request();
+    let prompt = format!("You are littleguy.\n\n{MEMORY_HEAD}: fact one");
+    asked.messages[0] = ChatMessage::text(ChatRole::System, prompt);
+    model.chat(&asked).await.unwrap();
+    let sent = seen.requests.lock().unwrap()[0].clone();
+    assert_eq!(sent.messages.len(), 2);
+    let system = text(&sent.messages[0]);
+    let (frozen, snapshot) = split_snapshot(&system);
+    assert_eq!(frozen, format!("You are littleguy.\n\n{RULE}"));
+    assert_eq!(snapshot, format!("{MEMORY_HEAD}: fact one"));
+}
+
+#[tokio::test]
+async fn a_system_message_that_is_all_snapshot_gets_the_rule_before_it() {
+    let seen = Arc::new(Seen::default());
+    let model = wrap(seen.clone());
+    let mut asked = request();
+    let snapshot = format!("{MEMORY_HEAD}: fact one");
+    asked
+        .messages
+        .insert(1, ChatMessage::text(ChatRole::System, snapshot.clone()));
+    model.chat(&asked).await.unwrap();
+    let sent = seen.requests.lock().unwrap()[0].clone();
+    assert_eq!(sent.messages.len(), 4);
+    assert_eq!(text(&sent.messages[0]), "You are littleguy.");
+    assert_eq!(text(&sent.messages[1]), RULE);
+    assert_eq!(text(&sent.messages[2]), snapshot);
 }

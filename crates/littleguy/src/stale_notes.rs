@@ -10,18 +10,21 @@
 //! A fix outside the agent changes nothing that the agent sees. Its build,
 //! its config and its tools can all stay the same. So no mark on the note
 //! can tell when the note goes stale. The rule goes to the model instead:
-//! a model wrapper adds one system message after the leading system
-//! messages of each request. It says
+//! a model wrapper adds the rule to the system text of each request,
+//! before the memory snapshot. It says
 //! that such a note records one past attempt, and that the agent calls
 //! the tool once before it relies on the note.
 //!
-//! The text never changes, so a provider cache keeps it in the prefix.
+//! The text never changes, and it comes before the snapshot, so a provider
+//! cache keeps it in the frozen prefix.
 
 use std::sync::Arc;
 
 use autumn_harvest_agent::{
-    AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole, TokenUsage,
+    AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
+    ContentPart, TokenUsage,
 };
+use littleguy_models::prefix::split_snapshot;
 
 /// The rule. It names no tool, so a build without a feature still reads
 /// true.
@@ -52,19 +55,47 @@ struct WithRule {
 }
 
 impl WithRule {
-    /// `request` with the rule after its leading system messages.
+    /// `request` with the rule at the end of its frozen system text.
     ///
     /// The first message stays the system prompt or the pass prompt. Code
     /// that reads the first message to tell a pass from a turn still works.
+    /// The engine appends the memory snapshot to the system prompt, and the
+    /// adapters cache only the text before it. So the rule goes before the
+    /// snapshot, in the same message, and stays in the cached prefix.
+    /// Without a snapshot, the rule follows the leading system messages.
     fn with_rule(&self, request: &ChatRequest) -> ChatRequest {
         let mut request = request.clone();
-        let at = request
+        let leading = request
             .messages
             .iter()
             .take_while(|message| message.role == ChatRole::System)
             .count();
-        request.messages.insert(at, self.message.clone());
+        for at in 0..leading {
+            let Some(text) = only_text(&request.messages[at]) else {
+                continue;
+            };
+            let (frozen, snapshot) = split_snapshot(text);
+            if snapshot.is_empty() {
+                continue;
+            }
+            if frozen.is_empty() {
+                request.messages.insert(at, self.message.clone());
+            } else {
+                let joined = format!("{frozen}\n\n{RULE}\n\n{snapshot}");
+                request.messages[at] = ChatMessage::text(ChatRole::System, joined);
+            }
+            return request;
+        }
+        request.messages.insert(leading, self.message.clone());
         request
+    }
+}
+
+/// The text of `message` when it holds one text part and nothing else.
+fn only_text(message: &ChatMessage) -> Option<&str> {
+    match message.content.as_slice() {
+        [ContentPart::Text(text)] => Some(text),
+        _ => None,
     }
 }
 

@@ -19,8 +19,10 @@ build or the config it was written on cannot tell when it goes stale.
 
 ## Decision
 
-- A model wrapper, `stale_notes`, adds one system message to each model
-  request, right after its leading system messages. It says that a note of a failed, refused or missing tool
+- A model wrapper, `stale_notes`, adds the rule to the system text of
+  each model request, just before the memory snapshot, so the rule stays
+  in the frozen, cached prefix. A request with no snapshot gets the rule
+  as a system message after its leading system messages. It says that a note of a failed, refused or missing tool
   records one past attempt. When a task needs the tool, the agent calls
   it once before it relies on the note, then updates the note with the
   date and the result.

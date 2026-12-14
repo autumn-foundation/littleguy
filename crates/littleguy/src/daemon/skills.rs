@@ -25,6 +25,9 @@ use crate::skills;
 /// The author of a skill that the assistant drafted.
 const ASSISTANT_AUTHOR: &str = "littleguy";
 
+/// The author of a skill that the council accepted.
+pub(super) const COUNCIL_AUTHOR: &str = "council";
+
 /// The author of a skill that the owner wrote (ADR 0067).
 const OWNER_AUTHOR: &str = "owner";
 
@@ -937,10 +940,11 @@ fn eval_gate(
 }
 
 /// The vet of the kept text of `skill`: the vet of its own digest, or,
-/// for a skill of the assistant, the vet of its accepted draft. An accept
-/// fills the script docs of a body, so that text can differ from the
-/// vetted draft. A skill of the owner whose text has no vet yet shows none
-/// (ADR `a-skill-is-vetted-for-its-use`).
+/// for a skill of the assistant or the council, the vet of its accepted
+/// draft. A draft declares more in its use, and an accept fills the
+/// script docs of its body, so the kept text can differ from the vetted
+/// draft. A skill of the owner whose text has no vet yet shows none (ADR
+/// `a-skill-is-vetted-for-its-use`).
 fn kept_skill_vet(
     stores: &littleguy_stores::SqliteStores,
     skill: &skills::Skill,
@@ -954,7 +958,10 @@ fn kept_skill_vet(
     if let Some(vet) = stores.kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name, &kept)? {
         return Ok(Some(vet));
     }
-    if skill.author.as_deref() == Some(ASSISTANT_AUTHOR) {
+    if matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    ) {
         return Ok(stores.accepted_skill_vet(&skill.name)?);
     }
     Ok(None)
@@ -1031,6 +1038,56 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    /// A kept skill of the assistant or the council takes the vet of its
+    /// accepted draft, whose use declares more than the kept text. A
+    /// skill of the owner takes only the vet of its own digest.
+    #[test]
+    fn an_accepted_draft_lends_its_vet_to_the_skill_of_its_author() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft(
+                "k",
+                "deploy",
+                "Ship.",
+                "1. Build.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                1,
+            )
+            .unwrap();
+        stores
+            .add_vet(&littleguy_stores::skill_vets::NewVet {
+                subject: littleguy_stores::skill_vets::SKILL,
+                name: "deploy",
+                draft: Some(draft),
+                digest: "draft digest",
+                verdict: "note",
+                ops: "[]",
+                note: None,
+                prompt: crate::skill_vet::PROMPT,
+                model: "m",
+                usage: None,
+                at_ms: 1,
+            })
+            .unwrap();
+        assert!(stores.accept_skill_draft(draft, 2).unwrap());
+        let kept = |author: &str| {
+            let skill = skills::Skill {
+                name: String::from("deploy"),
+                description: String::from("Ship."),
+                body: String::from("1. Build."),
+                author: Some(author.to_owned()),
+                category: None,
+                path: PathBuf::from("deploy/SKILL.md"),
+            };
+            kept_skill_vet(&stores, &skill)
+                .unwrap()
+                .map(|vet| vet.verdict)
+        };
+        assert_eq!(kept(ASSISTANT_AUTHOR).as_deref(), Some("note"));
+        assert_eq!(kept(COUNCIL_AUTHOR).as_deref(), Some("note"));
+        assert_eq!(kept(OWNER_AUTHOR), None);
+    }
 
     /// A shelf of `count` skills named `s0`, `s1`, and so on.
     fn shelf(count: usize) -> skills::Shelf {

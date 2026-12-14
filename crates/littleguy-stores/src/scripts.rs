@@ -756,6 +756,7 @@ mod tests {
     /// The vet of a kept script is the vet of its installed text. A
     /// revision that waits or that the owner declined never hides it, and
     /// a newer vet of an add never hides a draft accepted over the add.
+    #[cfg(feature = "skills")]
     #[test]
     fn a_kept_script_keeps_the_vet_of_its_installed_text() {
         use crate::skill_vets::{KeptText, NewVet, SCRIPT};

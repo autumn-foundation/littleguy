@@ -28,8 +28,7 @@ use serde_json::{Value, json};
 
 use super::Daemon;
 
-/// The author of a skill that the council accepted.
-const COUNCIL_AUTHOR: &str = "council";
+use super::skills::COUNCIL_AUTHOR;
 
 /// What each member reads first.
 const COUNCIL_SYSTEM: &str = "You sit on a council that decides the proposals of an AI \

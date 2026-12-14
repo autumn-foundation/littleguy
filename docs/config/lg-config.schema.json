@@ -1589,6 +1589,45 @@
       ],
       "type": "object"
     },
+    "RawPermissions": {
+      "additionalProperties": false,
+      "description": "The `[permissions]` section as the file holds it.",
+      "properties": {
+        "caps": {
+          "additionalProperties": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Optional daily caps on the unattended calls of a tool, such as\n`board__board_post = 10`. There is no cap unless the owner sets one.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "tools": {
+          "description": "More tools that an unattended run may call, as the model names\nthem, such as `board__board_post`. A call that always asks, such as\na mail, still waits for the owner.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "unattended": {
+          "description": "What a heartbeat, a brief, a wake or another run that no person\nwatches may do beyond read and keep notes: \"workspace\" changes the\nfiles of its workspace, \"code\" runs code even outside a project. A\nproject with `unattended = true` lets those runs code in it, code\nincluded.",
+          "items": {
+            "$ref": "#/$defs/Unattended"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawPlan": {
       "additionalProperties": false,
       "description": "The `[plan]` section as the file holds it.",
@@ -1639,10 +1678,12 @@
           "description": "The repository, `owner/name`.",
           "type": "string"
         },
-        "ticks": {
-          "default": false,
-          "description": "Whether a tick may code in the project: sync, edit, push a branch\nand open a draft PR. The default is false. The owner turns it on\n(ADR `coding-in-a-project`).",
-          "type": "boolean"
+        "unattended": {
+          "description": "Whether a heartbeat, a wake or another run that no person watches\nmay code in the project: sync, edit, run code, push a branch and\nopen a draft PR. The default is false. The owner turns it on (ADR\n`one-permission-model`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2390,31 +2431,6 @@
             "null"
           ]
         },
-        "tick_calls": {
-          "additionalProperties": {
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "default": {},
-          "description": "Tools that a tick may call beyond its workspace, each with the most\ncalls that ticks make in a day, such as `fleet__fleet_chat = 6`. It\nneeds `tick_writes = \"workspace\"`.",
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "tick_writes": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TickWrites"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": "none",
-          "description": "What a tick may change: \"none\", or \"workspace\" for the files of its\nown workspace. Each other tool that writes or acts outside stays\nrefused on a tick."
-        },
         "web_fetch": {
           "default": true,
           "description": "Read public web pages.",
@@ -2602,27 +2618,27 @@
       },
       "type": "object"
     },
-    "TickWrites": {
-      "description": "What a tick may change: a heartbeat, a brief, a reflection or a\nfollow-up. No person watches a tick (ADR `a-tick-writes-its-workspace`).",
-      "oneOf": [
-        {
-          "const": "none",
-          "description": "A tick only reads, and keeps its notes and ideas. The engine refuses\neach tool that writes.",
-          "type": "string"
-        },
-        {
-          "const": "workspace",
-          "description": "A tick also changes the files of its own workspace. Each other tool\nthat writes or acts outside stays refused.",
-          "type": "string"
-        }
-      ]
-    },
     "Toolchain": {
       "description": "A toolchain of the host that `lg serve` finds at start, and gives to\neach call of the process backend (ADR `sandbox-toolchains`).",
       "oneOf": [
         {
           "const": "rust",
           "description": "The default Rust toolchain of the host: the `bin` folder of its\nsysroot, and the crates of its cargo home for offline builds.",
+          "type": "string"
+        }
+      ]
+    },
+    "Unattended": {
+      "description": "What an unattended run may do beyond read and keep notes, in\n`[permissions] unattended`.",
+      "oneOf": [
+        {
+          "const": "workspace",
+          "description": "Change the files of the own workspace.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "Run code with `run_code`, `start_job` and `run_script`, even outside\na project.",
           "type": "string"
         }
       ]
@@ -2851,6 +2867,17 @@
         }
       ],
       "description": "The patches of the assistant, when the config has the section."
+    },
+    "permissions": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawPermissions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "What the owner grants to the runs that no person watches (ADR\n`one-permission-model`)."
     },
     "plan": {
       "anyOf": [

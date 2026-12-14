@@ -299,6 +299,21 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "approver_set": config.approvals.approver.is_some(),
             "timeout_secs": config.approvals.timeout_secs,
         },
+        // What a run with no one present may do (ADR
+        // `one-permission-model`). Tool names and project names are the
+        // owner's own words, never a secret.
+        "unattended": {
+            "workspace": config.permissions.workspace,
+            "code": config.permissions.code,
+            "tools": config.permissions.tools,
+            "caps": config.permissions.caps,
+            "projects_on": config.projects.as_ref().map(|section| section
+                .projects
+                .iter()
+                .filter(|project| project.unattended)
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>()),
+        },
         "sandbox": config.sandbox.as_ref().map(|sandbox| json!({
             "backend": match sandbox.backend {
                 SandboxBackend::Process => "process",

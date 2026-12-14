@@ -536,7 +536,7 @@ pub fn harness(
             .as_ref()
             .map(littleguy_core::CompactionConfig::context_reset)
     });
-    let writes = config.tools.tick_writes.workspace();
+    let writes = config.unattended_acts();
     let keep_notes = notes.is_some();
     if let Some(reset) = notes {
         profile = profile.context_reset(reset);
@@ -606,7 +606,9 @@ pub fn harness(
     if writes {
         policy = Arc::new(
             crate::ticks::TickRuns::new(policy, Arc::clone(&holds.runs.attended), holds.tick_calls)
-                .with_projects(holds.project_ticks),
+                .with_grants(holds.grants)
+                .with_projects(holds.project_ticks)
+                .with_preapproved(holds.preapproved),
         );
     }
     let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
@@ -1884,6 +1886,7 @@ impl Daemon {
             | Request::Lately { .. }
             | Request::Diary { .. }
             | Request::FindPast { .. }
+            | Request::Rhythm { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -2037,7 +2040,7 @@ impl Daemon {
         before: Option<&autumn_harvest_agent::AgentState>,
     ) -> crate::ticks::Attendance {
         use crate::ticks::Attendance;
-        if !self.kit.config.tools.tick_writes.workspace() {
+        if !self.kit.config.unattended_acts() {
             return Attendance::None;
         }
         let Some(state) = before else {
@@ -2742,9 +2745,10 @@ impl Daemon {
                 .clock_on()
                 .then(|| crate::clock::zone(&self.kit.config.memory.timezone)),
         );
-        // A tick may change its workspace when the owner lets it (ADR
-        // `a-tick-writes-its-workspace`).
-        wake.set_actions(self.kit.config.tools.tick_writes.workspace());
+        // A tick acts when the owner grants it anything beyond reads and
+        // notes. The tick rule narrows it to the grants (ADR
+        // `one-permission-model`).
+        wake.set_actions(self.kit.config.unattended_acts());
         // The same flag keeps the notes of a tick and writes the memory.
         wake.set_keep_notes(keeps_notes(&self.kit.config));
         wake.set_unattended(unattended);
@@ -4886,6 +4890,8 @@ mod reload;
 mod replies;
 #[cfg(feature = "auto-approve")]
 mod review;
+#[cfg(feature = "rhythm")]
+mod rhythm;
 mod runs;
 mod scripts;
 #[cfg(feature = "skills")]
@@ -9496,6 +9502,39 @@ mod tests {
         );
         assert!(matches!(
             daemon.handle_request(UID + 1, spend(0)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "rhythm")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_when_they_write_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "more tea"))
+            .await;
+        let rhythm = Request::Rhythm { days: Some(2) };
+        let Response::Rhythm {
+            days,
+            rhythm: found,
+            partial,
+            heartbeat,
+            ..
+        } = daemon.handle_request(UID, rhythm.clone()).await
+        else {
+            panic!("no rhythm");
+        };
+        assert_eq!(days, 2);
+        assert!(!partial);
+        assert_eq!(found.turns, 2, "both turns count, in one hour of one day");
+        assert_eq!(found.days, 1);
+        assert_eq!(found.most(), 2);
+        assert_eq!(found.quiet, None, "two turns tell no quiet hours");
+        assert_eq!(heartbeat, None, "the config has no heartbeat");
+        assert!(matches!(
+            daemon.handle_request(UID + 1, rhythm).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

@@ -273,6 +273,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::diary::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show when in the week you write, by local weekday and hour, and the
+    /// hours when you never do, with the `[heartbeat] quiet` line that
+    /// keeps the heartbeat still then (ADR `the-owner-sees-when-they-write`).
+    Rhythm {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::rhythm::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -725,6 +733,18 @@ enum SkillsCommand {
         #[arg(long, required = true)]
         dry_run: bool,
     },
+}
+
+/// Sends one skills command of the owner, and prints its answer.
+///
+/// # Errors
+///
+/// Returns an error when the daemon is down.
+async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
+    match command {
+        SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
+        SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+    }
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -2184,6 +2204,11 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
         ),
         _ => args.model_name.as_deref(),
     };
+    // An old key still loads, so the agent starts (ADR
+    // `one-permission-model`). Each note says what to write instead.
+    for note in &config.retired {
+        tracing::warn!("{note}");
+    }
     if let Some(key) = config.model.window {
         tracing::warn!(
             window = key,
@@ -2621,6 +2646,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
+        Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2653,10 +2679,7 @@ async fn run(cli: Cli) -> Result<bool> {
         } => memory(&socket, label, node, limit, held).await,
         Command::Disk { sweep, idle } => ask(&socket, &disk_request(sweep, idle)).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
-        Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
-        Command::Skills(SkillsCommand::Vet { name, .. }) => {
-            ask(&socket, &Request::VetKept { name }).await
-        }
+        Command::Skills(command) => skills(&socket, command).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
@@ -2783,6 +2806,21 @@ mod tests {
         assert!(parse(&["lg", "skills", "vet", "--all"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn rhythm_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "rhythm", "--days", "60"])
+            .unwrap()
+            .command
+        {
+            Command::Rhythm { days } => assert_eq!(days, 60),
+            _ => panic!("not the rhythm"),
+        }
+        match Cli::try_parse_from(["lg", "rhythm"]).unwrap().command {
+            Command::Rhythm { days } => assert_eq!(days, 28),
+            _ => panic!("not the rhythm"),
+        }
     }
 
     #[test]

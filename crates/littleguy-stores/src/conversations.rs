@@ -25,6 +25,7 @@ use crate::sql_profile::{DbName, Profiled};
 
 #[cfg(feature = "history-find")]
 pub mod find;
+pub mod times;
 
 /// How long a read waits for a lock before it fails.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);

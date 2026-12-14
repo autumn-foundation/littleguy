@@ -441,6 +441,17 @@ pub fn render(response: &Response) -> (String, bool) {
             days,
             ..
         } => (render_diary(zone, *partial, days), true),
+        Response::Rhythm {
+            zone,
+            days,
+            partial,
+            rhythm,
+            heartbeat,
+            ..
+        } => (
+            render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -961,6 +972,51 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     lines.join("\n")
 }
 
+/// The rhythm (ADR `the-owner-sees-when-they-write`): one row of 24
+/// hours for each weekday, a mark for the turns of each hour, then the
+/// advice on the quiet hours of the heartbeat.
+fn render_rhythm(
+    zone: &str,
+    days: u32,
+    partial: bool,
+    rhythm: &littleguy_core::rhythm::Rhythm,
+    heartbeat: Option<&littleguy_core::rhythm::Heartbeat>,
+) -> String {
+    use littleguy_core::rhythm::{WEEKDAY_NAMES, advice};
+
+    /// The mark of each level, from no turn to the busiest hour.
+    const MARKS: [char; 5] = ['.', '-', '+', '*', '#'];
+    let mut lines = vec![
+        format!(
+            "{} turns of the web and the CLI in the last {days} days, by hour in {zone}",
+            rhythm.turns
+        ),
+        String::from("     0         1         2"),
+        String::from("     012345678901234567890123"),
+    ];
+    for (name, row) in WEEKDAY_NAMES.iter().zip(&rhythm.grid) {
+        let marks: String = row
+            .iter()
+            .map(|&count| {
+                let level = usize::try_from(rhythm.level(count)).unwrap_or(4);
+                MARKS.get(level).copied().unwrap_or('#')
+            })
+            .collect();
+        lines.push(format!("{name}  {marks}"));
+    }
+    if partial {
+        lines.push(String::from(
+            "the runtime keeps the runs of [runs] keep_days only, so older turns may be gone",
+        ));
+    }
+    let advice = advice(rhythm, zone, heartbeat);
+    lines.push(advice.text());
+    if let Some(snippet) = advice.snippet() {
+        lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
 /// setting, then one line for each wake, the soonest first.
 fn render_ahead(
@@ -1395,6 +1451,25 @@ mod tests {
              Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_rhythm_marks_each_hour_and_names_the_quiet_line() {
+        use littleguy_core::rhythm::{Heartbeat, tally};
+        // Two turns at each hour from 07:00 to 22:59 on Monday, four at
+        // 09:00 on Sunday.
+        let mut moments: Vec<(usize, usize)> =
+            (7..23).flat_map(|hour| [(0, hour), (0, hour)]).collect();
+        moments.extend([(6, 9); 4]);
+        let rhythm = tally(&moments, 7);
+        let beat = Heartbeat {
+            quiet: None,
+            zone: String::from("UTC"),
+        };
+        assert_eq!(
+            render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
         );
     }
 

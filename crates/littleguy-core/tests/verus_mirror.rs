@@ -161,6 +161,14 @@ fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_permissions_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/permissions.rs",
+        "formal/verus/src/permissions.rs",
+    )
+}
+
+#[test]
 fn the_tick_calls_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/tick_calls.rs",
@@ -357,5 +365,13 @@ fn the_skill_chain_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/skill_chain.rs",
         "formal/verus/src/skill_chain.rs",
+    )
+}
+
+#[test]
+fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/rhythm.rs",
+        "formal/verus/src/rhythm.rs",
     )
 }

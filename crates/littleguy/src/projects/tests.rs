@@ -862,6 +862,20 @@ async fn a_branch_whose_checks_pass_is_green_and_a_refused_read_says_why() {
         .ok("project_checks", json!({"project": "app", "topic": "ok"}))
         .await;
     assert_eq!(read["state"], "running");
+    rig.api.answer(
+        &path,
+        200,
+        serde_json::to_vec(&json!({"check_runs": [
+            {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"},
+            {"id": 2, "name": "slow", "status": "completed", "conclusion": "stale"},
+        ]}))
+        .unwrap(),
+    );
+    let read = rig
+        .ok("project_checks", json!({"project": "app", "topic": "ok"}))
+        .await;
+    // A stale check never passed.
+    assert_eq!(read["state"], "running");
     rig.api
         .answer(&path, 403, br#"{"message": "refused by zerg"}"#.to_vec());
     let why = rig

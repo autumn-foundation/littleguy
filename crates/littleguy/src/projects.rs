@@ -1005,7 +1005,9 @@ async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<V
             Some("failure" | "timed_out" | "action_required" | "startup_failure" | "cancelled")
         );
         red |= fail;
-        running |= conclusion.is_none();
+        // GitHub ends a check that ran for 14 days as `stale`. It never
+        // passed, so the head is not green.
+        running |= matches!(conclusion, None | Some("stale"));
         let mut entry = json!({
             "name": redact(projects, run["name"].as_str().unwrap_or("check")),
             "status": run["status"],

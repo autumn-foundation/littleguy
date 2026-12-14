@@ -55,6 +55,17 @@ pub struct NewTaskSkill<'a> {
     pub at_ms: i64,
 }
 
+/// The keys of the task skills of one message op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpKeys<'a> {
+    /// The key of the task skill that the gate asked for.
+    pub gate: &'a str,
+    /// The run of the op. A call key starts with it, so a tick before or
+    /// after the op keeps its own rows. `None` takes each row, for an op
+    /// whose run is not known before it starts.
+    pub run: Option<&'a str>,
+}
+
 /// One kept task skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSkill {
@@ -153,17 +164,23 @@ impl SqliteStores {
         })
     }
 
-    /// Sets `outcome` on each task skill after `after` that has none, and
-    /// returns how many it set.
+    /// Sets `outcome` on each task skill of `op` after `after` that has
+    /// none, and returns how many it set.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn settle_task_skills(&self, after: i64, outcome: &str) -> Result<usize, AgentError> {
+    pub fn settle_task_skills(
+        &self,
+        after: i64,
+        op: &OpKeys<'_>,
+        outcome: &str,
+    ) -> Result<usize, AgentError> {
         self.write(|tx| {
             Ok(tx.execute(
-                "UPDATE task_skills SET outcome = ?2 WHERE id > ?1 AND outcome IS NULL",
-                params![after, outcome],
+                "UPDATE task_skills SET outcome = ?2 WHERE id > ?1 AND outcome IS NULL \
+                 AND (?4 IS NULL OR key = ?3 OR substr(key, 1, length(?4)) = ?4)",
+                params![after, outcome, op.gate, op.run.map(|run| format!("{run}:"))],
             )?)
         })
     }

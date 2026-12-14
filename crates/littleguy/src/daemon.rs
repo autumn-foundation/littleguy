@@ -1408,6 +1408,8 @@ impl Daemon {
             task_writer: None,
             #[cfg(all(feature = "skills", feature = "gate"))]
             task_block: None,
+            #[cfg(feature = "skills")]
+            task_op: None,
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -2195,12 +2197,14 @@ impl Daemon {
         held: bool,
     ) -> Result<Response> {
         // Each task skill that the op writes gets its outcome (ADR
-        // `a-metaskill-writes-the-skill`).
+        // `a-metaskill-writes-the-skill`). The steps note the op.
         #[cfg(feature = "skills")]
-        let mark = self.task_skill_mark();
+        {
+            self.kit.task_op = None;
+        }
         let response = self.op_steps(inbound, reply_to, held).await;
         #[cfg(feature = "skills")]
-        self.settle_task_skills(mark, &response);
+        self.settle_task_skills(&response);
         response
     }
 
@@ -2244,6 +2248,13 @@ impl Daemon {
         let before = sqlite::state(&self.rt, &id).await?;
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
         self.mark_input(before.as_ref(), inbound);
+        // The task skills of this op come after the ticks that ran first.
+        // A tick keeps its own rows (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        self.mark_task_op(
+            inbound,
+            before.as_ref().map(|state| run_id(state, state.segments)),
+        );
         // The gate names the context that fits the message (ADR
         // `a-gate-picks-the-context`). It may ask a model, which takes
         // time. So the run of the op is named after it.

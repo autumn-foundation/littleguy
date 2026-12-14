@@ -20,30 +20,62 @@ const fn outcome(response: &anyhow::Result<Response>) -> Option<&'static str> {
     }
 }
 
-impl Daemon {
-    /// The newest task skill before an op, or `None` with no writer.
-    pub(super) fn task_skill_mark(&self) -> Option<i64> {
-        self.kit.task_writer.as_ref()?;
-        let stores = self.kit.stores.as_ref()?;
-        stores
-            .last_task_skill()
-            .inspect_err(|error| tracing::warn!(%error, "the task skills cannot be read"))
-            .ok()
-    }
+/// What an op needs to settle its own task skills: the newest row before
+/// it, the key of its gate row, and its run when it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TaskOp {
+    /// The newest task skill before the op.
+    mark: i64,
+    /// The key of the task skill that the gate asks for.
+    gate: String,
+    /// The run of the op, which each call key of the op starts with.
+    run: Option<String>,
+}
 
-    /// Gives each task skill after `mark` the outcome of `response`. A
-    /// failed write goes to the log only.
-    pub(super) fn settle_task_skills(
-        &self,
-        mark: Option<i64>,
-        response: &anyhow::Result<Response>,
-    ) {
-        let (Some(mark), Some(outcome), Some(stores)) =
-            (mark, outcome(response), self.kit.stores.as_ref())
-        else {
+/// The key of the task skill that the gate asks for, for `inbound`.
+pub(super) fn gate_key(inbound: &super::Inbound) -> String {
+    format!("gate:{}", inbound.message_id.as_str())
+}
+
+impl Daemon {
+    /// Notes the task skills before the op of `inbound`, after the ticks
+    /// that ran first. `run` is the run that the op expects. With no
+    /// writer, it notes nothing.
+    pub(super) fn mark_task_op(&mut self, inbound: &super::Inbound, run: Option<String>) {
+        self.kit.task_op = None;
+        if self.kit.task_writer.is_none() {
+            return;
+        }
+        let Some(stores) = self.kit.stores.as_ref() else {
             return;
         };
-        if let Err(error) = stores.settle_task_skills(mark, outcome) {
+        match stores.last_task_skill() {
+            Ok(mark) => {
+                self.kit.task_op = Some(TaskOp {
+                    mark,
+                    gate: gate_key(inbound),
+                    run,
+                });
+            }
+            Err(error) => tracing::warn!(%error, "the task skills cannot be read"),
+        }
+    }
+
+    /// Gives each task skill of the op that [`Self::mark_task_op`] noted
+    /// the outcome of `response`. A tick before or after the op keeps its
+    /// rows as they are. A failed write goes to the log only.
+    pub(super) fn settle_task_skills(&mut self, response: &anyhow::Result<Response>) {
+        let Some(op) = self.kit.task_op.take() else {
+            return;
+        };
+        let (Some(outcome), Some(stores)) = (outcome(response), self.kit.stores.as_ref()) else {
+            return;
+        };
+        let keys = littleguy_stores::task_skills::OpKeys {
+            gate: &op.gate,
+            run: op.run.as_deref(),
+        };
+        if let Err(error) = stores.settle_task_skills(op.mark, &keys, outcome) {
             tracing::warn!(%error, "the task skills cannot record their outcome");
         }
     }
@@ -64,7 +96,7 @@ impl Daemon {
         let Some(writer) = self.kit.task_writer.clone() else {
             return;
         };
-        let key = format!("gate:{}", inbound.message_id.as_str());
+        let key = gate_key(inbound);
         let task = crate::clock::unstamped(&inbound.text);
         let at_ms = (self.clock)().as_millisecond();
         match writer

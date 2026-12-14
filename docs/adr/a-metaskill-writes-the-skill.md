@@ -233,7 +233,10 @@ Step 2, task skills (2026-12-14):
   source (`gate` or `tool`), the task digest, the metaskill digest, the
   text, the model and the usage. A retry with the same key reads the row
   and calls no model. After the op, each row of the op gets its outcome:
-  `answered`, `no_answer`, `waiting` or `failed`. A tick leaves it empty.
+  `answered`, `no_answer`, `waiting` or `failed`. A row of the op is its
+  gate row, or a call of its run: a call key starts with the run id. The
+  op notes the newest row after the ticks that ran first. So a tick before
+  or after the op leaves its rows empty.
   The log keeps the newest 1,000 rows.
 - The Spend answer shows the calls as "(task skills)". The metaskill item
   of the Skills tab, and `lg skills metaskill`, show the mode and the

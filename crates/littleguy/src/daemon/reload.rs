@@ -71,6 +71,10 @@ pub(super) struct Kit {
     /// next, under the gate line. The send takes it.
     #[cfg(all(feature = "skills", feature = "gate"))]
     pub(super) task_block: Option<String>,
+    /// The task skills of the message op that runs now. The op settles
+    /// them when it ends.
+    #[cfg(feature = "skills")]
+    pub(super) task_op: Option<super::task_skills::TaskOp>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.

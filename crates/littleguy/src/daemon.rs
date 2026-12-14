@@ -1571,6 +1571,8 @@ impl Daemon {
             refine: self.refine.clone(),
             #[cfg(feature = "skills")]
             skills_dir: self.skills_dir(),
+            #[cfg(feature = "skills")]
+            vet: Arc::clone(&self.kit.vet),
             #[cfg(feature = "oauth")]
             connections: self.connections.as_ref().map(Connections::lister),
             #[cfg(feature = "patches")]
@@ -1927,7 +1929,10 @@ impl Daemon {
             | Request::KeepSkillApart { .. }
             | Request::DeclineSkillMerge { .. }
             | Request::AddSkill { .. }
-            | Request::RetireSkill { .. }) => Box::pin(self.skills_request(request)).await,
+            | Request::RetireSkill { .. }
+            | Request::VetKept { .. }
+            | Request::Metaskill
+            | Request::SetMetaskill { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -10213,6 +10218,44 @@ mod tests {
         );
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         assert_eq!(stores.plans().unwrap().goals[0].status.as_str(), "proposed");
+    }
+
+    /// A dry run of the vet answers beside the loop, as the loop does.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dry_run_of_the_vet_answers_beside_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut with_refine = config();
+        with_refine.refine = Some(littleguy_core::RefineConfig::default());
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &with_refine,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(shelf.clone());
+        crate::skills::write(&shelf, "tidy", "Sort the notes.", "1. Sort.", "mark").unwrap();
+        daemon.publish();
+        let vet = Request::VetKept { name: None };
+        let beside = daemon.reads().answer(UID, &vet).await;
+        let Some(Response::KeptVets { vets, .. }) = &beside else {
+            panic!("not answered beside the loop: {beside:?}");
+        };
+        assert_eq!(vets.len(), 1);
+        assert_eq!(vets[0].vet.verdict, "clear");
+        let Response::KeptVets { vets: looped, .. } = daemon.handle_request(UID, vet).await else {
+            panic!("the loop answers the dry run too");
+        };
+        // Each run stamps its own time, so the two compare by verdict.
+        let verdicts = |vets: &[crate::protocol::KeptVetEntry]| -> Vec<(String, String)> {
+            vets.iter()
+                .map(|kept| (kept.name.clone(), kept.vet.verdict.clone()))
+                .collect()
+        };
+        assert_eq!(verdicts(vets), verdicts(&looped));
     }
 
     #[cfg(feature = "skills")]

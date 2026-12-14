@@ -12,6 +12,11 @@ Mark merged the design and said to build it (2026-12-11). Built: step 1
 `lg-acp` reaches zerg, and the release ships it; zerg#167), step 4
 (`editor_run` behind `[editor] run`), step 5 (`editor_stop`; see "Stop"
 below), step 6 (`lg acp --run`; see "A fresh assistant").
+The build changed three names of the zerg transport (corrected
+2026-12-14). Only the `lg-acp` binary takes it: `lg-acp --zerg <url>`.
+The editor token names the agent (`zed.<agent>.<token>`), so there is no
+`--agent` flag. The token is in `LG_EDITOR_TOKEN`.
+The examples below show the built names.
 
 ## Context
 
@@ -109,8 +114,8 @@ For an agent on zerg, the agent page gives the whole entry:
   "scout": {
     "type": "custom",
     "command": "lg-acp",
-    "args": ["--zerg", "https://zerg.example", "--agent", "scout"],
-    "env": { "LG_ZERG_TOKEN": "zed.…" }
+    "args": ["--zerg", "https://zerg.example"],
+    "env": { "LG_EDITOR_TOKEN": "zed.scout.…" }
   }
 }
 ```
@@ -118,8 +123,8 @@ For an agent on zerg, the agent page gives the whole entry:
 It reaches the assistant over one of two transports:
 
 - **Local.** The socket of `lg serve`, as `lg chat` finds it.
-- **zerg.** `lg acp --zerg <url> --agent <name>`, with an editor token in
-  `LG_ZERG_TOKEN`. zerg relays each request to the owner hook of the
+- **zerg.** `lg-acp --zerg <url>`, with an editor token in
+  `LG_EDITOR_TOKEN`. The token names the agent. zerg relays each request to the owner hook of the
   Sprite (zerg ADR `an-editor-reaches-an-agent`).
 
 The bridge is the same for both. Only the transport changes.

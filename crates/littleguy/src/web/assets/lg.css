@@ -336,6 +336,22 @@ button:disabled {
   background: linear-gradient(to bottom, transparent, var(--bg) 30%);
 }
 
+/* Why a send failed, right above the box. Empty, it takes no room. */
+#send-error {
+  max-width: 46rem;
+  margin: 0 auto 0.4rem;
+  padding: 0.4rem 0.7rem;
+  background: var(--error-bg);
+  border: 1px solid var(--error);
+  border-radius: 6px;
+}
+
+#send-error:empty {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
 #composer {
   display: flex;
   gap: 0.5rem;

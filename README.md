@@ -2141,7 +2141,8 @@ lg reload
 ```
 
 A new camel route starts, and a removed one stops. The chat allow lists,
-the memory and brief schedules, the approvals, the flow rules and the
+the memory and brief schedules, the approvals, the flow rules, the
+`[permissions]` grants and the
 refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
 `mcp`, `ui`, `hooks` and `durability` wait for the next start. A file that does
 not parse, or a route that does not build, changes nothing.

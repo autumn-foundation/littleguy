@@ -707,6 +707,7 @@ impl Kit {
             host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
+            preapproved: Arc::clone(self.untrusted.preapproved()),
         }
     }
 
@@ -847,6 +848,7 @@ impl Kit {
                 runs: self.presence.clone(),
                 mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
+                preapproved: Arc::clone(self.untrusted.preapproved()),
                 tick_calls: calls,
                 grants: config.permissions.clone(),
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),

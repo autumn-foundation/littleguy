@@ -203,16 +203,6 @@ fn spent(tool: &str, cap: u32) -> String {
     )
 }
 
-/// The tools that work in a project (ADR `coding-in-a-project`). An
-/// unattended run calls them only in a project that is on.
-pub const PROJECT_TOOLS: [&str; 5] = [
-    "project_sync",
-    "project_edit",
-    "propose_branch",
-    "open_pr",
-    "project_drop",
-];
-
 /// The projects where an unattended run may code, for the tick rule.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectTicks {
@@ -254,16 +244,6 @@ impl ProjectTicks {
     }
 }
 
-/// Whether `decision` waits only because of the code rule of the approval
-/// gate, which a grant of the owner answers ahead of time.
-fn waits_for_code(decision: &ToolDecision) -> bool {
-    matches!(
-        decision,
-        ToolDecision::RequireApproval { reason }
-            if reason == crate::sandbox::ASK_REASON || reason == crate::guard::UNTRUSTED_CODE_REASON
-    )
-}
-
 /// The unattended column of the permission table (ADR
 /// `one-permission-model`). `inner` decides each call of an attended run,
 /// and each unattended call that the table lets through, so the colleague
@@ -276,6 +256,7 @@ pub struct TickRuns {
     calls: Option<TickCalls>,
     grants: PermissionsConfig,
     projects: ProjectTicks,
+    preapproved: Arc<crate::guard::Preapproved>,
 }
 
 impl TickRuns {
@@ -293,7 +274,36 @@ impl TickRuns {
             calls,
             grants: PermissionsConfig::default(),
             projects: ProjectTicks::default(),
+            preapproved: Arc::default(),
         }
+    }
+
+    /// The rule with the cell that tells the approval gate which code calls
+    /// an unattended grant approved ahead of time.
+    #[must_use]
+    pub fn with_preapproved(mut self, preapproved: Arc<crate::guard::Preapproved>) -> Self {
+        self.preapproved = preapproved;
+        self
+    }
+
+    /// `inner` decides `call`. A code call that an unattended grant
+    /// covers is approved ahead of time: the gate skips the sandbox
+    /// question for it, and nothing else. No one would answer a wait, but
+    /// the colleague mark and the flow rules still hold.
+    async fn inner_decides(
+        &self,
+        call: &ToolCall,
+        tool: Option<&dyn Tool>,
+        info: &RunInfo,
+        preapproved: bool,
+    ) -> ToolDecision {
+        if !preapproved {
+            return self.inner.decide(call, tool, info).await;
+        }
+        self.preapproved.grant(&call.id);
+        let decision = self.inner.decide(call, tool, info).await;
+        self.preapproved.clear(&call.id);
+        decision
     }
 
     /// The rule with the grants of `[permissions]`.
@@ -349,17 +359,12 @@ impl ToolPolicy for TickRuns {
             }
             let refuse = |reason: String| ToolDecision::Deny { reason };
             let (capability, answer, why) = self.cell(known, call);
+            let preapproved =
+                capability == Capability::Code && matches!(why, Why::ProjectOn | Why::CodeOn);
             match answer {
                 Answer::Deny => return refuse(String::from(refusal(why))),
                 Answer::Allow | Answer::Ask | Answer::AskAfterOutside => {
-                    let decision = self.inner.decide(call, tool, info).await;
-                    // A grant of the owner is the approval of an unattended
-                    // code call ahead of time. No one would answer a wait.
-                    let granted = matches!(why, Why::ProjectOn | Why::CodeOn);
-                    if capability == Capability::Code && granted && waits_for_code(&decision) {
-                        return ToolDecision::Allow;
-                    }
-                    return decision;
+                    return self.inner_decides(call, tool, info, preapproved).await;
                 }
                 Answer::Capped => {}
             }
@@ -376,7 +381,7 @@ impl ToolPolicy for TickRuns {
                     return refuse(String::from(TICK_COUNT_FAILED));
                 }
             };
-            let decision = self.inner.decide(call, tool, info).await;
+            let decision = self.inner_decides(call, tool, info, preapproved).await;
             // A call that a later rule refused does not run, so it does not
             // count.
             if matches!(decision, ToolDecision::Deny { .. }) {
@@ -681,15 +686,10 @@ mod tests {
     /// builds, pushes and opens a draft, with no other key and no cap.
     #[tokio::test]
     async fn a_heartbeat_codes_end_to_end_in_a_project_that_is_on() {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let gate = crate::guard::ApprovalGate::new(
-            stores,
-            crate::guard::Code::Always,
-            crate::guard::Always::default(),
-            &autumn_harvest_agent::flow::FlowRules::new(),
-        );
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
         let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), None)
-            .with_projects(projects());
+            .with_projects(projects())
+            .with_preapproved(Arc::clone(&preapproved));
         for (name, effect) in [
             ("project_sync", ToolEffect::Write),
             ("project_edit", ToolEffect::Write),
@@ -704,21 +704,79 @@ mod tests {
                 "{name}"
             );
         }
+        // The approval ahead of time ends with the call.
+        assert!(!preapproved.holds("c-run_code"));
         // An attended code call still asks, as `approve = "always"` says.
         let attended = Arc::new(Attended::default());
         attended.name("r:op");
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let gate = crate::guard::ApprovalGate::new(
-            stores,
-            crate::guard::Code::Always,
-            crate::guard::Always::default(),
-            &autumn_harvest_agent::flow::FlowRules::new(),
-        );
-        let policy = TickRuns::new(Arc::new(gate), attended, None).with_projects(projects());
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        let policy = TickRuns::new(Arc::new(gate), attended, None)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
         let code = tool("run_code", ToolEffect::External, false);
         assert!(matches!(
             decide_in(&policy, &code, "r:op", "on").await,
             ToolDecision::RequireApproval { .. }
+        ));
+    }
+
+    /// A gate that asks for code as `code` says, with its cells.
+    fn gate_with(
+        code: crate::guard::Code,
+    ) -> (
+        crate::guard::ApprovalGate,
+        Arc<crate::guard::Preapproved>,
+        Arc<crate::guard::Colleague>,
+    ) {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let preapproved = Arc::new(crate::guard::Preapproved::default());
+        let colleague = Arc::new(crate::guard::Colleague::default());
+        let gate = crate::guard::ApprovalGate::new(
+            stores,
+            code,
+            crate::guard::Always::default(),
+            &autumn_harvest_agent::flow::FlowRules::new(),
+        )
+        .with_colleague(Arc::clone(&colleague))
+        .with_preapproved(Arc::clone(&preapproved));
+        (gate, preapproved, colleague)
+    }
+
+    #[tokio::test]
+    async fn a_grant_answers_the_sandbox_question_but_not_a_colleague() {
+        let (gate, preapproved, colleague) = gate_with(crate::guard::Code::Always);
+        colleague.see();
+        let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), None)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::RequireApproval {
+                reason: String::from(crate::guard::COLLEAGUE_REASON)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_cap_on_code_holds_on_a_project_that_is_on() {
+        let (calls, _) = named(&[("run_code", 1)]);
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        let mut grants = PermissionsConfig::default();
+        grants.tools.insert(String::from("run_code"));
+        grants.caps.insert(String::from("run_code"), 1);
+        let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), Some(calls))
+            .with_grants(grants)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Deny { reason } if reason.contains("cap")
         ));
     }
 

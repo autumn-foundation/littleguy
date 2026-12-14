@@ -246,3 +246,25 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn an_owner_cap_binds_unattended_code_that_a_grant_lets_run() {
+    for (project, code, why) in [(true, false, Why::ProjectOn), (false, true, Why::CodeOn)] {
+        let grants = Grants {
+            project,
+            code,
+            named: true,
+            capped: true,
+            ..Grants::default()
+        };
+        assert_eq!(
+            decide(Capability::Code, false, grants),
+            (Answer::Capped, why)
+        );
+        let free = Grants {
+            capped: false,
+            ..grants
+        };
+        assert_eq!(decide(Capability::Code, false, free), (Answer::Allow, why));
+    }
+}

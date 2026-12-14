@@ -66,6 +66,42 @@ pub struct Untrusted {
     /// The tools that bring no outside text. A name in both sets brings
     /// outside text.
     clean: Mutex<BTreeSet<String>>,
+    /// The code calls that an unattended grant approved ahead of time.
+    preapproved: Arc<Preapproved>,
+}
+
+/// The ids of the code calls that the owner approved ahead of time, with an
+/// unattended grant (ADR `one-permission-model`).
+///
+/// The tick rule adds the id of a granted code call before the gate decides
+/// it, and removes it after. The gate then skips only the sandbox question
+/// for that call. The colleague mark and the flow rules still hold.
+#[derive(Debug, Default)]
+pub struct Preapproved {
+    ids: Mutex<BTreeSet<String>>,
+}
+
+impl Preapproved {
+    /// Marks the call `id` as approved ahead of time.
+    pub fn grant(&self, id: &str) {
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.insert(id.to_owned());
+        }
+    }
+
+    /// Removes the mark of the call `id`.
+    pub fn clear(&self, id: &str) {
+        if let Ok(mut ids) = self.ids.lock() {
+            ids.remove(id);
+        }
+    }
+
+    /// Whether the call `id` is approved ahead of time. A poisoned lock
+    /// holds no approval, so the call asks.
+    #[must_use]
+    pub fn holds(&self, id: &str) -> bool {
+        self.ids.lock().is_ok_and(|ids| ids.contains(id))
+    }
 }
 
 /// The tools that the engine adds to the harness itself, and `run_code`.
@@ -97,6 +133,12 @@ impl Untrusted {
     #[must_use]
     pub const fn colleague(&self) -> &Arc<Colleague> {
         &self.colleague
+    }
+
+    /// The code calls that an unattended grant approved ahead of time.
+    #[must_use]
+    pub const fn preapproved(&self) -> &Arc<Preapproved> {
+        &self.preapproved
     }
 
     /// Learns which of `tools` bring outside text, and which do not.
@@ -277,6 +319,8 @@ pub struct Guard {
     /// The mark of a message from a colleague. While it holds, each call
     /// that does more than read waits for the owner.
     pub colleague: Arc<Colleague>,
+    /// The code calls that an unattended grant approved ahead of time.
+    pub preapproved: Arc<Preapproved>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -340,7 +384,8 @@ impl Guard {
         };
         harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
-            .with_colleague(self.colleague);
+            .with_colleague(self.colleague)
+            .with_preapproved(self.preapproved);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -364,6 +409,8 @@ pub struct Holds {
     pub mark: Arc<Untrusted>,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
+    /// The code calls that an unattended grant approved ahead of time.
+    pub preapproved: Arc<Preapproved>,
     /// The daily caps of the tools that the owner capped.
     pub tick_calls: Option<crate::ticks::TickCalls>,
     /// What the owner grants to unattended runs (ADR
@@ -568,6 +615,7 @@ pub struct ApprovalGate {
     always: Always,
     watched: BTreeSet<String>,
     colleague: Arc<Colleague>,
+    preapproved: Arc<Preapproved>,
 }
 
 impl ApprovalGate {
@@ -589,7 +637,16 @@ impl ApprovalGate {
             always,
             watched,
             colleague: Arc::default(),
+            preapproved: Arc::default(),
         }
+    }
+
+    /// The gate, with the code calls that the tick rule approves ahead of
+    /// time (ADR `one-permission-model`).
+    #[must_use]
+    pub fn with_preapproved(mut self, preapproved: Arc<Preapproved>) -> Self {
+        self.preapproved = preapproved;
+        self
     }
 
     /// The gate, with the colleague mark that the daemon sets.
@@ -601,7 +658,7 @@ impl ApprovalGate {
 
     /// Why `call` always waits for a person, or `None`.
     fn ask_reason(&self, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) {
+        if is_code(&call.name) && !self.preapproved.holds(&call.id) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),

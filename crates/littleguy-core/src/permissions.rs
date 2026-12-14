@@ -235,8 +235,12 @@ pub const fn decide(capability: Capability, attended: bool, g: Grants) -> (Answe
             }
         }
         Capability::Code => {
-            if !attended && g.project {
+            if !attended && g.project && g.capped {
+                (Answer::Capped, Why::ProjectOn)
+            } else if !attended && g.project {
                 (Answer::Allow, Why::ProjectOn)
+            } else if !attended && g.code && g.capped {
+                (Answer::Capped, Why::CodeOn)
             } else if !attended && g.code {
                 (Answer::Allow, Why::CodeOn)
             } else if !attended && !g.contained {

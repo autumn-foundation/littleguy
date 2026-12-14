@@ -133,7 +133,7 @@
 {"answer":"allow","attended":true,"capability":"workspace","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"owner"}
 {"answer":"allow","attended":false,"capability":"workspace","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"workspace_on"}
 {"answer":"ask","attended":true,"capability":"code","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"code_asks"}
-{"answer":"allow","attended":false,"capability":"code","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"project_on"}
+{"answer":"capped","attended":false,"capability":"code","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"project_on"}
 {"answer":"allow","attended":true,"capability":"project","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"owner"}
 {"answer":"allow","attended":false,"capability":"project","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"project_on"}
 {"answer":"allow","attended":true,"capability":"pull_request","grants":{"capped":true,"code":true,"code_ask":"always","contained":true,"hold":true,"named":true,"project":true,"workspace":true},"why":"owner"}

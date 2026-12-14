@@ -590,7 +590,8 @@ pub fn harness(
         policy = Arc::new(
             crate::ticks::TickRuns::new(policy, Arc::clone(&holds.runs.attended), holds.tick_calls)
                 .with_grants(holds.grants)
-                .with_projects(holds.project_ticks),
+                .with_projects(holds.project_ticks)
+                .with_preapproved(holds.preapproved),
         );
     }
     let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);

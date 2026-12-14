@@ -103,7 +103,10 @@ pub fn decide(capability: Capability, attended: bool, g: Grants) -> (r: (Answer,
         r.0 is Capped ==> g.capped && !attended,
         // A project that is on lets an unattended run sync, edit, build and
         // push in it with no other key.
-        !attended && g.project && (capability is Code || capability is Project) ==> r.0 is Allow,
+        !attended && g.project && capability is Project ==> r.0 is Allow,
+        // A granted unattended code call runs, up to a cap the owner set.
+        !attended && g.project && capability is Code ==> runs(r.0),
+        !attended && g.project && capability is Code && !g.capped ==> r.0 is Allow,
         !attended && g.project && capability is PullRequest ==> runs(r.0),
 {
     // mirror-begin decide
@@ -126,8 +129,12 @@ pub fn decide(capability: Capability, attended: bool, g: Grants) -> (r: (Answer,
             }
         }
         Capability::Code => {
-            if !attended && g.project {
+            if !attended && g.project && g.capped {
+                (Answer::Capped, Why::ProjectOn)
+            } else if !attended && g.project {
                 (Answer::Allow, Why::ProjectOn)
+            } else if !attended && g.code && g.capped {
+                (Answer::Capped, Why::CodeOn)
             } else if !attended && g.code {
                 (Answer::Allow, Why::CodeOn)
             } else if !attended && !g.contained {

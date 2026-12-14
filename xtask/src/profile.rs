@@ -78,10 +78,6 @@ pub struct DaemonArgs {
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
     pub start_secs: u64,
-    /// PROSPECT APPARATUS: run this prebuilt `lg` and build nothing. The
-    /// static musl assay builds each arm with its own toolchain.
-    #[arg(long)]
-    pub lg: Option<PathBuf>,
 }
 
 /// The version of a package in `Cargo.lock`.
@@ -320,10 +316,7 @@ pub fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<(
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     path::which("valgrind").context("install valgrind, such as `apt install valgrind`")?;
-    let lg = match &args.lg {
-        Some(prebuilt) => prebuilt.clone(),
-        None => build_lg(root, args.tool)?,
-    };
+    let lg = build_lg(root, args.tool)?;
     let out = out_dir(root);
     fs::create_dir_all(&out)?;
     let home = out.join("home");

@@ -173,17 +173,15 @@ fn has_summary(output: &str) -> bool {
     output.lines().any(|line| line.starts_with("test result: "))
 }
 
-/// The verdict of a whole binary whose output has no libtest summary: a
-/// custom harness (`harness = false`), or a binary that crashed. Each run
-/// of it counts, a pass too, so its rate covers every run. A binary with a
-/// summary has its verdicts per test instead.
-fn binary_verdict(success: bool, summary: bool) -> Option<Verdict> {
-    if summary {
-        None
-    } else if success {
-        Some(Verdict::Passed)
+/// The verdict of a whole run of a binary, kept under `(binary)` beside
+/// the verdicts per test. A run with no libtest summary that failed is a
+/// crash, or a failed custom harness (`harness = false`). Every other run
+/// passes, so the rate of a crash counts every run.
+fn binary_verdict(success: bool, summary: bool) -> Verdict {
+    if success || summary {
+        Verdict::Passed
     } else {
-        Some(Verdict::Failed(Some(CRASH.to_string())))
+        Verdict::Failed(Some(CRASH.to_string()))
     }
 }
 
@@ -274,9 +272,10 @@ fn run_once(
     }
     let captured = command.capture()?;
     let mut verdicts = parse_run(captured.stdout());
-    if let Some(verdict) = binary_verdict(captured.success(), has_summary(captured.stdout())) {
-        verdicts.insert(String::from("(binary)"), verdict);
-    }
+    verdicts.insert(
+        String::from("(binary)"),
+        binary_verdict(captured.success(), has_summary(captured.stdout())),
+    );
     if verdicts.values().any(|v| matches!(v, Verdict::Failed(_))) {
         let name = format!("{}-run{seed}.log", binary.name.replace('/', "-"));
         fs::write_string(logs.join(&name), captured.stdout())?;
@@ -442,24 +441,31 @@ thread 'a::two' panicked at src/two.rs:7:9:
     }
 
     #[test]
-    fn each_run_of_a_custom_harness_counts_a_pass_too() {
+    fn each_run_of_a_binary_counts_toward_its_crash_rate() {
         let mut tallies = BTreeMap::new();
-        for (seed, success) in [(1, true), (2, false), (3, true)] {
+        // A custom harness passes, fails, passes; a libtest binary crashes
+        // once and ends with its summary twice, once with a test failure.
+        let runs = [(1, true, false), (2, false, false), (3, true, false)];
+        for (seed, success, summary) in runs {
             let mut verdicts = BTreeMap::new();
-            if let Some(verdict) = binary_verdict(success, false) {
-                verdicts.insert(String::from("(binary)"), verdict);
-            }
+            verdicts.insert(String::from("(binary)"), binary_verdict(success, summary));
             record(&mut tallies, "tools/mcp_stdio", seed, &verdicts);
         }
-        assert_eq!(binary_verdict(true, true), None);
-        assert_eq!(binary_verdict(false, true), None);
+        let runs = [(1, true, true), (2, false, false), (3, false, true)];
+        for (seed, success, summary) in runs {
+            let mut verdicts = BTreeMap::new();
+            verdicts.insert(String::from("(binary)"), binary_verdict(success, summary));
+            record(&mut tallies, "littleguy/lg", seed, &verdicts);
+        }
         let text = report(&tallies, 3, false);
-        assert!(
-            text.contains(&format!(
-                "flaky 1/3 tools/mcp_stdio::(binary)\n    {CRASH} (runs 2)\n"
-            )),
-            "{text}"
-        );
+        for binary in ["tools/mcp_stdio", "littleguy/lg"] {
+            assert!(
+                text.contains(&format!(
+                    "flaky 1/3 {binary}::(binary)\n    {CRASH} (runs 2)\n"
+                )),
+                "{text}"
+            );
+        }
     }
 
     #[test]

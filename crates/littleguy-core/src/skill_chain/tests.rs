@@ -67,6 +67,39 @@ fn the_list_stops_at_its_cap() {
     assert_eq!(chains(&nodes, 3).len(), 3);
 }
 
+/// A large library with no source lists no chain, and walks no triple.
+#[test]
+fn a_large_library_with_no_link_lists_nothing() {
+    let quiet = Node {
+        reads_secret: false,
+        sends_out: false,
+        runs_code: true,
+    };
+    let nodes = vec![quiet; 5_000];
+    assert_eq!(chains(&nodes, 50), Vec::<Vec<usize>>::new());
+}
+
+/// Every pair, then every triple, in index order: the list that the
+/// links must give.
+fn every_chain(nodes: &[Node], max: usize) -> Vec<Vec<usize>> {
+    let pairs = |a: usize, b: usize| a != b && node_feeds(nodes[a], nodes[b]);
+    let n = nodes.len();
+    let two = (0..n).flat_map(|a| (0..n).map(move |b| vec![a, b]));
+    let three = (0..n).flat_map(|a| (0..n).flat_map(move |b| (0..n).map(move |c| vec![a, b, c])));
+    two.filter(|path| pairs(path[0], path[1]))
+        .chain(three.filter(|path| {
+            chain_of_three(
+                path[0],
+                path[1],
+                path[2],
+                pairs(path[0], path[1]),
+                pairs(path[1], path[2]),
+            )
+        }))
+        .take(max)
+        .collect()
+}
+
 fn node() -> impl Strategy<Value = Node> {
     (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
         |(reads_secret, sends_out, runs_code)| Node {
@@ -96,6 +129,16 @@ proptest! {
             prop_assert!(first.reads_secret || first.sends_out);
             prop_assert!(last.sends_out || last.runs_code);
         }
+    }
+
+    /// The walk of the links lists what every pair and triple give, in
+    /// the same order, under any cap.
+    #[test]
+    fn the_links_list_every_chain_in_order(
+        nodes in prop::collection::vec(node(), 0..7),
+        max in 0usize..40,
+    ) {
+        prop_assert_eq!(chains(&nodes, max), every_chain(&nodes, max));
     }
 
     /// No chain of two is missed.

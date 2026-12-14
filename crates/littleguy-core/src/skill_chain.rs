@@ -62,25 +62,37 @@ pub const fn chain_of_three(a: usize, b: usize, c: usize, feeds_ab: bool, feeds_
 /// the list is the same for the same library.
 #[must_use]
 pub fn chains(nodes: &[Node], max: usize) -> Vec<Vec<usize>> {
+    // The links of each node, in index order. A node that reads no secret
+    // and sends nothing out feeds no node, so it costs no scan. The paths
+    // of three then walk only the links, never every triple.
+    let feeds: Vec<Vec<usize>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(a, &from)| {
+            if !(from.reads_secret || from.sends_out) {
+                return Vec::new();
+            }
+            (0..nodes.len())
+                .filter(|&b| a != b && node_feeds(from, nodes[b]))
+                .collect()
+        })
+        .collect();
     let mut found = Vec::new();
-    let pairs = |a: usize, b: usize| a != b && node_feeds(nodes[a], nodes[b]);
-    for a in 0..nodes.len() {
-        for b in 0..nodes.len() {
+    for (a, links) in feeds.iter().enumerate() {
+        for &b in links {
             if found.len() >= max {
                 return found;
             }
-            if pairs(a, b) {
-                found.push(vec![a, b]);
-            }
+            found.push(vec![a, b]);
         }
     }
-    for a in 0..nodes.len() {
-        for b in 0..nodes.len() {
-            for c in 0..nodes.len() {
+    for (a, links) in feeds.iter().enumerate() {
+        for &b in links {
+            for &c in &feeds[b] {
                 if found.len() >= max {
                     return found;
                 }
-                if chain_of_three(a, b, c, pairs(a, b), pairs(b, c)) {
+                if chain_of_three(a, b, c, true, true) {
                     found.push(vec![a, b, c]);
                 }
             }

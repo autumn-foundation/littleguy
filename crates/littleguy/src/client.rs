@@ -493,11 +493,27 @@ pub fn render(response: &Response) -> (String, bool) {
             invalid,
             drafts,
             gate,
+            chains,
+            metaskill,
             ..
-        } => (
-            render_skills(skills, invalid, drafts, gate.as_deref()),
-            true,
-        ),
+        } => {
+            let listed = render_skills(skills, invalid, drafts, gate.as_deref());
+            // Each risky path of the kept library comes after the skills,
+            // one per line (ADR `a-skill-is-vetted-for-its-use`). The
+            // metaskill line goes last.
+            let lines: Vec<String> = std::iter::once(listed)
+                .filter(|listed| !listed.is_empty())
+                .chain(
+                    chains
+                        .iter()
+                        .map(|chain| format!("chain {}", chain.words())),
+                )
+                .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+                .collect();
+            (lines.join("\n"), true)
+        }
+        Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
+        Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -646,6 +662,83 @@ fn render_skills(
             .map(|labels| format!("vet {}", labels.words())),
     );
     lines.join("\n")
+}
+
+/// The line of the metaskill under the skills listing (ADR
+/// `a-metaskill-writes-the-skill`).
+fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    let source = if metaskill.shipped {
+        "the starting text"
+    } else if metaskill.problems.is_empty() {
+        "edited"
+    } else {
+        "the file is refused, so the starting text counts"
+    };
+    let version: String = metaskill.digest.chars().take(12).collect();
+    format!("metaskill · {source} · version {version}")
+}
+
+/// The metaskill, its version line first, and each problem of a refused
+/// file last.
+fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    let mut out = metaskill_line(metaskill);
+    out.push_str("\n\n");
+    out.push_str(metaskill.text.trim_end());
+    for problem in &metaskill.problems {
+        out.push_str("\nproblem: ");
+        out.push_str(problem);
+    }
+    out
+}
+
+/// The dry-run vet of each kept item, with each operation and the answer
+/// of the model, so the owner can ask the two questions apart: does a
+/// false flag come from a missing use, and does a found risk get
+/// dismissed (ADR `a-skill-is-vetted-for-its-use`).
+fn render_kept_vets(vets: &[crate::protocol::KeptVetEntry], unread: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for kept in vets {
+        let _ = writeln!(
+            out,
+            "{} {}{}",
+            kept.subject,
+            kept.name,
+            vet_words(Some(&kept.vet))
+        );
+        if let Some(note) = &kept.vet.note {
+            let _ = writeln!(out, "  note: {note}");
+        }
+        for op in &kept.vet.ops {
+            let why = if op.justification.is_empty() {
+                "no justification"
+            } else {
+                op.justification.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "  {}@{} {}{}: {:?}. {why}",
+                op.kind,
+                op.line,
+                op.severity.as_deref().unwrap_or("no answer"),
+                if op.flags { ", flags" } else { "" },
+                op.matched,
+            );
+        }
+    }
+    for name in unread {
+        let _ = writeln!(out, "script {name} · not vetted: its file does not read");
+    }
+    let flagged = vets
+        .iter()
+        .filter(|kept| kept.vet.verdict == "flag")
+        .count();
+    let _ = write!(
+        out,
+        "dry run: {} vetted, {flagged} flagged. No listing changes.",
+        vets.len()
+    );
+    out
 }
 
 /// The words of a vet after a listing line (ADR
@@ -1387,6 +1480,65 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_listing_ends_with_the_metaskill_and_its_version() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": true,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        }))
+        .unwrap();
+        let (text, ok) = render(&response);
+        assert!(ok);
+        assert!(
+            text.ends_with("metaskill · the starting text · version 0123456789ab"),
+            "{text}"
+        );
+        let refused: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": false, "digest": "d",
+                          "problems": ["the section \"Read\" is empty"],
+                          "sections": [], "max_section_chars": 1500},
+        }))
+        .unwrap();
+        assert_eq!(
+            render(&refused).0,
+            "metaskill · the file is refused, so the starting text counts · version d\n\n\
+             ## Read\n\
+             problem: the section \"Read\" is empty"
+        );
+    }
+
+    #[test]
+    fn the_dry_run_prints_each_op_with_the_answer_of_the_model() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "kind": "kept_vets",
+            "unread": ["lost"],
+            "vets": [
+                {"subject": "skill", "name": "tidy",
+                 "vet": {"verdict": "clear", "ops": [], "flags": [], "model": "", "at_ms": 1}},
+                {"subject": "script", "name": "post",
+                 "vet": {"verdict": "flag", "flags": ["sends_out@2"], "model": "m", "at_ms": 1,
+                         "note": "it posts the notes",
+                         "ops": [{"kind": "sends_out", "line": 2, "matched": "curl",
+                                  "severity": "high", "justification": "", "flags": true}]}}
+            ]
+        }))
+        .unwrap();
+        let (text, ok) = render(&response);
+        assert!(ok);
+        assert_eq!(
+            text,
+            "skill tidy · vet clear\n\
+             script post · vet flag: sends_out@2\n\
+             \x20 note: it posts the notes\n\
+             \x20 sends_out@2 high, flags: \"curl\". no justification\n\
+             script lost · not vetted: its file does not read\n\
+             dry run: 2 vetted, 1 flagged. No listing changes."
+        );
+    }
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {

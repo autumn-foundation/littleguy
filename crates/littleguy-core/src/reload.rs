@@ -95,7 +95,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     );
     live!(discord, slack, camel);
     keep!(san_mateo, google);
-    live!(memory, brief, heartbeat, skills, projects);
+    live!(memory, brief, heartbeat, skills, projects, permissions);
     profile!(tools);
     keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
@@ -205,6 +205,19 @@ mod tests {
             parse(&format!("{head}ticks = false")),
         );
         assert_eq!(merge.applied, ["projects"]);
+    }
+
+    #[test]
+    fn a_permission_change_applies_at_once() {
+        // A grant that the owner takes away must stop at the reload, and a
+        // new grant must start there (littleguy#367).
+        let granted = parse("[permissions]\nunattended = [\"workspace\"]");
+        let merge = merge(&granted, parse(""));
+        assert_eq!(merge.applied, ["permissions"]);
+        assert!(!merge.config.permissions.workspace);
+        let merge = super::merge(&parse(""), granted);
+        assert_eq!(merge.applied, ["permissions"]);
+        assert!(merge.config.permissions.workspace);
     }
 
     #[test]

@@ -314,6 +314,43 @@ async fn a_browser_without_a_session_sees_how_to_sign_in() {
     rig.client.get("/refine/1").send().await.assert_status(401);
 }
 
+/// A send that fails shows why next to the box (Wayfinder, 2026-12-14).
+/// htmx 2 swaps no 4xx or 5xx answer, so the refusal of `/chat` reaches
+/// no one unless the chat script puts it somewhere. The page holds an
+/// empty alert by the box for it, and the refusal says how to recover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_fails_has_a_place_by_the_box_that_says_why() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(".composer-wrap p#send-error.error[role=alert]", 1);
+    assert_eq!(home.selector_text("#send-error"), [String::new()]);
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .form("text=hi")
+        .send()
+        .await;
+    // The CSRF check comes first and answers 403. With a token, the
+    // missing session answers 401 with the way back in.
+    refused.assert_status(403);
+    let token = sign_in(&rig).await;
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .header("X-CSRF-Token", &token)
+        .form("text=hi")
+        .send()
+        .await;
+    refused.assert_status(401);
+    refused.assert_selector("p.error");
+    refused.assert_body_contains("lg ui");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_link_works_once() {
     let rig = rig(&config(false)).await;
@@ -3024,4 +3061,29 @@ fn the_eval_log_shows_the_two_vet_rates_apart() {
             .into_string()
             .contains("vet-labels")
     );
+}
+
+/// The chains item names each step of each path, with the ops that link it
+/// (ADR `a-skill-is-vetted-for-its-use`).
+#[test]
+fn the_chains_doc_names_each_step_and_its_ops() {
+    let chain = crate::protocol::ChainEntry {
+        steps: vec![
+            crate::protocol::ChainStep {
+                subject: String::from("skill"),
+                name: String::from("rotate"),
+                ops: vec![String::from("reads_secret@3")],
+            },
+            crate::protocol::ChainStep {
+                subject: String::from("script"),
+                name: String::from("post"),
+                ops: vec![String::from("sends_out@2")],
+            },
+        ],
+    };
+    let page = super::pages::chains_doc(&[chain]).into_string();
+    assert!(page.contains("<strong>rotate</strong>"));
+    assert!(page.contains("<code>reads_secret@3</code>"));
+    assert!(page.contains(" → "));
+    assert!(page.contains("<strong>post</strong>"));
 }

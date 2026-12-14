@@ -19,6 +19,13 @@ pub const SKILL: &str = "skill";
 /// The vet of a script.
 pub const SCRIPT: &str = "script";
 
+/// The subject of a dry-run vet of a kept skill. No listing reads it as a
+/// vet of the skill. It only counts in the spend.
+pub const SKILL_DRY_RUN: &str = "skill-dry-run";
+
+/// The subject of a dry-run vet of a kept script.
+pub const SCRIPT_DRY_RUN: &str = "script-dry-run";
+
 /// The verdict that keeps a draft waiting.
 pub const FLAG: &str = "flag";
 
@@ -175,39 +182,24 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn add_vet(&self, vet: &NewVet<'_>) -> Result<i64, AgentError> {
+        self.write(|tx| insert_vet(tx, vet))
+    }
+
+    /// Keeps the dry-run vet `vet`, whose subject is [`SKILL_DRY_RUN`] or
+    /// [`SCRIPT_DRY_RUN`], in place of the last one of its name. So a dry
+    /// run keeps one row per kept item, and never pushes a kept vet out
+    /// of the store. The newest dry run of each item counts in the spend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn add_dry_run_vet(&self, vet: &NewVet<'_>) -> Result<i64, AgentError> {
         self.write(|tx| {
-            let usage = vet.usage;
             tx.execute(
-                "INSERT INTO skill_vets (subject, name, draft, digest, verdict, ops, note, \
-                 prompt, model, input_tokens, output_tokens, cost_usd_micros, at_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    vet.subject,
-                    vet.name,
-                    vet.draft,
-                    vet.digest,
-                    vet.verdict,
-                    vet.ops,
-                    vet.note,
-                    vet.prompt,
-                    vet.model,
-                    usage.map(|usage| int(usage.input_tokens)),
-                    usage.map(|usage| int(usage.output_tokens)),
-                    usage.and_then(|usage| usage.cost_usd_micros).map(int),
-                    vet.at_ms
-                ],
+                "DELETE FROM skill_vets WHERE subject = ?1 AND name = ?2",
+                params![vet.subject, vet.name],
             )?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "DELETE FROM skill_vets WHERE id <= (SELECT id FROM skill_vets \
-                 ORDER BY id DESC LIMIT 1 OFFSET ?1) \
-                 AND NOT EXISTS (SELECT 1 FROM skill_drafts d WHERE d.id = skill_vets.draft \
-                   AND skill_vets.subject = 'skill' AND d.status IN ('draft', 'no_gain')) \
-                 AND NOT EXISTS (SELECT 1 FROM script_drafts s WHERE s.id = skill_vets.draft \
-                   AND skill_vets.subject = 'script' AND s.status = 'draft')",
-                params![MAX_VETS],
-            )?;
-            Ok(id)
+            insert_vet(tx, vet)
         })
     }
 
@@ -451,6 +443,46 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+}
+
+/// Inserts `vet` in `tx` and returns its number. The log keeps the newest
+/// [`MAX_VETS`], and every vet of a draft that still waits. The dry-run
+/// rows stand outside that budget: they never count in it, and the prune
+/// never deletes one. A dry run keeps one row per kept item instead.
+fn insert_vet(tx: &rusqlite::Transaction<'_>, vet: &NewVet<'_>) -> Result<i64, crate::Failure> {
+    let usage = vet.usage;
+    tx.execute(
+        "INSERT INTO skill_vets (subject, name, draft, digest, verdict, ops, note, \
+         prompt, model, input_tokens, output_tokens, cost_usd_micros, at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            vet.subject,
+            vet.name,
+            vet.draft,
+            vet.digest,
+            vet.verdict,
+            vet.ops,
+            vet.note,
+            vet.prompt,
+            vet.model,
+            usage.map(|usage| int(usage.input_tokens)),
+            usage.map(|usage| int(usage.output_tokens)),
+            usage.and_then(|usage| usage.cost_usd_micros).map(int),
+            vet.at_ms
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "DELETE FROM skill_vets WHERE id <= (SELECT id FROM skill_vets \
+         WHERE subject NOT IN (?2, ?3) ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+         AND subject NOT IN (?2, ?3) \
+         AND NOT EXISTS (SELECT 1 FROM skill_drafts d WHERE d.id = skill_vets.draft \
+           AND skill_vets.subject = 'skill' AND d.status IN ('draft', 'no_gain')) \
+         AND NOT EXISTS (SELECT 1 FROM script_drafts s WHERE s.id = skill_vets.draft \
+           AND skill_vets.subject = 'script' AND s.status = 'draft')",
+        params![MAX_VETS, SKILL_DRY_RUN, SCRIPT_DRY_RUN],
+    )?;
+    Ok(id)
 }
 
 #[cfg(test)]

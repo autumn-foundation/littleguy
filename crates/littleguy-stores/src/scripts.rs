@@ -409,6 +409,25 @@ impl SqliteStores {
         })
     }
 
+    /// The purpose of the accepted draft that the kept script `name` came
+    /// from, or `None` for an add or no script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_script_purpose(&self, name: &str) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT d.purpose FROM scripts s JOIN script_drafts d ON d.id = s.draft \
+                     WHERE s.name = ?1",
+                    params![name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// The accepted script `name`, if any.
     ///
     /// # Errors

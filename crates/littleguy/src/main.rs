@@ -87,6 +87,8 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+#[cfg(feature = "skills")]
+mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
 #[cfg(feature = "notes")]
@@ -727,6 +729,47 @@ enum SkillsCommand {
     /// Print the clusters of skills that do the same thing, their
     /// overlaps, and the categories over their cap. It writes nothing.
     Cluster,
+    /// Vet each kept skill and script, or the one named, as a dry run
+    /// (ADR `a-skill-is-vetted-for-its-use`). It prints each verdict and
+    /// its ops, and changes no listing, label or accept.
+    Vet {
+        /// The skill or script to vet.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        name: Option<String>,
+        /// Vet every kept skill and script.
+        #[arg(long)]
+        all: bool,
+        /// Print the verdicts only. The vet has no other mode yet.
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
+    /// Print the metaskill: the guide that a task skill is written from
+    /// (ADR `a-metaskill-writes-the-skill`). With `--write`, check the
+    /// text of a file and write it as the metaskill. The last version
+    /// goes to the retired folder.
+    Metaskill {
+        /// The file to write as the metaskill.
+        #[arg(long, value_name = "FILE")]
+        write: Option<PathBuf>,
+    },
+}
+
+/// Sends one skills command of the owner, and prints its answer.
+///
+/// # Errors
+///
+/// Returns an error when a file does not read or the daemon is down.
+async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
+    match command {
+        SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
+        SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+        SkillsCommand::Metaskill { write: None } => ask(socket, &Request::Metaskill).await,
+        SkillsCommand::Metaskill { write: Some(file) } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            ask(socket, &Request::SetMetaskill { text }).await
+        }
+    }
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -2662,7 +2705,7 @@ async fn run(cli: Cli) -> Result<bool> {
         } => memory(&socket, label, node, limit, held).await,
         Command::Disk { sweep, idle } => ask(&socket, &disk_request(sweep, idle)).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
-        Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
+        Command::Skills(command) => skills(&socket, command).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
@@ -2782,6 +2825,33 @@ mod tests {
         match Cli::try_parse_from(["lg", "brief-wait"]).unwrap().command {
             Command::BriefWait { days } => assert_eq!(days, 28),
             _ => panic!("not the brief wait"),
+        }
+    }
+
+    #[test]
+    fn the_vet_of_the_kept_library_runs_only_as_a_dry_run() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        match parse(&["lg", "skills", "vet", "--all", "--dry-run"]).unwrap() {
+            Command::Skills(SkillsCommand::Vet { name, all, .. }) => {
+                assert_eq!(name, None);
+                assert!(all);
+            }
+            _ => panic!("not the vet"),
+        }
+        match parse(&["lg", "skills", "vet", "rotate", "--dry-run"]).unwrap() {
+            Command::Skills(SkillsCommand::Vet { name, .. }) => {
+                assert_eq!(name.as_deref(), Some("rotate"));
+            }
+            _ => panic!("not the vet"),
+        }
+        assert!(parse(&["lg", "skills", "vet", "--all"]).is_err());
+        assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
+        assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--write", "guide"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { write }) => {
+                assert_eq!(write, Some(PathBuf::from("guide")));
+            }
+            _ => panic!("not the metaskill"),
         }
     }
 

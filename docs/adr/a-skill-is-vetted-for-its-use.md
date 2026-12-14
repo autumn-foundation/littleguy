@@ -221,4 +221,42 @@ Step 3, the two rates (2026-12-13):
 - The eval log of the Skills tab shows both rates in one table, one row per
   prompt version. `lg skills` ends with one `vet` line per version.
 
-Left for the next step: the chain check and `lg skills vet --all --dry-run`.
+Step 4a, the chain check (2026-12-14):
+
+- `littleguy_core::skill_chain` reads the kept vet of each kept skill and
+  script as a node: whether it reads a secret, sends out or runs code. A
+  node feeds another when it reads a secret and the other sends out or
+  runs, or when it sends out and the other runs. A send out stands for a
+  download, since the rules cannot tell the direction of a network call.
+  So two network calls alone form no chain.
+- `chains` lists each path of two or three different nodes, pairs first,
+  at most 50. The Verus proof of `feeds` shows that a link starts at a
+  source and ends at a sink. `chain_of_three` shows that a path of three
+  visits three different items.
+- The listing computes the chains each time from the kept vets, so a path
+  shows as soon as its last item is kept and goes when one is retired.
+  Each step names the ops that link it, such as `reads_secret@3`. The
+  Skills tab has a Chains item, and `lg skills` ends with one `chain`
+  line per path. A chain never blocks a kept item.
+
+Step 4b, the dry run over the kept library (2026-12-14):
+
+- `lg skills vet --all --dry-run` vets every kept skill and script, and
+  `lg skills vet NAME --dry-run` vets one. The flag is required, since the
+  vet of a kept item has no other mode yet. The owner request is
+  `VetKept { name }`, and its answer is `KeptVets`.
+- A dry run calls the vet model whether `[skills.vet]` is on or off,
+  since the owner asked for it. It prints each verdict, each operation,
+  its severity and the answer of the model. So the owner can tell a false
+  flag of a missing use from a dismissed risk.
+- Each verdict goes in a row of its own subject, `skill-dry-run` or
+  `script-dry-run`. No listing, label, chain or kept lookup reads those
+  subjects, so a dry run changes nothing that the owner sees elsewhere.
+- A dry run of an item replaces its last dry-run row. So the dry runs
+  keep one row per item, never push a kept vet out of the log, and the
+  spend counts the newest dry run of each item.
+- A script whose file does not read is named as not vetted, never
+  skipped quietly.
+
+Left for later: the metaskill (ADR `a-metaskill-writes-the-skill`), and
+the zerg side of the chains and the dry run.

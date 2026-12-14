@@ -519,6 +519,32 @@ impl SqliteStores {
         })
     }
 
+    /// Whether a heartbeat at `now_ms` has work: a goal is due, or, with
+    /// `research`, an idea is open. This is the precheck of each heartbeat,
+    /// so it runs at every tick of an idle daemon.
+    ///
+    /// It runs two statements, and each stops at the first row that answers
+    /// it. It reads no listing and no note (ADR `sql-profiling`).
+    ///
+    /// A failed read of the due goals answers `true`, so the tick runs and
+    /// says why.
+    #[must_use]
+    pub fn heartbeat_has_work(&self, now_ms: i64, research: bool) -> bool {
+        let due = self.due_goals(now_ms).map(|due| !due.is_empty());
+        due.unwrap_or(true) || (research && self.idea_open().unwrap_or(false))
+    }
+
+    /// Whether an idea is open.
+    fn idea_open(&self) -> Result<bool, AgentError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM ideas WHERE status = 'open')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     /// The active and proposed goals, the open ideas and the newest
     /// answered ones, each with its newest notes.
     ///
@@ -723,6 +749,45 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+        }
+
+        /// The precheck answers what the precheck that read the whole plans
+        /// listing answered: open, researched, answered, reopened and
+        /// dropped ideas, goals that wait, are active, are done or are
+        /// dropped, goals with no check interval, checks at every moment,
+        /// and research on and off.
+        #[test]
+        fn the_precheck_matches_the_read_of_the_listing(
+            ops in proptest::collection::vec((0_u8..10, 1_i64..7, 0_i64..12), 0..40),
+            now in -1_i64..30,
+            research in proptest::bool::ANY,
+        ) {
+            const STEP: i64 = 1_000;
+            let stores = stores();
+            for (n, (op, target, at)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                let at = at * STEP;
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", at).map(drop),
+                    1 => stores.research_idea(&key, target, "Note.", at),
+                    2 => stores.conclude_idea(&key, target, "Answered.", at),
+                    3 => stores.reopen_idea(target).map(drop),
+                    4 => stores.drop_idea(target).map(drop),
+                    5 => stores
+                        .propose_goal(&key, "Goal", "Why.", (target % 3 != 0).then_some(target), None, at)
+                        .map(drop),
+                    6 => stores.accept_goal(target, at).map(drop),
+                    7 => stores.goal_progress(&key, target, "Check.", false, at),
+                    8 => stores.goal_progress(&key, target, "Done.", true, at),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+            }
+            let now = now * STEP;
+            let listing = !stores.due_goals(now).unwrap().is_empty()
+                || (research && !stores.plans().unwrap().ideas.is_empty());
+            proptest::prop_assert_eq!(stores.heartbeat_has_work(now, research), listing);
         }
     }
 

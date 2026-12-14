@@ -57,6 +57,9 @@ pub struct View {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
     #[cfg(feature = "skills")]
     pub(super) skills_dir: Option<PathBuf>,
+    /// The vet model, for a dry run of the vet beside the loop.
+    #[cfg(feature = "skills")]
+    pub(super) vet: Arc<dyn autumn_harvest_agent::AgentModel>,
     #[cfg(feature = "oauth")]
     pub(super) connections: Option<crate::oauth::Lister>,
     #[cfg(feature = "patches")]
@@ -435,6 +438,9 @@ impl View {
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
             Request::Skills => self.skills_listing(false),
             Request::SkillConsolidation => self.skills_listing(true),
+            // A dry run waits on one model call per item. Beside the loop,
+            // it holds no chat, approval or timer back.
+            Request::VetKept { name } => self.vet_kept(name.as_deref()).await,
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -474,13 +480,55 @@ impl View {
     /// consolidation alone when `consolidation_only`.
     #[cfg(feature = "skills")]
     fn skills_listing(&self, consolidation_only: bool) -> Result<Response> {
-        super::skills::listing_of(
+        let listed = super::skills::listing_of(
             self.skills_dir.as_deref(),
             self.refine.is_some(),
             self.stores.as_deref(),
             &self.config.skills,
             consolidation_only,
-        )
+        )?;
+        #[cfg(feature = "scripts")]
+        let scripts = Some(super::scripts::listing_of(self.scripts.as_deref())?);
+        #[cfg(not(feature = "scripts"))]
+        let scripts: Option<Response> = None;
+        Ok(super::skills::with_chains(listed, scripts.as_ref()))
+    }
+
+    /// A dry run of the vet over the kept library (ADR
+    /// `a-skill-is-vetted-for-its-use`). Its rows are bookkeeping that no
+    /// run owns, so the write needs no loop.
+    #[cfg(feature = "skills")]
+    async fn vet_kept(&self, name: Option<&str>) -> Result<Response> {
+        let has_refine = self.refine.is_some();
+        if let Some(message) = super::skills::off_for(self.skills_dir.is_some(), has_refine) {
+            return Ok(Response::Error { message });
+        }
+        let Some(dir) = self.skills_dir.as_deref() else {
+            return Ok(Response::Error {
+                message: String::from("skills need a folder"),
+            });
+        };
+        let library = super::skills::KeptLibrary {
+            dir,
+            stores: self.stores.clone(),
+            #[cfg(feature = "scripts")]
+            scripts: self.scripts.as_deref(),
+            model: Arc::clone(&self.vet),
+        };
+        let run = super::skills::gather_kept(&library, name)?;
+        super::skills::vet_dry_run(run).await
+    }
+
+    /// A build without skills vets nothing.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with skills reads the skills folder of the view"
+    )]
+    fn vet_kept(&self, _name: Option<&str>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("skills", "skills"),
+        }))
     }
 
     /// A build without skills has none to list.

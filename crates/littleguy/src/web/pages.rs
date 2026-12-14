@@ -34,6 +34,7 @@ mod diary;
 mod find;
 #[cfg(feature = "lately")]
 mod lately;
+mod metaskill;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
@@ -97,6 +98,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
         decide_skill,
         accept_flagged_skill,
         accept_flagged_script,
+        metaskill::set_metaskill,
         add_skill,
         decide_patch,
         accept_script,
@@ -389,6 +391,11 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                 (unread::poller(&mark, 0, false))
             }
             div.composer-wrap {
+                // A send that fails says why here, and the text goes back
+                // in the box. htmx swaps no failed answer, so the chat
+                // script fills it. It stays empty, and so in place, for
+                // the alert to read out its text.
+                p #send-error.error role="alert" {}
                 // The chat script shows the dots and locks the button until
                 // the answer settles.
                 form #composer hx-post="/chat" hx-target="#thread" hx-swap="beforeend" {
@@ -1341,6 +1348,12 @@ enum SkillItem<'a> {
     /// The clusters and the categories over their cap (ADR
     /// `skills-consolidate-before-accept`).
     Consolidation(&'a crate::protocol::SkillConsolidation),
+    /// The risky paths through the kept library (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    Chains(&'a [crate::protocol::ChainEntry]),
+    /// The guide that a task skill is written from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    Metaskill(&'a crate::protocol::MetaskillEntry),
 }
 
 /// What the evals say of an accepted skill: whether it keeps evals, and
@@ -1378,6 +1391,9 @@ const GATE_LOG_ID: i64 = 0;
 
 /// The id that opens the consolidation. No draft has a negative id.
 const CONSOLIDATION_ID: i64 = -1;
+
+/// The id that opens the chains of the kept library.
+const CHAINS_ID: i64 = -2;
 
 /// The state of an eval run, in words.
 fn eval_state_words(state: &str) -> &'static str {
@@ -1532,6 +1548,34 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
         },
         SkillItem::Log(gate, runs) => eval_log_doc(gate, runs),
         SkillItem::Consolidation(found) => consolidation_doc(found),
+        SkillItem::Chains(chains) => chains_doc(chains),
+        SkillItem::Metaskill(found) => metaskill::doc(found),
+    }
+}
+
+/// The document of the chains: each path of kept items that starts at a
+/// secret read or a download and ends at a send out or a run. A chain
+/// never blocks a kept item. It asks the owner to read the path.
+pub(super) fn chains_doc(chains: &[crate::protocol::ChainEntry]) -> Markup {
+    html! {
+        article.doc {
+            header { h2 { "Chains" } }
+            p {
+                "Each item passed its vet alone, but these paths join them: a secret read or a download "
+                "that reaches a send out or a run. Read each path. Retire an item when a path should not exist."
+            }
+            ol.chains {
+                @for chain in chains {
+                    li {
+                        @for (at, step) in chain.steps.iter().enumerate() {
+                            @if at > 0 { " → " }
+                            span.tag { (step.subject) } " " strong { (step.name) }
+                            " " code { (step.ops.join(", ")) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1916,12 +1960,77 @@ fn skill_label(item: &SkillItem<'_>) -> Markup {
                     span.path { "Consolidation" }
                     span.size { (found.clusters.len()) " clusters" }
                 }
+                SkillItem::Chains(chains) => {
+                    span.path { "Chains" }
+                    span.size { (chains.len()) " paths" }
+                }
+                SkillItem::Metaskill(found) => (metaskill::label(found)),
                 SkillItem::Invalid(file) => {
                     span.path { (file.path) }
                     span.size { "does not load" }
                 }
             }
     }
+}
+
+/// The items of the skills tab, in the order of its list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each part of the listing is one argument"
+)]
+fn skill_items<'a>(
+    skills: &'a [crate::protocol::SkillEntry],
+    invalid: &'a [crate::protocol::InvalidSkill],
+    drafts: &'a [crate::protocol::SkillDraftEntry],
+    gate: Option<&'a crate::protocol::EvalGate>,
+    eval_runs: &'a [crate::protocol::EvalRunEntry],
+    kept_evals: &'a [String],
+    consolidation: Option<&'a crate::protocol::SkillConsolidation>,
+    chains: &'a [crate::protocol::ChainEntry],
+    found: Option<&'a crate::protocol::MetaskillEntry>,
+) -> Vec<(String, SkillItem<'a>)> {
+    drafts
+        .iter()
+        .map(|draft| {
+            (
+                format!("{}&id={}", Tab::Skills.url(None), draft.id),
+                SkillItem::Draft(draft),
+            )
+        })
+        .chain(skills.iter().map(move |skill| {
+            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate);
+            (skill_url(&skill.name), SkillItem::Skill(skill, evals))
+        }))
+        .chain(
+            invalid
+                .iter()
+                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
+        )
+        .chain(gate.iter().map(|gate| {
+            (
+                format!("{}&id={GATE_LOG_ID}", Tab::Skills.url(None)),
+                SkillItem::Log(gate, eval_runs),
+            )
+        }))
+        .chain(consolidation.iter().map(|found| {
+            (
+                format!("{}&id={CONSOLIDATION_ID}", Tab::Skills.url(None)),
+                SkillItem::Consolidation(found),
+            )
+        }))
+        .chain((!chains.is_empty()).then(|| {
+            (
+                format!("{}&id={CHAINS_ID}", Tab::Skills.url(None)),
+                SkillItem::Chains(chains),
+            )
+        }))
+        .chain(found.map(|found| {
+            (
+                format!("{}&id={}", Tab::Skills.url(None), metaskill::METASKILL_ID),
+                SkillItem::Metaskill(found),
+            )
+        }))
+        .collect()
 }
 
 /// The skills tab: drafts that wait first, then the skills, then the files
@@ -1942,6 +2051,8 @@ fn skills_view(
         eval_runs,
         kept_evals,
         consolidation,
+        chains,
+        metaskill,
     } = skills
     else {
         return html! {
@@ -1950,40 +2061,23 @@ fn skills_view(
             }
         };
     };
-    let items: Vec<(String, SkillItem<'_>)> = drafts
-        .iter()
-        .map(|draft| {
-            (
-                format!("{}&id={}", Tab::Skills.url(None), draft.id),
-                SkillItem::Draft(draft),
-            )
-        })
-        .chain(skills.iter().map(|skill| {
-            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate.as_deref());
-            (skill_url(&skill.name), SkillItem::Skill(skill, evals))
-        }))
-        .chain(
-            invalid
-                .iter()
-                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
-        )
-        .chain(gate.iter().map(|gate| {
-            (
-                format!("{}&id={GATE_LOG_ID}", Tab::Skills.url(None)),
-                SkillItem::Log(gate, eval_runs.as_slice()),
-            )
-        }))
-        .chain(consolidation.iter().map(|found| {
-            (
-                format!("{}&id={CONSOLIDATION_ID}", Tab::Skills.url(None)),
-                SkillItem::Consolidation(found),
-            )
-        }))
-        .collect();
+    let items = skill_items(
+        skills,
+        invalid,
+        drafts,
+        gate.as_deref(),
+        eval_runs,
+        kept_evals,
+        consolidation.as_deref(),
+        chains,
+        metaskill.as_deref(),
+    );
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
         SkillItem::Log(..) => id == Some(GATE_LOG_ID),
         SkillItem::Consolidation(..) => id == Some(CONSOLIDATION_ID),
+        SkillItem::Chains(..) => id == Some(CHAINS_ID),
+        SkillItem::Metaskill(..) => id == Some(metaskill::METASKILL_ID),
         SkillItem::Skill(skill, _) => name == Some(skill.name.as_str()),
         // A file that does not load opens by its path. A skill name holds
         // no `/`, so a path never opens a skill.
@@ -1998,7 +2092,7 @@ fn skills_view(
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
-                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..))) {
+                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..) | SkillItem::Chains(..) | SkillItem::Metaskill(..))) {
                     p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {

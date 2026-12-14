@@ -361,6 +361,14 @@ fn the_vet_verdict_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_skill_chain_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/skill_chain.rs",
+        "formal/verus/src/skill_chain.rs",
+    )
+}
+
+#[test]
 fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/rhythm.rs",

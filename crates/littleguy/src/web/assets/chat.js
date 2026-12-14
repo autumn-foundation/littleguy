@@ -204,10 +204,17 @@
     }
   });
 
+  // Why the last send failed. It stays until a send goes through.
+  const failure = document.getElementById("send-error");
+  // The message on its way, and its text, until the daemon takes it.
+  let sending = null;
+
   // htmx reads the form before this event, so the box can clear here. The
   // message is text, so it goes in with textContent and never as HTML.
   form.addEventListener("htmx:beforeRequest", () => {
+    sending = { text: box.value, message: null };
     const message = document.createElement("div");
+    sending.message = message;
     message.className = "msg you";
     const body = document.createElement("div");
     body.className = "body";
@@ -223,9 +230,52 @@
     toBottom();
   });
 
-  // A send that fails gets no answer to wait for.
-  form.addEventListener("htmx:responseError", () => setBusy(false));
-  form.addEventListener("htmx:sendError", () => setBusy(false));
+  // Why a send failed, in words that say what to do. The daemon answers
+  // 401 with the way to sign in again, so that text comes from it.
+  const why = (xhr) => {
+    const lead = "littleguy did not get this message. ";
+    if (!xhr || xhr.status === 0) {
+      return `${lead}The daemon does not answer: start it with \`lg serve\`, then send again.`;
+    }
+    if (xhr.status === 401) {
+      const answer = new DOMParser().parseFromString(xhr.responseText, "text/html");
+      const text = answer.querySelector(".error")?.textContent.trim();
+      return lead + (text || "Sign in again with `lg ui`.");
+    }
+    if (xhr.status === 403) {
+      return `${lead}This page is out of date: reload it, then send again.`;
+    }
+    return `${lead}The daemon answered with error ${xhr.status}. Send it again.`;
+  };
+
+  // A send that fails gets no answer to wait for. The message leaves the
+  // thread, its text goes back in the box, and the reason shows above
+  // it. Text that the owner typed since then stays: the reason still
+  // shows, and the lost message stays in the thread.
+  const fail = (event) => {
+    setBusy(false);
+    if (failure) {
+      failure.textContent = why(event.detail.xhr);
+    }
+    if (sending && box.value === "") {
+      sending.message?.remove();
+      box.value = sending.text;
+      fit();
+    }
+    sending = null;
+    box.focus();
+  };
+  form.addEventListener("htmx:responseError", fail);
+  form.addEventListener("htmx:sendError", fail);
+  // A send that goes through clears the reason of the last one.
+  form.addEventListener("htmx:afterRequest", (event) => {
+    if (event.detail.successful) {
+      sending = null;
+      if (failure) {
+        failure.textContent = "";
+      }
+    }
+  });
 
   // The calls that wait show as cards under the thread. An answer may
   // leave one, so the cards load again after each answer.

@@ -297,8 +297,10 @@ Step 4, scope and the comparison of the modes (2026-12-14):
   `propose_metaskill_edit` and the `invariant` scope. `skill_drafts`
   keeps the scope (schema 29, `''` for an old draft or an owner draft).
   `list_plans` shows it on a draft.
-- The scope of a kept skill is the scope of its newest accepted draft.
-  A skill that the owner added, that zerg pushed, or whose draft came
+- The scope of a kept skill is the scope of the draft that its file
+  holds: an accept clears the scope of the other accepted drafts of the
+  name, since the owner may accept an older draft over a newer one. An
+  owner add and a retire clear it too. A skill that the owner added, that zerg pushed, or whose draft came
   before this step has no scope, and both arms keep it.
 - The owner request `CompareSkillModes` queues one eval run with the
   subject `modes` and the name `modes:compare`. Its cases are the kept

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use smop::prelude::*;
 
 mod ablation;
+mod clones;
 mod container;
 mod drift;
 mod features;
@@ -100,6 +101,10 @@ enum Command {
     /// or shuffled, and report each test that failed with its rate and the
     /// place of each panic. It never retries. CI does not run it.
     Reruns(reruns::RerunsArgs),
+    /// Report the runs of tokens that repeat across the Rust sources,
+    /// ranked by duplicated mass. A refactor that merges copies cites it.
+    /// CI does not run it.
+    Clones(clones::ClonesArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -402,6 +407,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Drift => drift::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
         Command::Reruns(args) => reruns::run(&repo_root(), args),
+        Command::Clones(args) => clones::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;

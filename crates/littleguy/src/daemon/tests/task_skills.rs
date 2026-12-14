@@ -223,7 +223,8 @@ async fn with_no_gate_the_assistant_writes_its_own_task_skill() {
             ),
         )
         .await;
-    assert!(reply_text(&reply).contains("Sort the inbox."), "{reply:?}");
+    let answer = reply_text(&reply);
+    assert!(answer.contains("Sort the inbox."), "{answer}");
     let seen = writer.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
     // The writer lists the tools of the run, not itself.
@@ -248,6 +249,7 @@ async fn the_shelf_mode_writes_no_task_skill() {
             request("s-1", "use write_task_skill {\"task\": \"Sort.\"}"),
         )
         .await;
-    assert!(!reply_text(&reply).contains("Sort the inbox."), "{reply:?}");
+    let answer = reply_text(&reply);
+    assert!(!answer.contains("Sort the inbox."), "{answer}");
     assert_eq!(writer.seen.lock().unwrap().len(), 0);
 }

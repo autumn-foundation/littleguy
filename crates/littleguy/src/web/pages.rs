@@ -32,6 +32,7 @@ mod diary;
 mod find;
 #[cfg(feature = "lately")]
 mod lately;
+mod metaskill;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
@@ -95,6 +96,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
         decide_skill,
         accept_flagged_skill,
         accept_flagged_script,
+        metaskill::set_metaskill,
         add_skill,
         decide_patch,
         accept_script,
@@ -1319,6 +1321,9 @@ enum SkillItem<'a> {
     /// The risky paths through the kept library (ADR
     /// `a-skill-is-vetted-for-its-use`).
     Chains(&'a [crate::protocol::ChainEntry]),
+    /// The guide that a task skill is written from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    Metaskill(&'a crate::protocol::MetaskillEntry),
 }
 
 /// What the evals say of an accepted skill: whether it keeps evals, and
@@ -1514,6 +1519,7 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
         SkillItem::Log(gate, runs) => eval_log_doc(gate, runs),
         SkillItem::Consolidation(found) => consolidation_doc(found),
         SkillItem::Chains(chains) => chains_doc(chains),
+        SkillItem::Metaskill(found) => metaskill::doc(found),
     }
 }
 
@@ -1928,6 +1934,7 @@ fn skill_label(item: &SkillItem<'_>) -> Markup {
                     span.path { "Chains" }
                     span.size { (chains.len()) " paths" }
                 }
+                SkillItem::Metaskill(found) => (metaskill::label(found)),
                 SkillItem::Invalid(file) => {
                     span.path { (file.path) }
                     span.size { "does not load" }
@@ -1950,6 +1957,7 @@ fn skill_items<'a>(
     kept_evals: &'a [String],
     consolidation: Option<&'a crate::protocol::SkillConsolidation>,
     chains: &'a [crate::protocol::ChainEntry],
+    found: Option<&'a crate::protocol::MetaskillEntry>,
 ) -> Vec<(String, SkillItem<'a>)> {
     drafts
         .iter()
@@ -1986,6 +1994,12 @@ fn skill_items<'a>(
                 SkillItem::Chains(chains),
             )
         }))
+        .chain(found.map(|found| {
+            (
+                format!("{}&id={}", Tab::Skills.url(None), metaskill::METASKILL_ID),
+                SkillItem::Metaskill(found),
+            )
+        }))
         .collect()
 }
 
@@ -2008,6 +2022,7 @@ fn skills_view(
         kept_evals,
         consolidation,
         chains,
+        metaskill,
     } = skills
     else {
         return html! {
@@ -2025,12 +2040,14 @@ fn skills_view(
         kept_evals,
         consolidation.as_deref(),
         chains,
+        metaskill.as_deref(),
     );
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
         SkillItem::Log(..) => id == Some(GATE_LOG_ID),
         SkillItem::Consolidation(..) => id == Some(CONSOLIDATION_ID),
         SkillItem::Chains(..) => id == Some(CHAINS_ID),
+        SkillItem::Metaskill(..) => id == Some(metaskill::METASKILL_ID),
         SkillItem::Skill(skill, _) => name == Some(skill.name.as_str()),
         // A file that does not load opens by its path. A skill name holds
         // no `/`, so a path never opens a skill.
@@ -2045,7 +2062,7 @@ fn skills_view(
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
-                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..) | SkillItem::Chains(..))) {
+                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..) | SkillItem::Chains(..) | SkillItem::Metaskill(..))) {
                     p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {

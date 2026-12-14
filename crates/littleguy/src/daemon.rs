@@ -190,7 +190,10 @@ fn stacked(
         recapped(
             masked(
                 steady(
-                    lensed(crate::owner_profile::wrap(provider, &config.user), tools),
+                    lensed(
+                        ruled(crate::owner_profile::wrap(provider, &config.user)),
+                        tools,
+                    ),
                     config,
                 ),
                 config,
@@ -200,6 +203,20 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `provider` with the rule that a note of a failed call is a dated note
+/// (ADR `a-failed-call-is-a-dated-note`). The rule goes after the leading
+/// system messages, so the system prompt or the pass prompt stays first.
+#[cfg(feature = "stale-notes")]
+fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    crate::stale_notes::wrap(provider)
+}
+
+/// `provider` as it is: this build has no rule of stale notes.
+#[cfg(not(feature = "stale-notes"))]
+const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    provider
 }
 
 /// `model` with the plan of each op at the tail of its requests, when the

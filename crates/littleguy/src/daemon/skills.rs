@@ -911,7 +911,7 @@ fn listing(
                 reason: file.reason,
             })
             .collect(),
-        gate,
+        gate: gate.map(Box::new),
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
     })
@@ -936,6 +936,17 @@ fn eval_gate(
         fired,
         finished,
         model: stores.skill_evals_meta(crate::skill_evals::MODEL_KEY)?,
+        vet_labels: stores
+            .vet_labels()?
+            .into_iter()
+            .map(|labels| crate::protocol::VetLabelsEntry {
+                prompt: labels.prompt,
+                flags: labels.flags,
+                cleared: labels.cleared,
+                passed: labels.passed,
+                declined: labels.declined,
+            })
+            .collect(),
     })
 }
 

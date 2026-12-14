@@ -112,3 +112,35 @@ fn the_log_keeps_the_vets_of_drafts_that_wait() {
         .unwrap();
     assert_eq!(count, MAX_VETS + 1);
 }
+
+/// The labels count each draft once, by its newest vet, apart for each
+/// prompt version. A vet of an add has no draft and no label.
+#[test]
+fn the_labels_count_each_draft_once_per_prompt() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    // Draft 1 flagged, then revised and flagged again: the owner clears it.
+    stores.add_vet(&vet(Some(1), "a", "flag", 1)).unwrap();
+    let newest = stores.add_vet(&vet(Some(1), "b", "flag", 2)).unwrap();
+    assert!(stores.label_vet(newest, "cleared").unwrap());
+    // Draft 2 flagged and still waits. Draft 3 cleared, then declined.
+    stores.add_vet(&vet(Some(2), "c", "flag", 3)).unwrap();
+    let passed = stores.add_vet(&vet(Some(3), "d", "note", 4)).unwrap();
+    assert!(stores.label_vet(passed, "declined").unwrap());
+    stores.add_vet(&vet(None, "e", "clear", 5)).unwrap();
+    // A new prompt version counts apart.
+    stores
+        .add_vet(&NewVet {
+            prompt: "vet-2",
+            ..vet(Some(4), "f", "clear", 6)
+        })
+        .unwrap();
+    let labels = stores.vet_labels().unwrap();
+    assert_eq!(labels.len(), 2);
+    assert_eq!(labels[0].prompt, "vet-2");
+    assert_eq!((labels[0].flags, labels[0].passed), (0, 1));
+    let first = &labels[1];
+    assert_eq!(
+        (first.flags, first.cleared, first.passed, first.declined),
+        (2, 1, 1, 1)
+    );
+}

@@ -1773,7 +1773,7 @@ fn record_panel(record: &littleguy_core::skill_overlap::Record) -> Markup {
 }
 
 /// The log of the eval gate: how it stands and its newest runs.
-fn eval_log_doc(
+pub(super) fn eval_log_doc(
     gate: &crate::protocol::EvalGate,
     runs: &[crate::protocol::EvalRunEntry],
 ) -> Markup {
@@ -1792,6 +1792,25 @@ fn eval_log_doc(
                 "The gate found no gain in " strong { (gate.fired) } " of " (gate.finished)
                 " measured drafts. A draft must do at least as well with its skill as without it, "
                 "with no trial past the margin."
+            }
+            @if !gate.vet_labels.is_empty() {
+                h3 { "Vet" }
+                p.note {
+                    "Two rates, kept apart: a flag that you accept all the same is a false positive, "
+                    "and a passed draft that you decline is a possible miss."
+                }
+                table.vet-labels {
+                    thead { tr { th { "Prompt" } th { "Flags you cleared" } th { "Passed drafts you declined" } } }
+                    tbody {
+                        @for labels in &gate.vet_labels {
+                            tr {
+                                td { code { (labels.prompt) } }
+                                td { (labels.cleared) " of " (labels.flags) }
+                                td { (labels.declined) " of " (labels.passed) }
+                            }
+                        }
+                    }
+                }
             }
             @if runs.is_empty() { p.note { "No evals ran yet." } }
             @else {
@@ -1890,7 +1909,7 @@ fn skills_view(
             )
         })
         .chain(skills.iter().map(|skill| {
-            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate.as_ref());
+            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate.as_deref());
             (skill_url(&skill.name), SkillItem::Skill(skill, evals))
         }))
         .chain(

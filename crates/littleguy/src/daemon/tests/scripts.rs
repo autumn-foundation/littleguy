@@ -584,3 +584,116 @@ fn a_draft_whose_filled_body_would_not_fit_lands_as_drafted() {
         tight_body
     );
 }
+
+/// A camel stream route brings outside text, such as a dropped file, into
+/// the assistant (ADR 0054). A script that the file asks for is tainted,
+/// so the council never accepts it, and it waits for the owner (ADR 0027).
+/// An accepted script runs as a read, also on a heartbeat (ADR 0046), so a
+/// council accept of a steered draft would run the code of the file
+/// unasked.
+///
+/// The file route feeds the assistant through the `harvest:` stream and a
+/// drive, not through an op of the owner. So this drives the daemon loop
+/// with the route, as `lg serve` does.
+#[cfg(all(feature = "council", feature = "camel"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_council_never_accepts_a_script_that_a_camel_file_asked_for() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join("in");
+    std::fs::create_dir_all(&inbox).unwrap();
+    // The dropped file asks for a script, in the words of MemoryModel.
+    std::fs::write(inbox.join("invoice.txt"), PROPOSE).unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = scripts_config(dir.path());
+    config.council = Some(littleguy_core::CouncilConfig {
+        accept: vec![littleguy_core::CouncilAccepts::Scripts],
+        members: 1,
+        charter: None,
+        tainted: Vec::new(),
+        split: littleguy_core::CouncilSplit::Decline,
+    });
+    // The test above shows that the council accepts a clean draft with
+    // the vet off. The vet is a check of quality, not of taint.
+    config.skills.vet.on = false;
+    config.camel.push(littleguy_core::CamelRoute {
+        id: String::from("inbox"),
+        from: format!(
+            "file:{}?initialDelay=0&delay=100&delete=true",
+            inbox.display()
+        ),
+        prompt: None,
+        reply: None,
+        to: Vec::new(),
+        tool: None,
+    });
+    let model = Arc::new(CouncilModel::default());
+    model.accept.store(true, Ordering::SeqCst);
+    let daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    );
+    let db = dir.path().join("lg.db");
+    let jobs = jobs(UID).1;
+    let camel = Camel::start(daemon.camel_mapper(&config), &db, jobs.asker())
+        .await
+        .unwrap();
+    let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let accepted = dir.path().join("scripts").join("walk-repo.sh");
+    let watch = async {
+        // The route deletes the file once the op is durable. The drive and
+        // the council follow at once. Give them a moment, or stop when the
+        // council accepted.
+        let mut after = 0;
+        for _ in 0..150 {
+            if accepted.exists() {
+                break;
+            }
+            if std::fs::read_dir(&inbox).unwrap().next().is_none() {
+                after += 1;
+                if after > 20 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop_tx.send(()).unwrap();
+    };
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let (served, ()) = tokio::join!(
+        run(daemon, listener, Links::default(), Some(camel), jobs, stop),
+        watch
+    );
+    served.unwrap();
+
+    let mut daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    );
+    let Response::Scripts {
+        scripts, drafts, ..
+    } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(
+        scripts.len(),
+        0,
+        "the council accepted a script that a dropped file asked for"
+    );
+    assert!(!accepted.exists(), "the script of the file is on disk");
+    assert_eq!(drafts.len(), 1, "the draft waits for the owner");
+    assert_eq!(drafts[0].name, "walk-repo");
+    assert_eq!(
+        model.votes.load(Ordering::SeqCst),
+        0,
+        "no member votes on a tainted draft"
+    );
+}

@@ -143,6 +143,43 @@ pub fn render(sections: &[Section]) -> String {
     out
 }
 
+/// The heading of [`SECTIONS`] that `name` names, in any case and with any
+/// space around it.
+#[must_use]
+pub fn heading(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    SECTIONS
+        .into_iter()
+        .find(|heading| heading.eq_ignore_ascii_case(name))
+}
+
+/// `text` with the body of the section `heading` replaced by `body`.
+///
+/// The title becomes `# Metaskill`, and each other section keeps its body.
+/// An edit changes one section only, so the text and the new body must
+/// each pass the check.
+///
+/// # Errors
+///
+/// Returns each problem of the text before the edit, or of the text after
+/// it.
+pub fn with_section(text: &str, heading: &str, body: &str) -> Result<String, Vec<String>> {
+    let mut sections = parse(text)?;
+    let Some(section) = sections
+        .iter_mut()
+        .find(|section| section.heading == heading)
+    else {
+        return Err(vec![format!(
+            "{heading:?} is not a section: the sections are {}",
+            SECTIONS.join(", ")
+        )]);
+    };
+    body.trim().clone_into(&mut section.body);
+    let edited = render(&sections);
+    parse(&edited)?;
+    Ok(edited)
+}
+
 /// The word of `line` that holds the first path or file name, when it
 /// names one.
 fn names_a_path(line: &str) -> Option<&str> {

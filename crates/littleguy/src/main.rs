@@ -738,13 +738,24 @@ enum SkillsCommand {
         dry_run: bool,
     },
     /// Print the metaskill: the guide that a task skill is written from
-    /// (ADR `a-metaskill-writes-the-skill`). With `--write`, check the
-    /// text of a file and write it as the metaskill. The last version
-    /// goes to the retired folder.
+    /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
+    /// proposed. With `--write`, check the text of a file and write it as
+    /// the metaskill. With `--accept` or `--decline`, decide an edit. A
+    /// write or an accept moves the last version to the retired folder.
     Metaskill {
         /// The file to write as the metaskill.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline"])]
         write: Option<PathBuf>,
+        /// Accept the edit with this number. It needs a gain, or
+        /// `--anyway`.
+        #[arg(long, value_name = "EDIT", conflicts_with = "decline")]
+        accept: Option<i64>,
+        /// Accept the edit even with no gain.
+        #[arg(long, requires = "accept")]
+        anyway: bool,
+        /// Decline the edit with this number.
+        #[arg(long, value_name = "EDIT")]
+        decline: Option<i64>,
     },
 }
 
@@ -757,12 +768,36 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
     match command {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
-        SkillsCommand::Metaskill { write: None } => ask(socket, &Request::Metaskill).await,
-        SkillsCommand::Metaskill { write: Some(file) } => {
+        SkillsCommand::Metaskill {
+            write: Some(file), ..
+        } => {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             ask(socket, &Request::SetMetaskill { text }).await
         }
+        SkillsCommand::Metaskill {
+            accept: Some(id),
+            anyway,
+            ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: true,
+                anyway,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill {
+            decline: Some(id), ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: false,
+                anyway: false,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
 }
 
@@ -2826,11 +2861,43 @@ mod tests {
         assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
         match parse(&["lg", "skills", "metaskill", "--write", "guide"]).unwrap() {
-            Command::Skills(SkillsCommand::Metaskill { write }) => {
+            Command::Skills(SkillsCommand::Metaskill { write, .. }) => {
                 assert_eq!(write, Some(PathBuf::from("guide")));
             }
             _ => panic!("not the metaskill"),
         }
+        match parse(&["lg", "skills", "metaskill", "--accept", "4", "--anyway"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { accept, anyway, .. }) => {
+                assert_eq!(accept, Some(4));
+                assert!(anyway);
+            }
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--anyway"]).is_err());
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--accept",
+                "1",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--write",
+                "g",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -3614,6 +3681,17 @@ mod tests {
             Command::Run(args) => args,
             other => panic!("not run: {other:?}"),
         }
+    }
+
+    /// A trial of the metaskill asks for a task skill in each op (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_cli_parses_a_trial_of_the_metaskill() {
+        let args = run_args(&["lg", "run", "--trial", "--task-skill", "-"]);
+        assert!(args.trial);
+        assert!(args.task_skill);
+        assert!(!run_args(&["lg", "run", "-"]).task_skill);
     }
 
     #[test]

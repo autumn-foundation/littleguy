@@ -482,7 +482,7 @@ fn eval_state(stores: &SqliteStores, draft: i64) -> Value {
 
 /// The JSON Schema of the eval cases of a skill draft.
 #[cfg(feature = "skills")]
-fn evals_schema() -> Value {
+pub fn evals_schema() -> Value {
     json!({
         "type": "array",
         "minItems": 1,
@@ -576,7 +576,7 @@ fn rivals(
 /// The eval cases of `evals`, checked and encoded for the store. A case
 /// that does not parse or does not hold refuses the draft.
 #[cfg(feature = "skills")]
-fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
+pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
     let cases: Vec<littleguy_core::skill_gate::EvalCase> = serde_json::from_value(evals.clone())
         .map_err(|error| {
             refuse(format!(

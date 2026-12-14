@@ -219,6 +219,14 @@ const STANDING_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
      AND r.draft IN (SELECT id FROM skill_drafts WHERE status = 'draft') \
      GROUP BY r.draft";
 
+/// The ids of the newest run of each edit of the metaskill that the log
+/// keeps (ADR `a-metaskill-writes-the-skill`). The owner reads its verdict
+/// beside the edit.
+const STANDING_EDITS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     WHERE r.state <> 'superseded' AND r.subject = 'metaskill' \
+     AND r.name IN (SELECT 'metaskill:' || id FROM metaskill_edits) \
+     GROUP BY r.name";
+
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
@@ -667,6 +675,14 @@ impl SqliteStores {
                      AND id = (SELECT draft FROM skill_eval_runs WHERE id = ?1 AND subject = ?2)",
                     params![id, DRAFT],
                 )?;
+                // An edit of the metaskill is marked, and the owner may
+                // still accept it (ADR `a-metaskill-writes-the-skill`).
+                tx.execute(
+                    "UPDATE metaskill_edits SET status = 'no_gain' WHERE status = 'draft' \
+                     AND 'metaskill:' || id = (SELECT name FROM skill_eval_runs \
+                                              WHERE id = ?1 AND subject = ?2)",
+                    params![id, crate::metaskill_edits::METASKILL],
+                )?;
             }
             let cutoff: Option<i64> = tx
                 .query_row(
@@ -682,7 +698,8 @@ impl SqliteStores {
                 // still decides on it.
                 let old = format!(
                     "SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL \
-                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS})"
+                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS}) \
+                     AND id NOT IN ({STANDING_EDITS})"
                 );
                 tx.execute(
                     &format!(

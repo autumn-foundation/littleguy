@@ -694,6 +694,28 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
             skill.text.trim_end()
         );
     }
+    for edit in &metaskill.edits {
+        let _ = write!(
+            out,
+            "\n\nedit #{} · {} · {} · evals {}",
+            edit.id,
+            edit.section,
+            edit.status,
+            edit.verdict.as_deref().unwrap_or("not run"),
+        );
+        if let (Some(with), Some(without)) = (edit.with_mean, edit.without_mean) {
+            let _ = write!(out, " · {with} with, {without} without, of 1000");
+        }
+        if let Some(note) = &edit.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let _ = write!(
+            out,
+            "\nnull hypothesis: {}\n{}",
+            edit.null_hypothesis,
+            edit.body.trim_end()
+        );
+    }
     out
 }
 
@@ -1474,6 +1496,27 @@ mod tests {
                 .ends_with("mode metaskill\n\n## Read\n\ntask skill #2 · tool · no outcome · version d · m\n1. Do."),
             "{}",
             render(&written).0
+        );
+        let edited: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "edits": [{"id": 3, "section": "Repair once", "body": "Retry once.\n",
+                                     "null_hypothesis": "No retry.", "status": "draft",
+                                     "verdict": "gain", "with_mean": 800, "without_mean": 500,
+                                     "note": "fixed 1, broken 0, held 0 of 1 cases",
+                                     "created_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&edited).0.ends_with(
+                "edit #3 · Repair once · draft · evals gain · 800 with, 500 without, of 1000\n\
+                 fixed 1, broken 0, held 0 of 1 cases\n\
+                 null hypothesis: No retry.\n\
+                 Retry once."
+            ),
+            "{}",
+            render(&edited).0
         );
     }
 

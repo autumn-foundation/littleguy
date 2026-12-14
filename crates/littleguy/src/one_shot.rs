@@ -71,6 +71,12 @@ pub struct RunArgs {
     /// its daemon, and the paths keep the folder of the original.
     #[arg(long)]
     pub config_folder: Option<PathBuf>,
+    /// Give each op a task skill, written from the metaskill of the skills
+    /// folder, with no gate to ask. An eval trial of an edit of the
+    /// metaskill uses it (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[arg(long)]
+    pub task_skill: bool,
     /// Run the task under this overlay JSON file, with the skills of the
     /// skills folder. A trial of the prompt optimizer uses it (ADR
     /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
@@ -109,12 +115,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         drop_unstarted(&mut config);
     }
     refuse_unstarted(&config)?;
-    if let Some(dir) = args.skills_dir.clone() {
-        config.skills.dir = Some(dir);
-    }
-    if let Some(steps) = args.max_steps {
-        config.max_steps = Some(steps);
-    }
+    apply_flags(&mut config, &args);
     let overlay = overlay_text(&args)?;
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
@@ -126,7 +127,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial, overlay.as_deref()) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -229,6 +230,43 @@ const fn overlay_text(_args: &RunArgs) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Sets the parts of `config` that the flags of `args` win over.
+fn apply_flags(config: &mut Config, args: &RunArgs) {
+    if let Some(dir) = args.skills_dir.clone() {
+        config.skills.dir = Some(dir);
+    }
+    // A trial of the metaskill writes its task skills, whatever the mode
+    // of the agent (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    if args.task_skill {
+        config.skills.mode = littleguy_core::config::SkillMode::Metaskill;
+    }
+    if let Some(steps) = args.max_steps {
+        config.max_steps = Some(steps);
+    }
+}
+
+/// The trial mode of `args`.
+const fn trial_of(args: &RunArgs) -> Trial {
+    Trial {
+        held: args.trial,
+        #[cfg(feature = "skills")]
+        task_skill: args.task_skill,
+        #[cfg(not(feature = "skills"))]
+        task_skill: false,
+    }
+}
+
+/// How a task runs as an eval trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Trial {
+    /// Every run may only read (ADR `a-skill-proves-its-gain`).
+    pub held: bool,
+    /// Each op gets a task skill from the metaskill of the skills folder,
+    /// with no gate to ask (ADR `a-metaskill-writes-the-skill`).
+    pub task_skill: bool,
+}
+
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
 /// finished before its answer. The folders in the config `folder` work as
 /// under `lg serve`, but nothing watches or reloads a config file. Then the
@@ -244,13 +282,21 @@ pub async fn open(
     serve: &ServeArgs,
     db: &Path,
     uid: u32,
-    trial: bool,
+    trial: Trial,
     overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
     let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
-    let extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    #[cfg_attr(
+        not(feature = "skills"),
+        expect(unused_mut, reason = "only skills sets a field")
+    )]
+    let mut extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    #[cfg(feature = "skills")]
+    {
+        extras.task_always = trial.task_skill;
+    }
     let daemon = daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops();
     let mut daemon = match folder {
         Some(folder) => crate::with_config_folder(daemon, folder),
@@ -258,7 +304,7 @@ pub async fn open(
     };
     // A trial changes nothing outside its temp folder: each call that does
     // more than read is denied, and the model reads the denial.
-    if trial {
+    if trial.held {
         daemon.hold_every_run();
     }
     daemon.ready_one_shot().await?;

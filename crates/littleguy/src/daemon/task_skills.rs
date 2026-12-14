@@ -82,7 +82,7 @@ impl Daemon {
 
     /// Writes the task skill of `inbound` when the gate said that it is a
     /// task with steps and named no kept skill, and keeps its block for the
-    /// next send. A failed write sends the message with no block.
+    /// next send.
     #[cfg(feature = "gate")]
     pub(super) async fn write_task_block(
         &mut self,
@@ -93,16 +93,30 @@ impl Daemon {
         if !routed.procedure || routed.names_a_skill() {
             return;
         }
+        self.write_block(inbound, littleguy_stores::task_skills::FROM_GATE)
+            .await;
+    }
+
+    /// Writes the task skill of `inbound` when each op gets one, as in an
+    /// eval trial of the metaskill, and the gate wrote none.
+    pub(super) async fn write_always_block(&mut self, inbound: &super::Inbound) {
+        if self.kit.task_always && self.kit.task_block.is_none() {
+            self.write_block(inbound, littleguy_stores::task_skills::FROM_TRIAL)
+                .await;
+        }
+    }
+
+    /// Writes the task skill of `inbound`, asked by `source`, and keeps its
+    /// block for the next send. A failed write sends the message with no
+    /// block. With no writer, it writes nothing.
+    async fn write_block(&mut self, inbound: &super::Inbound, source: &str) {
         let Some(writer) = self.kit.task_writer.clone() else {
             return;
         };
         let key = gate_key(inbound);
         let task = crate::clock::unstamped(&inbound.text);
         let at_ms = (self.clock)().as_millisecond();
-        match writer
-            .write(&key, littleguy_stores::task_skills::FROM_GATE, task, at_ms)
-            .await
-        {
+        match writer.write(&key, source, task, at_ms).await {
             Ok(text) => {
                 tracing::info!(
                     chars = text.chars().count(),

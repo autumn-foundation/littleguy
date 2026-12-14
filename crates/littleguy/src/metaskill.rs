@@ -140,5 +140,7 @@ fn digest(text: &str) -> String {
     crate::skill_evals::digest([text.as_bytes()])
 }
 
+pub mod edit;
+
 #[cfg(test)]
 mod tests;

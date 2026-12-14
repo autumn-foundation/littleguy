@@ -69,8 +69,13 @@ pub(super) struct Kit {
     pub(super) task_writer: Option<crate::task_skill::Writer>,
     /// The block of the task skill of the message that the daemon sends
     /// next, under the gate line. The send takes it.
-    #[cfg(all(feature = "skills", feature = "gate"))]
+    #[cfg(feature = "skills")]
     pub(super) task_block: Option<String>,
+    /// Whether each message op gets a task skill, with no gate to ask. The
+    /// trials of an edit of the metaskill set it, so each trial writes its
+    /// own task skill (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub(super) task_always: bool,
     /// The task skills of the message op that runs now. The op settles
     /// them when it ends.
     #[cfg(feature = "skills")]
@@ -331,9 +336,10 @@ impl Kit {
             .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
-    /// The writer of task skills with `[skills] mode = "metaskill"`, and
+    /// The writer of task skills with `[skills] mode = "metaskill"`,
     /// `write_task_skill` when no gate can ask whether a message is a task
-    /// with steps (ADR `a-metaskill-writes-the-skill`).
+    /// with steps, and `propose_metaskill_edit` (ADR
+    /// `a-metaskill-writes-the-skill`).
     ///
     /// # Errors
     ///
@@ -342,18 +348,28 @@ impl Kit {
     fn task_skill_tool(
         &mut self,
         config: &Config,
-    ) -> Result<Option<Arc<dyn autumn_harvest_agent::Tool>>> {
+    ) -> Result<Vec<Arc<dyn autumn_harvest_agent::Tool>>> {
         self.task_writer = None;
         if config.skills.mode != littleguy_core::config::SkillMode::Metaskill {
-            return Ok(None);
+            return Ok(Vec::new());
         }
+        let stores = self.stores()?;
         let writer = crate::task_skill::Writer::new(
             Arc::clone(&self.writer_model),
-            self.stores()?,
+            Arc::clone(&stores),
             self.skills_dir.clone(),
         );
         self.task_writer = Some(writer.clone());
-        Ok((!gate_asks_procedure(config, &self.keys)).then(|| crate::task_skill::tool(&writer)))
+        // A trial writes the task skill before its op, and it measures the
+        // metaskill, so it neither writes nor edits one by a tool.
+        if self.task_always {
+            return Ok(Vec::new());
+        }
+        let mut tools = vec![crate::metaskill::edit::tool(&stores, &self.skills_dir)];
+        if !gate_asks_procedure(config, &self.keys) {
+            tools.push(crate::task_skill::tool(&writer));
+        }
+        Ok(tools)
     }
 
     /// Shares with the skill tools the consolidation of `config` and the

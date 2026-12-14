@@ -1151,6 +1151,10 @@ pub struct Extras {
     /// assistant (ADR `a-metaskill-writes-the-skill`).
     #[cfg(feature = "skills")]
     pub writer: Option<Arc<dyn AgentModel>>,
+    /// Whether each message op gets a task skill, with no gate to ask:
+    /// `lg run --task-skill`, as an eval trial of the metaskill runs.
+    #[cfg(feature = "skills")]
+    pub task_always: bool,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1408,8 +1412,10 @@ impl Daemon {
             writer_model: extras.writer.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "skills")]
             task_writer: None,
-            #[cfg(all(feature = "skills", feature = "gate"))]
+            #[cfg(feature = "skills")]
             task_block: None,
+            #[cfg(feature = "skills")]
+            task_always: extras.task_always,
             #[cfg(feature = "skills")]
             task_op: None,
             model,
@@ -1962,7 +1968,8 @@ impl Daemon {
             | Request::RetireSkill { .. }
             | Request::VetKept { .. }
             | Request::Metaskill
-            | Request::SetMetaskill { .. }) => Box::pin(self.skills_request(request)).await,
+            | Request::SetMetaskill { .. }
+            | Request::DecideMetaskillEdit { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -2117,12 +2124,12 @@ impl Daemon {
         // context of one message only.
         // The block of a task skill goes under the gate line (ADR
         // `a-metaskill-writes-the-skill`).
-        #[cfg(all(feature = "gate", feature = "skills"))]
+        #[cfg(feature = "skills")]
         let body = self.kit.task_block.take().map_or_else(
             || inbound.text.clone(),
             |block| format!("{block}\n{}", inbound.text),
         );
-        #[cfg(all(feature = "gate", not(feature = "skills")))]
+        #[cfg(not(feature = "skills"))]
         let body = inbound.text.clone();
         #[cfg(feature = "gate")]
         let headed = self
@@ -2131,7 +2138,7 @@ impl Daemon {
             .take()
             .map_or_else(|| body.clone(), |line| format!("{line}\n{body}"));
         #[cfg(not(feature = "gate"))]
-        let headed = inbound.text.clone();
+        let headed = body;
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
             // The model reads the time at the head of the message (ADR 0065).
             #[cfg(feature = "clock")]
@@ -2262,6 +2269,10 @@ impl Daemon {
         // time. So the run of the op is named after it.
         #[cfg(feature = "gate")]
         let routed = self.route_gate(inbound).await;
+        // A trial of the metaskill writes a task skill for each op, with
+        // or without a gate (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
         // that the op expects, as it does for the tick rule below. Then

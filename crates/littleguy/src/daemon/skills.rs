@@ -1027,15 +1027,99 @@ fn metaskill_request(
             let problems = crate::metaskill::write(dir, text)?;
             if problems.is_empty() {
                 tracing::info!("the owner wrote the metaskill");
+                stale_edits(dir, stores)?;
                 return Ok(None);
             }
             Ok(Some(Response::Error {
                 message: format!("the metaskill is not written: {}", problems.join("; ")),
             }))
         }
+        Request::DecideMetaskillEdit { id, accept, anyway } => {
+            decide_edit(dir, stores, *id, *accept, *anyway)
+        }
         _ => Ok(None),
     }
 }
+
+/// Ends each waiting edit of a metaskill other than the one in `dir` as
+/// stale: the section that it edits may have changed.
+///
+/// # Errors
+///
+/// Returns an error when the file or the store fails.
+fn stale_edits(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+) -> Result<()> {
+    let Some(stores) = stores else {
+        return Ok(());
+    };
+    let digest = crate::metaskill::load(dir)?.digest;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let stale = stores.stale_metaskill_edits(&digest, now)?;
+    if stale > 0 {
+        tracing::info!(stale, "the edits of the old metaskill went stale");
+    }
+    Ok(())
+}
+
+/// Accepts or declines the edit `id` of the metaskill. An accept needs a
+/// gain, or `anyway`, and an edit of the metaskill in use. It writes the
+/// edited metaskill. Answers `None` when it is done, or the refusal.
+///
+/// # Errors
+///
+/// Returns an error when a file or the store fails.
+fn decide_edit(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    id: i64,
+    accept: bool,
+    anyway: bool,
+) -> Result<Option<Response>> {
+    let refused = |message: String| Ok(Some(Response::Error { message }));
+    let Some(stores) = stores else {
+        return refused(String::from("the memory store is not open"));
+    };
+    let Some(edit) = stores
+        .metaskill_edit(id)?
+        .filter(|edit| matches!(edit.status.as_str(), "draft" | "no_gain"))
+    else {
+        return refused(format!("edit {id} of the metaskill does not wait"));
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    if !accept {
+        stores.decide_metaskill_edit(id, false, now)?;
+        tracing::info!(edit = id, "the owner declined an edit of the metaskill");
+        return Ok(None);
+    }
+    let verdict = edit.run_state.as_deref().unwrap_or("queued");
+    if verdict != "gain" && !anyway {
+        return refused(format!(
+            "edit {id} of the metaskill shows no gain ({verdict}): accept it anyway to write it all the same"
+        ));
+    }
+    if crate::metaskill::load(dir)?.digest != edit.base {
+        stale_edits(dir, Some(stores))?;
+        return refused(format!(
+            "the metaskill changed since edit {id}, so it is stale: the agent may propose it again"
+        ));
+    }
+    let problems = crate::metaskill::write(dir, &edit.text)?;
+    if !problems.is_empty() {
+        return refused(format!(
+            "edit {id} of the metaskill is not written: {}",
+            problems.join("; ")
+        ));
+    }
+    stores.decide_metaskill_edit(id, true, now)?;
+    tracing::info!(edit = id, section = %edit.section, "the owner accepted an edit of the metaskill");
+    stale_edits(dir, Some(stores))?;
+    Ok(None)
+}
+
+/// The most edits that a metaskill entry shows.
+const MAX_EDITS_SHOWN: i64 = 10;
 
 /// The metaskill of the skills folder `dir`, as the protocol carries it
 /// (ADR `a-metaskill-writes-the-skill`).
@@ -1066,9 +1150,29 @@ pub(super) fn metaskill_entry(
             .collect(),
         None => Vec::new(),
     };
+    let edits = match stores {
+        Some(stores) => stores
+            .metaskill_edits(MAX_EDITS_SHOWN)?
+            .into_iter()
+            .map(|edit| crate::protocol::MetaskillEditEntry {
+                id: edit.id,
+                section: edit.section,
+                body: edit.body,
+                null_hypothesis: edit.null_hypothesis,
+                status: edit.status,
+                verdict: edit.run_state,
+                with_mean: edit.with_mean,
+                without_mean: edit.without_mean,
+                note: edit.note,
+                created_ms: edit.created_ms,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     Ok(crate::protocol::MetaskillEntry {
         mode: mode.name().to_owned(),
         task_skills,
+        edits,
         text: found.text,
         shipped: found.shipped,
         digest: found.digest,
@@ -1531,6 +1635,139 @@ mod tests {
         assert_eq!(
             metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Patches).unwrap(),
             None
+        );
+    }
+
+    /// Keeps an edit of the section "Repair once" of the metaskill in use
+    /// in `dir`, ended by its run in `state`, and returns its number.
+    fn kept_edit(
+        dir: &std::path::Path,
+        stores: &littleguy_stores::SqliteStores,
+        state: &str,
+    ) -> i64 {
+        let in_use = crate::metaskill::load(dir).unwrap();
+        let text =
+            littleguy_core::metaskill::with_section(in_use.in_use(), "Repair once", "Retry once.")
+                .unwrap();
+        let id = stores
+            .add_metaskill_edit(&littleguy_stores::metaskill_edits::NewEdit {
+                key: "k",
+                section: "Repair once",
+                body: "Retry once.",
+                text: &text,
+                base: &in_use.digest,
+                null_hypothesis: "No retry.",
+                evals: "[]",
+                run_evals: "[]",
+                at_ms: 1,
+            })
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 50).unwrap());
+        let ending = littleguy_stores::skill_evals::Ending {
+            state,
+            with_mean: Some(900),
+            without_mean: Some(400),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 2).unwrap());
+        id
+    }
+
+    fn decide(
+        dir: &std::path::Path,
+        stores: &littleguy_stores::SqliteStores,
+        id: i64,
+        accept: bool,
+        anyway: bool,
+    ) -> Option<Response> {
+        let request = Request::DecideMetaskillEdit { id, accept, anyway };
+        metaskill_request(dir, Some(stores), SkillMode::Metaskill, &request).unwrap()
+    }
+
+    /// An accepted edit with a gain writes the edited metaskill and keeps
+    /// the last version. An edit with no gain needs `anyway`.
+    #[test]
+    fn the_owner_accepts_an_edit_of_the_metaskill() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        crate::metaskill::write(dir.path(), crate::metaskill::STARTING).unwrap();
+        let id = kept_edit(dir.path(), &stores, "no_gain");
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, id, true, false) else {
+            panic!("not refused");
+        };
+        assert!(message.contains("shows no gain (no_gain)"), "{message}");
+        assert_eq!(decide(dir.path(), &stores, id, true, true), None);
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Metaskill).unwrap();
+        assert!(found.text.contains("Retry once."));
+        assert_eq!(found.edits.len(), 1);
+        assert_eq!(found.edits[0].status, "accepted");
+        let retired = dir
+            .path()
+            .join(crate::metaskill::DIR)
+            .join(crate::skills::RETIRED);
+        assert_eq!(std::fs::read_dir(retired).unwrap().count(), 1);
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, id, false, false)
+        else {
+            panic!("not refused");
+        };
+        assert!(message.contains("does not wait"), "{message}");
+    }
+
+    /// A metaskill that changed under an edit makes it stale, and an
+    /// accept of it writes nothing. A decline ends an edit.
+    #[test]
+    fn a_change_of_the_metaskill_stales_its_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let stale = kept_edit(dir.path(), &stores, "gain");
+        let declined = {
+            let in_use = crate::metaskill::load(dir.path()).unwrap();
+            let text = littleguy_core::metaskill::with_section(
+                in_use.in_use(),
+                "Read the task",
+                "Read it twice.",
+            )
+            .unwrap();
+            stores
+                .add_metaskill_edit(&littleguy_stores::metaskill_edits::NewEdit {
+                    key: "k2",
+                    section: "Read the task",
+                    body: "Read it twice.",
+                    text: &text,
+                    base: &in_use.digest,
+                    null_hypothesis: "Read once.",
+                    evals: "[]",
+                    run_evals: "[]",
+                    at_ms: 1,
+                })
+                .unwrap()
+        };
+        assert_eq!(decide(dir.path(), &stores, declined, false, false), None);
+        let text = crate::metaskill::STARTING.replace("one sentence", "a sentence");
+        let set = Request::SetMetaskill { text: text.clone() };
+        assert_eq!(
+            metaskill_request(dir.path(), Some(&stores), SkillMode::Metaskill, &set).unwrap(),
+            None
+        );
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, stale, true, true)
+        else {
+            panic!("not refused");
+        };
+        assert!(message.contains("does not wait"), "{message}");
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Metaskill).unwrap();
+        assert_eq!(found.text, text, "the stale edit wrote nothing");
+        let status: Vec<(i64, String)> = found
+            .edits
+            .iter()
+            .map(|edit| (edit.id, edit.status.clone()))
+            .collect();
+        assert_eq!(
+            status,
+            vec![
+                (declined, String::from("declined")),
+                (stale, String::from("stale"))
+            ]
         );
     }
 

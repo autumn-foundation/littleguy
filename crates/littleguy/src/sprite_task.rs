@@ -661,10 +661,10 @@ mod tests {
     const STARTS: &[(&str, usize, &str)] = &[
         (
             "littleguy/src/daemon.rs",
-            7,
-            "the fill and the samples hold each pass; the queue, the accept \
-             loop and the pumps forward jobs, and the loop holds each job; a \
-             socket request comes from a session on the Sprite",
+            8,
+            "the fill, the samples and the build sweep hold each pass; the \
+             queue, the accept loop and the pumps forward jobs, and the loop \
+             holds each job; a socket request comes from a session on the Sprite",
         ),
         (
             "littleguy/src/daemon/reload.rs",

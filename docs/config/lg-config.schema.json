@@ -173,15 +173,6 @@
             "string",
             "null"
           ]
-        },
-        "window": {
-          "description": "The context window of the main model, in tokens. With no\n`max_request_bytes`, the request cap is three bytes for each token\n(ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model\nlist of OpenRouter, then the table of lg. A model with no known\nwindow keeps the engine cap of 2 MiB.",
-          "format": "uint64",
-          "minimum": 1,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "type": "object"
@@ -653,6 +644,68 @@
         "pairing": {
           "default": true,
           "description": "A stranger who sends a direct message gets a pairing code.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RawDisk": {
+      "additionalProperties": false,
+      "description": "The `[disk]` section as the file holds it: the build sweep of `lg\nserve`, which removes old Rust builds and makes room on a full disk.",
+      "properties": {
+        "cargo_home": {
+          "description": "The cargo home whose extracted sources a sweep for room may clear.\nEmpty takes `CARGO_HOME`, then `~/.cargo`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "goal_free_percent": {
+          "default": 25,
+          "description": "The free percent at which that sweep stops, from `low_free_percent`\nto 95.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "low_free_percent": {
+          "default": 15,
+          "description": "The free percent of the disk under which a sweep also removes the\nleast recently used builds, from 1 to 90.",
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "roots": {
+          "default": [],
+          "description": "More folders to search for Rust builds, beside the project\ncheckouts. A relative folder is relative to the config file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "stale_days": {
+          "default": 7,
+          "description": "The days after which a build folder that nobody used goes, from 1\nto 366.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sweep": {
+          "default": true,
+          "description": "Whether the hourly sweep runs. The disk report and a sweep that the\nowner asks for work either way.",
           "type": [
             "boolean",
             "null"
@@ -1745,7 +1798,7 @@
           ]
         },
         "judge": {
-          "description": "The model of that judge, such as a small model of the provider.\nWhen unset, it is the model of the assistant.",
+          "description": "The model of that judge, such as a small model of the provider.\nWhen unset, it is the model of the assistant. A change applies at\nthe next start.",
           "type": [
             "string",
             "null"
@@ -2149,6 +2202,27 @@
       },
       "type": "object"
     },
+    "RawSkillVet": {
+      "additionalProperties": false,
+      "description": "The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).",
+      "properties": {
+        "model": {
+          "description": "The model of the vet call, such as `vendor/model`, on the provider\nof the assistant. It is the model of the assistant by default. A\nchange applies at the next start.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether the daemon vets each draft before its evals run. A flagged\ndraft waits for the owner. It is on by default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkills": {
       "additionalProperties": false,
       "description": "Where the skills of the assistant live (ADR 0024).",
@@ -2184,6 +2258,10 @@
         "evals": {
           "$ref": "#/$defs/RawSkillEvals",
           "description": "The evals that a skill draft must pass before the owner sees it as\na gain: each case runs in fresh trials with the skill and without it."
+        },
+        "vet": {
+          "$ref": "#/$defs/RawSkillVet",
+          "description": "The vet of each draft: its sensitive operations, judged against the\nuse that it declares."
         }
       },
       "type": "object"
@@ -2384,7 +2462,7 @@
           ]
         },
         "agents_md": {
-          "description": "The standing instructions of the owner for every agent, as an\n`AGENTS.md`: the rules and the habits that each agent of the owner\nkeeps. Each model call of the assistant starts with it, before the\nprofile. At most 8000 characters. An empty text sets none.",
+          "description": "The standing instructions of the owner for every agent, as an\n`AGENTS.md`: the rules and the habits that each agent of the owner\nkeeps. Each model call of the assistant starts with it, before the\nprofile. At most 8000 characters, a judgement rather than a measured\nthreshold. An empty text sets none.",
           "maxLength": 8000,
           "type": [
             "string",
@@ -2627,6 +2705,17 @@
     "discord": {
       "$ref": "#/$defs/RawDiscord",
       "description": "The Discord settings."
+    },
+    "disk": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RawDisk"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The build sweep and the disk report. With no section, the sweep\nruns with the defaults."
     },
     "durability": {
       "anyOf": [

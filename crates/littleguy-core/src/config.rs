@@ -221,10 +221,9 @@
 //! the mask of old tool results also moves inside a long op. 0 turns that
 //! off.
 //!
-//! `[model] window` gives the window of the main model in tokens. With no
-//! `max_request_bytes`, the request cap is three bytes for each token of
-//! the window. With no key, lg finds the window in the model list of
-//! OpenRouter or in its own table.
+//! With no `max_request_bytes`, the request cap is three bytes for each
+//! token of the window of the main model. lg finds the window in the model
+//! list of OpenRouter or in its own table. No key sets it.
 //!
 //! The `[research]` section gives the assistant the `sweep` tool (ADR
 //! 0044). One call reads many sources, each in its own read-only `research`
@@ -313,6 +312,7 @@ use thiserror::Error;
 use crate::ids::{IdError, OwnerName, SenderId};
 
 mod chat_relay;
+mod disk;
 mod editor;
 mod gate;
 mod jobs;
@@ -325,6 +325,10 @@ mod telemetry;
 mod user;
 
 pub use chat_relay::ChatRelayConfig;
+pub use disk::{
+    DEFAULT_GOAL_FREE_PERCENT, DEFAULT_LOW_FREE_PERCENT, DEFAULT_STALE_DAYS, DiskConfig,
+    MAX_DISK_ROOTS, MAX_STALE_DAYS,
+};
 pub use editor::EditorConfig;
 pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
@@ -384,9 +388,6 @@ pub enum ConfigError {
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
     ModelName(&'static str),
-    /// The window of the model is zero tokens.
-    #[error("model.window must be at least 1 token. Remove the key to look the window up")]
-    ModelWindow,
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
@@ -584,6 +585,9 @@ pub enum ConfigError {
     /// The jobs section is not valid.
     #[error("the jobs section is not valid: {0}")]
     Jobs(String),
+    /// The disk section is not valid.
+    #[error("the disk section is not valid: {0}")]
+    Disk(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -1416,12 +1420,11 @@ pub struct ModelConfig {
     /// (ADR `a-frozen-prefix-for-the-cache`). Claude, direct or on
     /// OpenRouter, only.
     pub prefix_cache_ttl: Option<ModelCacheTtl>,
-    /// The context window of the main model, in tokens. With no
-    /// `max_request_bytes`, the request cap is three bytes for each token
-    /// (ADR `the-window-of-the-model-bounds-the-op`). Empty asks the model
-    /// list of OpenRouter, then the table of lg. A model with no known
-    /// window keeps the engine cap of 2 MiB.
-    #[schemars(range(min = 1))]
+    /// A retired key. It once set the window of the main model. A wrong
+    /// value turned compaction off, and the window is a fact of the model.
+    /// lg still reads it, so an old config starts, but only warns. The
+    /// schema leaves it out, so no form shows it.
+    #[schemars(skip)]
     pub window: Option<u64>,
 }
 
@@ -1474,9 +1477,6 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         && !(1..=crate::batch_wait::MAX_WAIT_MINUTES).contains(&minutes)
     {
         return Err(ConfigError::BatchWait(minutes));
-    }
-    if raw.window == Some(0) {
-        return Err(ConfigError::ModelWindow);
     }
     Ok(ModelConfig {
         name: raw.name.map(|name| name.trim().to_owned()),
@@ -2508,7 +2508,8 @@ struct RawResearch {
     /// Each new finding costs one judge call. When unset, it is on.
     support: Option<bool>,
     /// The model of that judge, such as a small model of the provider.
-    /// When unset, it is the model of the assistant.
+    /// When unset, it is the model of the assistant. A change applies at
+    /// the next start.
     judge: Option<String>,
 }
 
@@ -2579,6 +2580,27 @@ pub struct SkillsConfig {
     /// The gates that keep a library from variants (ADR
     /// `skills-consolidate-before-accept`).
     pub consolidate: SkillConsolidateConfig,
+    /// The vet of each draft for its declared use (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    pub vet: SkillVetConfig,
+}
+
+/// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillVetConfig {
+    /// Whether the daemon vets each draft before its evals run.
+    pub on: bool,
+    /// The model of the vet call. `None` takes the model of the assistant.
+    pub model: Option<String>,
+}
+
+impl Default for SkillVetConfig {
+    fn default() -> Self {
+        Self {
+            on: true,
+            model: None,
+        }
+    }
 }
 
 /// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
@@ -2680,6 +2702,23 @@ struct RawSkills {
     /// that does what a kept skill does becomes a revision of it.
     #[serde(default)]
     consolidate: RawSkillConsolidate,
+    /// The vet of each draft: its sensitive operations, judged against the
+    /// use that it declares.
+    #[serde(default)]
+    vet: RawSkillVet,
+}
+
+/// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillVet {
+    /// Whether the daemon vets each draft before its evals run. A flagged
+    /// draft waits for the owner. It is on by default.
+    on: Option<bool>,
+    /// The model of the vet call, such as `vendor/model`, on the provider
+    /// of the assistant. It is the model of the assistant by default. A
+    /// change applies at the next start.
+    model: Option<String>,
 }
 
 /// The consolidation of the skills (ADR `skills-consolidate-before-accept`).
@@ -2710,6 +2749,14 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
         catalog: raw.catalog,
         evals: skill_evals(&raw.evals)?,
         consolidate: skill_consolidate(&raw.consolidate)?,
+        vet: SkillVetConfig {
+            on: raw.vet.on.unwrap_or(true),
+            model: raw
+                .vet
+                .model
+                .map(|model| model.trim().to_owned())
+                .filter(|model| !model.is_empty()),
+        },
         dir: raw.dir.map(std::path::PathBuf::from),
     })
 }
@@ -3903,6 +3950,9 @@ struct Raw {
     scripts: Option<RawScripts>,
     /// The jobs that run outside a turn, when the config has the section.
     jobs: Option<jobs::RawJobs>,
+    /// The build sweep and the disk report. With no section, the sweep
+    /// runs with the defaults.
+    disk: Option<disk::RawDisk>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -4627,6 +4677,10 @@ pub struct Config {
     /// The jobs that run outside a turn, when the config has the section
     /// (ADR `background-jobs`).
     pub jobs: Option<JobsConfig>,
+    /// The build sweep, when the config has the section (ADR
+    /// `old-builds-leave-the-disk`). With none, the sweep takes the
+    /// defaults.
+    pub disk: Option<DiskConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -4761,6 +4815,7 @@ impl Config {
             sandbox: None,
             scripts: None,
             jobs: None,
+            disk: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -4863,6 +4918,7 @@ impl Config {
             sandbox: sandbox_section,
             scripts: scripts_section,
             jobs: jobs_section,
+            disk: raw.disk.map(disk::disk).transpose()?,
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),
@@ -5047,6 +5103,27 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn the_skill_vet_is_on_with_the_model_of_the_assistant() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.vet, SkillVetConfig::default());
+        assert!(none.skills.vet.on);
+        assert_eq!(none.skills.vet.model, None);
+        let set =
+            Config::parse("owner = \"mark\"\n[skills.vet]\non = false\nmodel = \" vendor/small \"")
+                .unwrap();
+        assert_eq!(
+            set.skills.vet,
+            SkillVetConfig {
+                on: false,
+                model: Some(String::from("vendor/small")),
+            }
+        );
+        let blank = Config::parse("owner = \"mark\"\n[skills.vet]\nmodel = \"\"").unwrap();
+        assert_eq!(blank.skills.vet.model, None);
+        assert!(Config::parse("owner = \"mark\"\n[skills.vet]\nsure = true").is_err());
     }
 
     #[test]
@@ -6774,13 +6851,17 @@ mod tests {
     }
 
     #[test]
-    fn the_window_of_the_model_is_read() {
-        let set = Config::parse("owner = \"mark\"\n[model]\nwindow = 128000").unwrap();
-        assert_eq!(set.model.window, Some(128_000));
-        assert!(matches!(
-            Config::parse("owner = \"mark\"\n[model]\nwindow = 0"),
-            Err(ConfigError::ModelWindow)
-        ));
+    fn a_retired_model_window_still_parses() {
+        // An old config with the key, even a wrong value, still starts.
+        for value in [0, 1, 128_000] {
+            let set = Config::parse(&format!("owner = \"mark\"\n[model]\nwindow = {value}"));
+            assert_eq!(set.unwrap().model.window, Some(value));
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(ModelConfig)).unwrap();
+        assert!(
+            schema["properties"].get("window").is_none(),
+            "no form shows it"
+        );
     }
 
     #[test]

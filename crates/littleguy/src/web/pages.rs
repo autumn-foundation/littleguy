@@ -91,6 +91,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
         past,
         decide_plan,
         decide_skill,
+        accept_flagged_skill,
         add_skill,
         decide_patch,
         accept_script,
@@ -1297,6 +1298,28 @@ enum SkillItem<'a> {
 struct SkillEvals<'a> {
     kept: bool,
     last: Option<&'a crate::protocol::EvalRunEntry>,
+    /// The gate, whose model the validation names. `None` shows no
+    /// validation.
+    gate: Option<&'a crate::protocol::EvalGate>,
+}
+
+impl<'a> SkillEvals<'a> {
+    /// What the evals say of `skill`: whether `kept` names it, its newest
+    /// run among `runs`, and the gate.
+    fn of(
+        skill: &crate::protocol::SkillEntry,
+        kept: &[String],
+        runs: &'a [crate::protocol::EvalRunEntry],
+        gate: Option<&'a crate::protocol::EvalGate>,
+    ) -> Self {
+        Self {
+            kept: kept.contains(&skill.name),
+            last: runs
+                .iter()
+                .find(|run| run.subject == "skill" && run.name == skill.name),
+            gate,
+        }
+    }
 }
 
 /// The id that opens the log of the gate. No draft has id 0.
@@ -1313,6 +1336,7 @@ fn eval_state_words(state: &str) -> &'static str {
         "gain" => "gain",
         "no_gain" => "no gain",
         "off" => "not measured: the evals are off",
+        "flagged" => "flagged by the vet",
         "superseded" => "superseded",
         _ => "unmeasured",
     }
@@ -1432,6 +1456,11 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                     span.tag.active { "active" }
                     @if let Some(author) = &skill.author { " · by " (author) }
                     " · " code { (skill.path) }
+                }
+                @if let Some(gate) = evals.gate {
+                    @let (note, holds) = crate::protocol::SkillValidation::note(skill.validated.as_ref(), gate.model.as_deref());
+                    @if holds { p.validated { "Validated: " (note) } }
+                    @else { p.error.validated { "Validation: " (note) } }
                 }
                 h3 { "Description" }
                 p { (skill.description) }
@@ -1580,7 +1609,7 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
                 div.actions {
                     @match state {
                         "gain" | "off" => (skill_button("accept", &id, "Accept")),
-                        "queued" | "running" => {}
+                        "queued" | "running" | "flagged" => {}
                         _ => (skill_button("accept-anyway", &id, "Accept anyway")),
                     }
                     @if state == "unmeasured" && draft.evals.is_some() {
@@ -1595,6 +1624,7 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
             p.meta {
                 @match state {
                     "queued" | "running" => span.tag { "measuring" },
+                    "flagged" => span.tag.flagged { "flagged by the vet" },
                     _ => span.tag { "waiting for you" },
                 }
                 " · drafted by littleguy " (when(draft.created_ms))
@@ -1612,6 +1642,10 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
             h3 { "Before this skill" }
             @if draft.null_hypothesis.is_empty() { p.note { "No null hypothesis." } }
             @else { p { (draft.null_hypothesis) } }
+            @if let Some(vet) = &draft.vet {
+                h3 { "Vet" }
+                (vet_panel(draft.id, vet))
+            }
             h3 { "Evals" }
             @match &draft.evals {
                 Some(run) => (eval_panel(run)),
@@ -1619,6 +1653,56 @@ pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
             }
             h3 { "SKILL.md" }
             (markdown(&draft.body))
+        }
+    }
+}
+
+/// The vet of a draft (ADR `a-skill-is-vetted-for-its-use`): each
+/// sensitive operation with the answer of the model, and for a flag, the
+/// tap that accepts it with each flag named.
+fn vet_panel(draft: i64, vet: &crate::protocol::VetEntry) -> Markup {
+    let words = match vet.verdict.as_str() {
+        "clear" => "clear: nothing sensitive, or only what its use needs",
+        "note" => "note: each operation is justified by its use, and some are medium",
+        _ => "flag: an operation is high, unjustified or unanswered",
+    };
+    html! {
+        section.vet {
+            p {
+                span class={"tag vet-" (vet.verdict)} { (words) }
+                @if !vet.model.is_empty() { " · by " (vet.model) }
+                " · " (when(vet.at_ms))
+            }
+            @if let Some(note) = &vet.note { p.note { (note) } }
+            @if !vet.ops.is_empty() {
+                table.vet-ops {
+                    thead { tr { th { "Operation" } th { "Line" } th { "Text" } th { "Severity" } th { "Why the use needs it" } } }
+                    tbody {
+                        @for op in &vet.ops {
+                            tr class={ @if op.flags { "flags" } } {
+                                td { (op.kind) @if op.added { " (added by the vet)" } }
+                                td { (op.line) }
+                                td { code { (op.matched) } }
+                                td { (op.severity.as_deref().unwrap_or("no answer")) }
+                                td {
+                                    @if op.justification.is_empty() { em { "none" } } @else { (op.justification) }
+                                    @if !op.specific && !op.justification.is_empty() { " " em { "(fits any skill)" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if vet.verdict == "flag" {
+                form hx-post={"/skills/accept-flags/" (draft)} hx-target="#plan-view" hx-swap="outerHTML" {
+                    input type="hidden" name="flags" value=(vet.flags.join(","));
+                    label.check {
+                        input type="checkbox" name="confirm" required;
+                        span { "I read each flag: " (vet.flags.join(", ")) ". Accept the draft all the same." }
+                    }
+                    div.actions { button type="submit" { "Accept with these flags" } }
+                }
+            }
         }
     }
 }
@@ -1800,12 +1884,7 @@ fn skills_view(
             )
         })
         .chain(skills.iter().map(|skill| {
-            let evals = SkillEvals {
-                kept: kept_evals.contains(&skill.name),
-                last: eval_runs
-                    .iter()
-                    .find(|run| run.subject == "skill" && run.name == skill.name),
-            };
+            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate.as_ref());
             (skill_url(&skill.name), SkillItem::Skill(skill, evals))
         }))
         .chain(
@@ -1999,10 +2078,12 @@ async fn decide_skill(
         ("accept", Ok(draft)) => Request::AcceptSkill {
             draft,
             anyway: false,
+            clear_flags: Vec::new(),
         },
         ("accept-anyway", Ok(draft)) => Request::AcceptSkill {
             draft,
             anyway: true,
+            clear_flags: Vec::new(),
         },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
         ("keep-apart", Ok(draft)) => Request::KeepSkillApart { draft },
@@ -2022,8 +2103,57 @@ async fn decide_skill(
         },
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    skill_decided(&web, request).await
+}
+
+/// The tap of the owner on a flagged draft (ADR
+/// `a-skill-is-vetted-for-its-use`): the flags that the page showed, and
+/// the box that says the owner read each one.
+#[derive(Debug, Default, Deserialize)]
+struct FlagsForm {
+    /// The labels of the flags, joined by commas.
+    flags: String,
+    /// A checked box sends a value. An unchecked box sends nothing.
+    confirm: Option<String>,
+}
+
+/// Accepts a flagged draft with a tap that names each flag. Answers with
+/// the skills tab.
+#[post("/skills/accept-flags/{draft}")]
+async fn accept_flagged_skill(
+    State(state): State<AppState>,
+    session: Session,
+    Path(draft): Path<i64>,
+    Form(form): Form<FlagsForm>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    // An unticked box names no flag, so the daemon refuses and says why.
+    let clear_flags = if form.confirm.is_some() {
+        form.flags
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let request = Request::AcceptSkill {
+        draft,
+        anyway: false,
+        clear_flags,
+    };
+    skill_decided(&web, request).await
+}
+
+/// Sends the owner's decision `request` on a skill, and answers with the
+/// skills tab, the tabs out of band, and the reason of a refusal.
+async fn skill_decided(web: &Owner, request: Request) -> Response {
     // An accepted draft opens as the skill it became.
-    let accepted = match (&request, ask(&web, Request::Skills).await) {
+    let accepted = match (&request, ask(web, Request::Skills).await) {
         (
             Request::AcceptSkill { draft, .. },
             Answer::Skills {
@@ -2047,16 +2177,16 @@ async fn decide_skill(
         ) => Some(name.clone()),
         _ => None,
     };
-    let answer = ask(&web, request).await;
+    let answer = ask(web, request).await;
     let (skills, notice) = if matches!(answer, Answer::Skills { .. }) {
         (answer, None)
     } else {
-        (ask(&web, Request::Skills).await, Some(note(&answer)))
+        (ask(web, Request::Skills).await, Some(note(&answer)))
     };
     let view = skills_view(&skills, None, accepted.as_deref(), notice, None);
     let counts = Counts {
         skills,
-        ..Counts::of(&web).await
+        ..Counts::of(web).await
     };
     html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
 }

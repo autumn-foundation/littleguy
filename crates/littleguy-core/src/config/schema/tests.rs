@@ -62,6 +62,8 @@ url = "https://docs.example.com/mcp"
 
 [runs]
 
+[disk]
+
 [ui]
 
 [hooks]

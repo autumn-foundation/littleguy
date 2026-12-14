@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 59] = [
+pub const ALL: [Feature; 60] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -135,6 +135,10 @@ pub const ALL: [Feature; 59] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "disk",
+        on: cfg!(feature = "disk"),
     },
     Feature {
         name: "op-plan",
@@ -320,6 +324,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
         (config.scripts.is_some(), "[scripts]", "scripts"),
         (config.jobs.is_some(), "[jobs]", "jobs"),
+        (config.disk.is_some(), "[disk]", "disk"),
         (
             config
                 .sandbox
@@ -547,6 +552,7 @@ mod tests {
                 "compaction",
             ),
             ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
+            ("owner = \"mark\"\n[disk]", "[disk]", "disk"),
             (
                 "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
                 "[research]",

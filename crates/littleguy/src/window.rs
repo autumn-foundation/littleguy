@@ -6,13 +6,17 @@
 //! request over its window before any reset is due under the engine cap of
 //! 2 MiB, and the op loses its work. So the cap must follow the window.
 //!
-//! The window comes from one of three places, in this order:
+//! The window is a fact of the model, so no config key sets it. It comes
+//! from one of two places, in this order:
 //!
-//! 1. `[model] window`, the key of the owner.
-//! 2. The model list of OpenRouter, for `--model openrouter`. The daemon
+//! 1. The model list of OpenRouter, for `--model openrouter`. The daemon
 //!    reads it at start and keeps it in its data folder for a day, so a
 //!    restart reads no network.
-//! 3. The table of `littleguy_core::memory_room::window_tokens`.
+//! 2. The table of `littleguy_core::memory_room::window_tokens`.
+//!
+//! A model in neither place gets [`DEFAULT_WINDOW_TOKENS`], one million
+//! tokens, the window of most current models. `max_request_bytes` still
+//! bounds the cap for a model with less.
 //!
 //! A `[model]` change applies at the next start, so the window of one
 //! process never changes.
@@ -40,15 +44,20 @@ pub const CACHE_FOR: Duration = Duration::from_hours(24);
 /// longer for a window: the table then answers, or the engine cap stays.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The window of a model that neither the list nor the table knows, in
+/// tokens. Most current models have one million. The engine payload cap
+/// still bounds the request cap below it.
+pub const DEFAULT_WINDOW_TOKENS: u64 = 1_000_000;
+
 /// Where the window came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// `[model] window` in the config.
-    Config,
     /// The model list of OpenRouter.
     OpenRouter,
     /// The table of lg.
     Table,
+    /// Neither knew the model, so the default applies.
+    Default,
 }
 
 impl Source {
@@ -56,9 +65,9 @@ impl Source {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Config => "config",
             Self::OpenRouter => "openrouter",
             Self::Table => "table",
+            Self::Default => "default",
         }
     }
 }
@@ -72,20 +81,20 @@ pub struct Window {
     pub source: Source,
 }
 
-/// The window from the key `key`, the model list `listed` or the table,
-/// for the model `name`.
+/// The window from the model list `listed` or the table, for the model
+/// `name`, or the default window when neither knows it.
 #[must_use]
-pub fn resolve(
-    key: Option<u64>,
-    name: Option<&str>,
-    listed: Option<&HashMap<String, u64>>,
-) -> Option<Window> {
-    if let Some(tokens) = key.filter(|tokens| *tokens > 0) {
-        return Some(Window {
-            tokens,
-            source: Source::Config,
-        });
-    }
+pub fn resolve_or_default(name: Option<&str>, listed: Option<&HashMap<String, u64>>) -> Window {
+    resolve(name, listed).unwrap_or(Window {
+        tokens: DEFAULT_WINDOW_TOKENS,
+        source: Source::Default,
+    })
+}
+
+/// The window from the model list `listed` or the table, for the model
+/// `name`.
+#[must_use]
+pub fn resolve(name: Option<&str>, listed: Option<&HashMap<String, u64>>) -> Option<Window> {
     let name = name?;
     if let Some(tokens) = listed.and_then(|listed| window_in(listed, name)) {
         return Some(Window {
@@ -177,32 +186,20 @@ mod tests {
     }
 
     #[test]
-    fn the_key_of_the_owner_wins() {
-        let window = resolve(Some(64_000), Some("qwen/qwen3-coder"), Some(&listed()));
-        assert_eq!(
-            window,
-            Some(Window {
-                tokens: 64_000,
-                source: Source::Config
-            })
-        );
-    }
-
-    #[test]
     fn the_list_answers_before_the_table() {
         let listed = listed();
-        let window = resolve(None, Some("anthropic/claude-sonnet-4.5"), Some(&listed));
+        let window = resolve(Some("anthropic/claude-sonnet-4.5"), Some(&listed));
         assert_eq!(
             window.map(|w| (w.tokens, w.source)),
             Some((1_000_000, Source::OpenRouter))
         );
-        let coder = resolve(None, Some("qwen/qwen3-coder"), Some(&listed));
+        let coder = resolve(Some("qwen/qwen3-coder"), Some(&listed));
         assert_eq!(coder.map(|w| w.tokens), Some(262_144));
     }
 
     #[test]
     fn the_table_answers_with_no_list() {
-        let window = resolve(None, Some("claude-opus-5-5"), None);
+        let window = resolve(Some("claude-opus-5-5"), None);
         assert_eq!(
             window.map(|w| (w.tokens, w.source)),
             Some((200_000, Source::Table))
@@ -211,9 +208,19 @@ mod tests {
 
     #[test]
     fn an_unknown_model_has_no_window() {
-        assert_eq!(resolve(None, Some("some/new-model"), Some(&listed())), None);
-        assert_eq!(resolve(None, None, Some(&listed())), None);
-        assert_eq!(resolve(Some(0), None, None), None, "0 is no key");
+        assert_eq!(resolve(Some("some/new-model"), Some(&listed())), None);
+        assert_eq!(resolve(None, Some(&listed())), None);
+    }
+
+    #[test]
+    fn an_unknown_model_gets_the_default_window() {
+        let window = resolve_or_default(Some("some/new-model"), Some(&listed()));
+        assert_eq!(
+            (window.tokens, window.source),
+            (DEFAULT_WINDOW_TOKENS, Source::Default)
+        );
+        let known = resolve_or_default(Some("qwen/qwen3-coder"), Some(&listed()));
+        assert_eq!(known.source, Source::OpenRouter);
     }
 
     #[cfg(feature = "openai")]

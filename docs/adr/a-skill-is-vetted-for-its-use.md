@@ -153,3 +153,35 @@ agent's model). The vet is one call per draft, charged to the agent as
    rule.
 3. The owner labels and the two rates.
 4. The chain check.
+
+## Build notes
+
+Steps 1 and 2, for skill drafts (2026-12-13):
+
+- `littleguy_core::sensitive_ops` lists the operations by rule, each kind
+  at most once per line. The catalog sinks are `send_mail`, `reply_to`,
+  `send_route` and `web_fetch` (sends out), and `propose_skill` and
+  `propose_script` (changes the agent). The fixtures are in
+  `crates/littleguy-core/tests/fixtures/vet`.
+- `littleguy_core::vet_verdict` is the kernel. `formal/verus/src/vet_verdict.rs`
+  proves that a committed high, an unjustified answer and a failed call each
+  flag, and that a clear means every answer was low and justified.
+- The vet runs in the eval task, before the first trial of a draft run. It
+  reads the description, the trigger of the record and the null hypothesis
+  as the declared use, and the description and the body as the text. A vet
+  is kept by the digest of its prompt version, its use and its text, so a run
+  that starts again makes no second call. A text with no listed operation
+  clears with no call.
+- A flag ends the run as `flagged` with no trial. The council skips a draft
+  whose current vet flags. The Skills tab shows each operation with its
+  answer, and the only accept is a form whose box names each flag
+  (`AcceptSkill.clear_flags`). Anyway alone does not accept a flag.
+- An accept with flags labels the vet `cleared`. A decline after a clear or
+  a note labels it `declined`. Step 3 shows the two rates.
+- `[skills.vet]` has `on` (default true) and `model` (default the model of
+  the assistant). Each call is a spend row `<model> (skill vet)`. Schema 25
+  adds `skill_vets`.
+
+Left for the next steps: `purpose` on script drafts and their vet, the vet of
+`add_skill` and `add_script`, the two rates, the chain check and
+`lg skills vet --all --dry-run`.

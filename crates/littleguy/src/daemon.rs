@@ -1105,6 +1105,11 @@ pub struct Extras {
     /// `a-finding-quotes-its-source`).
     #[cfg(all(feature = "research", feature = "aletheia"))]
     pub judge: Option<Arc<dyn AgentModel>>,
+    /// The model of the vet of skill drafts, from `[skills.vet] model`.
+    /// `None` takes the model of the assistant (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[cfg(feature = "skills")]
+    pub vet: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1256,6 +1261,10 @@ pub struct Daemon {
     conflicts_seen: Option<Timestamp>,
     /// The reads that answer beside the loop.
     reads: Arc<Reads>,
+    /// The disk report and the build sweep, once the loop starts it (ADR
+    /// `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    disk: Option<Arc<crate::disk::sweep::Disk>>,
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
@@ -1352,6 +1361,8 @@ impl Daemon {
             council_model: extras.council.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(all(feature = "research", feature = "aletheia"))]
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1476,6 +1487,8 @@ impl Daemon {
             #[cfg(feature = "fact-conflicts")]
             conflicts_seen: None,
             reads: Arc::default(),
+            #[cfg(feature = "disk")]
+            disk: None,
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
             commits,
@@ -1551,11 +1564,51 @@ impl Daemon {
             memory: self.kit.aletheia.clone(),
             #[cfg(feature = "aletheia")]
             memory_down: self.kit.memory_down.clone(),
+            #[cfg(feature = "disk")]
+            disk: self.disk.clone(),
         }
+    }
+
+    /// The settings of the build sweep for the config now.
+    #[cfg(feature = "disk")]
+    fn disk_settings(&self) -> crate::disk::sweep::Settings {
+        let base = self
+            .config_file()
+            .and_then(std::path::Path::parent)
+            .map_or_else(
+                || std::path::PathBuf::from("."),
+                std::path::Path::to_path_buf,
+            );
+        #[cfg(feature = "projects")]
+        let projects = self
+            .kit
+            .config
+            .projects
+            .is_some()
+            .then(|| self.kit.projects_dir.get());
+        #[cfg(not(feature = "projects"))]
+        let projects = None;
+        disk::settings(&self.kit.config, &base, projects, &self.kit.db)
+    }
+
+    /// Starts the build sweep beside the loop (ADR
+    /// `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    fn start_disk(&mut self, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+        let disk = crate::disk::sweep::Disk::new(self.disk_settings());
+        self.disk = Some(Arc::clone(&disk));
+        tasks.push(tokio::spawn(disk.run_forever()));
+        // The view of the reads gains the sweep.
+        self.publish();
     }
 
     /// Publishes what a read needs now, for the reads beside the loop.
     fn publish(&self) {
+        // A reload or a move of the checkouts reaches the next pass.
+        #[cfg(feature = "disk")]
+        if let Some(disk) = &self.disk {
+            disk.configure(self.disk_settings());
+        }
         self.reads.publish(self.view());
     }
 
@@ -1817,6 +1870,8 @@ impl Daemon {
             | Request::MemoryHealth
             | Request::MemoryNodes { .. }
             | Request::MemoryNode { .. }
+            | Request::Disk
+            | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }) => {
@@ -4139,6 +4194,20 @@ fn start_chats(
     let _ = (tx, tasks);
 }
 
+/// Starts the upkeep beside the loop: the memory upkeep, and the build
+/// sweep (ADR `old-builds-leave-the-disk`).
+#[cfg(any(feature = "aletheia", feature = "disk"))]
+fn start_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    #[cfg(feature = "aletheia")]
+    start_memory_upkeep(daemon, tasks);
+    #[cfg(feature = "disk")]
+    daemon.start_disk(tasks);
+}
+
+/// A build with neither the memory store nor the sweep keeps no upkeep.
+#[cfg(not(any(feature = "aletheia", feature = "disk")))]
+const fn start_upkeep(_daemon: &mut Daemon, _tasks: &mut Vec<tokio::task::JoinHandle<()>>) {}
+
 /// Starts the upkeep of the memory beside the loop, when the memory lives
 /// in AletheiaDB: the hourly samples of its health (ADR `memory-health`)
 /// and the fill of the vectors that wait (ADR
@@ -4239,8 +4308,7 @@ async fn serve(
         )),
     ];
     start_chats(&daemon, links, &tx, &mut tasks);
-    #[cfg(feature = "aletheia")]
-    start_memory_upkeep(&mut daemon, &mut tasks);
+    start_upkeep(&mut daemon, &mut tasks);
     #[cfg(feature = "skills")]
     tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "prompt-optimizer")]
@@ -4768,6 +4836,7 @@ mod council;
 mod diary;
 #[cfg(feature = "discord")]
 mod discord;
+mod disk;
 mod gate;
 mod held;
 #[cfg(feature = "history")]
@@ -6674,6 +6743,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await;
@@ -6776,6 +6846,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6831,6 +6902,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -6934,6 +7006,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await;
@@ -10473,6 +10546,7 @@ mod tests {
         let accept = |anyway| Request::AcceptSkill {
             draft: drafts[0].id,
             anyway,
+            clear_flags: Vec::new(),
         };
         assert!(matches!(
             daemon.handle_request(UID, accept(false)).await,
@@ -10577,6 +10651,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: drafts[0].id,
                         anyway: true,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,
@@ -10591,6 +10666,7 @@ mod tests {
                 Request::AcceptSkill {
                     draft: drafts[0].id,
                     anyway: true,
+                    clear_flags: Vec::new(),
                 },
             )
             .await
@@ -10734,6 +10810,7 @@ mod tests {
                     Request::AcceptSkill {
                         draft: 1,
                         anyway: false,
+                        clear_flags: Vec::new(),
                     },
                 )
                 .await,

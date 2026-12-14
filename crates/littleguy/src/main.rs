@@ -64,6 +64,7 @@ mod connect;
 mod daemon;
 #[cfg(any(feature = "catalog", feature = "skill-catalog"))]
 mod discover;
+mod disk;
 #[cfg(feature = "durability")]
 mod durability;
 #[cfg(feature = "acp")]
@@ -132,6 +133,8 @@ mod skill_consolidate;
 mod skill_evals;
 #[cfg(feature = "skills")]
 mod skill_merge;
+#[cfg(feature = "skills")]
+mod skill_vet;
 #[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
@@ -343,6 +346,17 @@ enum Command {
         /// and restore the entries that a newer fact ended.
         #[command(subcommand)]
         held: Option<HeldCommand>,
+    },
+    /// Show the disk: free space, each Rust build folder and cargo cache,
+    /// and the last build sweep. With `--sweep`, sweep the builds now
+    /// (ADR `old-builds-leave-the-disk`).
+    Disk {
+        /// Sweep now, under the rules of the hourly sweep.
+        #[arg(long)]
+        sweep: bool,
+        /// With `--sweep`, also remove every build that no build holds.
+        #[arg(long, requires = "sweep")]
+        idle: bool,
     },
     /// List the patches that the assistant proposed, and their PRs.
     Patches,
@@ -1083,6 +1097,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
+    feature = "skills",
     all(feature = "research", feature = "aletheia")
 ))]
 fn build_side_model(
@@ -2039,7 +2054,13 @@ async fn shared_extras(
     keys: &Arc<house_keys::HouseKeys>,
     durable: Option<&HostDurability>,
 ) -> Result<daemon::Extras> {
-    #[cfg(any(feature = "auto-approve", feature = "council", feature = "batch"))]
+    #[cfg(any(
+        feature = "auto-approve",
+        feature = "council",
+        feature = "batch",
+        feature = "skills",
+        all(feature = "research", feature = "aletheia")
+    ))]
     let secret = |var: &str| keys.get(var);
     // The code of the host backend never gets a variable that the config
     // names for a secret.
@@ -2058,6 +2079,7 @@ async fn shared_extras(
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
+        feature = "skills",
         all(feature = "research", feature = "aletheia")
     )))]
     let _ = (args, db);
@@ -2084,6 +2106,14 @@ async fn shared_extras(
             db,
             secret,
         )?,
+        #[cfg(feature = "skills")]
+        vet: build_side_model(
+            args,
+            config.skills.vet.model.as_ref(),
+            "[skills.vet] model",
+            db,
+            secret,
+        )?,
         #[cfg(feature = "batch")]
         batch: build_batch(args, config, secret)?,
         keys: Arc::clone(keys),
@@ -2096,8 +2126,9 @@ async fn shared_extras(
 }
 
 /// The window of the main model of `args` (ADR
-/// `the-window-of-the-model-bounds-the-op`): `[model] window`, the model
-/// list of OpenRouter, kept beside `db`, or the table of lg.
+/// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
+/// kept beside `db`, the table of lg, or the default window. A retired
+/// `[model] window` key only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(
@@ -2116,8 +2147,15 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
         ),
         _ => args.model_name.as_deref(),
     };
+    if let Some(key) = config.model.window {
+        tracing::warn!(
+            window = key,
+            "[model] window is retired and lg ignores it. The window comes from the model. \
+             Remove the key"
+        );
+    }
     #[cfg(feature = "openai")]
-    let listed = if config.model.window.is_none() && args.model == ModelChoice::OpenRouter {
+    let listed = if args.model == ModelChoice::OpenRouter {
         window::openrouter_list(db.parent()).await
     } else {
         None
@@ -2126,18 +2164,13 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
     let listed: Option<std::collections::HashMap<String, u64>> = None;
     #[cfg(not(feature = "openai"))]
     let _ = db;
-    let found = window::resolve(config.model.window, name, listed.as_ref());
+    // The offline model has no name and no window. Any named model has one.
+    let found = name.map(|_| window::resolve_or_default(name, listed.as_ref()));
     if let Some(found) = found {
         tracing::info!(
             tokens = found.tokens,
             source = found.source.name(),
             "the window of the model"
-        );
-    } else {
-        tracing::warn!(
-            model = name.unwrap_or("none"),
-            "the window of the model is not known, so the engine cap of 2 MiB stays. \
-             Set [model] window"
         );
     }
     found
@@ -2483,6 +2516,19 @@ async fn memory(
     ask(socket, &request).await
 }
 
+/// The request of `lg disk`: the report, or a sweep with `--sweep`.
+const fn disk_request(sweep: bool, idle: bool) -> Request {
+    match (sweep, idle) {
+        (false, _) => Request::Disk,
+        (true, false) => Request::DiskSweep {
+            scope: disk::SweepScope::Stale,
+        },
+        (true, true) => Request::DiskSweep {
+            scope: disk::SweepScope::Idle,
+        },
+    }
+}
+
 async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
@@ -2568,6 +2614,7 @@ async fn run(cli: Cli) -> Result<bool> {
             limit,
             held,
         } => memory(&socket, label, node, limit, held).await,
+        Command::Disk { sweep, idle } => ask(&socket, &disk_request(sweep, idle)).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
         Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,

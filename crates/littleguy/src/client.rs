@@ -458,6 +458,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::MemoryEnded { ends } => (render_ended(ends), true),
         Response::Recalled { hits, dropped } => (render_recalled(hits, dropped.as_ref()), true),
         Response::MemoryHealth { health } => (crate::memory_health::render(health), true),
+        Response::Disk { disk } => (crate::disk::render(disk), true),
         Response::MemoryNodes { label, nodes } => {
             (crate::memory_health::render_nodes(label, nodes), true)
         }
@@ -470,8 +471,9 @@ pub fn render(response: &Response) -> (String, bool) {
             skills,
             invalid,
             drafts,
+            gate,
             ..
-        } => (render_skills(skills, invalid, drafts), true),
+        } => (render_skills(skills, invalid, drafts, gate.as_ref()), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -570,29 +572,46 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
 }
 
 /// One line per skill, per file that does not load, and per draft.
+/// With the gate, each skill says the model that it is validated on.
 fn render_skills(
     skills: &[SkillEntry],
     invalid: &[InvalidSkill],
     drafts: &[SkillDraftEntry],
+    gate: Option<&crate::protocol::EvalGate>,
 ) -> String {
     let mut lines: Vec<String> = skills
         .iter()
-        .map(|skill| format!("{}: {}", skill.name, skill.description))
+        .map(|skill| {
+            let validated = gate.map_or_else(String::new, |gate| {
+                let (note, _) = crate::protocol::SkillValidation::note(
+                    skill.validated.as_ref(),
+                    gate.model.as_deref(),
+                );
+                format!(" ({note})")
+            });
+            format!("{}: {}{validated}", skill.name, skill.description)
+        })
         .collect();
     lines.extend(
         invalid
             .iter()
             .map(|file| format!("does not load: {} ({})", file.path, file.reason)),
     );
-    lines.extend(drafts.iter().map(
-        |draft| match draft.evals.as_ref().map(|run| run.state.as_str()) {
+    lines.extend(drafts.iter().map(|draft| {
+        let line = match draft.evals.as_ref().map(|run| run.state.as_str()) {
             Some(state @ ("queued" | "running")) => {
                 format!("draft {}: {} is measured ({state})", draft.id, draft.name)
             }
             Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
             None => format!("draft {}: {} waits for you", draft.id, draft.name),
-        },
-    ));
+        };
+        // The vet of the draft (ADR `a-skill-is-vetted-for-its-use`).
+        match &draft.vet {
+            Some(vet) if vet.flags.is_empty() => format!("{line} · vet {}", vet.verdict),
+            Some(vet) => format!("{line} · vet {}: {}", vet.verdict, vet.flags.join(", ")),
+            None => line,
+        }
+    }));
     if lines.is_empty() {
         return String::from("no skills yet");
     }
@@ -1529,6 +1548,69 @@ mod tests {
             "{shown}"
         );
         assert!(shown.ends_with("print(1)\n"), "{shown}");
+    }
+
+    /// `lg skills` names the vet of each draft, with each flag.
+    #[test]
+    fn the_skills_listing_names_the_vet_of_each_draft() {
+        let draft = |id: i64, vet: serde_json::Value| {
+            serde_json::from_value::<SkillDraftEntry>(serde_json::json!({
+                "id": id, "name": "tidy", "description": "d", "body": "b",
+                "created_ms": 1, "revises": false, "vet": vet
+            }))
+            .unwrap()
+        };
+        let drafts = [
+            draft(
+                1,
+                serde_json::json!({"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 1}),
+            ),
+            draft(2, serde_json::json!({"verdict": "note", "at_ms": 1})),
+            draft(3, serde_json::Value::Null),
+        ];
+        assert_eq!(
+            render_skills(&[], &[], &drafts, None),
+            "draft 1: tidy waits for you · vet flag: reads_secret@3\n\
+             draft 2: tidy waits for you · vet note\n\
+             draft 3: tidy waits for you"
+        );
+    }
+
+    /// With the gate, `lg skills` names the model that each skill is
+    /// validated on. Without it, the line stays as it was.
+    #[test]
+    fn the_skills_listing_names_the_model_of_each_validation() {
+        let skill = SkillEntry {
+            name: String::from("deploy"),
+            description: String::from("Ship."),
+            body: String::new(),
+            author: None,
+            path: String::from("/s/deploy/SKILL.md"),
+            validated: Some(crate::protocol::SkillValidation {
+                model: String::from("m1"),
+                at_ms: 1,
+                cases_changed: false,
+                text_changed: false,
+            }),
+        };
+        let gate = crate::protocol::EvalGate {
+            on: true,
+            trials: 5,
+            margin: 200,
+            trials_today: 0,
+            daily_trials: 60,
+            fired: 0,
+            finished: 0,
+            model: Some(String::from("m2")),
+        };
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], Some(&gate)),
+            "deploy: Ship. (not validated on m2: last validated on m1)"
+        );
+        assert_eq!(
+            render_skills(std::slice::from_ref(&skill), &[], &[], None),
+            "deploy: Ship."
+        );
     }
 
     /// The preview shows the interface that an accept enforces, so two

@@ -3004,3 +3004,28 @@ fn the_eval_log_shows_the_two_vet_rates_apart() {
             .contains("vet-labels")
     );
 }
+
+/// The chains item names each step of each path, with the ops that link it
+/// (ADR `a-skill-is-vetted-for-its-use`).
+#[test]
+fn the_chains_doc_names_each_step_and_its_ops() {
+    let chain = crate::protocol::ChainEntry {
+        steps: vec![
+            crate::protocol::ChainStep {
+                subject: String::from("skill"),
+                name: String::from("rotate"),
+                ops: vec![String::from("reads_secret@3")],
+            },
+            crate::protocol::ChainStep {
+                subject: String::from("script"),
+                name: String::from("post"),
+                ops: vec![String::from("sends_out@2")],
+            },
+        ],
+    };
+    let page = super::pages::chains_doc(&[chain]).into_string();
+    assert!(page.contains("<strong>rotate</strong>"));
+    assert!(page.contains("<code>reads_secret@3</code>"));
+    assert!(page.contains(" → "));
+    assert!(page.contains("<strong>post</strong>"));
+}

@@ -62,7 +62,7 @@ fn off_reason(daemon: &Daemon) -> Option<String> {
 }
 
 /// Why skills are off with or without a folder and a refine section.
-fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
+pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     if !has_dir {
         return Some(String::from(
             "skills need a folder: set `dir` under [skills]",
@@ -290,12 +290,37 @@ impl Daemon {
         }
     }
 
-    /// The listing of the skills and the drafts.
+    /// The listing of the skills and the drafts, with the chains of the
+    /// kept skills and scripts.
     fn skills_listing(&self) -> Result<Response> {
-        listing(
+        let listed = listing(
             self.skills_dir().as_deref(),
             self.kit.stores.as_deref(),
             &self.kit.config.skills,
+        )?;
+        let scripts = self.scripts_request(Request::Scripts)?;
+        Ok(with_chains(listed, Some(&scripts)))
+    }
+
+    /// Gathers the kept library of the daemon for a dry run of the vet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder or the store fails.
+    fn kept_to_vet(
+        &self,
+        dir: &std::path::Path,
+        name: Option<&str>,
+    ) -> Result<std::result::Result<DryRun, Response>> {
+        gather_kept(
+            &KeptLibrary {
+                dir,
+                stores: self.kit.stores.clone(),
+                #[cfg(feature = "scripts")]
+                scripts: self.kit.scripts.as_deref(),
+                model: std::sync::Arc::clone(&self.kit.vet),
+            },
+            name,
         )
     }
 
@@ -318,6 +343,9 @@ impl Daemon {
             return self.skills_listing();
         };
         let refused = |message: String| Ok(Response::Error { message });
+        if let Request::VetKept { name } = request {
+            return vet_dry_run(self.kept_to_vet(&dir, name.as_deref())?).await;
+        }
         match request {
             Request::AcceptSkill {
                 draft,
@@ -914,7 +942,104 @@ fn listing(
         gate: gate.map(Box::new),
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
+        chains: Vec::new(),
     })
+}
+
+/// The most chains that a listing shows.
+const MAX_CHAINS: usize = 50;
+
+/// `listed` with the chains of its kept skills and of the kept scripts of
+/// `scripts`, the scripts listing (ADR `a-skill-is-vetted-for-its-use`).
+/// A listing of another kind stays as it is.
+pub(super) fn with_chains(listed: Response, scripts: Option<&Response>) -> Response {
+    let Response::Skills {
+        skills,
+        invalid,
+        drafts,
+        gate,
+        eval_runs,
+        kept_evals,
+        consolidation,
+        ..
+    } = listed
+    else {
+        return listed;
+    };
+    let mut items: Vec<(&str, &str, &crate::protocol::VetEntry)> = skills
+        .iter()
+        .filter_map(|skill| Some(("skill", skill.name.as_str(), skill.vet.as_ref()?)))
+        .collect();
+    if let Some(Response::Scripts { scripts, .. }) = scripts {
+        items.extend(
+            scripts
+                .iter()
+                .filter_map(|script| Some(("script", script.name.as_str(), script.vet.as_ref()?))),
+        );
+    }
+    let chains = chains_of(&items);
+    Response::Skills {
+        skills,
+        invalid,
+        drafts,
+        gate,
+        eval_runs,
+        kept_evals,
+        consolidation,
+        chains,
+    }
+}
+
+/// The chains among `items`: each kept item by subject and name, with its
+/// vet.
+fn chains_of(
+    items: &[(&str, &str, &crate::protocol::VetEntry)],
+) -> Vec<crate::protocol::ChainEntry> {
+    use littleguy_core::skill_chain::{Node, chains, link};
+    let has =
+        |vet: &crate::protocol::VetEntry, kind: &str| vet.ops.iter().any(|op| op.kind == kind);
+    let nodes: Vec<Node> = items
+        .iter()
+        .map(|(_, _, vet)| Node {
+            reads_secret: has(vet, "reads_secret"),
+            sends_out: has(vet, "sends_out"),
+            runs_code: has(vet, "runs_code"),
+        })
+        .collect();
+    let labels = |vet: &crate::protocol::VetEntry, kinds: &[&str]| {
+        vet.ops
+            .iter()
+            .filter(|op| kinds.contains(&op.kind.as_str()))
+            .map(|op| format!("{}@{}", op.kind, op.line))
+            .collect::<Vec<_>>()
+    };
+    chains(&nodes, MAX_CHAINS)
+        .into_iter()
+        .map(|path| {
+            let steps = path
+                .iter()
+                .enumerate()
+                .map(|(at, &index)| {
+                    // An item links by what it takes from the one before
+                    // and what it gives to the one after.
+                    let taken = at
+                        .checked_sub(1)
+                        .map(|before| link(nodes[path[before]], nodes[index]).1);
+                    let given = path
+                        .get(at + 1)
+                        .map(|&after| link(nodes[index], nodes[after]).0);
+                    let kinds: Vec<&str> = taken.into_iter().chain(given).collect();
+                    let (subject, name, vet) = items[index];
+                    crate::protocol::ChainStep {
+                        subject: subject.to_owned(),
+                        name: name.to_owned(),
+                        ops: labels(vet, &kinds),
+                    }
+                })
+                .collect();
+            crate::protocol::ChainEntry { steps }
+        })
+        .collect()
 }
 
 /// How the gate stands: its config, its counts, and the model that the
@@ -948,6 +1073,32 @@ fn eval_gate(
             })
             .collect(),
     })
+}
+
+/// The subject of a dry-run vet of the kept `skill`: its kept text, with
+/// the declared use of its accepted draft for a skill of the assistant or
+/// the council. That use names its trigger and its null hypothesis, which
+/// the kept text drops, so a vet without it would flag a justified op.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn kept_skill_subject(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<crate::skill_vet::Subject> {
+    let kept = crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
+    let drafted = matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    );
+    if drafted && let Some(draft) = stores.accepted_skill_draft(&skill.name)? {
+        return Ok(crate::skill_vet::Subject {
+            declared_use: crate::skill_vet::Subject::of_draft(&draft).declared_use,
+            text: kept.text,
+        });
+    }
+    Ok(kept)
 }
 
 /// The vet of the kept text of `skill`: the vet of its own digest, or,
@@ -1044,11 +1195,299 @@ fn eval_run_entry(
     }
 }
 
+/// The kept library that a dry run of the vet reads: from the daemon, or
+/// from a read view beside its loop.
+pub(super) struct KeptLibrary<'a> {
+    /// The skills folder.
+    pub(super) dir: &'a std::path::Path,
+    pub(super) stores: Option<std::sync::Arc<littleguy_stores::SqliteStores>>,
+    #[cfg(feature = "scripts")]
+    pub(super) scripts: Option<&'a crate::scripts::Scripts>,
+    /// The vet model.
+    pub(super) model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
+}
+
+/// Gathers each kept skill and script, or the one named `name`, for a
+/// dry run of the vet. It answers `Err` with the response to send when
+/// nothing is there to vet.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub(super) fn gather_kept(
+    library: &KeptLibrary<'_>,
+    name: Option<&str>,
+) -> Result<std::result::Result<DryRun, Response>> {
+    let dir = library.dir;
+    let Some(stores) = library.stores.clone() else {
+        return Ok(Err(Response::Error {
+            message: String::from("the vet needs the memory store"),
+        }));
+    };
+    let mut subjects: Vec<(&str, String, crate::skill_vet::Subject)> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .filter(|skill| name.is_none_or(|name| name == skill.name))
+        .map(|skill| {
+            let subject = kept_skill_subject(&stores, &skill)?;
+            Ok((
+                littleguy_stores::skill_vets::SKILL_DRY_RUN,
+                skill.name,
+                subject,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    #[cfg(feature = "scripts")]
+    let (scripted, unread) = match library.scripts {
+        Some(scripts) => scripts.kept_subjects(name)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    #[cfg(not(feature = "scripts"))]
+    let (scripted, unread): (Vec<(String, crate::skill_vet::Subject)>, Vec<String>) =
+        (Vec::new(), Vec::new());
+    subjects.extend(
+        scripted
+            .into_iter()
+            .map(|(name, subject)| (littleguy_stores::skill_vets::SCRIPT_DRY_RUN, name, subject)),
+    );
+    if subjects.is_empty() && unread.is_empty() {
+        return Ok(Err(Response::Error {
+            message: name.map_or_else(
+                || String::from("no skill or script is kept"),
+                |name| format!("no skill or script is named {name}"),
+            ),
+        }));
+    }
+    Ok(Ok(DryRun {
+        model: std::sync::Arc::clone(&library.model),
+        stores,
+        subjects,
+        unread,
+    }))
+}
+
+/// A dry run of the vet over the kept library, gathered off the daemon so
+/// that no borrow of it waits on a model call.
+pub(super) struct DryRun {
+    model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
+    stores: std::sync::Arc<littleguy_stores::SqliteStores>,
+    subjects: Vec<(&'static str, String, crate::skill_vet::Subject)>,
+    unread: Vec<String>,
+}
+
+/// Vets each gathered skill and script as a dry run (ADR
+/// `a-skill-is-vetted-for-its-use`). It runs whether the vet is on or off,
+/// since the owner asked. Each call keeps its cost in a dry-run row that no
+/// listing reads, and a newer dry run of the item replaces it. A gather
+/// that found nothing to vet passes its answer through.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(super) async fn vet_dry_run(run: std::result::Result<DryRun, Response>) -> Result<Response> {
+    let run = match run {
+        Ok(run) => run,
+        Err(answer) => return Ok(answer),
+    };
+    let DryRun {
+        model,
+        stores,
+        subjects,
+        unread,
+    } = run;
+    let mut vets = Vec::with_capacity(subjects.len());
+    for (kind, item, subject) in subjects {
+        let vetted =
+            crate::skill_vet::vet(Some(&*model), &subject.declared_use, &subject.text).await;
+        let digest = subject.digest();
+        let ops = serde_json::to_string(&vetted.ops)?;
+        let at_ms = jiff::Timestamp::now().as_millisecond();
+        let kept = littleguy_stores::skill_vets::NewVet {
+            subject: kind,
+            name: &item,
+            draft: None,
+            digest: &digest,
+            verdict: vetted.verdict.label(),
+            ops: &ops,
+            note: vetted.note.as_deref(),
+            prompt: crate::skill_vet::PROMPT,
+            model: &vetted.model,
+            usage: vetted.usage,
+            at_ms,
+        };
+        let id = stores.add_dry_run_vet(&kept)?;
+        let entry = vet_entry(littleguy_stores::skill_vets::Vet {
+            id,
+            subject: kind.to_owned(),
+            name: item.clone(),
+            draft: None,
+            digest,
+            verdict: vetted.verdict.label().to_owned(),
+            ops,
+            note: vetted.note.clone(),
+            prompt: crate::skill_vet::PROMPT.to_owned(),
+            model: vetted.model.clone(),
+            at_ms,
+            owner: None,
+        });
+        let subject = if kind == littleguy_stores::skill_vets::SKILL_DRY_RUN {
+            littleguy_stores::skill_vets::SKILL
+        } else {
+            littleguy_stores::skill_vets::SCRIPT
+        };
+        vets.push(crate::protocol::KeptVetEntry {
+            subject: subject.to_owned(),
+            name: item,
+            vet: entry,
+        });
+    }
+    Ok(Response::KeptVets { vets, unread })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    /// A skill that reads a secret and a script that sends out form a
+    /// chain, named by the ops that link them. A skill alone forms none,
+    /// and a chain never changes the kept items (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_secret_reader_and_a_sender_form_a_chain_named_by_their_ops() {
+        let vet = |ops: serde_json::Value| serde_json::json!({"verdict": "note", "ops": ops, "flags": [], "model": "m", "at_ms": 1});
+        let skill: crate::protocol::SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "rotate", "description": "Rotate the key.", "body": "Read TOKEN.",
+            "path": "rotate/SKILL.md",
+            "vet": vet(serde_json::json!([
+                {"kind": "reads_secret", "line": 3, "matched": "TOKEN"},
+                {"kind": "changes_agent", "line": 4, "matched": "config"}
+            ])),
+        }))
+        .unwrap();
+        let listed = Response::Skills {
+            skills: vec![skill],
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+        };
+        let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
+            panic!("not a listing");
+        };
+        assert_eq!(chains, Vec::new(), "one item alone is the vet's to judge");
+
+        let scripts: Response = serde_json::from_value(serde_json::json!({
+            "kind": "scripts", "dir": "", "network": false, "drafts": [], "runs": [],
+            "scripts": [{
+                "name": "post", "runtime": "sh", "description": "Post it.", "path": "post.sh",
+                "sha256": "ab", "accepted_ms": 1, "drifted": false,
+                "vet": vet(serde_json::json!([{"kind": "sends_out", "line": 2, "matched": "curl"}])),
+            }],
+        }))
+        .unwrap();
+        let Response::Skills { chains, skills, .. } = with_chains(listed, Some(&scripts)) else {
+            panic!("not a listing");
+        };
+        assert_eq!(skills.len(), 1, "the chain blocks nothing");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(
+            chains[0].words(),
+            "skill rotate (reads_secret@3) -> script post (sends_out@2)"
+        );
+    }
+
+    /// A model whose every call fails.
+    #[derive(Debug)]
+    struct Down;
+
+    impl autumn_harvest_agent::AgentModel for Down {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a autumn_harvest_agent::ChatRequest,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            std::result::Result<
+                autumn_harvest_agent::ChatResponse,
+                autumn_harvest_agent::AgentError,
+            >,
+        > {
+            Box::pin(async {
+                Err(autumn_harvest_agent::AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Provider,
+                    "down",
+                ))
+            })
+        }
+    }
+
+    /// The dry run vets each kept item, keeps one row per item, and the
+    /// listing never reads that row as the vet of the kept item.
+    #[tokio::test]
+    async fn a_dry_run_vets_each_kept_item_and_changes_no_listing() {
+        let stores = std::sync::Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let run = || {
+            let skill = |name: &str, body: &str| {
+                (
+                    littleguy_stores::skill_vets::SKILL_DRY_RUN,
+                    name.to_owned(),
+                    crate::skill_vet::Subject::of_skill(name, "Do it.", body),
+                )
+            };
+            DryRun {
+                model: std::sync::Arc::new(Down),
+                stores: std::sync::Arc::clone(&stores),
+                subjects: vec![
+                    skill("tidy", "1. Sort the notes."),
+                    skill("rotate", "1. Read the API_TOKEN."),
+                ],
+                unread: vec![String::from("lost")],
+            }
+        };
+        vet_dry_run(Ok(run())).await.unwrap();
+        let Response::KeptVets { vets, unread } = vet_dry_run(Ok(run())).await.unwrap() else {
+            panic!("not the dry run");
+        };
+        assert_eq!(unread, vec![String::from("lost")]);
+        let found: Vec<_> = vets
+            .iter()
+            .map(|kept| {
+                (
+                    kept.subject.as_str(),
+                    kept.name.as_str(),
+                    kept.vet.verdict.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![("skill", "tidy", "clear"), ("skill", "rotate", "flag")]
+        );
+        assert_eq!(vets[1].vet.note.as_deref(), Some("the vet call failed"));
+        assert_eq!(vets[1].vet.ops[0].kind, "reads_secret");
+        let digest =
+            crate::skill_vet::Subject::of_skill("rotate", "Do it.", "1. Read the API_TOKEN.")
+                .digest();
+        let kept = littleguy_stores::skill_vets::KeptText {
+            digest: &digest,
+            draft: None,
+        };
+        assert_eq!(
+            stores
+                .kept_vet(littleguy_stores::skill_vets::SKILL, "rotate", &kept)
+                .unwrap(),
+            None,
+            "a dry run is never the vet of the kept skill"
+        );
+        let nothing = Response::Error {
+            message: String::from("no skill or script is kept"),
+        };
+        assert_eq!(vet_dry_run(Err(nothing.clone())).await.unwrap(), nothing);
+    }
 
     /// A kept skill of the assistant or the council takes the vet of its
     /// accepted draft, whose use declares more than the kept text. A
@@ -1098,6 +1537,45 @@ mod tests {
         assert_eq!(kept(ASSISTANT_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(COUNCIL_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(OWNER_AUTHOR), None);
+    }
+
+    /// The dry run of a kept skill of the assistant reads the declared use
+    /// of its accepted draft, and the kept text as it is now.
+    #[test]
+    fn a_dry_run_keeps_the_declared_use_of_the_accepted_draft() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let evals = littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: "I shipped by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 1)
+            .unwrap();
+        assert!(stores.accept_skill_draft(draft, 2).unwrap());
+        let subject = |author: &str| {
+            let skill = skills::Skill {
+                name: String::from("deploy"),
+                description: String::from("Ship."),
+                body: String::from("1. Build.\n2. Push."),
+                author: Some(author.to_owned()),
+                category: None,
+                path: PathBuf::from("deploy/SKILL.md"),
+            };
+            kept_skill_subject(&stores, &skill).unwrap()
+        };
+        let drafted = subject(ASSISTANT_AUTHOR);
+        assert!(
+            drafted
+                .declared_use
+                .ends_with("Before it: I shipped by hand.")
+        );
+        assert!(
+            drafted.text.ends_with("2. Push."),
+            "the kept text is the one vetted"
+        );
+        let owned = subject(OWNER_AUTHOR);
+        assert_eq!(owned.declared_use, "Skill deploy: Ship.");
+        assert_eq!(owned.text, drafted.text);
     }
 
     /// A shelf of `count` skills named `s0`, `s1`, and so on.

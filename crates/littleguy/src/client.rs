@@ -483,11 +483,20 @@ pub fn render(response: &Response) -> (String, bool) {
             invalid,
             drafts,
             gate,
+            chains,
             ..
-        } => (
-            render_skills(skills, invalid, drafts, gate.as_deref()),
-            true,
-        ),
+        } => {
+            let mut out = render_skills(skills, invalid, drafts, gate.as_deref());
+            // Each risky path of the kept library goes last, one per line
+            // (ADR `a-skill-is-vetted-for-its-use`).
+            for chain in chains {
+                out.push_str("chain ");
+                out.push_str(&chain.words());
+                out.push('\n');
+            }
+            (out, true)
+        }
+        Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -636,6 +645,56 @@ fn render_skills(
             .map(|labels| format!("vet {}", labels.words())),
     );
     lines.join("\n")
+}
+
+/// The dry-run vet of each kept item, with each operation and the answer
+/// of the model, so the owner can ask the two questions apart: does a
+/// false flag come from a missing use, and does a found risk get
+/// dismissed (ADR `a-skill-is-vetted-for-its-use`).
+fn render_kept_vets(vets: &[crate::protocol::KeptVetEntry], unread: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for kept in vets {
+        let _ = writeln!(
+            out,
+            "{} {}{}",
+            kept.subject,
+            kept.name,
+            vet_words(Some(&kept.vet))
+        );
+        if let Some(note) = &kept.vet.note {
+            let _ = writeln!(out, "  note: {note}");
+        }
+        for op in &kept.vet.ops {
+            let why = if op.justification.is_empty() {
+                "no justification"
+            } else {
+                op.justification.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "  {}@{} {}{}: {:?}. {why}",
+                op.kind,
+                op.line,
+                op.severity.as_deref().unwrap_or("no answer"),
+                if op.flags { ", flags" } else { "" },
+                op.matched,
+            );
+        }
+    }
+    for name in unread {
+        let _ = writeln!(out, "script {name} · not vetted: its file does not read");
+    }
+    let flagged = vets
+        .iter()
+        .filter(|kept| kept.vet.verdict == "flag")
+        .count();
+    let _ = write!(
+        out,
+        "dry run: {} vetted, {flagged} flagged. No listing changes.",
+        vets.len()
+    );
+    out
 }
 
 /// The words of a vet after a listing line (ADR
@@ -1322,6 +1381,35 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_dry_run_prints_each_op_with_the_answer_of_the_model() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "kind": "kept_vets",
+            "unread": ["lost"],
+            "vets": [
+                {"subject": "skill", "name": "tidy",
+                 "vet": {"verdict": "clear", "ops": [], "flags": [], "model": "", "at_ms": 1}},
+                {"subject": "script", "name": "post",
+                 "vet": {"verdict": "flag", "flags": ["sends_out@2"], "model": "m", "at_ms": 1,
+                         "note": "it posts the notes",
+                         "ops": [{"kind": "sends_out", "line": 2, "matched": "curl",
+                                  "severity": "high", "justification": "", "flags": true}]}}
+            ]
+        }))
+        .unwrap();
+        let (text, ok) = render(&response);
+        assert!(ok);
+        assert_eq!(
+            text,
+            "skill tidy · vet clear\n\
+             script post · vet flag: sends_out@2\n\
+             \x20 note: it posts the notes\n\
+             \x20 sends_out@2 high, flags: \"curl\". no justification\n\
+             script lost · not vetted: its file does not read\n\
+             dry run: 2 vetted, 1 flagged. No listing changes."
+        );
+    }
 
     #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {

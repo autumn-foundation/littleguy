@@ -12,6 +12,7 @@ use smop::prelude::*;
 
 mod ablation;
 mod container;
+mod deps;
 mod features;
 mod mirror;
 mod onramp;
@@ -89,6 +90,10 @@ enum Command {
     /// owner pays for it, so it stops at the cost estimate until `--yes`.
     /// CI does not run it.
     HarnessAblation(ablation::AblationArgs),
+    /// Print the dependency ledger of `Cargo.lock`: the packages, their
+    /// sources, and each crate locked at more than one version. A change
+    /// to the graph states it before and after.
+    Deps,
 }
 
 /// The runs of `cargo xtask profile`.
@@ -388,6 +393,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::Deps => deps::print(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {

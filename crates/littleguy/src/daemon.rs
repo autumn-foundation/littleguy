@@ -1884,6 +1884,7 @@ impl Daemon {
             | Request::Lately { .. }
             | Request::Diary { .. }
             | Request::FindPast { .. }
+            | Request::Rhythm { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -4886,6 +4887,8 @@ mod reload;
 mod replies;
 #[cfg(feature = "auto-approve")]
 mod review;
+#[cfg(feature = "rhythm")]
+mod rhythm;
 mod runs;
 mod scripts;
 #[cfg(feature = "skills")]
@@ -9496,6 +9499,39 @@ mod tests {
         );
         assert!(matches!(
             daemon.handle_request(UID + 1, spend(0)).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "rhythm")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_when_they_write_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "more tea"))
+            .await;
+        let rhythm = Request::Rhythm { days: Some(2) };
+        let Response::Rhythm {
+            days,
+            rhythm: found,
+            partial,
+            heartbeat,
+            ..
+        } = daemon.handle_request(UID, rhythm.clone()).await
+        else {
+            panic!("no rhythm");
+        };
+        assert_eq!(days, 2);
+        assert!(!partial);
+        assert_eq!(found.turns, 2, "both turns count, in one hour of one day");
+        assert_eq!(found.days, 1);
+        assert_eq!(found.most(), 2);
+        assert_eq!(found.quiet, None, "two turns tell no quiet hours");
+        assert_eq!(heartbeat, None, "the config has no heartbeat");
+        assert!(matches!(
+            daemon.handle_request(UID + 1, rhythm).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

@@ -24,7 +24,7 @@ use crate::protocol::{ConversationEntry, PastCall, PastTurn, Response, Speaker};
 
 /// The agent of the history: the assistant, and the turns of the web and
 /// the CLI.
-fn agent(id: &AgentId) -> Agent<'_> {
+pub(super) fn agent(id: &AgentId) -> Agent<'_> {
     Agent {
         workflow: autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id: id.as_str(),

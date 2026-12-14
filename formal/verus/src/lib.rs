@@ -34,6 +34,7 @@ pub mod quiet;
 pub mod recall_window;
 pub mod reembed;
 pub mod resend;
+pub mod rhythm;
 pub mod route;
 pub mod run_key;
 pub mod script_name;

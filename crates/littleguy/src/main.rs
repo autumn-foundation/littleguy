@@ -273,6 +273,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::diary::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show when in the week you write, by local weekday and hour, and the
+    /// hours when you never do, with the `[heartbeat] quiet` line that
+    /// keeps the heartbeat still then (ADR `the-owner-sees-when-they-write`).
+    Rhythm {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::rhythm::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -2612,6 +2620,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
+        Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2752,6 +2761,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rhythm_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "rhythm", "--days", "60"])
+            .unwrap()
+            .command
+        {
+            Command::Rhythm { days } => assert_eq!(days, 60),
+            _ => panic!("not the rhythm"),
+        }
+        match Cli::try_parse_from(["lg", "rhythm"]).unwrap().command {
+            Command::Rhythm { days } => assert_eq!(days, 28),
+            _ => panic!("not the rhythm"),
+        }
+    }
+
     #[test]
     fn diary_takes_a_count_of_days() {
         match Cli::try_parse_from(["lg", "diary", "--days", "14"])

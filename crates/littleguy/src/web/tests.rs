@@ -1224,6 +1224,25 @@ async fn the_diary_page_shows_each_day() {
     page.assert_selector_count("main#diary tbody tr", 7);
 }
 
+#[cfg(feature = "rhythm")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rhythm_page_shows_a_week_of_hours() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/rhythm").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/rhythm\"]", 1);
+    let page = rig.client.get("/rhythm?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#rhythm", 1);
+    page.assert_selector_count("main#rhythm tbody tr", 7);
+    page.assert_selector_count("main#rhythm td.heat", 7 * 24);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/rhythm").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
     let rig = rig(&config(false)).await;

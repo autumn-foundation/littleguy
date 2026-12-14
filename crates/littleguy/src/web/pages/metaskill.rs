@@ -62,6 +62,7 @@ pub(super) fn doc(metaskill: &MetaskillEntry) -> Markup {
                 p.note { "The file is refused, so littleguy uses the starting text until it is fixed:" }
                 ul.problems { @for problem in &metaskill.problems { li { (problem) } } }
             }
+            (task_skills(metaskill))
             form.skill-form hx-post="/skills/metaskill" hx-target="#plan-view" hx-swap="outerHTML" {
                 label {
                     span { "METASKILL.md" }
@@ -75,6 +76,46 @@ pub(super) fn doc(metaskill: &MetaskillEntry) -> Markup {
                 div.actions {
                     button type="submit" { "Save metaskill" }
                     span.meta { "The last version goes to the retired folder." }
+                }
+            }
+        }
+    }
+}
+
+/// The mode, and the newest task skills that the metaskill wrote, each
+/// with its outcome and its text.
+fn task_skills(metaskill: &MetaskillEntry) -> Markup {
+    html! {
+        section.task-skills {
+            h3 { "Task skills" }
+            @if metaskill.mode == "metaskill" {
+                p.meta {
+                    "On: littleguy writes a skill for each task with steps that no kept skill covers. "
+                    "Each one is a model call, shown on the Spend tab as \"(task skills)\"."
+                }
+            } @else {
+                p.meta {
+                    "Off: the skills mode is " code { (metaskill.mode) } ". "
+                    "Set " code { "[skills] mode = \"metaskill\"" } " on the Config tab to turn task skills on."
+                }
+            }
+            @if metaskill.task_skills.is_empty() {
+                p.meta { "No task skill yet." }
+            } @else {
+                ul.task-skills {
+                    @for skill in &metaskill.task_skills {
+                        li {
+                            details {
+                                summary {
+                                    "#" (skill.id) " · " (skill.source) " · "
+                                    (skill.outcome.as_deref().unwrap_or("no outcome")) " · version "
+                                    code { (skill.metaskill.chars().take(12).collect::<String>()) }
+                                    " · " (skill.model)
+                                }
+                                pre { (skill.text) }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -149,7 +190,35 @@ mod tests {
             problems,
             sections: vec![String::from("Read the task"), String::from("Repair once")],
             max_section_chars: 1500,
+            mode: String::from("shelf"),
+            task_skills: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_doc_shows_the_mode_and_each_task_skill() {
+        let off = doc(&entry(Vec::new())).into_string();
+        assert!(off.contains("Off: the skills mode is <code>shelf</code>"));
+        assert!(off.contains("No task skill yet."));
+        let mut on = entry(Vec::new());
+        on.mode = String::from("metaskill");
+        on.task_skills = vec![crate::protocol::TaskSkillEntry {
+            id: 4,
+            source: String::from("gate"),
+            metaskill: String::from("abcdef0123456789"),
+            text: String::from("1. Read <mail>."),
+            outcome: Some(String::from("answered")),
+            model: String::from("vendor/model"),
+            cost_usd_micros: Some(30),
+            at_ms: 1,
+        }];
+        let page = doc(&on).into_string();
+        assert!(page.contains("On: littleguy writes a skill"));
+        assert!(page.contains("#4 · gate · answered · version <code>abcdef012345</code>"));
+        assert!(
+            page.contains("1. Read &lt;mail&gt;."),
+            "the text is escaped"
+        );
     }
 
     #[test]

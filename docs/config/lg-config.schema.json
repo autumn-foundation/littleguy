@@ -2243,6 +2243,21 @@
       },
       "type": "object"
     },
+    "RawSkillMode": {
+      "description": "The name of a skill mode.",
+      "oneOf": [
+        {
+          "const": "shelf",
+          "description": "The kept skills only.",
+          "type": "string"
+        },
+        {
+          "const": "metaskill",
+          "description": "A skill written for each task from the metaskill, too.",
+          "type": "string"
+        }
+      ]
+    },
     "RawSkillVet": {
       "additionalProperties": false,
       "description": "The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).",
@@ -2299,6 +2314,17 @@
         "evals": {
           "$ref": "#/$defs/RawSkillEvals",
           "description": "The evals that a skill draft must pass before the owner sees it as\na gain: each case runs in fresh trials with the skill and without it."
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawSkillMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where the steps of a task come from. `shelf` uses the kept skills\nonly. `metaskill` also writes a skill for each task from the\nmetaskill, and drops it after the task. Each written skill is one\nmore model call. It is `shelf` by default."
         },
         "vet": {
           "$ref": "#/$defs/RawSkillVet",

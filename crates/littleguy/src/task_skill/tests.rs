@@ -1,0 +1,136 @@
+use autumn_harvest_agent::{RunId, ToolContext};
+use littleguy_stores::task_skills::{FROM_GATE, FROM_TOOL};
+
+use super::*;
+use crate::skill_vet::tests::Scripted;
+
+fn context(call: &str) -> ToolContext {
+    ToolContext {
+        run_id: RunId::new("run-1"),
+        call_id: call.to_owned(),
+        session_id: None,
+        step: 0,
+        workspace: None,
+    }
+}
+
+/// A writer over a fresh skills folder with one kept skill.
+fn writer(model: &Arc<Scripted>) -> (tempfile::TempDir, Arc<SqliteStores>, Writer) {
+    let dir = tempfile::tempdir().unwrap();
+    crate::skills::write(
+        dir.path(),
+        "triage-inbox",
+        "Sort the inbox.",
+        "\"x\"",
+        "mark",
+    )
+    .unwrap();
+    let skills = SkillsDir::default();
+    skills.set(Some(dir.path().to_path_buf()));
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    let writer = Writer::new(
+        Arc::clone(model) as Arc<dyn AgentModel>,
+        Arc::clone(&stores),
+        skills,
+    );
+    writer.set_tools(vec![(
+        String::from("web_fetch"),
+        String::from("Read a page."),
+    )]);
+    (dir, stores, writer)
+}
+
+#[test]
+fn the_request_holds_the_metaskill_the_task_the_tools_and_the_kept_names() {
+    let request = request(
+        "## Read the task\n\nRead it.",
+        "  Sort my inbox.  ",
+        &[(String::from("gmail"), String::from("Read mail."))],
+        &[String::from("triage-inbox")],
+    );
+    assert!(request.contains("# Metaskill\n\n## Read the task"));
+    assert!(request.contains("# Task\n\nSort my inbox.\n"));
+    assert!(request.contains("- gmail: Read mail."));
+    assert!(request.contains("# Kept skills\n\ntriage-inbox"));
+    let empty = super::request("m", "t", &[], &[]);
+    assert!(empty.contains("(none listed)") && empty.contains("(none)"));
+}
+
+#[test]
+fn a_summary_is_the_first_sentence_cut_short() {
+    assert_eq!(summary("Read a page. Then more."), "Read a page.");
+    assert_eq!(summary(&"a".repeat(400)).chars().count(), MAX_TOOL_CHARS);
+}
+
+#[tokio::test]
+async fn the_writer_keeps_a_row_and_a_retry_calls_no_model() {
+    let model = Arc::new(Scripted::new(|_| {
+        Some(String::from("1. Fetch.\n2. Check."))
+    }));
+    let (dir, stores, writer) = writer(&model);
+    let text = writer
+        .write("k1", FROM_GATE, "Sort my inbox.", 5)
+        .await
+        .unwrap();
+    assert_eq!(text, "1. Fetch.\n2. Check.");
+    let again = writer
+        .write("k1", FROM_GATE, "Sort my inbox.", 6)
+        .await
+        .unwrap();
+    assert_eq!(again, text);
+    assert_eq!(model.seen.lock().unwrap().len(), 1);
+    let seen = model.seen.lock().unwrap()[0].clone();
+    assert!(
+        seen.contains("## Read the task"),
+        "the metaskill is in the request"
+    );
+    assert!(seen.contains("triage-inbox") && seen.contains("web_fetch"));
+    let rows = stores.task_skills(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source, FROM_GATE);
+    assert_eq!(rows[0].model, "vetter-1");
+    assert_eq!(rows[0].cost_usd_micros, Some(12));
+    assert_eq!(rows[0].outcome, None);
+    let shipped = crate::metaskill::load(dir.path()).unwrap();
+    assert_eq!(rows[0].metaskill, shipped.digest);
+}
+
+#[tokio::test]
+async fn a_failed_or_blank_answer_keeps_no_row() {
+    let down = Arc::new(Scripted::new(|_| None));
+    let (_dir, stores, writer) = writer(&down);
+    assert!(writer.write("k", FROM_GATE, "t", 1).await.is_err());
+    let blank = Arc::new(Scripted::new(|_| Some(String::from("  "))));
+    let (_dir2, stores2, writer2) = super::tests::writer(&blank);
+    assert!(writer2.write("k", FROM_GATE, "t", 1).await.is_err());
+    assert_eq!(stores.task_skills(5).unwrap().len(), 0);
+    assert_eq!(stores2.task_skills(5).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn the_tool_answers_with_the_skill_and_is_internal() {
+    let model = Arc::new(Scripted::new(|_| Some(String::from("1. Do it."))));
+    let (_dir, stores, writer) = writer(&model);
+    let tool = tool(&writer);
+    assert_eq!(tool.name(), TOOL);
+    assert_eq!(tool.effect(), ToolEffect::Internal);
+    let answer = tool
+        .execute(json!({"task": "Sort my inbox."}), &context("c1"))
+        .await
+        .unwrap();
+    assert_eq!(answer["task_skill"], "1. Do it.");
+    assert_eq!(stores.task_skills(5).unwrap()[0].source, FROM_TOOL);
+    let refused = tool
+        .execute(json!({"task": " "}), &context("c2"))
+        .await
+        .unwrap_err();
+    assert!(refused.message().contains("`task`"), "{refused}");
+}
+
+#[test]
+fn the_listing_leaves_the_writer_out() {
+    let model = Arc::new(Scripted::new(|_| None));
+    let (_dir, _stores, writer) = writer(&model);
+    let tools = vec![tool(&writer)];
+    assert_eq!(listed(&tools), Vec::<(String, String)>::new());
+}

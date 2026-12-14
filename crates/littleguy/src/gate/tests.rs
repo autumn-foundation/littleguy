@@ -141,7 +141,7 @@ async fn the_route_names_the_pieces_that_pass_coarse_to_fine() {
     let config = config(GateBackend::Words);
     // Asks: need skill, need tool, group physics, then the three pieces.
     let gate = Fixed::Scores(vec![900, 900, 900, 950, 100, 700]);
-    let routed = route(&gate, &config, "fit the waveforms", pieces()).await;
+    let routed = route(&gate, &config, "fit the waveforms", pieces(), false).await;
     let line = routed.line.clone().unwrap();
     assert!(line.starts_with(GATE_MARK));
     assert!(line.contains("`surrogate`") && line.contains("`gmail`"));
@@ -151,7 +151,7 @@ async fn the_route_names_the_pieces_that_pass_coarse_to_fine() {
     assert!(routed.fingerprint.starts_with("fixed/fixed-1/t500/m4/a0/"));
     // A closed physics group drops the surrogate.
     let closed = Fixed::Scores(vec![900, 900, 100, 950, 100, 700]);
-    let routed = route(&closed, &config, "x", pieces()).await;
+    let routed = route(&closed, &config, "x", pieces(), false).await;
     assert_eq!(routed.named, [2]);
 }
 
@@ -159,17 +159,56 @@ async fn the_route_names_the_pieces_that_pass_coarse_to_fine() {
 async fn a_failed_late_or_odd_gate_names_nothing() {
     let config = config(GateBackend::Words);
     for gate in [Fixed::Fail, Fixed::Slow, Fixed::Scores(vec![1000])] {
-        let routed = route(&gate, &config, "x", pieces()).await;
+        let routed = route(&gate, &config, "x", pieces(), false).await;
         assert_eq!(routed, Routed::none());
     }
-    let routed = route(&Fixed::Fail, &config, "x", Vec::new()).await;
+    let routed = route(&Fixed::Fail, &config, "x", Vec::new(), false).await;
     assert_eq!(routed.fingerprint, NO_GATE);
+}
+
+#[tokio::test]
+async fn the_procedure_need_is_asked_last_and_read_alone() {
+    let config = config(GateBackend::Words);
+    // Asks: need skill, need tool, group physics, three pieces, procedure.
+    let yes = Fixed::Scores(vec![900, 900, 900, 100, 100, 100, 800]);
+    let routed = route(&yes, &config, "x", pieces(), true).await;
+    assert!(routed.procedure);
+    assert_eq!(routed.named, Vec::<usize>::new());
+    assert!(!routed.names_a_skill());
+    let no = Fixed::Scores(vec![900, 900, 900, 950, 100, 100, 200]);
+    let routed = route(&no, &config, "x", pieces(), true).await;
+    assert!(!routed.procedure);
+    assert!(routed.names_a_skill());
+    // With no piece, the procedure is still asked.
+    let alone = Fixed::Scores(vec![700]);
+    let routed = route(&alone, &config, "x", Vec::new(), true).await;
+    assert!(routed.procedure);
+    assert_eq!(routed.line, None);
+    // Not asked, it is a no.
+    let routed = route(&alone, &config, "x", Vec::new(), false).await;
+    assert_eq!(routed, Routed::none());
+}
+
+#[tokio::test]
+async fn the_words_gate_never_asks_for_a_procedure() {
+    let config = config(GateBackend::Words);
+    let routed = route(&gate::WordsGate, &config, "triage my inbox", pieces(), true).await;
+    assert!(!routed.procedure);
+    let routed = route(&gate::WordsGate, &config, "hello", Vec::new(), true).await;
+    assert_eq!(routed, Routed::none());
 }
 
 #[tokio::test]
 async fn the_words_gate_routes_with_no_network() {
     let config = config(GateBackend::Words);
-    let routed = route(&gate::WordsGate, &config, "triage my inbox", pieces()).await;
+    let routed = route(
+        &gate::WordsGate,
+        &config,
+        "triage my inbox",
+        pieces(),
+        false,
+    )
+    .await;
     assert_eq!(routed.named, [1]);
     assert!(routed.fingerprint.starts_with("words/words/"));
 }
@@ -254,7 +293,7 @@ fn the_op_ends_at_the_next_user_message() {
 async fn each_named_or_loaded_piece_is_one_row() {
     let config = config(GateBackend::Words);
     let gate = Fixed::Scores(vec![900, 900, 900, 950, 100, 700]);
-    let routed = route(&gate, &config, "x", pieces()).await;
+    let routed = route(&gate, &config, "x", pieces(), false).await;
     let loaded = vec![
         (Kind::Skill, String::from("surrogate")),
         (Kind::Skill, String::from("triage-inbox")),

@@ -59,6 +59,18 @@ pub(super) struct Kit {
     /// `a-skill-is-vetted-for-its-use`).
     #[cfg(feature = "skills")]
     pub(super) vet: Arc<dyn AgentModel>,
+    /// The model that writes task skills (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub(super) writer_model: Arc<dyn AgentModel>,
+    /// The writer of task skills, with `[skills] mode = "metaskill"`. Each
+    /// assembly sets it.
+    #[cfg(feature = "skills")]
+    pub(super) task_writer: Option<crate::task_skill::Writer>,
+    /// The block of the task skill of the message that the daemon sends
+    /// next, under the gate line. The send takes it.
+    #[cfg(all(feature = "skills", feature = "gate"))]
+    pub(super) task_block: Option<String>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The tools of the MCP servers, started at start.
@@ -287,6 +299,16 @@ impl Kit {
         ));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
+        // The writer of task skills lists every other tool (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        let tools = {
+            let tools = tools.with(self.task_skill_tool(config)?);
+            if let Some(writer) = &self.task_writer {
+                writer.set_tools(crate::task_skill::listed(tools.all()));
+            }
+            tools
+        };
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
@@ -303,6 +325,31 @@ impl Kit {
     fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
         (config.skills.catalog_on() && config.refine.is_some())
             .then(|| crate::skill_catalog::tool(&self.skills_dir))
+    }
+
+    /// The writer of task skills with `[skills] mode = "metaskill"`, and
+    /// `write_task_skill` when no gate can ask whether a message is a task
+    /// with steps (ADR `a-metaskill-writes-the-skill`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "skills")]
+    fn task_skill_tool(
+        &mut self,
+        config: &Config,
+    ) -> Result<Option<Arc<dyn autumn_harvest_agent::Tool>>> {
+        self.task_writer = None;
+        if config.skills.mode != littleguy_core::config::SkillMode::Metaskill {
+            return Ok(None);
+        }
+        let writer = crate::task_skill::Writer::new(
+            Arc::clone(&self.writer_model),
+            self.stores()?,
+            self.skills_dir.clone(),
+        );
+        self.task_writer = Some(writer.clone());
+        Ok((!gate_asks_procedure(config, &self.keys)).then(|| crate::task_skill::tool(&writer)))
     }
 
     /// Shares with the skill tools the consolidation of `config` and the
@@ -875,6 +922,24 @@ impl Kit {
             refine,
         })
     }
+}
+
+/// Whether the gate of `config` asks whether a message is a task with
+/// steps. Only a gate that asks coarse questions does (ADR
+/// `a-metaskill-writes-the-skill`).
+#[cfg(all(feature = "skills", feature = "gate"))]
+fn gate_asks_procedure(config: &Config, keys: &crate::house_keys::HouseKeys) -> bool {
+    config
+        .gate
+        .as_ref()
+        .and_then(|gate| crate::gate::build(gate, |name| keys.get(name)))
+        .is_some_and(|gate| gate.coarse())
+}
+
+/// A build with no gate asks nothing.
+#[cfg(all(feature = "skills", not(feature = "gate")))]
+const fn gate_asks_procedure(_config: &Config, _keys: &crate::house_keys::HouseKeys) -> bool {
+    false
 }
 
 /// A context gate and the name and summary of each catalog tool.

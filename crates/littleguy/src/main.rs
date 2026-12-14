@@ -147,6 +147,8 @@ mod stamp;
 mod steady_window;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
+#[cfg(feature = "skills")]
+mod task_skill;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]

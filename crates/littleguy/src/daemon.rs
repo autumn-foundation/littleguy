@@ -1129,6 +1129,10 @@ pub struct Extras {
     /// `a-skill-is-vetted-for-its-use`).
     #[cfg(feature = "skills")]
     pub vet: Option<Arc<dyn AgentModel>>,
+    /// The model that writes task skills. `None` takes the model of the
+    /// assistant (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub writer: Option<Arc<dyn AgentModel>>,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1382,6 +1386,12 @@ impl Daemon {
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "skills")]
             vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            writer_model: extras.writer.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            task_writer: None,
+            #[cfg(all(feature = "skills", feature = "gate"))]
+            task_block: None,
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -2085,11 +2095,21 @@ impl Daemon {
         // The gate line of `route_gate` goes under the clock line (ADR
         // `a-gate-picks-the-context`). A send takes it, so it names the
         // context of one message only.
-        #[cfg(feature = "gate")]
-        let headed = self.kit.gate_line.take().map_or_else(
+        // The block of a task skill goes under the gate line (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(all(feature = "gate", feature = "skills"))]
+        let body = self.kit.task_block.take().map_or_else(
             || inbound.text.clone(),
-            |line| format!("{line}\n{}", inbound.text),
+            |block| format!("{block}\n{}", inbound.text),
         );
+        #[cfg(all(feature = "gate", not(feature = "skills")))]
+        let body = inbound.text.clone();
+        #[cfg(feature = "gate")]
+        let headed = self
+            .kit
+            .gate_line
+            .take()
+            .map_or_else(|| body.clone(), |line| format!("{line}\n{body}"));
         #[cfg(not(feature = "gate"))]
         let headed = inbound.text.clone();
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
@@ -2152,11 +2172,28 @@ impl Daemon {
 
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
+    async fn handle_op(
+        &mut self,
+        inbound: &Inbound,
+        reply_to: &str,
+        held: bool,
+    ) -> Result<Response> {
+        // Each task skill that the op writes gets its outcome (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        let mark = self.task_skill_mark();
+        let response = self.op_steps(inbound, reply_to, held).await;
+        #[cfg(feature = "skills")]
+        self.settle_task_skills(mark, &response);
+        response
+    }
+
+    /// The steps of [`Self::handle_op`].
     #[expect(
         clippy::too_many_lines,
         reason = "the op runs its steps in one order: route, send, drive, settle, record"
     )]
-    async fn handle_op(
+    async fn op_steps(
         &mut self,
         inbound: &Inbound,
         reply_to: &str,
@@ -4878,6 +4915,8 @@ mod history;
 mod lately;
 pub mod live;
 mod one_shot;
+#[cfg(feature = "skills")]
+mod task_skills;
 pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
@@ -7284,6 +7323,7 @@ mod tests {
                 "route",
                 "job",
                 "jobs",
+                "task_skill",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -11087,6 +11127,8 @@ mod tests {
     mod scripts;
     #[cfg(feature = "skills")]
     mod skill_evals;
+    #[cfg(feature = "skills")]
+    mod task_skills;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

@@ -26,6 +26,16 @@ pub const FLAG: &str = "flag";
 /// added, unless its draft still waits.
 pub const MAX_VETS: i64 = 1_000;
 
+/// The text that a skill or a script keeps now, as a vet names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptText<'a> {
+    /// The digest of its declared use and its text.
+    pub digest: &'a str,
+    /// The accepted draft that the text came from, when the store records
+    /// it. A script records it. A skill and an add do not.
+    pub draft: Option<i64>,
+}
+
 /// A vet to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewVet<'a> {
@@ -114,6 +124,25 @@ fn vet_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vet> {
     })
 }
 
+/// A text that the owner or zerg added, which waits for its vet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedVet {
+    /// Its number.
+    pub id: i64,
+    /// [`SKILL`] or [`SCRIPT`].
+    pub subject: String,
+    /// The name of the skill or the script.
+    pub name: String,
+    /// The declared use.
+    pub declared_use: String,
+    /// The text to vet.
+    pub text: String,
+}
+
+/// The most texts that wait for a vet. An add past it drops the oldest,
+/// which an owner can vet again later.
+pub const MAX_QUEUED: i64 = 100;
+
 /// A count as an SQLite integer.
 fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -154,7 +183,9 @@ impl SqliteStores {
                 "DELETE FROM skill_vets WHERE id <= (SELECT id FROM skill_vets \
                  ORDER BY id DESC LIMIT 1 OFFSET ?1) \
                  AND NOT EXISTS (SELECT 1 FROM skill_drafts d WHERE d.id = skill_vets.draft \
-                   AND skill_vets.subject = 'skill' AND d.status IN ('draft', 'no_gain'))",
+                   AND skill_vets.subject = 'skill' AND d.status IN ('draft', 'no_gain')) \
+                 AND NOT EXISTS (SELECT 1 FROM script_drafts s WHERE s.id = skill_vets.draft \
+                   AND skill_vets.subject = 'script' AND s.status = 'draft')",
                 params![MAX_VETS],
             )?;
             Ok(id)
@@ -179,6 +210,153 @@ impl SqliteStores {
                 )
                 .optional()?)
         })
+    }
+
+    /// The vet of the kept text `kept` of the skill or script `name` of
+    /// `subject`. A kept text that came from a known draft takes the vet
+    /// of that draft. Any other kept text takes the newest vet of its own
+    /// digest, from an add or an accepted draft. A vet of other text is
+    /// never a vet of the kept text, however new it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_vet(
+        &self,
+        subject: &str,
+        name: &str,
+        kept: &KeptText<'_>,
+    ) -> Result<Option<Vet>, AgentError> {
+        self.read(|conn| {
+            if let Some(draft) = kept.draft {
+                return Ok(conn
+                    .query_row(
+                        &format!(
+                            "SELECT {COLUMNS} FROM skill_vets WHERE subject = ?1 AND name = ?2 \
+                             AND draft = ?3 ORDER BY id DESC LIMIT 1"
+                        ),
+                        params![subject, name, draft],
+                        vet_of,
+                    )
+                    .optional()?);
+            }
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM skill_vets v WHERE subject = ?1 AND name = ?2 \
+                         AND digest = ?3 AND (draft IS NULL \
+                           OR (subject = 'skill' AND EXISTS (SELECT 1 FROM skill_drafts d \
+                             WHERE d.id = v.draft AND d.status = 'accepted')) \
+                           OR (subject = 'script' AND EXISTS (SELECT 1 FROM script_drafts s \
+                             WHERE s.id = v.draft AND s.status = 'accepted'))) \
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![subject, name, kept.digest],
+                    vet_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// The newest vet of an accepted skill draft `name`. A kept skill that
+    /// the assistant wrote takes it when no vet holds its digest, since an
+    /// accept fills the script docs of its body (ADR
+    /// `skills-consolidate-before-accept`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_vet(&self, name: &str) -> Result<Option<Vet>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {COLUMNS} FROM skill_vets v WHERE subject = ?1 AND name = ?2 \
+                         AND EXISTS (SELECT 1 FROM skill_drafts d \
+                           WHERE d.id = v.draft AND d.status = 'accepted') \
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![SKILL, name],
+                    vet_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Puts a text that the owner or zerg added in the vet queue. The vet
+    /// never refuses it. It only keeps a verdict to show. A newer text of
+    /// the same name replaces a queued one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn queue_vet(
+        &self,
+        subject: &str,
+        name: &str,
+        declared_use: &str,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "DELETE FROM vet_queue WHERE subject = ?1 AND name = ?2",
+                params![subject, name],
+            )?;
+            tx.execute(
+                "INSERT INTO vet_queue (subject, name, use_text, text, queued_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![subject, name, declared_use, text, now_ms],
+            )?;
+            tx.execute(
+                "DELETE FROM vet_queue WHERE id <= (SELECT id FROM vet_queue \
+                 ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+                params![MAX_QUEUED],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The oldest text that waits for its vet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn next_queued_vet(&self) -> Result<Option<QueuedVet>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, subject, name, use_text, text FROM vet_queue \
+                     ORDER BY id LIMIT 1",
+                    [],
+                    |row| {
+                        Ok(QueuedVet {
+                            id: row.get(0)?,
+                            subject: row.get(1)?,
+                            name: row.get(2)?,
+                            declared_use: row.get(3)?,
+                            text: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Keeps the vet of the queued text `id`, then takes the text out of
+    /// the queue. A stop between the two vets the text once more. Returns
+    /// the number of the vet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn finish_queued_vet(&self, id: i64, vet: &NewVet<'_>) -> Result<i64, AgentError> {
+        let kept = self.add_vet(vet)?;
+        self.write(|tx| {
+            tx.execute("DELETE FROM vet_queue WHERE id = ?1", params![id])?;
+            Ok(())
+        })?;
+        Ok(kept)
     }
 
     /// Records what the owner did after the vet `id`: `cleared` or

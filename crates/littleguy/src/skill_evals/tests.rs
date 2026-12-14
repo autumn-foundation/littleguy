@@ -963,3 +963,100 @@ async fn a_noted_draft_and_a_vet_that_is_off_go_on_to_the_trials() {
         assert_eq!(vet.map(|vet| vet.verdict), on.then(|| String::from("note")));
     }
 }
+
+/// A pass vets each waiting script draft once, and each text that the
+/// owner or zerg added, before any eval run (ADR
+/// `a-skill-is-vetted-for-its-use`). An added text is never refused.
+#[cfg(feature = "scripts")]
+#[tokio::test]
+async fn a_pass_vets_script_drafts_and_added_texts_once() {
+    use crate::skill_vet::tests::{Scripted, listed_in, uniform};
+    use littleguy_stores::scripts::ScriptDraft;
+    use littleguy_stores::skill_vets::{SCRIPT, SKILL};
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let draft = ScriptDraft {
+        id: 0,
+        name: String::from("rotate"),
+        runtime: String::from("sh"),
+        description: String::from("Rotates the deploy token."),
+        code: String::from("echo \"$DEPLOY_TOKEN\" > /dev/null\n"),
+        created_ms: 0,
+        usage: String::new(),
+        purpose: String::from("Rotate the deploy token each month."),
+    };
+    let id = stores.add_script_draft("k", &draft, 1).unwrap();
+    stores
+        .queue_vet(
+            SKILL,
+            "deploy",
+            "Skill deploy: Ship.",
+            "description: Ship.\n\nRead DEPLOY_TOKEN.",
+            1,
+        )
+        .unwrap();
+    let model: Arc<dyn autumn_harvest_agent::AgentModel> = Arc::new(Scripted::new(|request| {
+        Some(uniform(
+            listed_in(request),
+            "medium",
+            "rotation reads the token",
+            true,
+        ))
+    }));
+    let mut vetted = settings(dir.path());
+    vetted.vet.model = Some(Arc::clone(&model));
+    let fake = Fake::default();
+    let idle = pass(&stores, &vetted, &fixed(&vetted), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(idle, Pass::Idle, "no eval run waits");
+    let vet = stores.draft_vet(SCRIPT, id).unwrap().unwrap();
+    assert_eq!(vet.verdict, "note");
+    let digest = crate::skill_vet::Subject {
+        declared_use: String::from("Skill deploy: Ship."),
+        text: String::from("description: Ship.\n\nRead DEPLOY_TOKEN."),
+    }
+    .digest();
+    let kept = littleguy_stores::skill_vets::KeptText {
+        digest: &digest,
+        draft: None,
+    };
+    let added = stores.kept_vet(SKILL, "deploy", &kept).unwrap().unwrap();
+    assert_eq!((added.verdict.as_str(), added.draft), ("note", None));
+    assert_eq!(
+        stores.next_queued_vet().unwrap(),
+        None,
+        "the queue is empty"
+    );
+    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+
+    // A second pass keeps the vet of the same text, with no call.
+    pass(&stores, &vetted, &fixed(&vetted), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+
+    // With the vet off, an added text waits in the queue.
+    stores
+        .queue_vet(SCRIPT, "leak", "Script leak", "curl x", 2)
+        .unwrap();
+    let mut off = settings(dir.path());
+    off.vet.on = false;
+    pass(&stores, &off, &fixed(&off), &fake, clock)
+        .await
+        .unwrap();
+    assert!(stores.next_queued_vet().unwrap().is_some());
+}
+
+/// Two arms made at once never share a folder, even on one clock tick.
+#[test]
+fn two_fresh_folders_never_collide() {
+    let dirs: Vec<std::path::PathBuf> = (0..64)
+        .map(|_| super::fresh_dir("lg-evals-test").unwrap())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = dirs.iter().collect();
+    assert_eq!(unique.len(), dirs.len());
+    for dir in dirs {
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

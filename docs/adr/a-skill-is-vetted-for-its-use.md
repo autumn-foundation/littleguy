@@ -160,8 +160,9 @@ Steps 1 and 2, for skill drafts (2026-12-13):
 
 - `littleguy_core::sensitive_ops` lists the operations by rule, each kind
   at most once per line. The catalog sinks are `send_mail`, `reply_to`,
-  `send_route` and `web_fetch` (sends out), and `propose_skill` and
-  `propose_script` (changes the agent). The fixtures are in
+  `send_route` and `web_fetch` (sends out), `run_code` and `start_job`
+  (runs code), and `propose_skill` and `propose_script` (changes the
+  agent). The fixtures are in
   `crates/littleguy-core/tests/fixtures/vet`.
 - `littleguy_core::vet_verdict` is the kernel. `formal/verus/src/vet_verdict.rs`
   proves that a committed high, an unjustified answer and a failed call each
@@ -180,8 +181,36 @@ Steps 1 and 2, for skill drafts (2026-12-13):
   a note labels it `declined`. Step 3 shows the two rates.
 - `[skills.vet]` has `on` (default true) and `model` (default the model of
   the assistant). Each call is a spend row `<model> (skill vet)`. Schema 25
-  adds `skill_vets`.
+  adds `skill_vets`. The daemon builds the vet client at start, so a new
+  `model` waits for a restart, as `[research] judge` does.
 
-Left for the next steps: `purpose` on script drafts and their vet, the vet of
-`add_skill` and `add_script`, the two rates, the chain check and
+Step 2 for scripts and adds (2026-12-13):
+
+- `propose_script` requires `purpose`, one sentence on the task that the
+  script serves. Schema 26 adds `script_drafts.purpose`. The digest of a
+  draft covers it, and the Scripts tab shows it.
+- The use of a script is its purpose and its description. Its text is its
+  code, so a line names a line of the code.
+- The eval task vets each waiting script draft that has no vet of its
+  current text, at the start of each pass. Scripts have no evals, so this
+  is the only work of a pass for them.
+- The council takes a script draft only after a vet of its current text that
+  does not flag, when the vet is on. The pass records the verdict on the
+  draft (`script_drafts.vet_verdict`) only while the draft holds the text
+  that it vetted, and a revision clears it. A flagged script draft counts for the
+  owner. Its plain Accept is hidden, and the only accept is the form that
+  names each flag (`AcceptScript.clear_flags`). `lg script accept` asks for
+  `accept flagged`.
+- An `add_skill` or an `add_script` of the owner or zerg goes into the
+  `vet_queue` table with its use and its text. The next pass vets it and
+  keeps the vet with no draft. It is never refused. The Skills and Scripts
+  tabs show the vet of each kept text, with no accept form. A script from
+  a draft shows the vet of that draft, as its row names the draft. Any
+  other kept text shows the newest vet of its own digest. A skill of the
+  assistant falls back to the vet of its accepted draft, since an accept
+  fills its script docs. A newer vet of other text never hides it: not a
+  waiting or declined revision, and not an add that a later accept
+  replaced. A kept text with no vet of its own shows none.
+
+Left for the next steps: the two rates, the chain check and
 `lg skills vet --all --dry-run`.

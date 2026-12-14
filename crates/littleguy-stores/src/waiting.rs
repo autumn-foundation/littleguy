@@ -25,6 +25,10 @@ pub struct CouncilKinds {
     pub scripts: bool,
     /// Goals from a run that read outside text, too.
     pub tainted_goals: bool,
+    /// Whether a script draft waits for its vet: the council then takes
+    /// it only after a vet of its current text that does not flag (ADR
+    /// `a-skill-is-vetted-for-its-use`). A revision clears the vet.
+    pub vetted_scripts: bool,
 }
 
 /// What waits for the owner.
@@ -80,20 +84,21 @@ impl Waiting {
 
 /// The drafts of `table` and `kind` that wait for the owner. With `council`,
 /// a draft with no mark or a clean undecided one is the council's.
-fn drafts(
+/// The script drafts that wait for the owner. With `vetted`, a draft
+/// whose current text the vet flagged waits for the owner, since the
+/// council never takes it (ADR `a-skill-is-vetted-for-its-use`).
+fn script_drafts(
     conn: &rusqlite::Connection,
-    table: &str,
-    kind: &str,
     council: bool,
+    vetted: bool,
 ) -> rusqlite::Result<u32> {
     conn.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM {table} d \
-             LEFT JOIN council_marks m ON m.kind = ?1 AND m.item = d.id \
-             WHERE d.status = 'draft' \
-             AND NOT (?2 AND (m.item IS NULL OR (m.tainted = 0 AND m.decided = 0)))"
-        ),
-        params![kind, council],
+        "SELECT COUNT(*) FROM script_drafts d \
+         LEFT JOIN council_marks m ON m.kind = 'script' AND m.item = d.id \
+         WHERE d.status = 'draft' \
+         AND NOT (?1 AND (m.item IS NULL OR (m.tainted = 0 AND m.decided = 0)) \
+           AND NOT (?2 AND COALESCE(d.vet_verdict, '') = 'flag'))",
+        params![council, vetted],
         |row| row.get(0),
     )
 }
@@ -195,7 +200,7 @@ impl SqliteStores {
                 approvals,
                 goals,
                 skills: skill_drafts(conn, council.skills)?,
-                scripts: drafts(conn, "script_drafts", "script", council.scripts)?,
+                scripts: script_drafts(conn, council.scripts, council.vetted_scripts)?,
                 patches,
                 prompts: prompt_alert(conn)?,
                 memory,
@@ -248,6 +253,7 @@ mod tests {
             skills: true,
             scripts: true,
             tainted_goals: true,
+            vetted_scripts: false,
         };
         assert_eq!(stores.waiting(all).unwrap().memory, 1);
         stores
@@ -319,6 +325,7 @@ mod tests {
             skills: true,
             scripts: true,
             tainted_goals: false,
+            vetted_scripts: false,
         };
         // The draft measures, so it waits for nobody yet.
         assert_eq!(stores.waiting(none).unwrap().skills, 0);

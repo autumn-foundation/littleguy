@@ -741,17 +741,20 @@ impl Drop for Place {
 }
 
 /// Makes a new folder in `base` that only this user can open, named for
-/// this process and the clock. It never takes a folder that exists.
+/// this process, the clock and a count. It never takes a folder that
+/// exists. The count keeps two folders of one clock tick apart.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder cannot be made.
 pub fn fresh_dir(base: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let dir = base.join(format!("lg-run-{}-{nanos}", std::process::id()));
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = base.join(format!("lg-run-{}-{nanos}-{made}", std::process::id()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)

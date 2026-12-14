@@ -53,10 +53,15 @@ jobs:
         run: cargo xtask test
 
   features:
-    name: Feature matrix
+    name: Feature matrix (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    # Each crate builds once per feature set, so this job is the longest.
+    # Each crate builds once per feature set. One job took the whole
+    # matrix to its time limit, so three jobs take a third each.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -64,11 +69,12 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: The feature table matches the manifests
+        if: matrix.shard == 1
         run: cargo xtask feature-docs
       - name: Allow user namespaces, for the private files of the sandbox (ADR 0064)
         run: cargo xtask runner allow-userns
       - name: Clippy and tests on each feature set
-        run: cargo xtask features
+        run: cargo xtask features --shard ${{ matrix.shard }}/3
 
   coverage:
     name: Coverage (85% lines)

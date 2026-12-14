@@ -52,7 +52,7 @@ enum Command {
     Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
-    Features,
+    Features(FeaturesArgs),
     /// Check that `docs/features.md` matches the manifests.
     FeatureDocs(FeatureDocsArgs),
     /// Check that `docs/config/lg-config.schema.json` matches the config
@@ -109,6 +109,15 @@ enum Runner {
     /// Let an unprivileged process make a user namespace, for the private
     /// files of the sandbox (ADR 0064).
     AllowUserns,
+}
+
+/// Arguments of `cargo xtask features`.
+#[derive(Debug, Args)]
+struct FeaturesArgs {
+    /// Run only part K of N of the jobs, such as `2/3`. CI runs each part
+    /// in a job of its own. With no shard, every job runs.
+    #[arg(long, default_value = "1/1")]
+    shard: features::Shard,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -229,7 +238,18 @@ const fn dist_args() -> [&'static str; 11] {
 /// it runs it (zerg ADR 0009).
 fn dist() -> Result<()> {
     let root = repo_root();
-    cargo(&dist_args())?;
+    // The binary names its commit on each span, so the index of an owner
+    // finds the code that ran (zerg ADR `runtime-in-the-index`).
+    let revision = sh::cmd("git")
+        .args(["rev-parse", "HEAD"])
+        .dir(&root)
+        .output()?;
+    sh::cargo()
+        .args(dist_args())
+        .dir(&root)
+        .env("LG_GIT_REVISION", revision.trim())
+        .echo()
+        .run()?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
     let name = dist_name();
@@ -357,7 +377,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
         Command::Mirror => mirror::check(&repo_root()),
-        Command::Features => features::check(&repo_root()),
+        Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),

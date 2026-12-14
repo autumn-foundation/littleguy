@@ -71,6 +71,7 @@ impl Bench {
                 "propose_script",
                 json!({
                     "name": name,
+                    "purpose": "Serve a test.",
                     "runtime": "sh",
                     "description": "Print each argument on a line.",
                     "code": code,
@@ -170,7 +171,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
         let error = bench
             .call(
                 "propose_script",
-                json!({"name": name, "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
+                json!({"name": name, "purpose": "Serve a test.", "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
                 name,
             )
             .await
@@ -209,6 +210,7 @@ async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
     };
     let draft = json!({
         "name": "echo-args",
+        "purpose": "Serve a test.",
         "runtime": "sh",
         "description": "Print each argument on a line.",
         "code": "echo two\n",
@@ -255,11 +257,11 @@ async fn acceptance_needs_the_digest_that_the_owner_read() {
 #[tokio::test]
 async fn a_draft_must_declare_a_valid_usage() {
     let bench = Bench::new(false);
-    let draft = |usage: Value| json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
+    let draft = |usage: Value| json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
     let missing = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x"}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": "x"}),
             "u1",
         )
         .await
@@ -307,7 +309,7 @@ async fn a_call_that_does_not_fit_the_usage_never_runs() {
     let answer = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
             "p1",
         )
         .await
@@ -726,6 +728,7 @@ fn the_digest_covers_every_field_and_their_bounds() {
         code: code.to_owned(),
         created_ms: 0,
         usage: String::new(),
+        purpose: String::new(),
     };
     assert_eq!(digest(&draft("a", "b")), digest(&draft("a", "b")));
     assert_ne!(digest(&draft("a", "b")), digest(&draft("a", "c")));
@@ -739,6 +742,15 @@ fn the_digest_covers_every_field_and_their_bounds() {
         digest(&declared),
         digest(&draft("a", "b")),
         "the usage counts"
+    );
+    let purposed = ScriptDraft {
+        purpose: String::from("List the biggest files."),
+        ..draft("a", "b")
+    };
+    assert_ne!(
+        digest(&purposed),
+        digest(&draft("a", "b")),
+        "the purpose counts"
     );
 }
 
@@ -934,7 +946,7 @@ async fn the_skills_that_mark_a_script_get_its_section() {
     let answer = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
             "p1",
         )
         .await

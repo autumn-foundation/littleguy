@@ -1924,7 +1924,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2096,7 +2096,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");

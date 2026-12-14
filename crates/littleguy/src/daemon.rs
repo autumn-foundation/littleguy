@@ -3157,7 +3157,14 @@ impl Daemon {
         #[cfg(feature = "council")]
         let kinds = self.kit.config.council.as_ref().map_or_else(
             littleguy_stores::waiting::CouncilKinds::default,
-            |council| council::kinds(council, self.skills_dir().is_some(), self.has_scripts()),
+            |council| {
+                council::kinds(
+                    council,
+                    self.skills_dir().is_some(),
+                    self.has_scripts(),
+                    self.vets_scripts(),
+                )
+            },
         );
         #[cfg(not(feature = "council"))]
         let kinds = littleguy_stores::waiting::CouncilKinds::default();
@@ -10718,6 +10725,39 @@ mod tests {
         ));
     }
 
+    /// Keeps the vet `verdict` of the queued text `queued`, as a pass
+    /// would.
+    #[cfg(feature = "skills")]
+    fn finish_vet(
+        stores: &littleguy_stores::SqliteStores,
+        queued: &littleguy_stores::skill_vets::QueuedVet,
+        verdict: &str,
+    ) {
+        let digest = crate::skill_vet::Subject {
+            declared_use: queued.declared_use.clone(),
+            text: queued.text.clone(),
+        }
+        .digest();
+        stores
+            .finish_queued_vet(
+                queued.id,
+                &littleguy_stores::skill_vets::NewVet {
+                    subject: &queued.subject,
+                    name: &queued.name,
+                    draft: None,
+                    digest: &digest,
+                    verdict,
+                    ops: "[]",
+                    note: None,
+                    prompt: crate::skill_vet::PROMPT,
+                    model: "m",
+                    usage: None,
+                    at_ms: 1,
+                },
+            )
+            .unwrap();
+    }
+
     /// ADR 0067: the owner adds a skill through the socket. It is live at
     /// once, a name that a skill has needs `replace`, and only the owner
     /// may.
@@ -10751,14 +10791,40 @@ mod tests {
             daemon.handle_request(UID + 1, add("1. Build.", false)).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
-        let Response::Skills { skills, .. } =
-            daemon.handle_request(UID, add("1. Build.", false)).await
+        // A web form sends CRLF line ends and stray space.
+        let Response::Skills { skills, .. } = daemon
+            .handle_request(UID, add("\r\n1. Build.\r\n2. Test.\r\n  ", false))
+            .await
         else {
             panic!("the add failed");
         };
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].author.as_deref(), Some("owner"));
-        assert_eq!(skills[0].body, "1. Build.");
+        assert_eq!(skills[0].body, "1. Build.\n2. Test.");
+        // The add waits for its vet, which never refuses it (ADR
+        // `a-skill-is-vetted-for-its-use`).
+        let queued = daemon
+            .kit
+            .stores
+            .as_ref()
+            .and_then(|stores| stores.next_queued_vet().unwrap())
+            .expect("the add is queued for its vet");
+        assert_eq!(
+            (queued.subject.as_str(), queued.name.as_str()),
+            ("skill", "deploy")
+        );
+        assert!(queued.text.ends_with("1. Build.\n2. Test."));
+        // The vet of the queued text is the vet of the listed skill.
+        finish_vet(daemon.kit.stores.as_ref().unwrap(), &queued, "flag");
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(
+            skills[0].vet.as_ref().map(|vet| vet.verdict.as_str()),
+            Some("flag"),
+            "the listing finds the vet of the normalized text"
+        );
         // The add syncs the overlay, so no tick is needed.
         let recall = daemon.handle_request(UID, request("a-1", "recall")).await;
         assert!(reply_text(&recall).contains("`deploy`: Ship the site."));

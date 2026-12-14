@@ -391,6 +391,7 @@ mod tests {
             code: "import os\nprint(sorted(os.listdir()))".into(),
             created_ms: 1,
             usage: String::new(),
+            purpose: String::new(),
         };
         let id = record.add_script_draft("k1", &draft, 1).unwrap();
         let script = Script {

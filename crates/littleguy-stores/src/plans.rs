@@ -522,30 +522,22 @@ impl SqliteStores {
     /// The active and proposed goals, the open ideas and the newest
     /// answered ones, each with its newest notes.
     ///
+    /// The read runs five statements, however many goals and ideas it
+    /// lists: the goals, the open ideas, the answered ideas, then the notes
+    /// of all the goals and the notes of all the ideas (ADR
+    /// `sql-profiling`).
+    ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn plans(&self) -> Result<Plans, AgentError> {
         self.read(|conn| {
-            let notes = |table: &str, column: &str, owner: i64| -> rusqlite::Result<Vec<Note>> {
-                let mut statement = conn.prepare(&format!(
-                    "SELECT at_ms, text FROM (SELECT id, at_ms, text FROM {table} \
-                     WHERE {column} = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id"
-                ))?;
-                let rows = statement.query_map(params![owner, LISTED_NOTES], |row| {
-                    Ok(Note {
-                        at_ms: row.get(0)?,
-                        text: row.get(1)?,
-                    })
-                })?;
-                rows.collect()
-            };
             let mut statement = conn.prepare(
                 "SELECT id, status, title, why, check_every_secs, next_check_ms, idea, \
                  created_ms FROM goals WHERE status IN ('active', 'proposed') \
                  ORDER BY status = 'proposed', next_check_ms IS NULL, next_check_ms, id",
             )?;
-            let goals = statement
+            let mut goals = statement
                 .query_map([], |row| {
                     let status: String = row.get(1)?;
                     Ok(Goal {
@@ -560,12 +552,6 @@ impl SqliteStores {
                         notes: Vec::new(),
                     })
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|mut goal| {
-                    goal.notes = notes("goal_notes", "goal", goal.id)?;
-                    Ok(goal)
-                })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let ideas = |query: &str| -> rusqlite::Result<Vec<Idea>> {
                 let mut statement = conn.prepare(query)?;
@@ -579,24 +565,30 @@ impl SqliteStores {
                             notes: Vec::new(),
                         })
                     })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                    .into_iter()
-                    .map(|mut idea| {
-                        idea.notes = notes("idea_notes", "idea", idea.id)?;
-                        Ok(idea)
-                    })
                     .collect()
             };
-            let open = ideas(
+            let mut open = ideas(
                 "SELECT id, title, body, created_ms FROM ideas WHERE status = 'open' ORDER BY id",
             )?;
             // The closing note is the newest note of an answered idea, so
             // its time orders the list.
-            let answered = ideas(&format!(
+            let mut answered = ideas(&format!(
                 "SELECT id, title, body, created_ms FROM ideas WHERE status = 'answered' \
                  ORDER BY (SELECT MAX(id) FROM idea_notes WHERE idea = ideas.id) DESC, id DESC \
                  LIMIT {LISTED_ANSWERED}"
             ))?;
+            let mut goal_notes = newest_notes(conn, Notes::Goal, goals.iter().map(|goal| goal.id))?;
+            for goal in &mut goals {
+                goal.notes = goal_notes.remove(&goal.id).unwrap_or_default();
+            }
+            let mut idea_notes = newest_notes(
+                conn,
+                Notes::Idea,
+                open.iter().chain(&answered).map(|idea| idea.id),
+            )?;
+            for idea in open.iter_mut().chain(&mut answered) {
+                idea.notes = idea_notes.remove(&idea.id).unwrap_or_default();
+            }
             Ok(Plans {
                 goals,
                 ideas: open,
@@ -606,9 +598,133 @@ impl SqliteStores {
     }
 }
 
+/// The notes of goals, or of ideas.
+#[derive(Debug, Clone, Copy)]
+enum Notes {
+    Goal,
+    Idea,
+}
+
+/// The newest [`LISTED_NOTES`] notes of each of `owners`, oldest first, in
+/// one statement. An owner with no notes has no entry.
+///
+/// The statement walks the owners as a JSON array. For each one it finds
+/// the id of its fifth newest note, and reads its notes from that id up,
+/// through the index on the owner and the id. So it reads the notes that
+/// it answers, and no older ones.
+fn newest_notes(
+    conn: &rusqlite::Connection,
+    notes: Notes,
+    owners: impl Iterator<Item = i64>,
+) -> rusqlite::Result<std::collections::HashMap<i64, Vec<Note>>> {
+    let owners: Vec<i64> = owners.collect();
+    let mut found = std::collections::HashMap::with_capacity(owners.len());
+    if owners.is_empty() {
+        return Ok(found);
+    }
+    let (table, column) = match notes {
+        Notes::Goal => ("goal_notes", "goal"),
+        Notes::Idea => ("idea_notes", "idea"),
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT n.{column}, n.at_ms, n.text \
+         FROM json_each(?1) AS j CROSS JOIN {table} AS n \
+         WHERE n.{column} = j.value \
+         AND n.id >= coalesce((SELECT m.id FROM {table} AS m WHERE m.{column} = j.value \
+                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0) \
+         ORDER BY n.{column}, n.id"
+    ))?;
+    let array = serde_json::to_string(&owners)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let mut rows = statement.query(params![array, LISTED_NOTES])?;
+    while let Some(row) = rows.next()? {
+        found
+            .entry(row.get::<_, i64>(0)?)
+            .or_insert_with(Vec::new)
+            .push(Note {
+                at_ms: row.get(1)?,
+                text: row.get(2)?,
+            });
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read of the notes of one owner before the batched read: the
+    /// newest [`LISTED_NOTES`], oldest first.
+    fn notes_alone(conn: &rusqlite::Connection, notes: Notes, owner: i64) -> Vec<Note> {
+        let (table, column) = match notes {
+            Notes::Goal => ("goal_notes", "goal"),
+            Notes::Idea => ("idea_notes", "idea"),
+        };
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT at_ms, text FROM (SELECT id, at_ms, text FROM {table} \
+                 WHERE {column} = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id"
+            ))
+            .unwrap();
+        statement
+            .query_map(params![owner, LISTED_NOTES], |row| {
+                Ok(Note {
+                    at_ms: row.get(0)?,
+                    text: row.get(1)?,
+                })
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    proptest::proptest! {
+        /// The batched read answers, for each owner, what a read of that
+        /// owner alone answers: owners with no notes, with fewer notes than
+        /// the cap and with more, notes of owners outside the list, equal
+        /// times, and owners in any order.
+        #[test]
+        fn the_batched_notes_match_the_read_of_each_owner(
+            writes in proptest::collection::vec((0_i64..8, 0_i64..4), 0..80),
+            owners in proptest::collection::btree_set(0_i64..10, 0..10),
+            goal in proptest::bool::ANY,
+            reversed in proptest::bool::ANY,
+        ) {
+            let notes = if goal { Notes::Goal } else { Notes::Idea };
+            let (table, column) = match notes {
+                Notes::Goal => ("goal_notes", "goal"),
+                Notes::Idea => ("idea_notes", "idea"),
+            };
+            let stores = stores();
+            stores
+                .write(|tx| {
+                    for (n, (owner, at)) in writes.iter().enumerate() {
+                        tx.execute(
+                            &format!("INSERT INTO {table} ({column}, text, at_ms) VALUES (?1, ?2, ?3)"),
+                            params![owner, format!("note {n}"), at],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut owners: Vec<i64> = owners.into_iter().collect();
+            if reversed {
+                owners.reverse();
+            }
+            stores
+                .read(|conn| {
+                    let mut batched = newest_notes(conn, notes, owners.iter().copied())?;
+                    for owner in &owners {
+                        let alone = notes_alone(conn, notes, *owner);
+                        let got = batched.remove(owner).unwrap_or_default();
+                        assert_eq!(got, alone, "owner {owner}");
+                    }
+                    assert!(batched.is_empty(), "notes of owners outside the list: {batched:?}");
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 
     fn stores() -> SqliteStores {
         SqliteStores::open_in_memory().unwrap()

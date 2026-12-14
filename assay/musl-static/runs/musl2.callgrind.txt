@@ -1,0 +1,40 @@
+--------------------------------------------------------------------------------
+Profile data file '/home/user/littleguy/target/profile/daemon.callgrind.out' (creator: callgrind-3.22.0)
+--------------------------------------------------------------------------------
+I1 cache: 
+D1 cache: 
+LL cache: 
+Timerange: Basic block 0 - 340564954
+Trigger: Program termination
+Profiled target:  /tmp/assay/lg-musl-profiling --socket /home/user/littleguy/target/profile/home/lg.sock serve --model offline --config /home/user/littleguy/target/profile/home/lg.toml --db /home/user/littleguy/target/profile/home/lg.db (PID 28118, part 1)
+Events recorded:  Ir
+Events shown:     Ir
+Event sort order: Ir
+Thresholds:       99
+Include dirs:     
+User annotated:   
+Auto-annotation:  on
+
+--------------------------------------------------------------------------------
+Ir                     
+--------------------------------------------------------------------------------
+2,054,810,784 (100.0%)  PROGRAM TOTALS
+
+--------------------------------------------------------------------------------
+Ir                      file:function
+--------------------------------------------------------------------------------
+1,866,065,827 (90.81%)  /usr/local/lib/python3.13/dist-packages/ziglang/lib/libc/musl/src/thread/x86_64/clone.s:0x000000000702572d [/tmp/assay/lg-musl-profiling]
+1,866,065,727 (90.81%)  /usr/local/lib/python3.13/dist-packages/ziglang/lib/libc/musl/src/thread/pthread_create.c:start [/tmp/assay/lg-musl-profiling]
+1,865,310,060 (90.78%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/thread/unix.rs:<std::sys::thread::unix::Thread>::new::thread_start [/tmp/assay/lg-musl-profiling]
+1,865,151,720 (90.77%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/alloc/src/boxed.rs:<std::sys::thread::unix::Thread>::new::thread_start
+1,862,509,698 (90.64%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/core/src/ops/function.rs:<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0} [/tmp/assay/lg-musl-profiling]
+1,862,509,401 (90.64%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/thread/lifecycle.rs:<std::thread::lifecycle::spawn_unchecked<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+1,862,505,624 (90.64%)  /rustc/58cf8f9c35b355199727627d07ae34a4e2846d67/library/std/src/sys/backtrace.rs:std::sys::backtrace::__rust_begin_short_backtrace::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()> [/tmp/assay/lg-musl-profiling]
+1,862,501,797 (90.64%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/blocking/pool.rs:std::sys::backtrace::__rust_begin_short_backtrace::<<tokio::runtime::blocking::pool::Spawner>::spawn_thread::{closure#0}, ()>
+1,862,501,742 (90.64%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/blocking/pool.rs:<tokio::runtime::blocking::pool::Inner>::run [/tmp/assay/lg-musl-profiling]
+1,862,376,726 (90.63%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/task/raw.rs:<tokio::runtime::blocking::pool::Inner>::run
+1,844,288,614 (89.75%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/blocking/task.rs:<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}> as core::future::future::Future>::poll [/tmp/assay/lg-musl-profiling]
+1,844,287,664 (89.75%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/worker.rs:<tokio::runtime::blocking::task::BlockingTask<<tokio::runtime::scheduler::multi_thread::worker::Launch>::launch::{closure#0}> as core::future::future::Future>::poll
+1,844,287,564 (89.75%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/worker.rs:tokio::runtime::scheduler::multi_thread::worker::run [/tmp/assay/lg-musl-profiling]
+1,844,282,792 (89.75%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context/runtime.rs:tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()> [/tmp/assay/lg-musl-profiling]
+1,844,265,894 (89.75%)  /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context.rs:tokio::runtime::context::runtime::enter_runtime::<tokio::runtime::scheduler::multi_thread::worker::run::{closure#0}, ()>

@@ -2573,6 +2573,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         })
     })
     .await;
+    // A job of the host backend runs as a process group of `lg`. The
+    // daemon has stopped, so no job outlives it (ADR
+    // `jobs-run-on-the-host`).
+    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
     if let Ok(durable) = Arc::try_unwrap(durable) {
         close_durability(durable).await;

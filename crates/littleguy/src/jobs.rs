@@ -642,6 +642,7 @@ pub fn runtime(config: &littleguy_core::Config) -> anyhow::Result<Option<Arc<San
     match (&config.jobs, &config.sandbox) {
         (Some(jobs), Some(sandbox)) => Ok(Some(crate::sandbox::job_runtime(
             sandbox,
+            &config.secret_vars(),
             &jobs.limits,
             jobs.running,
         )?)),

@@ -110,7 +110,8 @@ static LIVE: Live = Live::new();
 /// Stops each call of the host backend that runs now in this process, and
 /// refuses each call after it. Each process group of a call dies, and each
 /// scratch folder goes. `lg run` calls it when it cuts a task and ends
-/// the process at once, where no drop runs.
+/// the process at once, where no drop runs. `lg serve` calls it when its
+/// daemon stops, so no job outlives the daemon.
 pub fn close() {
     LIVE.close();
 }

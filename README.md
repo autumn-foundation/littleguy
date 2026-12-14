@@ -883,9 +883,12 @@ folder, which the call removes. `outputs` are paths in `work_dir`. The
 only limit is the wall clock: a call ends when its main process exits or
 its time runs out, and each process that it left behind dies with it. The
 other `[sandbox.limits]` keys are not enforced. The host backend refuses
-`network = false`, `approve = "local"`, `files`, `read_only`, `toolchains`,
-`[scripts]` and `[jobs]`. It needs the `host-code` feature, which is on
-by default. `approve = "dangerous"` works with each backend. With another
+`network = false`, `approve = "local"`, `files`, `read_only`, `toolchains`
+and `[scripts]`. It runs `[jobs]`: a job runs in `work_dir` as a call
+does, with the job clock, so a `cargo test` longer than one call runs
+in the background, and dies when `lg serve` stops
+([ADR: Jobs run on the host](docs/adr/jobs-run-on-the-host.md)). It
+needs the `host-code` feature, which is on by default. `approve = "dangerous"` works with each backend. With another
 backend, the backend still bounds the code, but nothing asks you first.
 `lg serve` logs a warning at start for each.
 [ADR: Code runs unasked on a throwaway box](docs/adr/code-runs-unasked-on-a-throwaway-box.md)

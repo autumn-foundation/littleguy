@@ -299,7 +299,9 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
 /// It gets each toolchain of the host that `config` names, as `run_code`
-/// does.
+/// does. On the host backend, a job runs in the work folder, so a build
+/// in a checkout keeps its target folder (ADR `jobs-run-on-the-host`). It
+/// never gets the variables of `secrets`.
 ///
 /// # Errors
 ///
@@ -307,6 +309,7 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// policy.
 pub fn job_runtime(
     config: &SandboxConfig,
+    secrets: &[String],
     limits: &littleguy_core::RunLimits,
     running: u32,
 ) -> Result<Arc<SandboxRuntime>> {
@@ -314,9 +317,7 @@ pub fn job_runtime(
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        // The config check refuses `[jobs]` with the host backend: a job
-        // would outlive its turn as the owner.
-        SandboxBackend::Host { .. } => anyhow::bail!("the host backend runs no jobs"),
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
     };
     job_runtime_on(backend, config, limits, running)
 }
@@ -668,7 +669,7 @@ mod tests {
         assert_eq!(path, format!("/opt/rust/bin:{engine}"));
         #[cfg(feature = "jobs")]
         {
-            let job = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+            let job = job_runtime(&settings, &[], &RunLimits::default(), 1).unwrap();
             assert_eq!(job.policy().path_env, path);
         }
     }
@@ -699,6 +700,7 @@ mod tests {
     fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &RunLimits::default(),
             2,
         )
@@ -714,6 +716,7 @@ mod tests {
         };
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &raised,
             2,
         )
@@ -731,6 +734,7 @@ mod tests {
         // `ulimit -f` counts blocks of 512 bytes.
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &RunLimits::default(),
             1,
         )
@@ -766,7 +770,7 @@ mod tests {
             .env
             .vars
             .insert(String::from("CARGO_HOME"), String::from("/opt/cargo"));
-        let runtime = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+        let runtime = job_runtime(&settings, &[], &RunLimits::default(), 1).unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "echo \"$CARGO_HOME\""),

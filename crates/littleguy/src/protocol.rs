@@ -319,6 +319,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         days: Option<u32>,
     },
+    /// How long the morning brief waited for the owner on each morning
+    /// of the last `days` days, and the time that would have it ready
+    /// just before them (ADR `the-brief-meets-the-owner`). It changes
+    /// nothing. Only the owner may.
+    BriefWait {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// Start a new conversation: the assistant forgets the transcript.
     /// Memory, notes and the workspace stay. Only the owner may.
     NewConversation,
@@ -2091,6 +2100,21 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heartbeat: Option<littleguy_core::rhythm::Heartbeat>,
     },
+    /// How long the brief waited for the owner on each morning.
+    BriefWait {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether a purge took turns of the window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The brief, when `lg.toml` has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<littleguy_core::brief_wait::Brief>,
+        /// The mornings of the window.
+        wait: littleguy_core::brief_wait::BriefWait,
+    },
     /// The text turns of the conversation, oldest first.
     History {
         /// The turns.
@@ -3031,6 +3055,32 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("more"), "a whole list leaves the flag out");
         assert!(!line.contains("live"), "a past conversation leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_brief_wait_request_and_answer_round_trip() {
+        let request = Request::BriefWait { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"brief_wait"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::BriefWait { days: Some(14) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::BriefWait {
+            now_ms: 1_000,
+            days: 28,
+            partial: false,
+            brief: None,
+            wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
+                date: String::from("2026-12-14"),
+                brief: 450,
+                turns: vec![550],
+            }]),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

@@ -1243,6 +1243,27 @@ async fn the_rhythm_page_shows_a_week_of_hours() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
 }
 
+#[cfg(feature = "brief-wait")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_brief_wait_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/brief-wait")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/brief-wait\"]", 1);
+    let page = rig.client.get("/brief-wait?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#brief-wait", 1);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/brief-wait").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=28\"]", 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
     let rig = rig(&config(false)).await;

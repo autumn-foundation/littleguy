@@ -452,6 +452,16 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
+        Response::BriefWait {
+            days,
+            partial,
+            brief,
+            wait,
+            ..
+        } => (
+            render_brief_wait(*days, *partial, brief.as_ref(), wait),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -958,6 +968,61 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
+/// morning, the newest first, then the advice on the time of the brief.
+fn render_brief_wait(
+    days: u32,
+    partial: bool,
+    brief: Option<&littleguy_core::brief_wait::Brief>,
+    wait: &littleguy_core::brief_wait::BriefWait,
+) -> String {
+    use littleguy_core::brief_wait::{advice, clock, span};
+
+    let mut lines = Vec::new();
+    if let Some(brief) = brief {
+        lines.push(format!(
+            "the brief at \"{}\" in {}, the last {days} days: {} mornings, \
+             you wrote after it on {}, before it on {}, not at all on {}",
+            brief.schedule,
+            brief.zone,
+            wait.mornings.len(),
+            wait.after,
+            wait.before,
+            wait.silent
+        ));
+        if let Some(median) = wait.median_wait {
+            lines.push(format!("median wait {}", span(median)));
+        }
+        for morning in &wait.mornings {
+            let first = morning.first.map_or_else(
+                || String::from("no turn"),
+                |first| {
+                    morning.waited().map_or_else(
+                        || format!("first turn {}, before the brief", clock(first)),
+                        |waited| format!("first turn {} (+{})", clock(first), span(waited)),
+                    )
+                },
+            );
+            lines.push(format!(
+                "{}  brief {}  {first}",
+                morning.date,
+                clock(morning.brief)
+            ));
+        }
+    }
+    if partial {
+        lines.push(String::from(
+            "the runtime purged old runs, so older turns of the window are gone",
+        ));
+    }
+    let advice = advice(wait, brief);
+    lines.push(advice.text());
+    if let Some(snippet) = advice.snippet() {
+        lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
 /// setting, then one line for each wake, the soonest first.
 fn render_ahead(
@@ -1363,6 +1428,56 @@ mod tests {
              Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_brief_wait_lists_each_morning_and_the_line_to_paste() {
+        use littleguy_core::brief_wait::{Brief, Day, tally};
+        let mut days: Vec<Day> = (1..=5)
+            .map(|n| Day {
+                date: format!("2026-12-0{n}"),
+                brief: 450,
+                turns: vec![550],
+            })
+            .collect();
+        days.push(Day {
+            date: String::from("2026-12-06"),
+            brief: 450,
+            turns: vec![400],
+        });
+        days.push(Day {
+            date: String::from("2026-12-07"),
+            brief: 450,
+            turns: Vec::new(),
+        });
+        let brief = Brief {
+            schedule: String::from("30 7 * * *"),
+            zone: String::from("UTC"),
+        };
+        let text = render_brief_wait(28, false, Some(&brief), &tally(&days));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "the brief at \"30 7 * * *\" in UTC, the last 28 days: 7 mornings, \
+             you wrote after it on 5, before it on 1, not at all on 1"
+        );
+        assert_eq!(lines[1], "median wait 1h 40m");
+        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[3],
+            "2026-12-06  brief 07:30  first turn 06:40, before the brief"
+        );
+        assert_eq!(
+            lines[4],
+            "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
+        );
+        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
+        assert_eq!(
+            render_brief_wait(28, true, None, &tally(&[])),
+            "the runtime purged old runs, so older turns of the window are gone\n\
+             lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
     }
 

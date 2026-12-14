@@ -367,3 +367,11 @@ fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/rhythm.rs",
     )
 }
+
+#[test]
+fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/brief_wait.rs",
+        "formal/verus/src/brief_wait.rs",
+    )
+}

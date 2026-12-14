@@ -62,7 +62,7 @@ fn off_reason(daemon: &Daemon) -> Option<String> {
 }
 
 /// Why skills are off with or without a folder and a refine section.
-fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
+pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     if !has_dir {
         return Some(String::from(
             "skills need a folder: set `dir` under [skills]",
@@ -302,9 +302,7 @@ impl Daemon {
         Ok(with_chains(listed, Some(&scripts)))
     }
 
-    /// Gathers each kept skill and script, or the one named `name`, for a
-    /// dry run of the vet. It answers `Err` with the response to send when
-    /// nothing is there to vet.
+    /// Gathers the kept library of the daemon for a dry run of the vet.
     ///
     /// # Errors
     ///
@@ -314,51 +312,16 @@ impl Daemon {
         dir: &std::path::Path,
         name: Option<&str>,
     ) -> Result<std::result::Result<DryRun, Response>> {
-        let Some(stores) = self.kit.stores.clone() else {
-            return Ok(Err(Response::Error {
-                message: String::from("the vet needs the memory store"),
-            }));
-        };
-        let mut subjects: Vec<(&str, String, crate::skill_vet::Subject)> = skills::load(dir)?
-            .skills
-            .into_iter()
-            .filter(|skill| name.is_none_or(|name| name == skill.name))
-            .map(|skill| {
-                let subject = kept_skill_subject(&stores, &skill)?;
-                Ok((
-                    littleguy_stores::skill_vets::SKILL_DRY_RUN,
-                    skill.name,
-                    subject,
-                ))
-            })
-            .collect::<Result<_>>()?;
-        #[cfg(feature = "scripts")]
-        let (scripted, unread) = match self.kit.scripts.as_deref() {
-            Some(scripts) => scripts.kept_subjects(name)?,
-            None => (Vec::new(), Vec::new()),
-        };
-        #[cfg(not(feature = "scripts"))]
-        let (scripted, unread): (Vec<(String, crate::skill_vet::Subject)>, Vec<String>) =
-            (Vec::new(), Vec::new());
-        subjects.extend(
-            scripted.into_iter().map(|(name, subject)| {
-                (littleguy_stores::skill_vets::SCRIPT_DRY_RUN, name, subject)
-            }),
-        );
-        if subjects.is_empty() && unread.is_empty() {
-            return Ok(Err(Response::Error {
-                message: name.map_or_else(
-                    || String::from("no skill or script is kept"),
-                    |name| format!("no skill or script is named {name}"),
-                ),
-            }));
-        }
-        Ok(Ok(DryRun {
-            model: std::sync::Arc::clone(&self.kit.vet),
-            stores,
-            subjects,
-            unread,
-        }))
+        gather_kept(
+            &KeptLibrary {
+                dir,
+                stores: self.kit.stores.clone(),
+                #[cfg(feature = "scripts")]
+                scripts: self.kit.scripts.as_deref(),
+                model: std::sync::Arc::clone(&self.kit.vet),
+            },
+            name,
+        )
     }
 
     /// Handles one skills request of the owner. Each change answers with the
@@ -1232,9 +1195,80 @@ fn eval_run_entry(
     }
 }
 
+/// The kept library that a dry run of the vet reads: from the daemon, or
+/// from a read view beside its loop.
+pub(super) struct KeptLibrary<'a> {
+    /// The skills folder.
+    pub(super) dir: &'a std::path::Path,
+    pub(super) stores: Option<std::sync::Arc<littleguy_stores::SqliteStores>>,
+    #[cfg(feature = "scripts")]
+    pub(super) scripts: Option<&'a crate::scripts::Scripts>,
+    /// The vet model.
+    pub(super) model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
+}
+
+/// Gathers each kept skill and script, or the one named `name`, for a
+/// dry run of the vet. It answers `Err` with the response to send when
+/// nothing is there to vet.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub(super) fn gather_kept(
+    library: &KeptLibrary<'_>,
+    name: Option<&str>,
+) -> Result<std::result::Result<DryRun, Response>> {
+    let dir = library.dir;
+    let Some(stores) = library.stores.clone() else {
+        return Ok(Err(Response::Error {
+            message: String::from("the vet needs the memory store"),
+        }));
+    };
+    let mut subjects: Vec<(&str, String, crate::skill_vet::Subject)> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .filter(|skill| name.is_none_or(|name| name == skill.name))
+        .map(|skill| {
+            let subject = kept_skill_subject(&stores, &skill)?;
+            Ok((
+                littleguy_stores::skill_vets::SKILL_DRY_RUN,
+                skill.name,
+                subject,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    #[cfg(feature = "scripts")]
+    let (scripted, unread) = match library.scripts {
+        Some(scripts) => scripts.kept_subjects(name)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    #[cfg(not(feature = "scripts"))]
+    let (scripted, unread): (Vec<(String, crate::skill_vet::Subject)>, Vec<String>) =
+        (Vec::new(), Vec::new());
+    subjects.extend(
+        scripted
+            .into_iter()
+            .map(|(name, subject)| (littleguy_stores::skill_vets::SCRIPT_DRY_RUN, name, subject)),
+    );
+    if subjects.is_empty() && unread.is_empty() {
+        return Ok(Err(Response::Error {
+            message: name.map_or_else(
+                || String::from("no skill or script is kept"),
+                |name| format!("no skill or script is named {name}"),
+            ),
+        }));
+    }
+    Ok(Ok(DryRun {
+        model: std::sync::Arc::clone(&library.model),
+        stores,
+        subjects,
+        unread,
+    }))
+}
+
 /// A dry run of the vet over the kept library, gathered off the daemon so
 /// that no borrow of it waits on a model call.
-struct DryRun {
+pub(super) struct DryRun {
     model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
     stores: std::sync::Arc<littleguy_stores::SqliteStores>,
     subjects: Vec<(&'static str, String, crate::skill_vet::Subject)>,
@@ -1250,7 +1284,7 @@ struct DryRun {
 /// # Errors
 ///
 /// Returns an error when the store fails.
-async fn vet_dry_run(run: std::result::Result<DryRun, Response>) -> Result<Response> {
+pub(super) async fn vet_dry_run(run: std::result::Result<DryRun, Response>) -> Result<Response> {
     let run = match run {
         Ok(run) => run,
         Err(answer) => return Ok(answer),

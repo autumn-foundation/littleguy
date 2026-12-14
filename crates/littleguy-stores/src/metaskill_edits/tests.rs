@@ -152,3 +152,34 @@ fn a_run_name_is_never_a_skill_name() {
     assert_eq!(edit_of_run("metaskill:7"), Some(7));
     assert_eq!(edit_of_run("triage-inbox"), None);
 }
+
+#[test]
+fn a_no_gain_edit_is_replaced_and_staled_like_a_waiting_one() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let no_gain = |key| {
+        let id = stores
+            .add_metaskill_edit(&edit(key, "Check the result"))
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 50).unwrap());
+        let ending = Ending {
+            state: "no_gain",
+            with_mean: None,
+            without_mean: None,
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 20).unwrap());
+        id
+    };
+    let old = no_gain("k1");
+    let newer = stores
+        .add_metaskill_edit(&edit("k2", "Check the result"))
+        .unwrap();
+    let status = |id| stores.metaskill_edit(id).unwrap().unwrap().status;
+    assert_eq!(status(old), "replaced");
+    assert!(!stores.decide_metaskill_edit(old, true, 30).unwrap());
+    stores.decide_metaskill_edit(newer, false, 31).unwrap();
+    let other = no_gain("k3");
+    assert_eq!(stores.stale_metaskill_edits("m2", 40).unwrap(), 1);
+    assert_eq!(status(other), "stale");
+}

@@ -138,7 +138,8 @@ fn supersede_runs(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), Fail
     Ok(())
 }
 
-/// Ends the waiting edits that `select` names with `status`.
+/// Ends the edits that `select` names and the owner may still accept,
+/// `draft` and `no_gain` alike, with `status`.
 fn end_waiting(
     tx: &Transaction<'_>,
     select: &str,
@@ -148,7 +149,7 @@ fn end_waiting(
 ) -> Result<u32, Failure> {
     let ids: Vec<i64> = {
         let mut statement = tx.prepare(&format!(
-            "SELECT id FROM metaskill_edits WHERE status = 'draft' AND {select}"
+            "SELECT id FROM metaskill_edits WHERE status IN ('draft', 'no_gain') AND {select}"
         ))?;
         statement
             .query_map(args, |row| row.get(0))?
@@ -202,9 +203,9 @@ impl SqliteStores {
                 ],
             )?;
             tx.execute(
-                "DELETE FROM metaskill_edits WHERE status <> 'draft' AND id NOT IN \
-                 (SELECT id FROM metaskill_edits WHERE status <> 'draft' \
-                  ORDER BY id DESC LIMIT ?1)",
+                "DELETE FROM metaskill_edits WHERE status NOT IN ('draft', 'no_gain') \
+                 AND id NOT IN (SELECT id FROM metaskill_edits \
+                  WHERE status NOT IN ('draft', 'no_gain') ORDER BY id DESC LIMIT ?1)",
                 params![MAX_EDITS],
             )?;
             Ok(id)

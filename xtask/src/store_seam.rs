@@ -41,21 +41,45 @@ const DRIVERS: &[&str] = &[
 /// The dependency tables whose crates ship in the build.
 const SHIPPED: &[&str] = &["dependencies", "build-dependencies"];
 
-/// The package name of a dependency entry: its `package` key, or its key.
-fn package_of<'a>(key: &'a str, entry: &'a toml::Value) -> &'a str {
-    entry
-        .get("package")
-        .and_then(toml::Value::as_str)
-        .unwrap_or(key)
+/// The package name of a dependency entry. An entry with `workspace =
+/// true` takes the `package` key of the same key in `inherited`, the
+/// `[workspace.dependencies]` table. Otherwise the entry's own `package`
+/// key names it, or else its key.
+fn package_of<'a>(
+    key: &'a str,
+    entry: &'a toml::Value,
+    inherited: Option<&'a toml::Value>,
+) -> &'a str {
+    if let Some(package) = entry.get("package").and_then(toml::Value::as_str) {
+        return package;
+    }
+    let inherits = entry
+        .get("workspace")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if inherits
+        && let Some(package) = inherited
+            .and_then(|table| table.get(key))
+            .and_then(|base| base.get("package"))
+            .and_then(toml::Value::as_str)
+    {
+        return package;
+    }
+    key
 }
 
 /// The drivers in one dependency table, each with the name of its table.
-fn drivers_in(table: Option<&toml::Value>, label: &str, found: &mut Vec<String>) {
+fn drivers_in(
+    table: Option<&toml::Value>,
+    inherited: Option<&toml::Value>,
+    label: &str,
+    found: &mut Vec<String>,
+) {
     let Some(entries) = table.and_then(toml::Value::as_table) else {
         return;
     };
     for (key, entry) in entries {
-        let package = package_of(key, entry);
+        let package = package_of(key, entry, inherited);
         if DRIVERS.contains(&package) {
             found.push(format!("{package} in [{label}]"));
         }
@@ -63,18 +87,21 @@ fn drivers_in(table: Option<&toml::Value>, label: &str, found: &mut Vec<String>)
 }
 
 /// Each SQL driver that the manifest `text` ships, with its table. The
-/// tables of each `[target.<cfg>]` count too.
-pub fn shipped_drivers(text: &str) -> Result<Vec<String>> {
+/// tables of each `[target.<cfg>]` count too. `inherited` is the
+/// `[workspace.dependencies]` table, which names the package of an
+/// entry with `workspace = true`.
+pub fn shipped_drivers(text: &str, inherited: Option<&toml::Value>) -> Result<Vec<String>> {
     let manifest: toml::Value = toml::from_str(text)?;
     let mut found = Vec::new();
     for table in SHIPPED {
-        drivers_in(manifest.get(*table), table, &mut found);
+        drivers_in(manifest.get(*table), inherited, table, &mut found);
     }
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         for (cfg, target) in targets {
             for table in SHIPPED {
                 drivers_in(
                     target.get(*table),
+                    inherited,
                     &format!("target.{cfg}.{table}"),
                     &mut found,
                 );
@@ -84,9 +111,8 @@ pub fn shipped_drivers(text: &str) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// The member directories of the workspace manifest `text`.
-fn members(text: &str) -> Result<Vec<String>> {
-    let manifest: toml::Value = toml::from_str(text)?;
+/// The member directories of the workspace manifest `manifest`.
+fn members(manifest: &toml::Value) -> Result<Vec<String>> {
     let Some(list) = manifest
         .get("workspace")
         .and_then(|workspace| workspace.get("members"))
@@ -103,7 +129,11 @@ fn members(text: &str) -> Result<Vec<String>> {
 
 /// The problems of one member: each driver it ships, unless it is the
 /// stores crate.
-pub fn problems_of(member: &str, text: &str) -> Result<Vec<String>> {
+pub fn problems_of(
+    member: &str,
+    text: &str,
+    inherited: Option<&toml::Value>,
+) -> Result<Vec<String>> {
     let name = Path::new(member)
         .file_name()
         .and_then(|name| name.to_str())
@@ -111,7 +141,7 @@ pub fn problems_of(member: &str, text: &str) -> Result<Vec<String>> {
     if name == STORES {
         return Ok(Vec::new());
     }
-    Ok(shipped_drivers(text)?
+    Ok(shipped_drivers(text, inherited)?
         .into_iter()
         .map(|driver| {
             format!(
@@ -124,12 +154,16 @@ pub fn problems_of(member: &str, text: &str) -> Result<Vec<String>> {
 
 /// Fails with each SQL driver that a crate other than the stores ships.
 pub fn check(root: &Path) -> Result<()> {
-    let workspace = std::fs::read_to_string(root.join("Cargo.toml"))?;
+    let workspace: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml"))?)?;
+    let inherited = workspace
+        .get("workspace")
+        .and_then(|table| table.get("dependencies"));
     let members = members(&workspace)?;
     let mut problems = Vec::new();
     for member in &members {
         let text = std::fs::read_to_string(root.join(member).join("Cargo.toml"))?;
-        problems.extend(problems_of(member, &text)?);
+        problems.extend(problems_of(member, &text, inherited)?);
     }
     if problems.is_empty() {
         println!(
@@ -156,6 +190,7 @@ mod tests {
         let found = shipped_drivers(
             "[dependencies]\nrusqlite = \"0.42\"\nserde = \"1\"\n\
              [build-dependencies]\nsqlx = { version = \"0.8\" }\n",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -169,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_dev_dependency_ships_nothing() {
-        let found = shipped_drivers("[dev-dependencies]\nrusqlite = \"0.42\"\n").unwrap();
+        let found = shipped_drivers("[dev-dependencies]\nrusqlite = \"0.42\"\n", None).unwrap();
         assert_eq!(found, Vec::<String>::new());
     }
 
@@ -178,6 +213,7 @@ mod tests {
         let found = shipped_drivers(
             "[dependencies]\ndb = { package = \"tokio-postgres\", version = \"0.7\" }\n\
              [target.'cfg(unix)'.dependencies]\ndiesel = \"2\"\n",
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -193,19 +229,42 @@ mod tests {
     fn the_stores_may_ship_a_driver_and_no_other_crate_may() {
         let manifest = "[dependencies]\nrusqlite = { workspace = true }\n";
         assert_eq!(
-            problems_of("crates/littleguy-stores", manifest).unwrap(),
+            problems_of("crates/littleguy-stores", manifest, None).unwrap(),
             Vec::<String>::new()
         );
-        let problems = problems_of("crates/littleguy", manifest).unwrap();
+        let problems = problems_of("crates/littleguy", manifest, None).unwrap();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].starts_with("crates/littleguy/Cargo.toml: rusqlite in [dependencies]"));
     }
 
     #[test]
     fn the_members_come_from_the_workspace_manifest() {
-        let list = members("[workspace]\nmembers = [\"crates/a\", \"xtask\"]\n").unwrap();
+        let workspace: toml::Value =
+            toml::from_str("[workspace]\nmembers = [\"crates/a\", \"xtask\"]\n").unwrap();
+        let list = members(&workspace).unwrap();
         assert_eq!(list, vec!["crates/a".to_owned(), "xtask".to_owned()]);
-        assert!(members("[package]\nname = \"x\"\n").is_err());
+        let package: toml::Value = toml::from_str("[package]\nname = \"x\"\n").unwrap();
+        assert!(members(&package).is_err());
+    }
+
+    #[test]
+    fn a_driver_renamed_in_the_workspace_is_found_where_a_member_inherits_it() {
+        let workspace: toml::Value = toml::from_str(
+            "[workspace.dependencies]\ndb = { package = \"rusqlite\", version = \"0.42\" }\n",
+        )
+        .unwrap();
+        let inherited = workspace
+            .get("workspace")
+            .and_then(|table| table.get("dependencies"));
+        let manifest = "[dependencies]\ndb = { workspace = true }\n";
+        assert_eq!(
+            shipped_drivers(manifest, inherited).unwrap(),
+            vec!["rusqlite in [dependencies]".to_owned()]
+        );
+        assert_eq!(
+            shipped_drivers(manifest, None).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

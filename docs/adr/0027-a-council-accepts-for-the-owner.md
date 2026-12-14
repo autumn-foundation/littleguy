@@ -51,6 +51,10 @@ rules only with its approval guard.
   older than the op, or a draft revised since its mark, gets a new one. The
   council never sees a tainted proposal. So a page that the assistant read
   can, at most, put a proposal in front of the owner, as today.
+  Amended 2026-12-14: the daemon mark of outside text (ADR 0033) taints a
+  proposal too. A file of a camel stream route reaches the run as a user
+  turn, which adds no label (ADR 0054). Without the mark, the council
+  accepted a script that a dropped file asked for, and a heartbeat ran it.
 - **The council needs the labels.** With `[council]`, the harness gets the
   flow rules even without the approval guard, so the run records its taint.
   No tool can then complete a rule that asks, or the guard would be on, so no

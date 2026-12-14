@@ -35,6 +35,21 @@ pub const MAX_TOPIC: usize = 64;
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
 
+/// The most failed check runs whose annotations and log `project_checks`
+/// reads.
+const MAX_FAILED_CHECKS: usize = 8;
+
+/// The most annotations of one failed check run that `project_checks`
+/// returns.
+const MAX_ANNOTATIONS: usize = 20;
+
+/// The most characters of the tail of one job log that `project_checks`
+/// returns. zerg already cuts a log to its last 64 KiB.
+const MAX_LOG_CHARS: usize = 12_000;
+
+/// The most characters of one annotation or check summary.
+const MAX_NOTE_CHARS: usize = 2_000;
+
 /// The folder of the checkouts, shared with the daemon. The daemon learns
 /// the folder of its config file after it builds the tools, so the tools
 /// read the folder at each call.
@@ -864,6 +879,228 @@ async fn draft_pr(
     }))
 }
 
+/// `project_checks`: the CI of a branch of the agent, read through zerg
+/// (ADR `ci-wakes-its-agent`).
+fn project_checks(projects: &Arc<Projects>) -> Arc<dyn Tool> {
+    let shared = Arc::clone(projects);
+    FnTool::new(
+        "project_checks",
+        "Read the CI of a branch that you pushed (`lg/<you>/<topic>`): each check run of its \
+         head, and for each failed one its error annotations and the tail of its GitHub Actions \
+         job log. Use it when CI is red, then fix the branch with project_sync on the same topic, \
+         your edits, and propose_branch on the same topic. The PR updates itself.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "topic": {"type": "string", "description": "The topic of the branch."},
+            },
+            "required": ["project", "topic"],
+        }),
+        move |input| {
+            let projects = Arc::clone(&shared);
+            async move {
+                let project = projects.project(text(&input, "project")?)?.clone();
+                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
+                checks(&projects, &project, topic).await
+            }
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    // Check names, annotations and logs quote the repository and its CI.
+    .label(labels::UNTRUSTED_INPUT)
+    .shared()
+}
+
+/// The head SHA of `branch` on the remote, read with `git ls-remote`.
+async fn remote_head(git: &Git, branch: &str) -> Result<String, AgentError> {
+    if !git.work_tree.is_dir() {
+        return Err(refuse(
+            "the project is not checked out. Run project_sync with the topic first",
+        ));
+    }
+    let listed = git
+        .ok(
+            &["ls-remote", &git.url, &format!("refs/heads/{branch}")],
+            true,
+        )
+        .await
+        .map_err(refuse)?;
+    listed
+        .split_whitespace()
+        .next()
+        .filter(|sha| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            refuse(format!(
+                "{branch} was not pushed. Push it with propose_branch first"
+            ))
+        })
+}
+
+/// One GET of the GitHub API of `project` through zerg.
+async fn github_get(
+    projects: &Projects,
+    project: &Project,
+    path: String,
+    params: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), AgentError> {
+    let answer = projects
+        .api
+        .send(ApiCall {
+            integration: project.integration.clone(),
+            method: String::from("GET"),
+            path,
+            params: params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            headers: vec![(
+                String::from("accept"),
+                String::from("application/vnd.github+json"),
+            )],
+            body: Vec::new(),
+        })
+        .await?;
+    Ok((answer.status, answer.body))
+}
+
+/// `text` with the value of each house key taken out.
+fn redact(projects: &Projects, text: &str) -> String {
+    projects
+        .secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .fold(text.to_owned(), |text, secret| {
+            text.replace(secret.as_str(), "<secret>")
+        })
+}
+
+/// The last `max` characters of `text`, with a note when it was cut.
+fn tail(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - max).collect();
+    format!("[the first {} characters are cut]\n{kept}", count - max)
+}
+
+/// The CI of the branch of `topic`.
+async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<Value, AgentError> {
+    let git = projects.git(project);
+    let branch = projects.branch(topic);
+    let sha = remote_head(&git, &branch).await?;
+    let repo = &project.repo;
+    let (status, body) = github_get(
+        projects,
+        project,
+        format!("/repos/{repo}/commits/{sha}/check-runs"),
+        &[("filter", "latest"), ("per_page", "100")],
+    )
+    .await?;
+    let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        let why = doc["message"].as_str().unwrap_or("no message");
+        return Err(refuse(format!(
+            "the checks of {branch} were not read (status {status}): {why}"
+        )));
+    }
+    let runs = doc["check_runs"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    let mut failed = 0_usize;
+    let (mut red, mut running) = (false, false);
+    for run in &runs {
+        let conclusion = run["conclusion"].as_str();
+        let fail = matches!(
+            conclusion,
+            Some("failure" | "timed_out" | "action_required" | "startup_failure" | "cancelled")
+        );
+        red |= fail;
+        running |= conclusion.is_none();
+        let mut entry = json!({
+            "name": redact(projects, run["name"].as_str().unwrap_or("check")),
+            "status": run["status"],
+            "conclusion": run["conclusion"],
+            "app": run.pointer("/app/slug"),
+        });
+        if fail && failed < MAX_FAILED_CHECKS {
+            failed += 1;
+            if let Some(title) = run.pointer("/output/title").and_then(Value::as_str) {
+                entry["title"] = json!(cut(&redact(projects, title), MAX_NOTE_CHARS));
+            }
+            if let Some(summary) = run.pointer("/output/summary").and_then(Value::as_str) {
+                entry["summary"] = json!(cut(&redact(projects, summary), MAX_NOTE_CHARS));
+            }
+            if let Some(id) = run["id"].as_u64() {
+                entry["annotations"] = json!(annotations(projects, project, id).await);
+                // An Actions check run has the id of its job.
+                if run.pointer("/app/slug").and_then(Value::as_str) == Some("github-actions") {
+                    entry["log_tail"] = json!(job_log(projects, project, id).await);
+                }
+            }
+        }
+        out.push(entry);
+    }
+    let state = if red {
+        "red"
+    } else if running || runs.is_empty() {
+        "running"
+    } else {
+        "green"
+    };
+    Ok(json!({
+        "project": project.name,
+        "branch": branch,
+        "sha": sha,
+        "state": state,
+        "checks": out,
+    }))
+}
+
+/// The error and warning annotations of the check run `id`, each as
+/// `path:line: message`. An empty list when zerg cannot read them.
+async fn annotations(projects: &Projects, project: &Project, id: u64) -> Vec<String> {
+    let path = format!("/repos/{}/check-runs/{id}/annotations", project.repo);
+    let Ok((200..=299, body)) = github_get(projects, project, path, &[("per_page", "50")]).await
+    else {
+        return Vec::new();
+    };
+    let notes: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    notes
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter(|n| matches!(n["annotation_level"].as_str(), Some("failure" | "warning")))
+                .take(MAX_ANNOTATIONS)
+                .map(|n| {
+                    let line = format!(
+                        "{}:{}: {}",
+                        n["path"].as_str().unwrap_or("?"),
+                        n["start_line"].as_u64().unwrap_or(0),
+                        n["message"].as_str().unwrap_or("")
+                    );
+                    cut(&redact(projects, &line), MAX_NOTE_CHARS)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tail of the log of the Actions job `id`, or why it is missing.
+async fn job_log(projects: &Projects, project: &Project, id: u64) -> String {
+    let path = format!("/repos/{}/actions/jobs/{id}/logs", project.repo);
+    match github_get(projects, project, path, &[]).await {
+        Ok((200..=299, body)) => tail(
+            &redact(projects, &String::from_utf8_lossy(&body)),
+            MAX_LOG_CHARS,
+        ),
+        Ok((status, _)) => format!("[the log was not read: status {status}]"),
+        Err(error) => format!("[the log was not read: {error}]"),
+    }
+}
+
 /// `project_drop`: remove a checkout and its git folder.
 fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
@@ -913,6 +1150,7 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
     out.extend([
         propose_branch(projects),
         open_pr(projects),
+        project_checks(projects),
         project_drop(projects),
     ]);
     out

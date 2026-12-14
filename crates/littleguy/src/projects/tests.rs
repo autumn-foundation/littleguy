@@ -15,23 +15,44 @@ use crate::patches::scannable;
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
 const SECRET: &str = "sk-live-0123456789";
 
-/// A San Mateo remote that answers each call with a draft PR.
+/// A San Mateo remote that records each call. It answers a GET of a path
+/// from its script, and each other call with a draft PR.
 #[derive(Debug, Default)]
 struct Remote {
     calls: Mutex<Vec<ApiCall>>,
+    script: Mutex<std::collections::HashMap<String, (u16, Vec<u8>)>>,
+}
+
+impl Remote {
+    /// Answers a GET of `path` with `status` and `body`.
+    fn answer(&self, path: &str, status: u16, body: impl Into<Vec<u8>>) {
+        self.script
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), (status, body.into()));
+    }
 }
 
 impl ProviderApi for Remote {
     fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+        let scripted = (call.method == "GET")
+            .then(|| self.script.lock().unwrap().get(&call.path).cloned())
+            .flatten();
         self.calls.lock().unwrap().push(call);
-        Box::pin(async {
-            Ok(ApiAnswer {
-                status: 201,
-                headers: Vec::new(),
-                body: serde_json::to_vec(
+        let (status, body) = scripted.unwrap_or_else(|| {
+            (
+                201,
+                serde_json::to_vec(
                     &json!({"number": 7, "html_url": "https://github.com/acme/app/pull/7"}),
                 )
                 .unwrap(),
+            )
+        });
+        Box::pin(async move {
+            Ok(ApiAnswer {
+                status,
+                headers: Vec::new(),
+                body,
             })
         })
     }
@@ -223,6 +244,7 @@ fn the_project_tools_declare_their_effects() {
     assert_eq!(effect("project_drop"), ToolEffect::Write);
     assert_eq!(effect("propose_branch"), ToolEffect::External);
     assert_eq!(effect("open_pr"), ToolEffect::External);
+    assert_eq!(effect("project_checks"), ToolEffect::ReadOnly);
 }
 
 #[tokio::test]
@@ -692,5 +714,155 @@ fn the_shell_mode_hides_the_typed_file_tools() {
         shell.len(),
         typed.len() - 2,
         "git, branch and PR tools stay"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_reads_the_red_ci_of_its_branch() {
+    let rig = rig(false);
+    // A branch that was never pushed has no CI.
+    assert!(
+        rig.refused(
+            "project_checks",
+            json!({"project": "app", "topic": "fix-b"})
+        )
+        .await
+        .contains("project_sync")
+    );
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    assert!(
+        rig.refused(
+            "project_checks",
+            json!({"project": "app", "topic": "fix-b"})
+        )
+        .await
+        .contains("was not pushed")
+    );
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "fix-b", "message": "Add c"}),
+        )
+        .await;
+    let sha = pushed["commit"].as_str().unwrap().to_owned();
+    rig.api.answer(
+        &format!("/repos/acme/app/commits/{sha}/check-runs"),
+        200,
+        serde_json::to_vec(&json!({"check_runs": [
+            {"id": 1, "name": "lint", "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}},
+            {"id": 5, "name": "test", "status": "completed", "conclusion": "failure",
+             "app": {"slug": "github-actions"},
+             "output": {"title": "1 test failed", "summary": format!("key {SECRET}")}},
+        ]}))
+        .unwrap(),
+    );
+    rig.api.answer(
+        "/repos/acme/app/check-runs/5/annotations",
+        200,
+        serde_json::to_vec(&json!([
+            {"annotation_level": "notice", "path": "x", "start_line": 1, "message": "fine"},
+            {"annotation_level": "failure", "path": "src/new.rs", "start_line": 3,
+             "message": "assertion failed"},
+        ]))
+        .unwrap(),
+    );
+    let log = format!("{}thread 'c' panicked\n", "noise\n".repeat(5_000));
+    rig.api
+        .answer("/repos/acme/app/actions/jobs/5/logs", 200, log.into_bytes());
+    let read = rig
+        .ok(
+            "project_checks",
+            json!({"project": "app", "topic": "fix-b"}),
+        )
+        .await;
+    assert_eq!(read["branch"], "lg/mark/fix-b");
+    assert_eq!(read["sha"], sha);
+    assert_eq!(read["state"], "red");
+    let checks = read["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["conclusion"], "success");
+    assert!(checks[0].get("log_tail").is_none());
+    let failed = &checks[1];
+    assert_eq!(failed["title"], "1 test failed");
+    // A house key never comes back to the model.
+    assert_eq!(failed["summary"], "key <secret>");
+    assert_eq!(
+        failed["annotations"],
+        json!(["src/new.rs:3: assertion failed"])
+    );
+    let tail = failed["log_tail"].as_str().unwrap();
+    assert!(tail.starts_with("[the first"), "{tail}");
+    assert!(tail.ends_with("thread 'c' panicked\n"));
+    assert!(tail.chars().count() < 12_100);
+    // Each call is a read.
+    let calls = rig.api.calls.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.method == "GET" && c.integration == "github")
+    );
+    assert_eq!(calls.len(), 3);
+}
+
+#[tokio::test]
+async fn a_branch_whose_checks_pass_is_green_and_a_refused_read_says_why() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "ok", "message": "Add c"}),
+        )
+        .await;
+    let sha = pushed["commit"].as_str().unwrap().to_owned();
+    let path = format!("/repos/acme/app/commits/{sha}/check-runs");
+    rig.api.answer(
+        &path,
+        200,
+        serde_json::to_vec(&json!({"check_runs": [
+            {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"},
+        ]}))
+        .unwrap(),
+    );
+    let read = rig
+        .ok("project_checks", json!({"project": "app", "topic": "ok"}))
+        .await;
+    assert_eq!(read["state"], "green");
+    rig.api.answer(
+        &path,
+        200,
+        serde_json::to_vec(&json!({"check_runs": [
+            {"id": 1, "name": "lint", "status": "in_progress", "conclusion": null},
+        ]}))
+        .unwrap(),
+    );
+    let read = rig
+        .ok("project_checks", json!({"project": "app", "topic": "ok"}))
+        .await;
+    assert_eq!(read["state"], "running");
+    rig.api
+        .answer(&path, 403, br#"{"message": "refused by zerg"}"#.to_vec());
+    let why = rig
+        .refused("project_checks", json!({"project": "app", "topic": "ok"}))
+        .await;
+    assert!(
+        why.contains("status 403") && why.contains("refused by zerg"),
+        "{why}"
+    );
+    assert!(
+        rig.refused("project_checks", json!({"project": "app", "topic": "../x"}))
+            .await
+            .contains("not a topic")
     );
 }

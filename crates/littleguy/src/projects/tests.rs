@@ -35,8 +35,19 @@ impl Remote {
 
 impl ProviderApi for Remote {
     fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+        // A page past the first has its own script entry, `<path>?page=N`.
+        let paged = call
+            .params
+            .iter()
+            .find(|(name, value)| name == "page" && value != "1")
+            .map(|(_, page)| format!("{}?page={page}", call.path));
         let scripted = (call.method == "GET")
-            .then(|| self.script.lock().unwrap().get(&call.path).cloned())
+            .then(|| {
+                let script = self.script.lock().unwrap();
+                paged
+                    .and_then(|key| script.get(&key).cloned())
+                    .or_else(|| script.get(&call.path).cloned())
+            })
             .flatten();
         self.calls.lock().unwrap().push(call);
         let (status, body) = scripted.unwrap_or_else(|| {
@@ -865,4 +876,66 @@ async fn a_branch_whose_checks_pass_is_green_and_a_refused_read_says_why() {
             .await
             .contains("not a topic")
     );
+}
+
+#[tokio::test]
+async fn the_checks_of_a_big_matrix_are_read_page_by_page() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "big", "message": "Add c"}),
+        )
+        .await;
+    let sha = pushed["commit"].as_str().unwrap().to_owned();
+    let path = format!("/repos/acme/app/commits/{sha}/check-runs");
+    let passing: Vec<Value> = (0..100)
+        .map(|n| json!({"id": n, "name": format!("pass-{n}"), "conclusion": "success"}))
+        .collect();
+    rig.api.answer(
+        &path,
+        200,
+        serde_json::to_vec(&json!({"total_count": 101, "check_runs": passing})).unwrap(),
+    );
+    // The one failure is on the second page.
+    rig.api.answer(
+        &format!("{path}?page=2"),
+        200,
+        serde_json::to_vec(&json!({"total_count": 101, "check_runs": [
+            {"id": 500, "name": "late", "conclusion": "failure"}
+        ]}))
+        .unwrap(),
+    );
+    let read = rig
+        .ok("project_checks", json!({"project": "app", "topic": "big"}))
+        .await;
+    assert_eq!(read["state"], "red");
+    assert_eq!(read["checks"].as_array().unwrap().len(), 101);
+    // A head with more runs than ten pages is never green.
+    rig.api.answer(
+        &path,
+        200,
+        serde_json::to_vec(&json!({"total_count": 5000, "check_runs": [
+            {"id": 1, "name": "lint", "conclusion": "success"}
+        ]}))
+        .unwrap(),
+    );
+    rig.api.answer(
+        &format!("{path}?page=2"),
+        200,
+        serde_json::to_vec(&json!({"total_count": 5000, "check_runs": [
+            {"id": 2, "name": "lint-2", "conclusion": "success"}
+        ]}))
+        .unwrap(),
+    );
+    let read = rig
+        .ok("project_checks", json!({"project": "app", "topic": "big"}))
+        .await;
+    assert_eq!(read["state"], "incomplete");
 }

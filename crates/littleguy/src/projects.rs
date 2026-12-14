@@ -35,6 +35,9 @@ pub const MAX_TOPIC: usize = 64;
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
 
+/// The most pages of 100 check runs that `project_checks` reads.
+const MAX_CHECK_PAGES: usize = 10;
+
 /// The most failed check runs whose annotations and log `project_checks`
 /// reads.
 const MAX_FAILED_CHECKS: usize = 8;
@@ -991,22 +994,7 @@ async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<V
     let git = projects.git(project);
     let branch = projects.branch(topic);
     let sha = remote_head(&git, &branch).await?;
-    let repo = &project.repo;
-    let (status, body) = github_get(
-        projects,
-        project,
-        format!("/repos/{repo}/commits/{sha}/check-runs"),
-        &[("filter", "latest"), ("per_page", "100")],
-    )
-    .await?;
-    let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if !(200..300).contains(&status) {
-        let why = doc["message"].as_str().unwrap_or("no message");
-        return Err(refuse(format!(
-            "the checks of {branch} were not read (status {status}): {why}"
-        )));
-    }
-    let runs = doc["check_runs"].as_array().cloned().unwrap_or_default();
+    let (runs, complete) = check_runs(projects, project, &sha, &branch).await?;
     let mut out = Vec::new();
     let mut failed = 0_usize;
     let (mut red, mut running) = (false, false);
@@ -1042,8 +1030,12 @@ async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<V
         }
         out.push(entry);
     }
+    // A head with more runs than zerg read may hide a failure, so it is
+    // never green.
     let state = if red {
         "red"
+    } else if !complete {
+        "incomplete"
     } else if running || runs.is_empty() {
         "running"
     } else {
@@ -1056,6 +1048,50 @@ async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<V
         "state": state,
         "checks": out,
     }))
+}
+
+/// The check runs of `sha`, page by page, and whether they are all of
+/// them. zerg reads at most [`MAX_CHECK_PAGES`] pages of 100.
+async fn check_runs(
+    projects: &Projects,
+    project: &Project,
+    sha: &str,
+    branch: &str,
+) -> Result<(Vec<Value>, bool), AgentError> {
+    let path = format!("/repos/{}/commits/{sha}/check-runs", project.repo);
+    let mut runs = Vec::new();
+    for page in 1..=MAX_CHECK_PAGES {
+        let page_text = page.to_string();
+        let (status, body) = github_get(
+            projects,
+            project,
+            path.clone(),
+            &[
+                ("filter", "latest"),
+                ("per_page", "100"),
+                ("page", &page_text),
+            ],
+        )
+        .await?;
+        let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            let why = doc["message"].as_str().unwrap_or("no message");
+            return Err(refuse(format!(
+                "the checks of {branch} were not read (status {status}): {why}"
+            )));
+        }
+        let listed = doc["check_runs"].as_array().cloned().unwrap_or_default();
+        let empty = listed.is_empty();
+        runs.extend(listed);
+        let total = doc["total_count"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(runs.len());
+        if empty || runs.len() >= total {
+            return Ok((runs, true));
+        }
+    }
+    Ok((runs, false))
 }
 
 /// The error and warning annotations of the check run `id`, each as

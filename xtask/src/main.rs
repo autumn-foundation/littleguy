@@ -238,7 +238,18 @@ const fn dist_args() -> [&'static str; 11] {
 /// it runs it (zerg ADR 0009).
 fn dist() -> Result<()> {
     let root = repo_root();
-    cargo(&dist_args())?;
+    // The binary names its commit on each span, so the index of an owner
+    // finds the code that ran (zerg ADR `runtime-in-the-index`).
+    let revision = sh::cmd("git")
+        .args(["rev-parse", "HEAD"])
+        .dir(&root)
+        .output()?;
+    sh::cargo()
+        .args(dist_args())
+        .dir(&root)
+        .env("LG_GIT_REVISION", revision.trim())
+        .echo()
+        .run()?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
     let name = dist_name();

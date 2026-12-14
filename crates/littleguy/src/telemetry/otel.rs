@@ -250,14 +250,32 @@ pub fn plan(
             .with_context(|| format!("[telemetry] bearer_env names {name}, which is not set"))?;
         headers.insert(String::from("authorization"), format!("Bearer {token}"));
     }
-    Ok(Plan {
-        headers,
-        resource: vec![
-            ("service.name", config.service_name.clone()),
-            ("service.version", String::from(env!("CARGO_PKG_VERSION"))),
-            ("lg.owner", owner.to_owned()),
-        ],
-    })
+    let mut resource = vec![
+        ("service.name", config.service_name.clone()),
+        ("service.version", String::from(env!("CARGO_PKG_VERSION"))),
+        ("lg.owner", owner.to_owned()),
+    ];
+    if let Some(commit) = revision(REVISION) {
+        resource.push(("vcs.ref.head.revision", commit));
+    }
+    Ok(Plan { headers, resource })
+}
+
+/// The commit of this build, as `cargo xtask dist` stamps it. The index of
+/// an owner resolves the code location of a span at this commit (zerg ADR
+/// `runtime-in-the-index`). A build with no stamp sends none.
+const REVISION: Option<&str> = option_env!("LG_GIT_REVISION");
+
+/// `stamp` when it is a whole commit id: 40 lowercase hex characters. A
+/// short or malformed stamp is no revision, so the index never pins a span
+/// to the wrong commit.
+fn revision(stamp: Option<&str>) -> Option<String> {
+    let stamp = stamp?.trim();
+    (stamp.len() == 40
+        && stamp
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| stamp.to_owned())
 }
 
 /// Starts the exporters of `config` into `late`, for the agent of `owner`.
@@ -528,6 +546,45 @@ mod tests {
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 
     use super::*;
+
+    #[test]
+    fn only_a_whole_commit_id_is_a_revision() {
+        let commit = "0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b";
+        assert_eq!(revision(Some(commit)).as_deref(), Some(commit));
+        assert_eq!(
+            revision(Some(&format!(" {commit}\n"))).as_deref(),
+            Some(commit)
+        );
+        for bad in [
+            "",
+            "0c039b0",
+            "0C039B0E5A1F4B8F0D6A2C9E7B1D3F5A8C0E2D4B",
+            "unknown",
+        ] {
+            assert_eq!(revision(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(revision(None), None);
+    }
+
+    #[test]
+    fn each_span_names_its_file_and_line_for_the_index() {
+        let spans = testing::spans_of(|| {
+            let span = tracing::info_span!("execute_tool run_code");
+            drop(span.enter());
+        });
+        let span = spans.first().expect("one span");
+        let attribute = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == key)
+                .map(|kv| kv.value.to_string())
+        };
+        assert_eq!(
+            attribute("code.file.path").as_deref(),
+            Some("crates/littleguy/src/telemetry/otel.rs")
+        );
+        assert!(attribute("code.line.number").is_some());
+    }
 
     /// The sum and the count of `metric` at each value of `key`.
     fn by_kind(metrics: &[ResourceMetrics], metric: &str, key: &str) -> Vec<(String, u64, u64)> {

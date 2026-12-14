@@ -920,10 +920,7 @@ impl Due {
         let Some(plans) = &self.plans else {
             return true;
         };
-        let due = plans.due_goals(now_ms).map(|due| !due.is_empty());
-        let ideas = || plans.plans().is_ok_and(|plans| !plans.ideas.is_empty());
-        // A store that fails runs the tick, which then says why.
-        due.unwrap_or(true) || (self.research && ideas())
+        plans.heartbeat_has_work(now_ms, self.research)
     }
 }
 

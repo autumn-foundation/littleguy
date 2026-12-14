@@ -290,13 +290,16 @@ impl Daemon {
         }
     }
 
-    /// The listing of the skills and the drafts.
+    /// The listing of the skills and the drafts, with the chains of the
+    /// kept skills and scripts.
     fn skills_listing(&self) -> Result<Response> {
-        listing(
+        let listed = listing(
             self.skills_dir().as_deref(),
             self.kit.stores.as_deref(),
             &self.kit.config.skills,
-        )
+        )?;
+        let scripts = self.scripts_request(Request::Scripts)?;
+        Ok(with_chains(listed, Some(&scripts)))
     }
 
     /// Handles one skills request of the owner. Each change answers with the
@@ -914,7 +917,104 @@ fn listing(
         gate: gate.map(Box::new),
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
+        chains: Vec::new(),
     })
+}
+
+/// The most chains that a listing shows.
+const MAX_CHAINS: usize = 50;
+
+/// `listed` with the chains of its kept skills and of the kept scripts of
+/// `scripts`, the scripts listing (ADR `a-skill-is-vetted-for-its-use`).
+/// A listing of another kind stays as it is.
+pub(super) fn with_chains(listed: Response, scripts: Option<&Response>) -> Response {
+    let Response::Skills {
+        skills,
+        invalid,
+        drafts,
+        gate,
+        eval_runs,
+        kept_evals,
+        consolidation,
+        ..
+    } = listed
+    else {
+        return listed;
+    };
+    let mut items: Vec<(&str, &str, &crate::protocol::VetEntry)> = skills
+        .iter()
+        .filter_map(|skill| Some(("skill", skill.name.as_str(), skill.vet.as_ref()?)))
+        .collect();
+    if let Some(Response::Scripts { scripts, .. }) = scripts {
+        items.extend(
+            scripts
+                .iter()
+                .filter_map(|script| Some(("script", script.name.as_str(), script.vet.as_ref()?))),
+        );
+    }
+    let chains = chains_of(&items);
+    Response::Skills {
+        skills,
+        invalid,
+        drafts,
+        gate,
+        eval_runs,
+        kept_evals,
+        consolidation,
+        chains,
+    }
+}
+
+/// The chains among `items`: each kept item by subject and name, with its
+/// vet.
+fn chains_of(
+    items: &[(&str, &str, &crate::protocol::VetEntry)],
+) -> Vec<crate::protocol::ChainEntry> {
+    use littleguy_core::skill_chain::{Node, chains, link};
+    let has =
+        |vet: &crate::protocol::VetEntry, kind: &str| vet.ops.iter().any(|op| op.kind == kind);
+    let nodes: Vec<Node> = items
+        .iter()
+        .map(|(_, _, vet)| Node {
+            reads_secret: has(vet, "reads_secret"),
+            sends_out: has(vet, "sends_out"),
+            runs_code: has(vet, "runs_code"),
+        })
+        .collect();
+    let labels = |vet: &crate::protocol::VetEntry, kinds: &[&str]| {
+        vet.ops
+            .iter()
+            .filter(|op| kinds.contains(&op.kind.as_str()))
+            .map(|op| format!("{}@{}", op.kind, op.line))
+            .collect::<Vec<_>>()
+    };
+    chains(&nodes, MAX_CHAINS)
+        .into_iter()
+        .map(|path| {
+            let steps = path
+                .iter()
+                .enumerate()
+                .map(|(at, &index)| {
+                    // An item links by what it takes from the one before
+                    // and what it gives to the one after.
+                    let taken = at
+                        .checked_sub(1)
+                        .map(|before| link(nodes[path[before]], nodes[index]).1);
+                    let given = path
+                        .get(at + 1)
+                        .map(|&after| link(nodes[index], nodes[after]).0);
+                    let kinds: Vec<&str> = taken.into_iter().chain(given).collect();
+                    let (subject, name, vet) = items[index];
+                    crate::protocol::ChainStep {
+                        subject: subject.to_owned(),
+                        name: name.to_owned(),
+                        ops: labels(vet, &kinds),
+                    }
+                })
+                .collect();
+            crate::protocol::ChainEntry { steps }
+        })
+        .collect()
 }
 
 /// How the gate stands: its config, its counts, and the model that the
@@ -1049,6 +1149,57 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    /// A skill that reads a secret and a script that sends out form a
+    /// chain, named by the ops that link them. A skill alone forms none,
+    /// and a chain never changes the kept items (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_secret_reader_and_a_sender_form_a_chain_named_by_their_ops() {
+        let vet = |ops: serde_json::Value| serde_json::json!({"verdict": "note", "ops": ops, "flags": [], "model": "m", "at_ms": 1});
+        let skill: crate::protocol::SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "rotate", "description": "Rotate the key.", "body": "Read TOKEN.",
+            "path": "rotate/SKILL.md",
+            "vet": vet(serde_json::json!([
+                {"kind": "reads_secret", "line": 3, "matched": "TOKEN"},
+                {"kind": "changes_agent", "line": 4, "matched": "config"}
+            ])),
+        }))
+        .unwrap();
+        let listed = Response::Skills {
+            skills: vec![skill],
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+        };
+        let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
+            panic!("not a listing");
+        };
+        assert_eq!(chains, Vec::new(), "one item alone is the vet's to judge");
+
+        let scripts: Response = serde_json::from_value(serde_json::json!({
+            "kind": "scripts", "dir": "", "network": false, "drafts": [], "runs": [],
+            "scripts": [{
+                "name": "post", "runtime": "sh", "description": "Post it.", "path": "post.sh",
+                "sha256": "ab", "accepted_ms": 1, "drifted": false,
+                "vet": vet(serde_json::json!([{"kind": "sends_out", "line": 2, "matched": "curl"}])),
+            }],
+        }))
+        .unwrap();
+        let Response::Skills { chains, skills, .. } = with_chains(listed, Some(&scripts)) else {
+            panic!("not a listing");
+        };
+        assert_eq!(skills.len(), 1, "the chain blocks nothing");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(
+            chains[0].words(),
+            "skill rotate (reads_secret@3) -> script post (sends_out@2)"
+        );
+    }
 
     /// A kept skill of the assistant or the council takes the vet of its
     /// accepted draft, whose use declares more than the kept text. A

@@ -472,11 +472,19 @@ pub fn render(response: &Response) -> (String, bool) {
             invalid,
             drafts,
             gate,
+            chains,
             ..
-        } => (
-            render_skills(skills, invalid, drafts, gate.as_deref()),
-            true,
-        ),
+        } => {
+            let mut out = render_skills(skills, invalid, drafts, gate.as_deref());
+            // Each risky path of the kept library goes last, one per line
+            // (ADR `a-skill-is-vetted-for-its-use`).
+            for chain in chains {
+                out.push_str("chain ");
+                out.push_str(&chain.words());
+                out.push('\n');
+            }
+            (out, true)
+        }
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }

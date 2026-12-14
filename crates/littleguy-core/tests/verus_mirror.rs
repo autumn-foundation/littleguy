@@ -351,3 +351,11 @@ fn the_vet_verdict_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/vet_verdict.rs",
     )
 }
+
+#[test]
+fn the_skill_chain_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/skill_chain.rs",
+        "formal/verus/src/skill_chain.rs",
+    )
+}

@@ -415,13 +415,18 @@ impl View {
     /// consolidation alone when `consolidation_only`.
     #[cfg(feature = "skills")]
     fn skills_listing(&self, consolidation_only: bool) -> Result<Response> {
-        super::skills::listing_of(
+        let listed = super::skills::listing_of(
             self.skills_dir.as_deref(),
             self.refine.is_some(),
             self.stores.as_deref(),
             &self.config.skills,
             consolidation_only,
-        )
+        )?;
+        #[cfg(feature = "scripts")]
+        let scripts = Some(super::scripts::listing_of(self.scripts.as_deref())?);
+        #[cfg(not(feature = "scripts"))]
+        let scripts: Option<Response> = None;
+        Ok(super::skills::with_chains(listed, scripts.as_ref()))
     }
 
     /// A build without skills has none to list.

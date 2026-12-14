@@ -892,6 +892,39 @@ pub struct EvalGate {
     pub vet_labels: Vec<VetLabelsEntry>,
 }
 
+/// One risky path of two or three kept items (ADR
+/// `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    /// Each item of the path, in order.
+    pub steps: Vec<ChainStep>,
+}
+
+impl ChainEntry {
+    /// The path in one line, such as `skill deploy (reads_secret@3) ->
+    /// script post (sends_out@2)`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        self.steps
+            .iter()
+            .map(|step| format!("{} {} ({})", step.subject, step.name, step.ops.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    }
+}
+
+/// One item of a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStep {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The operations of its vet that link it, by label, such as
+    /// `reads_secret@3`.
+    pub ops: Vec<String>,
+}
+
 /// The owner labels of one version of the vet prompt. The two rates stay
 /// apart, because they have different causes and costs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2241,6 +2274,12 @@ pub enum Response {
         /// sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consolidation: Option<Box<SkillConsolidation>>,
+        /// Each risky path through the kept skills and scripts: a secret
+        /// read or a download that reaches a send out or a run (ADR
+        /// `a-skill-is-vetted-for-its-use`). It never blocks a kept item.
+        /// An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chains: Vec<ChainEntry>,
     },
     /// The consolidation of the skills alone.
     SkillConsolidation {

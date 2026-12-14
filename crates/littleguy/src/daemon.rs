@@ -11197,6 +11197,7 @@ mod tests {
     mod scripts;
     #[cfg(feature = "skills")]
     mod skill_evals;
+    mod stack;
     #[cfg(feature = "skills")]
     mod task_skills;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]

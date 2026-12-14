@@ -1187,6 +1187,38 @@ mod tests {
         assert!(plain.get("tool_calls").is_none());
     }
 
+    /// Arguments that nest past the depth limit of `serde_json` through its
+    /// private `RawValue` key (RUSTSEC-2026-0650). This is the payload of
+    /// the advisory.
+    fn raw_value_bomb(layers: usize) -> String {
+        let mut nested = "1".to_owned();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    #[test]
+    fn tool_call_arguments_that_nest_through_raw_value_do_not_overflow_the_stack() {
+        // The model writes the arguments, and outside text can steer it.
+        // A stack overflow aborts the daemon, so the parse must fail
+        // instead. The test thread has the 2 MiB stack of the advisory.
+        let call = json!({
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": raw_value_bomb(400)},
+        });
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || tool_call(&call).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed, "the arguments nest too deep to be JSON");
+    }
+
     #[test]
     fn a_tool_call_response_maps_to_calls_and_usage() {
         let body = json!({

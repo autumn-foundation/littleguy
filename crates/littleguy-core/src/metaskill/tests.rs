@@ -55,6 +55,25 @@ fn a_path_or_a_file_name_is_refused_with_its_line() {
 }
 
 #[test]
+fn a_path_with_wide_characters_is_named_whole() {
+    assert_eq!(names_a_path("Read src/lib/é first."), Some("src/lib/é"));
+    assert_eq!(names_a_path("Read\u{3000}src/lib/é"), Some("src/lib/é"));
+    assert_eq!(names_a_path("Open ~/notes\u{3000}now"), Some("~/notes"));
+    let wide = guide(|_| String::from("Lire café/menu/été\u{2003}ici."));
+    assert!(parse(&wide).unwrap_err()[0].contains("(\"café/menu/été\")"));
+}
+
+proptest! {
+    /// Any line reads without a panic, and a named path is a part of it.
+    #[test]
+    fn any_line_reads_without_a_panic(line in "\\PC{0,80}") {
+        if let Some(named) = names_a_path(&line) {
+            prop_assert!(line.contains(named));
+        }
+    }
+}
+
+#[test]
 fn plain_guide_words_are_not_paths() {
     for plain in [
         "Weigh speed and/or cost, e.g. the time it takes.",

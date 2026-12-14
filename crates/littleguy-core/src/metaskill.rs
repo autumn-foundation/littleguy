@@ -148,11 +148,18 @@ pub fn render(sections: &[Section]) -> String {
 fn names_a_path(line: &str) -> Option<&str> {
     let found = PATHS.iter().find_map(|rule| rule.find(line))?;
     // The match can start on the space before the path, so the word is
-    // the one that holds its last character.
-    let last = found.end().saturating_sub(1);
+    // the one that holds its last character. Each offset stays on a
+    // character boundary, since a path or a space can be more than one
+    // byte.
+    let last = line[..found.end()]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(at, _)| at);
     let start = line[..last]
-        .rfind(char::is_whitespace)
-        .map_or(0, |space| space + 1);
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(at, space)| at + space.len_utf8());
     let end = line[last..]
         .find(char::is_whitespace)
         .map_or(line.len(), |space| last + space);

@@ -18,6 +18,7 @@ mod mirror;
 mod onramp;
 mod profile;
 mod release;
+mod reruns;
 mod roadmap;
 mod runner;
 mod sql;
@@ -94,6 +95,10 @@ enum Command {
     /// owner pays for it, so it stops at the cost estimate until `--yes`.
     /// CI does not run it.
     HarnessAblation(ablation::AblationArgs),
+    /// Build the test binaries once and run each of them N times, in order
+    /// or shuffled, and report each test that failed with its rate and the
+    /// place of each panic. It never retries. CI does not run it.
+    Reruns(reruns::RerunsArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -395,6 +400,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Drift => drift::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
+        Command::Reruns(args) => reruns::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;

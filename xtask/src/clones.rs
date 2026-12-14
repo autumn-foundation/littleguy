@@ -177,7 +177,13 @@ fn skip_block_comment(source: &str, mut at: usize, line: &mut usize) -> usize {
 const fn skip_string(bytes: &[u8], mut at: usize, line: &mut usize) -> usize {
     while at < bytes.len() {
         match bytes[at] {
-            b'\\' => at += 2,
+            b'\\' => {
+                // An escaped newline still ends a line.
+                if at + 1 < bytes.len() && bytes[at + 1] == b'\n' {
+                    *line += 1;
+                }
+                at += 2;
+            }
             b'"' => return at + 1,
             b'\n' => {
                 *line += 1;
@@ -206,6 +212,16 @@ fn char_or_lifetime_end(bytes: &[u8], at: usize) -> usize {
     let mut end = at + 1;
     if bytes.get(end) == Some(&b'\\') {
         end += 2;
+        // A `\u{..}` escape runs to its closing brace.
+        if bytes.get(end - 1) == Some(&b'u') && bytes.get(end) == Some(&b'{') {
+            while end < bytes.len() && bytes[end] != b'}' && bytes[end] != b'\n' {
+                end += 1;
+            }
+            end += 1;
+        } else if bytes.get(end - 1) == Some(&b'x') {
+            // A `\x7f` escape holds two hex digits.
+            end += 2;
+        }
     } else {
         end += 1;
         while end < bytes.len() && bytes[end] >= 0x80 && bytes[end] < 0xC0 {
@@ -556,6 +572,32 @@ mod tests {
             file("c.rs", "c d e"),
         ];
         assert_eq!(detect(&files, 3), Vec::new());
+    }
+
+    #[test]
+    fn the_tokenizer_keeps_each_char_escape_whole() {
+        assert_eq!(
+            texts(r"f('\u{201c}', '\x7f', '\n', '\'');"),
+            [
+                "f",
+                "(",
+                r"'\u{201c}'",
+                ",",
+                r"'\x7f'",
+                ",",
+                r"'\n'",
+                ",",
+                r"'\''",
+                ")",
+                ";"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_escaped_newline_in_a_string_counts_its_line() {
+        let tokens = tokenize("a(\"x \\\n y\");\nend");
+        assert_eq!(tokens.last().map(|t| t.line), Some(3));
     }
 
     #[test]

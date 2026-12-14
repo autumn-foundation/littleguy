@@ -219,9 +219,14 @@ async fn ask_member(model: &dyn AgentModel, brief: &str, member: u32) -> Vote {
 
 /// Whether the run of `state` read outside text. `tracked` says whether
 /// the run records labels at all: without flow rules it records none, so
-/// nothing says that it is clean.
-fn tainted(state: Option<&AgentState>, tracked: bool) -> bool {
-    !tracked || state.is_none_or(|state| state.flow_labels.contains(labels::UNTRUSTED_INPUT))
+/// nothing says that it is clean. `marked` is the mark of outside text
+/// that the daemon keeps itself (`guard::Untrusted`). Outside text can come
+/// in a user turn, such as a file of a camel stream route (ADR 0054). Such
+/// a turn adds no label in the engine, so the labels alone miss it.
+fn tainted(state: Option<&AgentState>, tracked: bool, marked: bool) -> bool {
+    marked
+        || !tracked
+        || state.is_none_or(|state| state.flow_labels.contains(labels::UNTRUSTED_INPUT))
 }
 
 /// Whether the council marks read the state of the run. Without a
@@ -263,7 +268,7 @@ impl Daemon {
         };
         // With the Rule of Two off there are no flow rules, so no taint.
         let tracked = self.kit.config.flow.rule_of_two;
-        let tainted = tainted(state, tracked);
+        let tainted = tainted(state, tracked, self.kit.untrusted.seen());
         let marked = stores.mark_proposals(started.as_millisecond(), tainted)?;
         if marked > 0 && !tracked {
             tracing::warn!(
@@ -496,10 +501,14 @@ mod tests {
                     // With a council and a store but no Rule of Two, the
                     // marks run, and each state gives the taint of none.
                     if council && stores && !tracked {
-                        assert!(tainted(None, tracked));
-                        assert!(tainted(Some(&clean), tracked));
-                        assert!(tainted(Some(&untrusted), tracked));
+                        assert!(tainted(None, tracked, false));
+                        assert!(tainted(Some(&clean), tracked, false));
+                        assert!(tainted(Some(&untrusted), tracked, false));
                     }
+                    // The mark of the daemon taints a run whose labels
+                    // are clean: a user turn from outside adds no label.
+                    assert!(tainted(Some(&clean), tracked, true));
+                    assert_eq!(tainted(Some(&clean), tracked, false), !tracked);
                 }
             }
         }

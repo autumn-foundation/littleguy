@@ -85,6 +85,10 @@ tempfile = { workspace = true }
 name = "plans_fixture"
 required-features = ["plans"]
 
+[[example]]
+name = "heartbeat_precheck"
+required-features = ["plans"]
+
 [[test]]
 name = "conversation_open"
 required-features = ["history"]
@@ -103,6 +107,10 @@ required-features = ["history"]
 
 [[test]]
 name = "plans_read_notes_at_once"
+required-features = ["plans"]
+
+[[test]]
+name = "heartbeat_precheck_reads_little"
 required-features = ["plans"]
 
 [lints]

@@ -353,6 +353,28 @@ impl SqliteStores {
         })
     }
 
+    /// The newest accepted draft named `name`: the draft that a kept skill
+    /// of the assistant or the council came from. Its declared use holds
+    /// more than the kept text, so a vet of the kept text reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_draft(&self, name: &str) -> Result<Option<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                         WHERE status = 'accepted' AND name = ?1 ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![name],
+                    draft_of,
+                )
+                .optional()?)
+        })
+    }
+
     /// The draft `id`, if it waits.
     ///
     /// # Errors

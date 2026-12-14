@@ -54,6 +54,11 @@ pub const RETIRED: &str = ".retired";
 /// The most runs that the Scripts tab shows.
 pub const LISTED_RUNS: u32 = 50;
 
+/// The vet subjects of the kept scripts, by name, and the names of the
+/// scripts whose file does not read.
+#[cfg(feature = "skills")]
+pub type KeptSubjects = (Vec<(String, crate::skill_vet::Subject)>, Vec<String>);
+
 /// The scripts folder of the config that runs. The daemon sets it at each
 /// assembly, so a clone in the tools reads the current folder.
 #[derive(Debug, Clone, Default)]
@@ -531,6 +536,45 @@ impl Scripts {
         _draft: &ScriptDraft,
     ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
         Ok(None)
+    }
+
+    /// The vet subject of each kept script, or of the kept script `name`
+    /// alone, with its name: its purpose, when it came from a draft, its
+    /// description and the code in its file. A script whose file does not
+    /// read has no subject, and comes back by name in the second list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg(feature = "skills")]
+    pub fn kept_subjects(&self, name: Option<&str>) -> Result<KeptSubjects, AgentError> {
+        let dir = self.dir.get();
+        let mut subjects = Vec::new();
+        let mut unread = Vec::new();
+        for script in self.stores.scripts()? {
+            if name.is_some_and(|name| name != script.name) {
+                continue;
+            }
+            let code = dir
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join(&script.file)).ok());
+            let Some(code) = code else {
+                unread.push(script.name);
+                continue;
+            };
+            let purpose = self
+                .stores
+                .kept_script_purpose(&script.name)?
+                .unwrap_or_default();
+            let subject = crate::skill_vet::Subject::of_script(
+                &script.name,
+                &purpose,
+                &script.description,
+                &code,
+            );
+            subjects.push((script.name, subject));
+        }
+        Ok((subjects, unread))
     }
 
     /// The listing entry of the vet of the kept text of `script`. A script

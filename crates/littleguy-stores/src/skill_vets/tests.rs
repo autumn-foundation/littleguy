@@ -144,3 +144,78 @@ fn the_labels_count_each_draft_once_per_prompt() {
         (2, 1, 1, 1)
     );
 }
+
+#[test]
+fn a_dry_run_keeps_one_row_per_item_and_no_kept_lookup_reads_it() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let kept = stores.add_vet(&vet(None, "a", "clear", 10)).unwrap();
+    let dry = |digest, at_ms| NewVet {
+        subject: SKILL_DRY_RUN,
+        ..vet(None, digest, "flag", at_ms)
+    };
+    let first = stores.add_dry_run_vet(&dry("a", 20)).unwrap();
+    let second = stores.add_dry_run_vet(&dry("a", 30)).unwrap();
+    assert!(second > first);
+    let rows: i64 = stores
+        .read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM skill_vets WHERE subject = ?1",
+                [SKILL_DRY_RUN],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    let text = KeptText {
+        digest: "a",
+        draft: None,
+    };
+    let found = stores.kept_vet(SKILL, "deploy", &text).unwrap();
+    assert_eq!(found.map(|vet| vet.id), Some(kept));
+}
+
+/// A dry run on a full log evicts no kept vet, and the dry-run rows take
+/// no room of the kept vets.
+#[test]
+fn a_dry_run_on_a_full_log_evicts_no_kept_vet() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let oldest = stores.add_vet(&vet(None, "a", "clear", 1)).unwrap();
+    for at in 1..MAX_VETS {
+        stores.add_vet(&vet(None, "x", "clear", 10 + at)).unwrap();
+    }
+    let dry = NewVet {
+        subject: SKILL_DRY_RUN,
+        name: "other",
+        ..vet(None, "d", "flag", 5_000)
+    };
+    stores.add_dry_run_vet(&dry).unwrap();
+    let kept_ids = |stores: &SqliteStores| -> Vec<i64> {
+        stores
+            .read(|conn| {
+                let mut statement = conn
+                    .prepare("SELECT id FROM skill_vets WHERE subject = ?1 ORDER BY id LIMIT 1")?;
+                let rows = statement.query_map([SKILL], |row| row.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        kept_ids(&stores),
+        vec![oldest],
+        "the dry run evicts nothing"
+    );
+    stores.add_vet(&vet(None, "y", "clear", 6_000)).unwrap();
+    let count = |subject: &str| -> i64 {
+        stores
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM skill_vets WHERE subject = ?1",
+                    [subject],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(SKILL), MAX_VETS, "a kept vet still keeps its budget");
+    assert_eq!(count(SKILL_DRY_RUN), 1);
+}

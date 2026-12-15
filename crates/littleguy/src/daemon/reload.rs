@@ -97,6 +97,9 @@ pub(super) struct Kit {
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
+    /// `$HOME`. A reload expands `~` in a folder of the config to it (ADR
+    /// `folders-the-config-names`).
+    pub(super) home: Option<PathBuf>,
     /// The folder of the config file, where a relative `[projects] dir`
     /// starts (ADR `coding-in-a-project`).
     #[cfg(feature = "projects")]
@@ -403,6 +406,7 @@ impl Kit {
     #[cfg(feature = "skills")]
     fn share_skill_context(&self, config: &Config) {
         self.skills_dir.set_consolidate(config.skills.consolidate);
+        self.skills_dir.set_mode(config.skills.mode);
         #[cfg(feature = "self-debug")]
         {
             let traces = std::sync::Arc::clone(self.live.traces());
@@ -618,6 +622,8 @@ impl Kit {
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
     /// folder of the config file when it is relative.
+    /// `Config::expand_folders` already joins a relative `dir` when a
+    /// config folder exists.
     #[cfg(feature = "projects")]
     pub(super) fn set_projects_dir(&self, config: &Config) {
         let Some(section) = &config.projects else {
@@ -1166,6 +1172,14 @@ impl Daemon {
         self
     }
 
+    /// Sets `$HOME`. A reload expands `~` in a folder of the config to it
+    /// (ADR `folders-the-config-names`).
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.kit.home = home;
+        self
+    }
+
     /// Looks at the config file every `every`, for a test.
     #[cfg(all(test, feature = "camel"))]
     #[must_use]
@@ -1195,7 +1209,11 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let mut next =
+            Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let folder = file.parent().map(crate::paths::absolute_folder);
+        next.expand_folders(folder.as_deref(), self.kit.home.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
         // file as it is later (ADR `a-skill-proves-its-gain`).
         #[cfg(feature = "skills")]

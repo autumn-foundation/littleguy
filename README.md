@@ -645,6 +645,12 @@ description: How Mark wants his inbox sorted. Load it before you triage.
 dir = "~/notes/skills"    # optional; the default is skills/ next to lg.toml
 ```
 
+`~` is your home folder. A relative `dir` starts at the folder of
+`lg.toml`. littleguy does not start when `dir` is empty, starts with
+`~user` (such as `~bob/skills`), or starts with `~` and `HOME` is not set.
+The error names the key. A reload with such a `dir` fails, and the old
+config stays ([ADR](docs/adr/folders-the-config-names.md)).
+
 Put a `SKILL.md` in the folder and the running littleguy has it within a
 second: its prompt lists each name and description, and it loads a body
 when it needs one. littleguy also drafts skills for itself when it finds a
@@ -909,6 +915,9 @@ dir = "~/notes/scripts"   # optional; the default is scripts/ next to lg.toml
 network = true            # optional; the default is the [sandbox] network
 ```
 
+`dir` follows the rules of `[skills] dir`: `~` is your home folder, and a
+relative path starts at the folder of `lg.toml`.
+
 littleguy proposes a script with `propose_script` when it does the same
 work on many ticks, such as a walk of a remote repository. The draft waits
 on the **Scripts** tab of the Workspace page, with its code. Accepting it
@@ -1114,7 +1123,9 @@ docker compose exec lg lg chat "hi"
     --exclude lg.db.lock --exclude lg.sock -cf - . \
     | docker cp - "$(docker compose ps -aq lg)":/data/share/littleguy
   # The skills and the scripts live next to the config, so they come over
-  # too. Skip `scripts` when you have none yet.
+  # too. Skip `scripts` when you have none yet. In the image, `~` is
+  # /home/lg, which is not on the volume. So remove a `~` from
+  # `[skills] dir` and `[scripts] dir`, or use the defaults.
   tar --no-xattrs --no-mac-metadata --no-acls --exclude .DS_Store \
     -C ~/.config/littleguy -cf - skills scripts \
     | docker cp - "$(docker compose ps -aq lg)":/data/config/littleguy
@@ -1176,12 +1187,13 @@ file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
 defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
-relative `[projects] dir` starts there. It is the folder of the config
-file, of the default file even before it exists, or the data folder
-(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, where `lg serve` writes
-the text. With no `HOME`, there is no such folder: no skills or scripts
-folder by default, and a relative `[projects] dir` starts at the working
-folder. Nothing watches or reloads the file. With `[refine]`, the skills
+relative `dir` of `[skills]`, `[scripts]` or `[projects]` starts there.
+It is the folder of the config file, of the default file even before it
+exists, or the data folder (`~/.local/share/littleguy`) for
+`LG_CONFIG_TOML`, where `lg serve` writes the text. With no `HOME` and no
+`--config`, there is no such folder: no skills or scripts folder by
+default, and a relative `dir` starts at the working folder. A relative
+`--skills-dir` always starts at the working folder. Nothing watches or reloads the file. With `[refine]`, the skills
 of the folder reach the overlay once, before the op, as the first tick of
 `lg serve` puts them there.
 
@@ -1661,7 +1673,7 @@ key = "github"
 provider = "github"
 
 [projects]
-# dir = "projects"                         # beside the config
+# dir = "projects"                         # next to lg.toml; ~ works as in [skills]
 # git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 

@@ -33,7 +33,7 @@ Issue #132 found two more problems:
 
 ## Decision
 
-- **Option 1.** `wake_marks` (schema 29) keeps one row: the time that a
+- **Option 1.** `wake_marks` (schema 30) keeps one row: the time that a
   person last wrote. The daemon updates it at each message of a person.
   A camel reply is no person, as before.
 - **The wake tools start the chain from that mark.** The kernel

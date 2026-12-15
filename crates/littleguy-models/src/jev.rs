@@ -78,7 +78,7 @@ impl JevGate {
         }
         let request = self
             .client
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .timeout(REQUEST_TIMEOUT)
             .bearer_auth(&self.key)
             .json(&body(&self.model, state, asks, questions));

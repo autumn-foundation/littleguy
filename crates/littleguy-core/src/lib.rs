@@ -21,6 +21,7 @@ pub mod diary;
 pub mod embed;
 pub mod fact_key;
 pub mod find;
+pub mod folder_path;
 pub mod gate;
 pub mod held;
 pub mod house_keys;

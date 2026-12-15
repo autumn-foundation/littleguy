@@ -61,10 +61,11 @@ the config file, of the default file even before it exists, or the data
 folder for the text of `LG_CONFIG_TOML`, where `lg serve` writes it. So a
 deployment that moves from `lg serve` to `lg run` keeps its skills. The
 skills folder defaults to `skills/` in that folder and the scripts folder
-to `scripts/`, unless `[skills]` or `[scripts]` names one, and a relative
-`[projects] dir` starts there. With no `HOME`, the defaults and the text
+to `scripts/`, unless `[skills]` or `[scripts]` names one. A relative
+`dir` of `[skills]`, `[scripts]` or `[projects]` starts there (ADR
+`folders-the-config-names`). With no `HOME`, the defaults and the text
 have no folder: no skills or scripts folder by default, and a relative
-`[projects] dir` starts at the working folder. `lg run` arms no config
+`dir` starts at the working folder. `lg run` arms no config
 watcher, so it never reloads or writes the file.
 
 **The daemon readies itself once before the op**, as the first tick and

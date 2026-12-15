@@ -548,8 +548,11 @@ impl SqliteStores {
                 ],
                 |row| row.get::<_, i64>(0),
             )?;
+            // An update takes an id too, so the trim counts rows, not ids.
             tx.execute(
-                "DELETE FROM script_runs WHERE id <= (SELECT MAX(id) FROM script_runs) - ?1",
+                "DELETE FROM script_runs WHERE id <= (SELECT id FROM script_runs \
+                 ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+                 /* scan: the newest keep + 1 rows, in id order */",
                 params![MAX_RUNS],
             )?;
             Ok(count(runs))
@@ -783,6 +786,23 @@ mod tests {
             duration_ms: 0,
             at_ms,
         }
+    }
+
+    /// Issue 120: a run writes its row twice, and each write takes an id.
+    /// The log still keeps [`MAX_RUNS`] rows.
+    #[test]
+    fn the_run_log_keeps_its_size_when_each_run_starts_and_ends() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for n in 0..=MAX_RUNS {
+            let key = format!("k{n}");
+            stores.start_script_run(&attempt(&key, STARTED, n)).unwrap();
+            stores
+                .record_script_run(&attempt(&key, "exited 0", n))
+                .unwrap();
+        }
+        let runs = stores.script_runs(u32::MAX).unwrap();
+        assert_eq!(i64::try_from(runs.len()).unwrap(), MAX_RUNS);
+        assert_eq!(runs[0].at_ms, MAX_RUNS);
     }
 
     /// Issue 120: a retry that runs the code again counts on the row of

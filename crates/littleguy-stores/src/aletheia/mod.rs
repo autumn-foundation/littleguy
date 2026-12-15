@@ -100,6 +100,10 @@ const FULL_SNAPSHOT_EVERY: usize = 32;
 /// vector index. A reopen turns the index on again from it.
 const HISTORY_FILE: &str = "indexes/temporal_vector_indexes.dat";
 
+/// The property of the `Meta` node that keeps the digest of the memory
+/// rows that the move read (issue 130).
+const MOVED_DIGEST: &str = "moved_digest";
+
 /// How long one call to the database may take. An import of a large
 /// `memory.db` writes in one transaction.
 const CALL_TIMEOUT_MS: u64 = 120_000;
@@ -112,10 +116,10 @@ pub enum OpenError {
     Locked(PathBuf),
     /// The lock file does not open.
     #[error("the lock file of the memory directory does not open: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The database does not open.
     #[error("the memory directory does not open: {0}")]
-    Db(#[from] AletheiaDbError),
+    Db(AletheiaDbError),
     /// The directory holds vectors of other dimensions. [`open`](AletheiaStores::open)
     /// moves the directory to the new length on this error, so it reaches a
     /// caller only when the moved directory still holds the old length.
@@ -130,12 +134,26 @@ pub enum OpenError {
         configured: u32,
     },
     /// A store call failed while the store opened.
-    #[error("{0}")]
+    #[error(transparent)]
     Agent(#[from] AgentError),
     /// The move to an embedder of other dimensions stopped (ADR
     /// memory-moves-to-new-embeddings).
-    #[error("{0}")]
+    #[error(transparent)]
     Move(#[from] reembed::MoveError),
+}
+
+// The messages of `Io` and `Db` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<AletheiaDbError> for OpenError {
+    fn from(error: AletheiaDbError) -> Self {
+        Self::Db(error)
+    }
 }
 
 /// The memory and the episode log of littleguy in AletheiaDB.
@@ -1608,6 +1626,41 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))?;
         drop(writer);
         Ok(true)
+    }
+
+    /// The digest of the memory rows that the move read, or `None` when
+    /// the store keeps none (issue 130).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn moved_digest(&self) -> Result<Option<String>, AgentError> {
+        self.db
+            .read(|tx| {
+                let meta = find_one(tx, META, "kind", META)?;
+                Ok(meta.and_then(|meta| text(&meta, MOVED_DIGEST)))
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
+    /// Keeps `digest` as the digest of the memory rows that the move read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn set_moved_digest(&self, digest: &str) -> Result<(), AgentError> {
+        let _writer = self.writer.lock().await;
+        let digest = Value::from(digest);
+        self.db
+            .write(move |tx| {
+                if let Some(meta) = find_one(tx, META, "kind", META)? {
+                    tx.update_node(meta.id, &patch(vec![(MOVED_DIGEST, digest)]))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// Records that the directory needs no move, for a start that finds no

@@ -54,6 +54,8 @@ pub mod conflict;
 pub mod conversations;
 #[cfg(feature = "council")]
 pub mod council;
+#[cfg(feature = "aletheia")]
+mod digest;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
@@ -106,6 +108,9 @@ pub const SCHEMA_VERSION: i64 = 29;
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
+
+#[cfg(feature = "aletheia")]
+pub use digest::EMPTY_MEMORY_DIGEST;
 
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
@@ -615,13 +620,21 @@ CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 pub enum StoreError {
     /// SQLite failed.
     #[error("the memory store failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     /// The file holds a newer schema than this build knows.
     #[error("the memory store has schema {found}, and this build knows {SCHEMA_VERSION} only")]
     Schema {
         /// The version in the file.
         found: i64,
     },
+}
+
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
 }
 
 /// The tables of the stores, in the order an import copies them.
@@ -867,6 +880,75 @@ impl SqliteStores {
                 }
             }
             Ok(rows)
+        })
+    }
+
+    /// The digest of the rows that [`memory_rows`](Self::memory_rows)
+    /// reads. A row of another table does not change it. The move to
+    /// AletheiaDB keeps it, so a later start sees an edit made after the
+    /// move (issue 130).
+    ///
+    /// Of each block, the digest reads what the owner wrote: the label, the
+    /// entries and their flow labels. It does not read the size or the
+    /// description. Each start sets the sizes in this file, also on
+    /// AletheiaDB, so a new size is no edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read, or a block does not
+    /// decode.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_digest(&self) -> Result<String, AgentError> {
+        // Each query has three columns, so each row frames the same way.
+        const QUERIES: [(&str, &str); 3] = [
+            (
+                "memory_edits",
+                "SELECT scope, key, error FROM memory_edits ORDER BY scope, key \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_logs",
+                "SELECT scope, log, NULL FROM episode_logs ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_clears",
+                "SELECT scope, key, cleared FROM episode_clears ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+        ];
+        self.read(|conn| {
+            let mut digest = digest::Digest::default();
+            let mut statement = conn.prepare(
+                "SELECT scope, blocks FROM memory_scopes ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                digest.frame(Some("memory_scopes"));
+                digest.frame(Some(&row.get::<_, String>(0)?));
+                let blocks: Vec<MemoryBlock> = decode(&row.get::<_, String>(1)?)?;
+                digest.frame(Some(&blocks.len().to_string()));
+                for block in &blocks {
+                    digest.frame(Some(&block.label));
+                    digest.frame(Some(&block.entries.len().to_string()));
+                    for entry in &block.entries {
+                        digest.frame(Some(entry));
+                    }
+                    digest.frame(Some(&encode(&block.labels)?));
+                }
+            }
+            for (table, sql) in QUERIES {
+                let mut statement = conn.prepare(sql)?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    digest.frame(Some(table));
+                    for column in 0..3 {
+                        digest.frame(row.get::<_, Option<String>>(column)?.as_deref());
+                    }
+                }
+            }
+            Ok(digest.to_string())
         })
     }
 

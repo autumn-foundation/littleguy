@@ -4,6 +4,8 @@
 
 Accepted, 2026-11-14. ADR 0041 adds a sixth tool, `conclude_idea`, and
 the `answered` status of an idea.
+ADR `a-waiting-goal-keeps-its-idea-open` amends it: an idea stays open
+while a goal from it waits.
 
 ## Context
 

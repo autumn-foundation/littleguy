@@ -49,6 +49,9 @@ use littleguy_stores::plans::{Goal, Idea, Note};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use serde_json::{Value, json};
 
+#[cfg(feature = "plans")]
+use crate::tool_input::{flag, optional_whole};
+
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
@@ -1107,7 +1110,8 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
          - research_idea (idea, note): add a research note to an open idea: what you found, \
          what is still unknown, and what it would take.\n\
          - conclude_idea (idea, note): conclude an open idea that your research answered \
-         and that needs no goal. The note says the answer. The idea leaves the open list \
+         and that needs no goal. The note says the answer. You cannot conclude an idea \
+         while a goal from it waits for the owner. The idea leaves the open list \
          of list_plans; the owner sees it under Answered on the Workspace page and can \
          reopen it. To act on an idea, propose a goal instead.\n\
          - propose_goal (title, why, check_every_minutes, from_idea): propose a goal, a \
@@ -1158,22 +1162,22 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
                         Ok(json!({"idea": idea, "status": "answered"}))
                     }
                     "propose_goal" => {
-                        let every = input["check_every_minutes"]
-                            .as_i64()
+                        let every = optional_whole(&input, "check_every_minutes")?
                             .map(|minutes| minutes.saturating_mul(60));
+                        let idea = optional_whole(&input, "from_idea")?;
                         let goal = stores.propose_goal(
                             &key,
                             text(&input, "title")?,
                             text(&input, "why")?,
                             every,
-                            input["from_idea"].as_i64(),
+                            idea,
                             now,
                         )?;
                         Ok(json!({"goal": goal, "status": "proposed"}))
                     }
                     "goal_progress" => {
                         let goal = id(&input, "goal")?;
-                        let finished = input["finished"].as_bool().unwrap_or(false);
+                        let finished = flag(&input, "finished")?;
                         stores.goal_progress(&key, goal, text(&input, "note")?, finished, now)?;
                         Ok(json!({"goal": goal, "finished": finished}))
                     }
@@ -1289,6 +1293,94 @@ mod tests {
             .unwrap_err();
         assert!(error.message().contains("`body`"), "{error}");
         assert_eq!(stores.plans().unwrap().ideas.len(), 0);
+    }
+
+    // Issue 141: the tool refuses a number of the wrong type. It does not
+    // drop it. A null field counts as an absent field.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn propose_goal_refuses_a_number_of_the_wrong_type() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let idea = add_idea(&stores, "Links", &ctx("c0", 0)).await;
+        let base = json!({"action": "propose_goal", "title": "Fix", "why": "Dead ends."});
+        for (n, (field, value)) in [
+            ("check_every_minutes", json!(1.5)),
+            ("check_every_minutes", json!("60")),
+            ("check_every_minutes", json!(true)),
+            ("from_idea", json!("1")),
+            ("from_idea", json!(1.0)),
+            ("from_idea", json!([idea])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = base.clone();
+            input[field] = value.clone();
+            let error = plan
+                .execute(input, &ctx(&format!("bad{n}"), 0))
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains(&format!("`{field}`")),
+                "{field}={value}: {error}"
+            );
+        }
+        assert_eq!(stores.plans().unwrap().goals, [], "nothing is saved");
+
+        let mut input = base.clone();
+        input["check_every_minutes"] = Value::Null;
+        input["from_idea"] = Value::Null;
+        plan.execute(input, &ctx("null", 0)).await.unwrap();
+        let goal = &stores.plans().unwrap().goals[0];
+        assert_eq!((goal.check_every_secs, goal.idea), (None, None));
+    }
+
+    // Issue 141: the tool refuses a `finished` of the wrong type. The goal
+    // stays active and gets no note.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn goal_progress_refuses_a_finished_of_the_wrong_type() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let goal = stores
+            .propose_goal("g", "Fix", "Dead ends.", None, None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        for (n, finished) in [json!("true"), json!(1), json!("false")]
+            .into_iter()
+            .enumerate()
+        {
+            let error = plan
+                .execute(
+                    json!({"action": "goal_progress", "goal": goal, "note": "Done.",
+                           "finished": finished}),
+                    &ctx(&format!("p{n}"), 0),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.message().contains("`finished`"), "{error}");
+        }
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].notes, []);
+        assert_eq!(
+            plans.goals[0].status,
+            littleguy_stores::plans::GoalStatus::Active
+        );
+        let answer = plan
+            .execute(
+                json!({"action": "goal_progress", "goal": goal, "note": "Check.", "finished": null}),
+                &ctx("null", 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["finished"], false, "null is not finished");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].notes.len(), 1);
+        assert_eq!(
+            plans.goals[0].status,
+            littleguy_stores::plans::GoalStatus::Active
+        );
     }
 
     // Echo clone class `tool-call-key`: a retried call keeps its key, so the

@@ -12,7 +12,6 @@
 //! chat had them. An op that adds more messages than the window keeps
 //! loses its start, and then only the answer shows.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -171,34 +170,27 @@ fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
 /// The turns of the assistant in `messages`: its text and its tool calls,
 /// each call with its result.
 fn answer_turns(messages: &[ChatMessage]) -> Vec<PastTurn> {
-    let results: HashMap<&str, &str> = messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult {
-                tool_call_id,
-                content,
-            } => Some((tool_call_id.as_str(), content.as_str())),
-            _ => None,
-        })
-        .collect();
+    let pairs = crate::tool_pairs::Pairs::of(messages);
     messages
         .iter()
-        .filter(|message| message.role == ChatRole::Assistant)
-        .filter_map(|message| {
+        .enumerate()
+        .filter(|(_, message)| message.role == ChatRole::Assistant)
+        .filter_map(|(index, message)| {
             let calls: Vec<PastCall> = message
                 .content
                 .iter()
-                .filter_map(|part| match part {
+                .enumerate()
+                .filter_map(|(slot, part)| match part {
                     ContentPart::ToolCall {
-                        id,
-                        name,
-                        arguments,
+                        name, arguments, ..
                     } => Some(PastCall {
                         tool: name.clone(),
                         arguments: serde_json::to_string_pretty(arguments)
                             .unwrap_or_else(|_| arguments.to_string()),
-                        result: results.get(id.as_str()).map(|text| (*text).to_owned()),
+                        result: pairs
+                            .call((index, slot))
+                            .and_then(|call| call.result)
+                            .map(str::to_owned),
                     }),
                     _ => None,
                 })
@@ -250,5 +242,40 @@ mod tests {
         assert_eq!(turns[0].calls[0].result.as_deref(), Some("a page"));
         assert_eq!(turns[1].text, "it says hi");
         assert_eq!(turns[1].calls, Vec::new());
+    }
+
+    fn call(id: &str, name: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: json!({}),
+            }],
+        }
+    }
+
+    fn result(id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.into(),
+                content: content.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_reused_call_id_shows_each_call_with_its_own_result() {
+        let messages = vec![
+            call("call_0", "web_fetch"),
+            result("call_0", "a page"),
+            call("call_0", "now"),
+            result("call_0", "07:11"),
+            ChatMessage::text(ChatRole::Assistant, "done"),
+        ];
+        let turns = answer_turns(&messages);
+        assert_eq!(turns[0].calls[0].result.as_deref(), Some("a page"));
+        assert_eq!(turns[1].calls[0].result.as_deref(), Some("07:11"));
     }
 }

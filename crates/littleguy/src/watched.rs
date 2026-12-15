@@ -88,7 +88,10 @@ impl Tool for Watched {
         Box::pin(async move {
             let run = ctx.run_id.as_str();
             let (name, effect) = (self.inner.name(), self.inner.effect());
-            let mut start = piece(&ctx.call_id, name, effect, ToolPhase::Start);
+            // A provider can use one call id again. The key of the call
+            // names it once in the session, so an editor shows two calls.
+            let call = littleguy_core::call_key(ctx);
+            let mut start = piece(&call, name, effect, ToolPhase::Start);
             start.input = Some(cut(&input.to_string()));
             self.live.tool(run, start);
             // A stopped op runs no more tools. The model reads why.
@@ -101,7 +104,7 @@ impl Tool for Watched {
                 Ok(value) => (ToolPhase::Done, shown(value)),
                 Err(error) => (ToolPhase::Failed, error.to_string()),
             };
-            let mut end = piece(&ctx.call_id, name, effect, phase);
+            let mut end = piece(&call, name, effect, phase);
             end.output = Some(cut(&output));
             self.live.tool(run, end);
             result

@@ -2053,7 +2053,8 @@ pub enum ToolPhase {
 /// A tool call of an op, as an editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
-    /// The id of the call. The start and the end of a call share it.
+    /// The key of the call: its run, its round and its provider id. It is
+    /// unique in the session. The start and the end of a call share it.
     pub call: String,
     /// The tool.
     pub tool: String,

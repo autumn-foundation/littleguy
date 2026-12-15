@@ -215,13 +215,21 @@ impl OpenAiModel {
 
     /// A request builder for `method` at `url`, with the key and the name
     /// of the app.
+    ///
+    /// # Errors
+    ///
+    /// The `Config` error of an HTTP client that did not build.
     #[cfg(feature = "batch")]
-    pub(crate) fn call(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
-        let mut call = self.client.request(method, url).bearer_auth(&self.api_key);
+    pub(crate) fn call(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, AgentError> {
+        let mut call = self.client.request(method, url)?.bearer_auth(&self.api_key);
         if self.provider == Provider::OpenRouter {
             call = call.header("X-Title", APP_TITLE);
         }
-        call
+        Ok(call)
     }
 
     /// Sends `call`. A call that breaks before any answer goes once more
@@ -265,7 +273,7 @@ impl OpenAiModel {
     async fn send(&self, body: &Value) -> Result<reqwest::Response, AgentError> {
         let mut call = self
             .client
-            .post(&self.endpoint())
+            .post(&self.endpoint())?
             .bearer_auth(&self.api_key);
         if self.provider == Provider::OpenRouter {
             call = call.header("X-Title", APP_TITLE);

@@ -129,6 +129,7 @@ pub struct SkillsDir {
     dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
     consolidate: Arc<std::sync::RwLock<littleguy_core::config::SkillConsolidateConfig>>,
     run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
+    mode: Arc<std::sync::RwLock<littleguy_core::config::SkillMode>>,
 }
 
 #[cfg(feature = "skills")]
@@ -165,6 +166,23 @@ impl SkillsDir {
             .consolidate
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = consolidate;
+    }
+
+    /// Sets the skills mode of the config that runs (ADR
+    /// `a-metaskill-writes-the-skill`).
+    pub fn set_mode(&self, mode: littleguy_core::config::SkillMode) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    /// The skills mode now.
+    pub(crate) fn mode(&self) -> littleguy_core::config::SkillMode {
+        *self
+            .mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The consolidation now.
@@ -477,6 +495,7 @@ fn read_skill_draft(stores: &SqliteStores, draft: i64) -> Result<Value, AgentErr
         "name": found.name,
         "description": found.description,
         "body": found.body,
+        "scope": found.scope,
         "null_hypothesis": found.null_hypothesis,
         "evals": evals,
         "measured": eval_state(stores, found.id),
@@ -733,6 +752,38 @@ struct Drafted<'a> {
     evals: &'a str,
     record: &'a littleguy_core::skill_overlap::Record,
     trace: &'a [String],
+    scope: &'static str,
+}
+
+/// The scope of a draft from `input`: a rule for every task, or the steps
+/// of a kind of task (ADR `a-metaskill-writes-the-skill`). In `metaskill`
+/// mode a procedure is refused, since the metaskill writes the steps of
+/// each task.
+#[cfg(feature = "skills")]
+fn parsed_scope(
+    input: &Value,
+    mode: littleguy_core::config::SkillMode,
+) -> Result<&'static str, AgentError> {
+    use littleguy_stores::skill_drafts::{INVARIANT, PROCEDURE};
+    let scope = match input["scope"].as_str().map(str::trim) {
+        Some(INVARIANT) => INVARIANT,
+        Some(PROCEDURE) => PROCEDURE,
+        _ => {
+            return Err(refuse(format!(
+                "`scope` must be {INVARIANT:?}, a rule that holds for every task, or \
+                 {PROCEDURE:?}, the steps of a kind of task"
+            )));
+        }
+    };
+    if scope == PROCEDURE && mode == littleguy_core::config::SkillMode::Metaskill {
+        return Err(refuse(format!(
+            "this agent writes the steps of each task from its metaskill, so it keeps no \
+             procedure skill. Propose a change to how task skills are written with \
+             {}, or draft a rule that holds for every task with scope {INVARIANT:?}",
+            crate::metaskill::edit::TOOL
+        )));
+    }
+    Ok(scope)
 }
 
 /// Encodes `value` as JSON, or refuses with what did not encode.
@@ -776,6 +827,7 @@ fn propose_one(
             variant_of,
             proposed_name: if variant_of.is_empty() { "" } else { name },
             merge_of: "",
+            scope: drafted.scope,
         },
         now_ms(),
     )?;
@@ -828,6 +880,7 @@ fn propose_merge(
             variant_of: "",
             proposed_name: "",
             merge_of: &encoded("merge", &merge_of)?,
+            scope: drafted.scope,
         },
         now_ms(),
     )?;
@@ -932,7 +985,8 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          may fall below a source's own mean; an accept retires the sources. To use a script, \
          put the line `<!-- lg:script <name> -->` in the body: littleguy writes the section \
          of the script after it, with its arguments and exit codes, and keeps it current. \
-         Never write inside that section.",
+         Never write inside that section. Give its `scope`: `invariant` for a rule that \
+         holds for every task, `procedure` for the steps of a kind of task.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -947,11 +1001,16 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "type": "string",
                     "description": "What you did before this skill existed, and what concretely changes with it.",
                 },
+                "scope": {
+                    "type": "string",
+                    "enum": [littleguy_stores::skill_drafts::INVARIANT, littleguy_stores::skill_drafts::PROCEDURE],
+                    "description": "invariant: a rule that holds for every task, such as never pushing to main. procedure: the steps of a kind of task.",
+                },
                 "evals": evals_schema(),
                 "record": record_schema(),
                 "merge": merge_schema(),
             }),
-            &["name", "description", "body", "null_hypothesis", "evals", "record"],
+            &["name", "description", "body", "scope", "null_hypothesis", "evals", "record"],
         ),
         move |input, ctx| {
             let stores = Arc::clone(&draft);
@@ -965,6 +1024,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 if let Some(stored) = stores.skill_draft_by_key(&call_key(&ctx))? {
                     return Ok(stored_answer(&stored));
                 }
+                let scope = parsed_scope(&input, shelf.mode())?;
                 let hypothesis = text(&input, "null_hypothesis")?;
                 let evals = parsed_evals(hypothesis, &input["evals"])?;
                 let record = parsed_record(&input["record"])?;
@@ -981,6 +1041,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     evals: &evals,
                     record: &record,
                     trace: &trace,
+                    scope,
                 };
                 merge.map_or_else(
                     || propose_one(&stores, &shelf, &drafted),
@@ -1484,6 +1545,7 @@ mod tests {
                     variant_of: "",
                     proposed_name: "",
                     merge_of: "",
+                    scope: "",
                 },
                 1,
             )
@@ -1504,7 +1566,7 @@ mod tests {
             "name": "repair-ci",
             "description": "Repair a red run.",
             "body": "1. Fetch.\n2. Grep.\n3. Fix.",
-            "null_hypothesis": "I did it by hand.",
+            "scope": "procedure", "null_hypothesis": "I did it by hand.",
             "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
             "record": {"trigger": "t", "steps": [
                 {"verb": "v", "tools": ["a"]},
@@ -1548,7 +1610,7 @@ mod tests {
                 "name": "walk-it",
                 "description": "Walk a repo.",
                 "body": body,
-                "null_hypothesis": "I did it by hand.",
+                "scope": "procedure", "null_hypothesis": "I did it by hand.",
                 "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
                 "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["run_script"]}], "check": "c", "boundary": "b"},
             })
@@ -1587,6 +1649,49 @@ mod tests {
             .execute(input(&draft.body), &bare("c3"))
             .await
             .unwrap();
+    }
+
+    /// ADR `a-metaskill-writes-the-skill`, step 4: a draft names its
+    /// scope, and a metaskill agent keeps no procedure skill.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_draft_names_its_scope_and_a_metaskill_agent_keeps_no_procedure() {
+        use littleguy_core::config::SkillMode;
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let shelf = SkillsDir::default();
+        let propose = propose_skill(&stores, &shelf);
+        let input = |scope: Option<&str>| {
+            let mut input = json!({
+                "name": "plain-words",
+                "description": "Write plainly.",
+                "body": "1. Use short words.",
+                "null_hypothesis": "I wrote plainly anyway.",
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}], "check": "c", "boundary": "b"},
+            });
+            if let Some(scope) = scope {
+                input["scope"] = json!(scope);
+            }
+            input
+        };
+        for (scope, call) in [(None, "c1"), (Some("both"), "c2")] {
+            let refused = propose.execute(input(scope), &bare(call)).await;
+            assert!(
+                format!("{refused:?}").contains("`scope` must be"),
+                "{refused:?}"
+            );
+        }
+        shelf.set_mode(SkillMode::Metaskill);
+        let refused = propose.execute(input(Some("procedure")), &bare("c3")).await;
+        let refused = format!("{refused:?}");
+        assert!(refused.contains(crate::metaskill::edit::TOOL), "{refused}");
+        let answer = propose
+            .execute(input(Some("invariant")), &bare("c4"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let draft = stores.skill_draft(id).unwrap().unwrap();
+        assert_eq!(draft.scope, "invariant");
     }
 
     #[test]

@@ -399,3 +399,11 @@ fn the_goal_check_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/goal_check.rs",
     )
 }
+
+#[test]
+fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/folder_path.rs",
+        "formal/verus/src/folder_path.rs",
+    )
+}

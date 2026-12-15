@@ -14,7 +14,7 @@ use maud::{Markup, html};
 use serde::Deserialize;
 
 use super::{Answer, Counts, Request, Tab, ask, note, signed, skill_button, skills_view, tabs};
-use crate::protocol::{MetaskillEditEntry, MetaskillEntry};
+use crate::protocol::{MetaskillEditEntry, MetaskillEntry, ModeComparison};
 
 /// The action that accepts an edit with a gain.
 pub(super) const ACCEPT_EDIT: &str = "metaskill-accept";
@@ -24,6 +24,9 @@ pub(super) const ACCEPT_EDIT_ANYWAY: &str = "metaskill-accept-anyway";
 
 /// The action that declines an edit.
 pub(super) const DECLINE_EDIT: &str = "metaskill-decline";
+
+/// The action that compares the skill modes.
+pub(super) const COMPARE_MODES: &str = "metaskill-compare";
 
 /// The id that opens the metaskill. No draft has a negative id.
 pub(super) const METASKILL_ID: i64 = -3;
@@ -72,6 +75,7 @@ pub(super) fn doc(metaskill: &MetaskillEntry) -> Markup {
                 ul.problems { @for problem in &metaskill.problems { li { (problem) } } }
             }
             (task_skills(metaskill))
+            (comparison(metaskill))
             (edits(&metaskill.edits))
             form.skill-form hx-post="/skills/metaskill" hx-target="#plan-view" hx-swap="outerHTML" {
                 label {
@@ -124,6 +128,82 @@ fn task_skills(metaskill: &MetaskillEntry) -> Markup {
                                 }
                                 pre { (skill.text) }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The comparison of the skill modes: its verdict, the means of each case,
+/// and a button that asks for a new one.
+fn comparison(metaskill: &MetaskillEntry) -> Markup {
+    let open = metaskill
+        .comparison
+        .as_ref()
+        .is_some_and(|found| matches!(found.state.as_str(), "queued" | "running"));
+    html! {
+        section.mode-comparison {
+            h3 { "Shelf or metaskill" }
+            p.meta {
+                "A comparison runs the kept eval cases of every skill twice: with the shelf of skills, "
+                "and with a task skill from the metaskill and no procedure skills. "
+                "The metaskill wins when it fixes more than twice as many cases as it breaks. "
+                "The trials are read-only and count against the daily cap."
+            }
+            @if metaskill.procedure_skills.is_empty() {
+                p.meta { "No kept skill names the scope procedure, so both arms keep every skill." }
+            } @else {
+                p.meta {
+                    "The metaskill arm drops the procedure skills: "
+                    (metaskill.procedure_skills.join(", ")) "."
+                }
+            }
+            @match &metaskill.comparison {
+                Some(found) => (comparison_result(found)),
+                None => p.meta { "No comparison yet." },
+            }
+            div.actions {
+                @if open {
+                    span.meta { "A comparison runs now." }
+                } @else {
+                    (skill_button(COMPARE_MODES, "modes", "Compare the modes"))
+                }
+                span.meta {
+                    "The mode is " code { (metaskill.mode) } ". "
+                    "Switch it with " code { "[skills] mode" } " on the Config tab."
+                }
+            }
+        }
+    }
+}
+
+/// One comparison of the skill modes, with the means of each case.
+fn comparison_result(found: &ModeComparison) -> Markup {
+    let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    let verdict = match found.state.as_str() {
+        "gain" => "the metaskill wins",
+        "no_gain" => "the metaskill does not win",
+        other => other,
+    };
+    html! {
+        p.meta {
+            "#" (found.run) " · " (verdict)
+            @if let (Some(metaskill), Some(shelf)) = (found.metaskill_mean, found.shelf_mean) {
+                " · " (metaskill) " metaskill, " (shelf) " shelf, of 1000"
+            }
+        }
+        @if let Some(note) = &found.note { p.meta { (note) } }
+        @if !found.cases.is_empty() {
+            table.mode-cases {
+                thead { tr { th { "Case" } th { "Metaskill" } th { "Shelf" } } }
+                tbody {
+                    @for case in &found.cases {
+                        tr {
+                            td { (case.task) }
+                            td { (mean(case.metaskill_mean)) }
+                            td { (mean(case.shelf_mean)) }
                         }
                     }
                 }
@@ -256,7 +336,51 @@ mod tests {
             mode: String::from("shelf"),
             task_skills: Vec::new(),
             edits: Vec::new(),
+            comparison: None,
+            procedure_skills: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_comparison_shows_its_cases_and_hides_the_button_while_it_runs() {
+        let mut found = entry(Vec::new());
+        let page = doc(&found).into_string();
+        assert!(page.contains("No comparison yet."), "{page}");
+        assert!(page.contains(COMPARE_MODES), "{page}");
+        found.procedure_skills = vec![String::from("fix-ci")];
+        found.comparison = Some(ModeComparison {
+            run: 4,
+            state: String::from("running"),
+            metaskill_mean: None,
+            shelf_mean: None,
+            note: None,
+            cases: vec![crate::protocol::ModeCase {
+                task: String::from("Ship <the> site."),
+                metaskill_mean: Some(800),
+                shelf_mean: None,
+            }],
+            created_ms: 1,
+            finished_ms: None,
+        });
+        let page = doc(&found).into_string();
+        assert!(
+            page.contains("drops the procedure skills: fix-ci."),
+            "{page}"
+        );
+        assert!(page.contains("Ship &lt;the&gt; site."), "{page}");
+        assert!(page.contains("<td>800</td><td>-</td>"), "{page}");
+        assert!(!page.contains(COMPARE_MODES), "{page}");
+        if let Some(comparison) = found.comparison.as_mut() {
+            comparison.state = String::from("gain");
+            comparison.metaskill_mean = Some(800);
+            comparison.shelf_mean = Some(500);
+        }
+        let page = doc(&found).into_string();
+        assert!(
+            page.contains("the metaskill wins · 800 metaskill, 500 shelf"),
+            "{page}"
+        );
+        assert!(page.contains(COMPARE_MODES), "{page}");
     }
 
     fn edit(status: &str, verdict: Option<&str>) -> MetaskillEditEntry {

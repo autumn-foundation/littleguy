@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// The failed sends after which the retries stop.
+/// The sends after which the tries stop.
 pub const MAX_FAILED: u32 = 16;
 
 /// The wait of `wait_ms`, as a spec function.
@@ -69,7 +69,7 @@ proof fn lemma_a_wait_never_gets_shorter(failed: u32)
 // mirror: crates/littleguy-core/src/answer_retry.rs next_try_ms
 pub fn next_try_ms(now_ms: i64, failed: u32) -> (r: Option<i64>)
     ensures
-        // The retries stop exactly at the last failed send.
+        // The tries stop exactly at the last send.
         r.is_none() <==> failed >= MAX_FAILED,
         // A try is never before now, and never more than 10 minutes after.
         r.is_some() ==> now_ms <= r.unwrap() && r.unwrap() as int <= now_ms as int + 600_000,

@@ -1,9 +1,9 @@
 //! The answers of approvals that did not go out yet (issue #191, ADR
 //! `a-lost-answer-goes-out-again`).
 //!
-//! The daemon keeps the answer of an approval here before it sends it. A
-//! send that works deletes the row. A failed send sets the time of the next
-//! try, and each tick sends the rows that are due.
+//! The daemon keeps the answer of an approval here before it sends it. The
+//! row holds the time of the next try before each send. A send that works
+//! deletes the row. Each tick sends the rows that are due.
 
 use autumn_harvest_agent::AgentError;
 use rusqlite::{OptionalExtension, Row, params};
@@ -23,12 +23,12 @@ pub struct KeptAnswer {
     pub approval: i64,
     /// The chat service, by its name.
     pub service: String,
-    /// The channel that the answer goes to.
+    /// The chat channel id that the answer goes to, such as a DM channel.
     pub channel: String,
     /// The answer.
     pub text: String,
-    /// The failed sends so far.
-    pub failed: u32,
+    /// The number of sends so far.
+    pub tries: u32,
 }
 
 fn answer(row: &Row<'_>) -> rusqlite::Result<KeptAnswer> {
@@ -37,30 +37,31 @@ fn answer(row: &Row<'_>) -> rusqlite::Result<KeptAnswer> {
         service: row.get(1)?,
         channel: row.get(2)?,
         text: row.get(3)?,
-        failed: row.get(4)?,
+        tries: row.get(4)?,
     })
 }
 
 impl SqliteStores {
-    /// Keeps `answer`, due at `now_ms`. It replaces a kept answer of the
-    /// same approval.
+    /// Keeps `answer`, due at `next_ms`. It replaces a kept answer of the
+    /// same approval, and deletes the oldest answers over
+    /// [`MAX_KEPT_ANSWERS`].
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot write.
-    pub fn keep_answer(&self, answer: &KeptAnswer, now_ms: i64) -> Result<(), AgentError> {
+    pub fn keep_answer(&self, answer: &KeptAnswer, next_ms: i64) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO kept_answers \
-                 (approval, service, channel, text, failed, next_ms) \
+                 (approval, service, channel, text, tries, next_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     answer.approval,
                     answer.service,
                     answer.channel,
                     answer.text,
-                    answer.failed,
-                    now_ms
+                    answer.tries,
+                    next_ms
                 ],
             )?;
             tx.execute(
@@ -81,7 +82,7 @@ impl SqliteStores {
     pub fn due_answers(&self, now_ms: i64) -> Result<Vec<KeptAnswer>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT approval, service, channel, text, failed FROM kept_answers \
+                "SELECT approval, service, channel, text, tries FROM kept_answers \
                  WHERE next_ms <= ?1 ORDER BY approval LIMIT ?2",
             )?;
             let rows = statement.query_map(params![now_ms, MAX_DUE], answer)?;
@@ -89,7 +90,8 @@ impl SqliteStores {
         })
     }
 
-    /// The time of the first try that waits, in epoch milliseconds.
+    /// The earliest next try of a kept answer, in epoch milliseconds.
+    /// `None` when the store keeps no answer.
     ///
     /// # Errors
     ///
@@ -105,22 +107,22 @@ impl SqliteStores {
         })
     }
 
-    /// Records the `failed` sends of the answer of `approval`, and its next
-    /// try at `next_ms`.
+    /// Records the `tries` of the answer of `approval`, and its next try at
+    /// `next_ms`.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot write.
-    pub fn answer_failed(
+    pub fn set_answer_try(
         &self,
         approval: i64,
-        failed: u32,
+        tries: u32,
         next_ms: i64,
     ) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE kept_answers SET failed = ?2, next_ms = ?3 WHERE approval = ?1",
-                params![approval, failed, next_ms],
+                "UPDATE kept_answers SET tries = ?2, next_ms = ?3 WHERE approval = ?1",
+                params![approval, tries, next_ms],
             )?;
             Ok(())
         })
@@ -152,7 +154,7 @@ mod tests {
             service: String::from("slack"),
             channel: String::from("D1"),
             text: text.to_owned(),
-            failed: 0,
+            tries: 0,
         }
     }
 
@@ -168,22 +170,22 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_send_waits_for_its_next_try() {
+    fn an_answer_waits_for_its_next_try() {
         let stores = SqliteStores::open_in_memory().unwrap();
         stores.keep_answer(&kept(7, "ran: hi"), 1_000).unwrap();
-        stores.answer_failed(7, 1, 6_000).unwrap();
+        stores.set_answer_try(7, 1, 6_000).unwrap();
         assert_eq!(stores.due_answers(5_999).unwrap(), vec![]);
         assert_eq!(stores.next_answer_ms().unwrap(), Some(6_000));
         let due = stores.due_answers(6_000).unwrap();
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].failed, 1);
+        assert_eq!(due[0].tries, 1);
     }
 
     #[test]
     fn a_second_keep_of_an_approval_replaces_the_first() {
         let stores = SqliteStores::open_in_memory().unwrap();
         stores.keep_answer(&kept(7, "old"), 1_000).unwrap();
-        stores.answer_failed(7, 3, 9_000).unwrap();
+        stores.set_answer_try(7, 3, 9_000).unwrap();
         stores.keep_answer(&kept(7, "new"), 2_000).unwrap();
         assert_eq!(stores.due_answers(2_000).unwrap(), vec![kept(7, "new")]);
     }
@@ -215,7 +217,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, MAX_KEPT_ANSWERS);
-        // The oldest approval went.
+        // The store deleted the oldest approval.
         assert_eq!(stores.next_answer_ms().unwrap(), Some(2));
     }
 
@@ -223,7 +225,7 @@ mod tests {
     fn a_drop_or_a_failure_of_an_unknown_approval_changes_nothing() {
         let stores = SqliteStores::open_in_memory().unwrap();
         stores.drop_answer(9).unwrap();
-        stores.answer_failed(9, 1, 6_000).unwrap();
+        stores.set_answer_try(9, 1, 6_000).unwrap();
         assert_eq!(stores.due_answers(i64::MAX).unwrap(), vec![]);
     }
 }

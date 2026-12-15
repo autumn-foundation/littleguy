@@ -1,10 +1,10 @@
 //! The retry kernel of a kept answer (issue #191, ADR
 //! `a-lost-answer-goes-out-again`).
 //!
-//! The daemon keeps the answer of an approval until a send works. After
-//! each failed send, this kernel gives the time of the next try. The first
-//! wait is [`FIRST_WAIT_MS`]. Each wait is two times the last, to a maximum
-//! of [`MAX_WAIT_MS`]. After [`MAX_FAILED`] failed sends, the retries stop.
+//! The daemon keeps the answer of an approval until a send works. Before
+//! each send, this kernel gives the time of the next try. The first wait is
+//! [`FIRST_WAIT_MS`]. Each wait is two times the previous wait, but not more
+//! than [`MAX_WAIT_MS`]. After [`MAX_FAILED`] sends, the tries stop.
 //!
 //! `formal/verus/src/answer_retry.rs` proves the bounds. The bodies between
 //! the mirror markers match the proof.
@@ -15,10 +15,10 @@ pub const FIRST_WAIT_MS: i64 = 5_000;
 /// The longest wait, in milliseconds.
 pub const MAX_WAIT_MS: i64 = 600_000;
 
-/// The failed sends after which the retries stop.
+/// The sends after which the tries stop.
 pub const MAX_FAILED: u32 = 16;
 
-/// The wait after `failed` failed sends, in milliseconds.
+/// The wait after `failed` sends that failed, in milliseconds.
 #[must_use]
 pub const fn wait_ms(failed: u32) -> i64 {
     // mirror-begin wait_ms
@@ -35,8 +35,8 @@ pub const fn wait_ms(failed: u32) -> i64 {
     // mirror-end wait_ms
 }
 
-/// The time of the next try after `failed` failed sends, at `now_ms`.
-/// `None`: the retries stop.
+/// The time of the next try after `failed` sends that failed, at `now_ms`.
+/// `None`: the tries stop.
 #[must_use]
 pub const fn next_try_ms(now_ms: i64, failed: u32) -> Option<i64> {
     // mirror-begin next_try_ms

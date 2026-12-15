@@ -5,8 +5,9 @@
 //! to the requester. A new wait claims its record, and the approver gets a
 //! notice. A decision sends the engine signal, then drives the run on.
 //!
-//! The store keeps each answer of an approval until a send works. Each
-//! tick sends the answers that are due (ADR `a-lost-answer-goes-out-again`).
+//! The store keeps each chat answer of an approval until a send works.
+//! Each tick sends the answers that are due (ADR
+//! `a-lost-answer-goes-out-again`).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -57,9 +58,8 @@ fn notice_key(id: i64) -> String {
     format!("approval-notice:{id}")
 }
 
-/// Keeps `answer` in `stores`, closes its approval, then sends it. A send
-/// that works deletes the answer. A failed send sets its next try after
-/// `now_ms`.
+/// Keeps `answer` in `stores`, closes its approval, then sends it on
+/// `service` as its first try at `now_ms`.
 ///
 /// # Errors
 ///
@@ -67,18 +67,24 @@ fn notice_key(id: i64) -> String {
 async fn deliver(
     stores: &SqliteStores,
     chats: &Chats,
+    service: Service,
     answer: KeptAnswer,
     now_ms: i64,
 ) -> Result<()> {
+    let answer = KeptAnswer { tries: 1, ..answer };
+    // The row holds the next try before the send. So a failed write after
+    // the send does not repeat the send at each tick.
+    let next_ms = answer_retry::next_try_ms(now_ms, 1).unwrap_or(now_ms);
     // The keep comes before the close. So a crash after the close does not
     // lose the answer.
-    stores.keep_answer(&answer, now_ms)?;
+    stores.keep_answer(&answer, next_ms)?;
     stores.close_approval(answer.approval)?;
-    send_kept(stores, chats, &answer, now_ms).await
+    send_once(stores, chats, service, &answer).await?;
+    Ok(())
 }
 
-/// Sends the kept `answer`. A send that works deletes it. A failed send
-/// sets its next try after `now_ms`, or deletes it after the last try.
+/// Sends the kept `answer` on `service` again at `now_ms`, as one more
+/// try. Returns whether the chat refused the send.
 ///
 /// # Errors
 ///
@@ -86,36 +92,60 @@ async fn deliver(
 async fn send_kept(
     stores: &SqliteStores,
     chats: &Chats,
+    service: Service,
     answer: &KeptAnswer,
     now_ms: i64,
-) -> Result<()> {
-    let id = answer.approval;
-    let Some(service) = Service::from_name(&answer.service) else {
-        tracing::warn!(approval = id, "a kept answer names no chat service");
-        stores.drop_answer(id)?;
-        return Ok(());
+) -> Result<bool> {
+    let tries = answer.tries.saturating_add(1);
+    let answer = KeptAnswer {
+        tries,
+        ..answer.clone()
     };
-    let error = match chats.send(service, &answer.channel, &answer.text).await {
+    if let Some(next_ms) = answer_retry::next_try_ms(now_ms, tries) {
+        // The row holds the next try before the send, as in `deliver`.
+        stores.set_answer_try(answer.approval, tries, next_ms)?;
+        return send_once(stores, chats, service, &answer).await;
+    }
+    // This is the last try. The row goes before the send, so this send
+    // occurs one time only.
+    stores.drop_answer(answer.approval)?;
+    let sent = chats.send(service, &answer.channel, &answer.text).await;
+    if let Err(error) = &sent {
+        tracing::warn!(%error, approval = answer.approval, tries, "the answer of a request did not go out, and the tries stop");
+    }
+    Ok(sent.is_err())
+}
+
+/// Sends `answer` on `service`. Its row holds its next try. A send that
+/// works deletes the row. Returns whether the chat refused the send.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn send_once(
+    stores: &SqliteStores,
+    chats: &Chats,
+    service: Service,
+    answer: &KeptAnswer,
+) -> Result<bool> {
+    let id = answer.approval;
+    let tries = answer.tries;
+    match chats.send(service, &answer.channel, &answer.text).await {
         Ok(()) => {
             stores.drop_answer(id)?;
-            return Ok(());
+            Ok(false)
         }
-        Err(error) => error,
-    };
-    let failed = answer.failed.saturating_add(1);
-    if let Some(next_ms) = answer_retry::next_try_ms(now_ms, failed) {
-        // The client is not there yet after a start. It is no fault.
-        if matches!(error, ChannelError::Off(_)) {
-            tracing::debug!(%error, approval = id, failed, "the answer of a request waits");
-        } else {
-            tracing::warn!(%error, approval = id, failed, "the answer of a request did not go out");
+        // After a start, the chat client can be off for a short time. This
+        // is not a fault.
+        Err(error @ ChannelError::Off(_)) => {
+            tracing::debug!(%error, approval = id, tries, "the chat client is off, so the answer of a request waits for its next try");
+            Ok(true)
         }
-        stores.answer_failed(id, failed, next_ms)?;
-    } else {
-        tracing::warn!(%error, approval = id, failed, "the answer of a request did not go out, and the tries stop");
-        stores.drop_answer(id)?;
+        Err(error) => {
+            tracing::warn!(%error, approval = id, tries, "the answer of a request did not go out, and waits for its next try");
+            Ok(true)
+        }
     }
-    Ok(())
 }
 
 /// Closes `record`, whose wait ended, and sends its answer to a chat
@@ -139,7 +169,12 @@ async fn finish(
         stores.close_approval(record.id)?;
         return Ok(());
     };
-    let state = state.await?;
+    // A state that does not read gives the answer below. The approval
+    // still closes, so a broken state does not stop each later tick.
+    let state = state.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, approval = record.id, "the state of a request did not read");
+        None
+    });
     let answer = match super::answer_of(
         state.as_ref().and_then(|state| state.last_stop),
         state
@@ -158,9 +193,9 @@ async fn finish(
         service: service.name().to_owned(),
         channel,
         text: answer,
-        failed: 0,
+        tries: 0,
     };
-    deliver(stores, chats, answer, now_ms).await
+    deliver(stores, chats, service, answer, now_ms).await
 }
 
 /// Sends the notice of `record` to `approver`. Returns whether the notice
@@ -477,30 +512,20 @@ impl Daemon {
                     service: service.name().to_owned(),
                     channel: channel.to_owned(),
                     text,
-                    failed: 0,
+                    tries: 0,
                 };
                 let now_ms = (self.clock)().as_millisecond();
-                let kept = self
-                    .approval_store()
-                    .map_err(anyhow::Error::msg)
-                    .and_then(|stores| {
-                        stores.keep_answer(&answer, now_ms)?;
-                        Ok(stores)
-                    });
                 let chats = Arc::clone(&self.chats);
-                match kept {
-                    Ok(stores) => {
-                        if let Err(error) = send_kept(&stores, &chats, &answer, now_ms).await {
-                            tracing::error!(error = %format!("{error:#}"), "a kept answer did not save");
-                        }
-                    }
-                    Err(error) => {
-                        // A plain send is the last chance of an answer that
-                        // the store does not keep.
-                        tracing::error!(error = %format!("{error:#}"), "the answer of a request was not kept");
-                        if let Err(error) = chats.send(service, channel, &answer.text).await {
-                            tracing::warn!(%error, "the answer of a request did not go out");
-                        }
+                let kept = match self.approval_store() {
+                    Ok(stores) => deliver(&stores, &chats, service, answer.clone(), now_ms).await,
+                    Err(text) => Err(anyhow::Error::msg(text)),
+                };
+                if let Err(error) = kept {
+                    tracing::error!(error = %format!("{error:#}"), "the store failed on the answer of a request");
+                    // A plain send is the last chance of an answer that the
+                    // store does not keep.
+                    if let Err(error) = chats.send(service, channel, &answer.text).await {
+                        tracing::warn!(%error, "the answer of a request did not go out");
                     }
                 }
             }
@@ -511,24 +536,46 @@ impl Daemon {
         }
     }
 
-    /// Sends each kept answer that is due. A failed send logs, and its
-    /// answer waits for its next try.
-    pub(super) async fn send_kept_answers(&mut self) {
-        let Some(stores) = self.approvals.clone() else {
-            return;
-        };
+    /// Sends each kept answer that is due. The daemon logs a failed send,
+    /// and the answer waits for its next try. The future holds no borrow
+    /// of the daemon.
+    pub(super) fn send_kept_answers(&self) -> impl Future<Output = ()> + Send + use<> {
+        let stores = self.approvals.clone();
         let chats = Arc::clone(&self.chats);
         let now_ms = (self.clock)().as_millisecond();
-        let due = match stores.due_answers(now_ms) {
-            Ok(due) => due,
-            Err(error) => {
-                tracing::error!(%error, "the kept answers could not be read");
+        async move {
+            let Some(stores) = stores else {
                 return;
-            }
-        };
-        for answer in due {
-            if let Err(error) = send_kept(&stores, &chats, &answer, now_ms).await {
-                tracing::error!(error = %format!("{error:#}"), "a kept answer did not save");
+            };
+            let due = match stores.due_answers(now_ms) {
+                Ok(due) => due,
+                Err(error) => {
+                    tracing::error!(%error, "the kept answers did not read");
+                    return;
+                }
+            };
+            for answer in due {
+                let Some(service) = Service::from_name(&answer.service) else {
+                    tracing::warn!(
+                        approval = answer.approval,
+                        "a kept answer names no chat service"
+                    );
+                    if let Err(error) = stores.drop_answer(answer.approval) {
+                        tracing::error!(%error, "the store failed on a kept answer");
+                    }
+                    continue;
+                };
+                match send_kept(&stores, &chats, service, &answer, now_ms).await {
+                    // A chat that refuses one send refuses the next sends
+                    // too. So the rest wait, and the job loop does not wait
+                    // for each timeout.
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::error!(error = %format!("{error:#}"), "the store failed on a kept answer");
+                        return;
+                    }
+                }
             }
         }
     }
@@ -547,6 +594,9 @@ impl Daemon {
     /// Runs the held chat messages, one at a time, until a request waits
     /// again.
     pub(super) async fn release_held(&mut self) {
+        // An answer that did not go out belongs to older work, so it goes
+        // before the held messages.
+        self.send_kept_answers().await;
         // zerg holds the relayed messages, and brings them once it hears.
         #[cfg(feature = "chat-relay")]
         if self.waiting.is_none() && std::mem::take(&mut self.relay_held) {

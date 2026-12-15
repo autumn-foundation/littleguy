@@ -34,6 +34,8 @@ pub struct View {
     pub(super) next_wake_ms: Option<i64>,
     /// The kind of that wake, when the armed wake is due then.
     pub(super) next_wake_kind: Option<&'static str>,
+    /// The next try of a kept answer (ADR `a-lost-answer-goes-out-again`).
+    pub(super) next_answer_ms: Option<i64>,
     /// The time of the armed heartbeat, when the engine timer aims at one
     /// (ADR `the-owner-looks-ahead`).
     #[cfg(feature = "ahead")]
@@ -119,9 +121,14 @@ impl Reads {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
+        // A kept answer can need a tick before the runtime wake. That tick
+        // has no kind.
+        let next_wake_ms = super::earlier(view.next_wake_ms, view.next_answer_ms);
         Some(super::HookStatus {
-            next_wake_ms: view.next_wake_ms,
-            next_wake_kind: view.next_wake_kind,
+            next_wake_ms,
+            next_wake_kind: view
+                .next_wake_kind
+                .filter(|_| next_wake_ms == view.next_wake_ms),
             waiting: view
                 .stores
                 .as_deref()

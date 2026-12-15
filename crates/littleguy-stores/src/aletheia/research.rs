@@ -63,6 +63,9 @@ pub enum Learned {
         /// The verbatim quote of the answer, from its `> ` lines (ADR
         /// `a-finding-quotes-its-source`).
         quote: Option<String>,
+        /// The answer text of the whole sweep. Each row of one sweep has
+        /// the same text, so two sweeps with one call id stay two sweeps.
+        sweep: String,
     },
 }
 
@@ -82,6 +85,9 @@ pub struct Unchecked {
     pub answer: String,
     /// The quote, when the answer had one.
     pub quote: Option<String>,
+    /// The digest of the sweep of the finding. It is empty for a finding
+    /// from before issue #149.
+    pub sweep: String,
     /// The kept window of the page that the finding read, through its
     /// `FROM` edge.
     pub page: Option<String>,
@@ -99,7 +105,7 @@ pub struct Grade {
 }
 
 /// The key of each page and finding of `scope`. A node from before issue
-/// #149 has no digest, so its key comes from its properties.
+/// #149 has no digest, so its old key comes from its properties.
 fn held_keys(tx: &impl Reads, scope: &str) -> Result<BTreeSet<String>, AletheiaDbError> {
     let mut keys = BTreeSet::new();
     for label in [PAGE, FINDING] {
@@ -107,11 +113,18 @@ fn held_keys(tx: &impl Reads, scope: &str) -> Result<BTreeSet<String>, AletheiaD
             if node.properties.contains_key("digest") {
                 keys.extend(text(&node, "key"));
             } else {
-                keys.extend(Learned::of_node(&node).map(|item| item.key(scope)));
+                keys.extend(Learned::of_node(&node).map(|item| item.old_key(scope)));
             }
         }
     }
     Ok(keys)
+}
+
+/// The digest of the answer text of a sweep, as 16 hex digits.
+fn sweep_digest(sweep: &str) -> String {
+    let mut hash = Fnv::new();
+    hash.add(sweep);
+    format!("{:016x}", hash.finish())
 }
 
 /// The start of a page text that its node keeps: at most [`EMBED_CHARS`]
@@ -133,10 +146,21 @@ impl Learned {
     /// digest. A provider can use one call id again (issue #149). Then the
     /// digest gives the new research a different key.
     fn key(&self, scope: &str) -> String {
-        let digest = self.digest();
+        self.key_with(scope, &self.digest())
+    }
+
+    /// The key that a node from before issue #149 gives this item. Its
+    /// digest does not include the sweep, because that node does not keep
+    /// it.
+    fn old_key(&self, scope: &str) -> String {
+        self.key_with(scope, &self.hash(false))
+    }
+
+    /// Its key in `scope` with `digest`.
+    fn key_with(&self, scope: &str, digest: &str) -> String {
         match self {
-            Self::Page { call, .. } => join(&[scope, call, &digest]),
-            Self::Finding { call, label, .. } => join(&[scope, call, label, &digest]),
+            Self::Page { call, .. } => join(&[scope, call, digest]),
+            Self::Finding { call, label, .. } => join(&[scope, call, label, digest]),
         }
     }
 
@@ -145,6 +169,11 @@ impl Learned {
     /// include it. A page keeps only the start of its text, so the digest
     /// reads only that start.
     fn digest(&self) -> String {
+        self.hash(true)
+    }
+
+    /// The digest, with the sweep of a finding when `with_sweep`.
+    fn hash(&self, with_sweep: bool) -> String {
         let mut hash = Fnv::new();
         hash.add(self.label());
         match self {
@@ -157,10 +186,14 @@ impl Learned {
                 source,
                 instruction,
                 answer,
+                sweep,
                 ..
             } => {
                 for part in [label, source, instruction, answer] {
                     hash.add(part);
+                }
+                if with_sweep {
+                    hash.add(&sweep_digest(sweep));
                 }
             }
         }
@@ -187,6 +220,7 @@ impl Learned {
                 instruction: text(node, "instruction").unwrap_or_default(),
                 answer: body,
                 quote: None,
+                sweep: String::new(),
             }),
             _ => None,
         }
@@ -234,8 +268,10 @@ impl Learned {
                 instruction,
                 answer,
                 quote,
+                sweep,
             } => {
                 more.extend([
+                    ("sweep", Value::from(sweep_digest(sweep))),
                     ("call", Value::from(call.clone())),
                     ("name", Value::from(label.clone())),
                     ("source", Value::from(source.clone())),
@@ -276,7 +312,7 @@ impl AletheiaStores {
         let mut seen = held;
         let fresh: Vec<Learned> = learned
             .into_iter()
-            .filter(|item| seen.insert(item.key(&scope)))
+            .filter(|item| !seen.contains(&item.old_key(&scope)) && seen.insert(item.key(&scope)))
             .collect();
         if fresh.is_empty() {
             return Ok(0);
@@ -298,7 +334,7 @@ impl AletheiaStores {
                 let mut wrote = 0;
                 for (item, embedding) in fresh.iter().zip(&vectors) {
                     let key = item.key(&scope);
-                    if held.contains(&key) {
+                    if held.contains(&key) || held.contains(&item.old_key(&scope)) {
                         continue;
                     }
                     let mut more = item.properties(key, at);
@@ -384,6 +420,7 @@ impl AletheiaStores {
                         instruction: text(&node, "instruction").unwrap_or_default(),
                         answer: text(&node, "text").unwrap_or_default(),
                         quote: text(&node, "quote"),
+                        sweep: text(&node, "sweep").unwrap_or_default(),
                         page,
                     });
                 }
@@ -483,6 +520,7 @@ mod tests {
             instruction: "Say what each source says about tides.".to_owned(),
             answer: answer.to_owned(),
             quote: littleguy_core::quote::split(answer).quote,
+            sweep: String::from("one sweep"),
         }
     }
 
@@ -557,6 +595,28 @@ mod tests {
         assert_eq!(again.unwrap(), 0, "a window read twice writes nothing");
     }
 
+    // Codex review of #403: two sweeps with one call id can give one row the
+    // same answer. The row belongs to each sweep, so the store keeps it for
+    // each sweep, and the support pass reads it with the rows of each one.
+    #[tokio::test]
+    async fn one_row_of_two_sweeps_is_kept_for_each_sweep() {
+        let stores = stores().await;
+        let row = |text: &str| {
+            let mut row = finding("call_0", "a", "the cove", "Noon.");
+            if let Learned::Finding { sweep, .. } = &mut row {
+                text.clone_into(sweep);
+            }
+            row
+        };
+        let scope = scope();
+        let kept = stores.keep_research(&scope, vec![row("a: Noon.\n\nb: Two.")]);
+        assert_eq!(kept.await.unwrap(), 1);
+        let kept = stores.keep_research(&scope, vec![row("a: Noon.\n\nb: Six.")]);
+        assert_eq!(kept.await.unwrap(), 1);
+        let waiting = stores.unchecked_findings(&scope).await.unwrap();
+        assert_ne!(waiting[0].sweep, waiting[1].sweep);
+    }
+
     // Issue #149: this is also true for a page.
     #[tokio::test]
     async fn a_reused_call_id_keeps_a_new_page() {
@@ -614,7 +674,7 @@ mod tests {
         let more: Vec<(&'static str, Value)> = item
             .properties(String::new(), 0)
             .into_iter()
-            .filter(|(name, _)| *name != "digest")
+            .filter(|(name, _)| !["digest", "sweep"].contains(name))
             .map(|(name, value)| match name {
                 "key" => (name, Value::from(old_key.clone())),
                 _ => (name, value),
@@ -650,13 +710,14 @@ mod tests {
 
     proptest::proptest! {
         /// Two findings of one scope share a key only when they share the
-        /// call id, the label, the source, the instruction and the answer.
+        /// call id, the label, the source, the instruction, the answer and
+        /// the sweep.
         /// A call id or a label never holds the unit separator, so the
         /// strings here do not either.
         #[test]
         fn a_finding_key_tells_research_apart(
-            a in proptest::collection::vec("[a-c_:]{0,3}", 5),
-            b in proptest::collection::vec("[a-c_:]{0,3}", 5),
+            a in proptest::collection::vec("[a-c_:]{0,3}", 6),
+            b in proptest::collection::vec("[a-c_:]{0,3}", 6),
         ) {
             let make = |p: &[String]| Learned::Finding {
                 call: p[0].clone(),
@@ -665,6 +726,7 @@ mod tests {
                 instruction: p[3].clone(),
                 answer: p[4].clone(),
                 quote: None,
+                sweep: p[5].clone(),
             };
             let same = a == b;
             let scope = scope();

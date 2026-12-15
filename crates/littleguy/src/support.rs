@@ -243,28 +243,33 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
 /// it finds only what is still ungraded.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// One sweep: its call id, its instruction and its count among the
-/// sweeps with that call id and instruction.
-type Sweep<'a> = (&'a str, &'a str, usize);
+/// One sweep: its call id, its instruction, its digest and its count
+/// among the sweeps with those three.
+type Sweep<'a> = (&'a str, &'a str, &'a str, usize);
 
 /// The sweep of each finding of `waiting`, oldest first.
 ///
-/// The rows of one sweep share the call id and the instruction, and each
-/// label comes once. A provider can use one call id again for a new sweep
-/// (issue #149). So a label that comes again starts the next sweep.
+/// The rows of one sweep share the call id, the instruction and the sweep
+/// digest, and each label comes once. A provider can use one call id again
+/// for a new sweep (issue #149). The digest tells most sweeps apart. A
+/// finding from before issue #149 has no digest. So a label that comes
+/// again starts the next sweep.
 fn sweeps_of(waiting: &[Unchecked]) -> Vec<Sweep<'_>> {
-    let mut open: BTreeMap<(&str, &str), (usize, BTreeSet<&str>)> = BTreeMap::new();
+    let mut open: BTreeMap<(&str, &str, &str), (usize, BTreeSet<&str>)> = BTreeMap::new();
     let mut out = Vec::with_capacity(waiting.len());
     for item in waiting {
-        let (count, labels) = open
-            .entry((item.call.as_str(), item.instruction.as_str()))
-            .or_default();
+        let sweep = (
+            item.call.as_str(),
+            item.instruction.as_str(),
+            item.sweep.as_str(),
+        );
+        let (count, labels) = open.entry(sweep).or_default();
         if !labels.insert(item.label.as_str()) {
             *count += 1;
             labels.clear();
             labels.insert(item.label.as_str());
         }
-        out.push((item.call.as_str(), item.instruction.as_str(), *count));
+        out.push((sweep.0, sweep.1, sweep.2, *count));
     }
     out
 }

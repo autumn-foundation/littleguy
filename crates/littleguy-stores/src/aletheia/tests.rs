@@ -432,12 +432,48 @@ async fn a_recall_keeps_out_a_hit_with_no_likeness() {
     let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
     assert_eq!(texts, vec!["Mark drinks green tea"]);
     assert!(hits.iter().all(|hit| hit.score > 0.0), "{hits:?}");
-    // A query that shares no word finds nothing.
+    // A query that shares no slot with any fact finds nothing.
+    for text in ["Mark drinks green tea", unlike] {
+        let score = littleguy_core::embed::cosine(&hashing.vector("zebra"), &hashing.vector(text));
+        assert!(score <= 0.0, "the setup needs no likeness to {text}");
+    }
     let none = store
         .recall(&recall("zebra", vec![RecallKind::Fact]))
         .await
         .unwrap();
-    assert!(none.iter().all(|hit| hit.score > 0.0), "{none:?}");
+    assert_eq!(none, Vec::new());
+}
+
+/// Issue 130: a hit of another scope does not end the search. The search
+/// asks for more until it finds the fact of the own scope.
+#[tokio::test]
+async fn a_recall_searches_past_the_hits_of_another_scope() {
+    let store = store().await;
+    let other = MemoryScope::new("agent:assistant/ana");
+    for n in 0..40 {
+        store
+            .apply(
+                &other,
+                add(&format!("tea tea {n}")),
+                &EditKey::new(format!("a{n}")),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .apply(
+            &scope(),
+            add("Mark once had tea in a long and quiet morning"),
+            &EditKey::new("m"),
+        )
+        .await
+        .unwrap();
+    let hits = store
+        .recall(&recall("tea", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+    assert_eq!(texts, vec!["Mark once had tea in a long and quiet morning"]);
 }
 
 /// A search for now keeps the removed fact out.
@@ -840,6 +876,43 @@ async fn the_digest_of_memory_db_follows_its_memory_rows_only() {
     assert_eq!(other.memory_digest().unwrap(), tea);
 }
 
+/// Issue 130: a new block size changes no digest. Each start and reload
+/// sets the sizes in `memory.db`, also on AletheiaDB.
+#[test]
+fn a_new_block_size_changes_no_digest() {
+    use crate::tests::now as ready;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    ready(sqlite.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let before = sqlite.memory_digest().unwrap();
+    sqlite
+        .set_limits(&[("memory", 12_345), ("user", 999)])
+        .unwrap();
+    assert_eq!(sqlite.memory_digest().unwrap(), before);
+}
+
+/// Issue 130: the digest does not depend on the order of the writes, and
+/// a failed edit counts.
+#[test]
+fn the_digest_follows_the_rows_and_not_their_order() {
+    use crate::tests::now as ready;
+    let other = MemoryScope::new("agent:assistant/ana");
+    let first = crate::SqliteStores::open_in_memory().unwrap();
+    ready(first.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    ready(first.apply(&other, add("cake"), &EditKey::new("k2"))).unwrap();
+    let second = crate::SqliteStores::open_in_memory().unwrap();
+    ready(second.apply(&other, add("cake"), &EditKey::new("k2"))).unwrap();
+    ready(second.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let digest = first.memory_digest().unwrap();
+    assert_eq!(second.memory_digest().unwrap(), digest);
+    ready(first.apply(&scope(), remove("pie"), &EditKey::new("k3"))).unwrap_err();
+    assert_ne!(
+        first.memory_digest().unwrap(),
+        digest,
+        "a failed edit counts"
+    );
+}
+
+/// Issue 130: the store keeps the last digest that it gets.
 #[tokio::test]
 async fn the_store_keeps_the_digest_of_the_move() {
     let store = store().await;
@@ -1210,4 +1283,11 @@ fn an_open_error_prints_its_cause_once() {
         "disk full",
     )));
     assert_eq!(chain(&moved), "the memory move failed on disk: disk full");
+    let journal = super::reembed::MoveError::from(serde_json::from_str::<u8>("x").unwrap_err());
+    assert_eq!(chain(&journal), journal.to_string());
+    let db = super::reembed::MoveError::from(AletheiaDbError::InvalidInput("bad".into()));
+    assert_eq!(chain(&db), db.to_string());
+    let store = crate::StoreError::from(rusqlite::Error::InvalidQuery);
+    assert_eq!(chain(&store), store.to_string());
+    assert!(store.to_string().starts_with("the memory store failed: "));
 }

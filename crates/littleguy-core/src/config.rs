@@ -5043,6 +5043,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The messages of `error` and each source below it, as `{:#}` of an
+    /// `anyhow::Error` joins them.
+    fn chain(error: &dyn std::error::Error) -> String {
+        let mut text = error.to_string();
+        let mut next = error.source();
+        while let Some(cause) = next {
+            text = format!("{text}: {cause}");
+            next = cause.source();
+        }
+        text
+    }
+
+    /// Issue 130: a config error prints its cause once.
+    #[test]
+    fn a_config_error_prints_its_cause_once() {
+        let missing = Config::load(Path::new("/no/such/dir/lg.toml")).unwrap_err();
+        let text = chain(&missing);
+        assert!(
+            text.starts_with("cannot read /no/such/dir/lg.toml: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("No such file").count(), 1, "{text}");
+        let bad = Config::parse("owner = [").unwrap_err();
+        assert!(bad.to_string().starts_with("the config is not valid: "));
+        assert_eq!(chain(&bad), bad.to_string());
+        let id = ConfigError::from(IdError::Empty { kind: "owner" });
+        assert_eq!(chain(&id), id.to_string());
+    }
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {

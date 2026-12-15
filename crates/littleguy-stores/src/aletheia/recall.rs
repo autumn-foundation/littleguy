@@ -484,6 +484,16 @@ fn excerpt(kind: RecallKind, text: String) -> String {
 mod tests {
     use super::*;
 
+    /// Issue 130: only a score above zero shares meaning.
+    #[test]
+    fn only_a_score_above_zero_is_alike() {
+        assert!(alike(f32::MIN_POSITIVE));
+        assert!(alike(1.0));
+        for score in [0.0, -0.0, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            assert!(!alike(score), "{score}");
+        }
+    }
+
     fn hit(text: &str, score: f32, current: bool) -> Recalled {
         Recalled {
             kind: RecallKind::Fact,

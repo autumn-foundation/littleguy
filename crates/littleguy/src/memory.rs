@@ -435,6 +435,8 @@ enum Moved {
     /// The move ran before this check existed. The store keeps the digest
     /// of the source as it is now.
     Baseline,
+    /// The source does not read, so the check did not run.
+    Unchecked,
 }
 
 /// Moves the memory rows of `source` into `stores` the first time, and
@@ -929,6 +931,68 @@ mod tests {
         assert_eq!(moved().await.unwrap(), Moved::Changed);
     }
 
+    /// Issue 130: a source that does not read stops no start. The check
+    /// only warns.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_source_that_does_not_read_stops_no_start() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("A"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Now);
+        rusqlite::Connection::open(path_for(&db))
+            .unwrap()
+            .execute_batch("DROP TABLE episode_logs")
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Unchecked);
+    }
+
+    /// Issue 130: a store that moved before the check, with no source now,
+    /// takes the empty baseline. A later memory.db with rows is named.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_move_from_before_the_check_with_no_source_takes_the_empty_baseline() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        stores.mark_imported().await.unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        assert_eq!(
+            import_once(&stores, None, &from, &to).await.unwrap(),
+            Moved::Baseline
+        );
+        assert_eq!(
+            stores.moved_digest().await.unwrap().as_deref(),
+            Some(littleguy_stores::EMPTY_MEMORY_DIGEST)
+        );
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("C"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            import_once(&stores, Some(&*sqlite), &from, &to)
+                .await
+                .unwrap(),
+            Moved::Changed
+        );
+    }
+
     /// Issue 129: after the move, `recall` as of a time before it finds
     /// the facts of `memory.db`, and says that their time is a bound.
     #[cfg(feature = "aletheia")]
@@ -1253,11 +1317,14 @@ mod tests {
             mark_entries(&*stores).await,
             vec![String::from("Mark drinks tea")]
         );
+        let moved = rows.memory_digest().unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(moved.clone()));
         drop(stores);
         durability.close_memory().await;
         // A row that the tenant gains later does not move: the import ran
         // once. The rows stay in the tenant database.
         add_fact(&*rows, "stale").await;
+        assert_ne!(rows.memory_digest().unwrap(), moved, "the start names it");
         let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
             .await
             .unwrap();
@@ -1268,6 +1335,38 @@ mod tests {
         assert_eq!(
             mark_entries(&*rows).await,
             vec![String::from("Mark drinks tea"), String::from("stale")]
+        );
+        drop((stores, rows));
+        durability.close().await;
+    }
+
+    /// Issue 130: the first durable start moves memory.aletheia into the
+    /// fleet and memory.db into the tenant. The digest of the tenant rows
+    /// is the digest of the move, so the start names no change.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_into_durability_keeps_the_digest_of_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        std::fs::create_dir_all(&volume).unwrap();
+        add_fact(&*open(&db, None).unwrap(), "Mark drinks tea").await;
+        let config = MemoryConfig::default();
+        let digest = open(&db, None).unwrap().memory_digest().unwrap();
+        let stores = open_aletheia(&db, &config, |_| None).await.unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(digest.clone()));
+        drop(stores);
+        let durability = durable(&volume, &replica).await;
+        let stores = open_aletheia_durable(&durability, &db, &config, |_| None)
+            .await
+            .unwrap();
+        let tenant = durability.tenant().unwrap().path().to_path_buf();
+        let rows = open(&db, Some(&tenant)).unwrap();
+        assert_eq!(rows.memory_digest().unwrap(), digest);
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(digest));
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
         );
         drop((stores, rows));
         durability.close().await;

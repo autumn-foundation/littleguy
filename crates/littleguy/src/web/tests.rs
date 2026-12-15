@@ -686,6 +686,22 @@ fn a_held_port_fails_with_the_key_to_change() {
     check_port(&pages).unwrap();
 }
 
+/// Issue 130: an address that does not bind for another reason does not
+/// blame another process.
+#[test]
+fn an_address_of_another_host_names_the_key_and_no_process() {
+    // 192.0.2.1 is a documentation address, so no host has it.
+    let plan = Plan {
+        bind: "192.0.2.1:3004".parse().unwrap(),
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&plan).unwrap_err());
+    assert!(!error.contains("another process"), "{error}");
+    assert!(error.contains("192.0.2.1:3004"), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_hook_ticks_with_its_token_and_serves_no_pages() {
     let rig = rig(&hooked("0.0.0.0:8080")).await;

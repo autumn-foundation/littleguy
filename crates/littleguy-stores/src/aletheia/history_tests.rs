@@ -230,3 +230,28 @@ async fn a_recall_skips_the_snapshots_of_an_old_embedder() {
         "a reopen keeps the time of the change"
     );
 }
+
+/// Issue 130: a recall as of a past time also keeps out a hit with no
+/// likeness. The clear leaves the facts to the temporal index only.
+#[tokio::test]
+async fn an_as_of_recall_keeps_out_a_hit_with_no_likeness() {
+    let store = store().await;
+    for (n, text) in ["Mark drinks green tea", "the car is blue"]
+        .into_iter()
+        .enumerate()
+    {
+        store
+            .apply(&scope(), add(text), &EditKey::new(format!("k{n}")))
+            .await
+            .unwrap();
+    }
+    tick().await;
+    let then = now_ms();
+    tick().await;
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    let mut query = recall("tea", vec![RecallKind::Fact]);
+    query.window = Window::Then(then);
+    let past = store.recall(&query).await.unwrap();
+    let texts: Vec<&str> = past.iter().map(|hit| hit.text.as_str()).collect();
+    assert_eq!(texts, vec!["Mark drinks green tea"]);
+}

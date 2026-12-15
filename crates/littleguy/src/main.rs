@@ -1184,7 +1184,9 @@ fn build_bare_model(
     let key_of = |var: &str, model: &str| {
         key(var)
             .filter(|key| !key.trim().is_empty())
-            .with_context(|| format!("set {var} to run --model {model}"))
+            .with_context(|| {
+                format!("set {var} to use provider {model} ([model] provider or --model)")
+            })
     };
     #[cfg(not(any(feature = "claude", feature = "openai")))]
     let _ = (&key, db);
@@ -1194,7 +1196,10 @@ fn build_bare_model(
     if args.reasoning.is_some()
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
-        anyhow::bail!("--reasoning works with --model openai and --model openrouter only");
+        anyhow::bail!(
+            "reasoning ([model] reasoning or --reasoning) works with provider openai or \
+             openrouter only"
+        );
     }
     Ok(match args.model {
         ModelChoice::Offline => Arc::new(
@@ -1203,12 +1208,21 @@ fn build_bare_model(
                 .map_or_else(OfflineModel::new, OfflineModel::with_call_log),
         ),
         #[cfg(not(feature = "claude"))]
-        ModelChoice::Claude => anyhow::bail!(features::missing("--model claude", "claude")),
+        ModelChoice::Claude => anyhow::bail!(features::missing(
+            "provider claude ([model] provider or --model)",
+            "claude"
+        )),
         #[cfg(not(feature = "openai"))]
-        ModelChoice::OpenAi => anyhow::bail!(features::missing("--model openai", "openai")),
+        ModelChoice::OpenAi => anyhow::bail!(features::missing(
+            "provider openai ([model] provider or --model)",
+            "openai"
+        )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenRouter => {
-            anyhow::bail!(features::missing("--model openrouter", "openai"))
+            anyhow::bail!(features::missing(
+                "provider openrouter ([model] provider or --model)",
+                "openai"
+            ))
         }
         #[cfg(feature = "claude")]
         ModelChoice::Claude => {
@@ -1232,10 +1246,9 @@ fn build_bare_model(
                 (Provider::OpenRouter, "openrouter")
             };
             let api_key = key_of(provider.key_var(), flag)?;
-            let name = args
-                .model_name
-                .as_deref()
-                .with_context(|| format!("--model {flag} needs --model-name"))?;
+            let name = args.model_name.as_deref().with_context(|| {
+                format!("provider {flag} needs a model name: set [model] name or --model-name")
+            })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
             if provider == Provider::OpenRouter
@@ -1303,7 +1316,7 @@ fn build_reviewer(
     build_side_model(
         args,
         args.reviewer_model_name.as_ref(),
-        "--reviewer-model-name",
+        "[model] reviewer_name or --reviewer-model-name",
         db,
         key,
     )
@@ -1319,7 +1332,7 @@ fn build_council(
     build_side_model(
         args,
         args.council_model_name.as_ref(),
-        "--council-model-name",
+        "[model] council_name or --council-model-name",
         db,
         key,
     )
@@ -3366,7 +3379,9 @@ mod tests {
         let reviewer = build_reviewer(&args, db, key).unwrap().unwrap();
         assert_eq!(reviewer.model_id(), Some("openrouter:typesafe/jev-router"));
         let error = build_reviewer(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--reviewer-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--reviewer-model-name"), "{error}");
+        assert!(error.contains("[model] reviewer_name"), "{error}");
     }
 
     #[cfg(all(feature = "council", feature = "openai"))]
@@ -3399,7 +3414,9 @@ mod tests {
         let council = build_council(&args, db, key).unwrap().unwrap();
         assert_eq!(council.model_id(), Some("openrouter:small/voter"));
         let error = build_council(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--council-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--council-model-name"), "{error}");
+        assert!(error.contains("[model] council_name"), "{error}");
     }
 
     #[cfg(feature = "openai")]
@@ -3561,6 +3578,34 @@ mod tests {
         assert!(error.to_string().contains("--model-name"));
     }
 
+    /// A model error names the `[model]` key beside the flag. An owner
+    /// who sets only the config then knows what to change (issue 171).
+    #[cfg(feature = "openai")]
+    #[test]
+    fn a_model_error_names_the_config_key_and_the_flag() {
+        let args = serve_args(&["lg", "serve", "--model", "offline"]);
+        let db = Path::new("/d/lg.db");
+        let pick = |text: &str| {
+            let config =
+                littleguy_core::Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"))
+                    .unwrap();
+            with_model(&args, &config.model)
+        };
+        let fail = |args: &ServeArgs, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            format!(
+                "{:#}",
+                build_model(args, db, |_| key.clone()).err().unwrap()
+            )
+        };
+        let nameless = fail(&pick("provider = \"openai\""), Some("k"));
+        assert!(nameless.contains("[model] name"), "{nameless}");
+        assert!(nameless.contains("--model-name"), "{nameless}");
+        let keyless = fail(&pick("provider = \"openai\"\nname = \"gpt-x\""), None);
+        assert!(keyless.contains("OPENAI_API_KEY"), "{keyless}");
+        assert!(keyless.contains("[model] provider"), "{keyless}");
+    }
+
     #[test]
     fn the_prefix_cache_ttl_flag_takes_an_hour_or_five_minutes() {
         let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "5m"]);
@@ -3586,7 +3631,8 @@ mod tests {
         let error = build_model(&args, Path::new("/d/lg.db"), |_| None)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("--model openai"), "{error}");
+        assert!(error.to_string().contains("provider openai"), "{error}");
+        assert!(error.to_string().contains("[model] reasoning"), "{error}");
         assert!(Cli::try_parse_from(["lg", "serve", "--reasoning", "lots"]).is_err());
         #[cfg(feature = "openai")]
         {

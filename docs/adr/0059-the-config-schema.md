@@ -56,4 +56,10 @@ that the running `lg` refuses.
   required key with a default. The other fails on a required key that
   a test config leaves out. A third test fails when no test config holds
   a section with a required key.
+- A number key that the parse bounds needs `schemars(range)` on its raw
+  field, from the same constant as the parse where one exists. A test
+  writes each bound of the schema into a config. The parse must take
+  the bound and refuse one step past it (issue 171). A rule across two
+  keys, such as `soft_percent` under `at_percent`, is not in the schema.
+  The test sets the other key, and names the rule.
 - `littleguy-core` depends on `schemars`.

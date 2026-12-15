@@ -431,3 +431,220 @@ fn the_committed_schema_is_current() {
         "{SCHEMA_FILE} is stale. Run `cargo xtask config-schema --write`."
     );
 }
+
+/// The sections that hold each number key that [`SECTIONS`] and
+/// [`MORE_SECTIONS`] do not hold.
+const BOUND_SECTIONS: &str = r#"
+owner = "mark"
+
+[model]
+
+[api]
+integrations = ["github"]
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[jobs.limits]
+
+[sandbox]
+backend = "process"
+
+[sandbox.limits.default]
+
+[sandbox.limits.max]
+
+[skills.consolidate]
+
+[skills.evals]
+
+[refine.optimize]
+"#;
+
+/// A number key of the schema: its path, its bounds and whether it is
+/// an integer.
+#[derive(Debug)]
+struct NumberKey {
+    /// The path of the key from the root.
+    path: Vec<String>,
+    /// The lowest value that the schema allows.
+    low: f64,
+    /// The highest value that the schema allows.
+    high: f64,
+    /// Whether the schema sets `minimum` below the limit of the type.
+    tight_low: bool,
+    /// Whether the schema sets `maximum` below the limit of the type.
+    tight_high: bool,
+    /// Whether the key is an integer, not a float.
+    integer: bool,
+}
+
+/// The lowest and highest integer of `format` that a TOML file can hold.
+/// TOML holds no integer past `i64::MAX`.
+fn type_bounds(format: Option<&str>) -> (f64, f64) {
+    #[expect(clippy::cast_precision_loss, reason = "a bound in a test")]
+    let (low, high) = (i64::MIN as f64, i64::MAX as f64);
+    match format {
+        Some("uint8") => (0.0, f64::from(u8::MAX)),
+        Some("uint16") => (0.0, f64::from(u16::MAX)),
+        Some("uint32") => (0.0, f64::from(u32::MAX)),
+        Some("int8") => (f64::from(i8::MIN), f64::from(i8::MAX)),
+        Some("int16") => (f64::from(i16::MIN), f64::from(i16::MAX)),
+        Some("int32") => (f64::from(i32::MIN), f64::from(i32::MAX)),
+        Some(name) if name.starts_with("uint") => (0.0, high),
+        _ => (low, high),
+    }
+}
+
+/// The deepest key path that the walk follows. A definition that refers
+/// to itself then cannot loop forever.
+const MAX_DEPTH: usize = 8;
+
+/// The number keys of `schema`, found from the root through each
+/// section and list of tables.
+fn number_keys(schema: &Value) -> Vec<NumberKey> {
+    let mut keys = Vec::new();
+    collect(schema, schema, &mut Vec::new(), &mut keys);
+    keys
+}
+
+/// Adds the number keys of the object `node` at `path` to `keys`.
+fn collect(root: &Value, node: &Value, path: &mut Vec<String>, keys: &mut Vec<NumberKey>) {
+    let Some(properties) = node["properties"].as_object() else {
+        return;
+    };
+    for (key, property) in properties {
+        path.push(key.clone());
+        // An optional number is `"type": ["integer", "null"]`.
+        let types: Vec<&str> = match &property["type"] {
+            Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+            Value::String(one) => vec![one.as_str()],
+            _ => Vec::new(),
+        };
+        let integer = types.contains(&"integer");
+        if integer || types.contains(&"number") {
+            let (low_limit, high_limit) = if integer {
+                type_bounds(property["format"].as_str())
+            } else {
+                (f64::MIN, f64::MAX)
+            };
+            let low = property["minimum"].as_f64().unwrap_or(low_limit);
+            let high = property["maximum"].as_f64().unwrap_or(high_limit);
+            keys.push(NumberKey {
+                path: path.clone(),
+                low,
+                high,
+                tight_low: low > low_limit,
+                tight_high: high < high_limit,
+                integer,
+            });
+        } else if let Some(name) = reference(property)
+            && path.len() < MAX_DEPTH
+        {
+            collect(root, &root["$defs"][name.as_str()], path, keys);
+        }
+        path.pop();
+    }
+}
+
+/// The other keys that a bound needs, for a rule across two keys. The
+/// schema cannot say such a rule. So the test sets the other key to the
+/// value that lets the bound through.
+fn companions(path: &str) -> Vec<(&'static [&'static str], toml::Value)> {
+    match path {
+        // The room for the notes is a rule across the request cap and
+        // compaction. A section that is off has no such rule.
+        "compaction.at_percent" => vec![
+            (&["compaction", "soft_percent"], 0.into()),
+            (&["compaction", "enabled"], false.into()),
+        ],
+        "compaction.soft_percent" => vec![
+            (&["compaction", "at_percent"], 100.into()),
+            (&["compaction", "enabled"], false.into()),
+        ],
+        "compaction.notes_bytes" | "max_request_bytes" => {
+            vec![(&["compaction", "enabled"], false.into())]
+        }
+        "gate.at_least" => vec![(&["gate", "max"], 16.into())],
+        "disk.goal_free_percent" => vec![(&["disk", "low_free_percent"], 1.into())],
+        _ => Vec::new(),
+    }
+}
+
+/// Parses each test config with `value` at the key, and says whether one
+/// holds the key, and whether that config parses.
+fn parse_with(key: &NumberKey, value: f64) -> Option<Result<Config, String>> {
+    let path: Vec<&str> = key.path.iter().map(String::as_str).collect();
+    let value = if key.integer {
+        #[expect(clippy::cast_possible_truncation, reason = "a whole number")]
+        toml::Value::Integer(value as i64)
+    } else {
+        toml::Value::Float(value)
+    };
+    for config in [SECTIONS, MORE_SECTIONS, BOUND_SECTIONS] {
+        let mut table: toml::Table = config.parse().expect("TOML");
+        if write(&mut table, &path, &value) == 0 {
+            continue;
+        }
+        for (other, companion) in companions(&key.path.join(".")) {
+            write(&mut table, other, &companion);
+        }
+        let text = toml::to_string(&table).expect("TOML");
+        return Some(Config::parse(&text).map_err(|error| error.to_string()));
+    }
+    None
+}
+
+/// The walk finds the number keys, with the bounds of their types.
+#[test]
+fn the_walk_finds_each_number_key_and_its_bounds() {
+    let keys = number_keys(&config_schema());
+    let find = |name: &str| {
+        keys.iter()
+            .find(|key| key.path.join(".") == name)
+            .unwrap_or_else(|| panic!("no key {name}"))
+    };
+    let window = find("window");
+    assert!(window.integer && window.high == f64::from(u32::MAX));
+    let threshold = find("gate.threshold");
+    assert!(!threshold.integer);
+    find("camel.route.reply.timeout_secs");
+    find("sandbox.limits.default.cpu_secs");
+}
+
+/// Each bound of a number key in the schema is a value that the parse
+/// takes. One step past a bound that the schema sets is a value that the
+/// parse refuses. So a form never offers a value that `lg` refuses, and
+/// never refuses a value that `lg` takes (issue 171).
+#[test]
+fn each_number_bound_of_the_schema_is_the_bound_of_the_parse() {
+    let mut wrong = Vec::new();
+    for key in number_keys(&config_schema()) {
+        let name = key.path.join(".");
+        let step = if key.integer { 1.0 } else { 0.001 };
+        let mut probes = vec![(key.low, true), (key.high, true)];
+        if key.tight_low {
+            probes.push((key.low - step, false));
+        }
+        if key.tight_high {
+            probes.push((key.high + step, false));
+        }
+        for (value, takes) in probes {
+            match parse_with(&key, value) {
+                None => {
+                    wrong.push(format!("no test config holds {name}"));
+                    break;
+                }
+                Some(Ok(_)) if !takes => {
+                    wrong.push(format!("{name} = {value} parses, past the schema bound"));
+                }
+                Some(Err(error)) if takes => {
+                    wrong.push(format!("{name} = {value} is in the schema: {error}"));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

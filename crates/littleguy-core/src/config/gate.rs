@@ -160,17 +160,21 @@ pub(super) struct RawGate {
     /// How sure the gate must be that a skill or tool fits the message
     /// before it suggests it, from 0 (always) to 1 (only when certain).
     /// The default is 0.5.
+    #[schemars(range(min = 0.0, max = 1.0))]
     threshold: Option<f64>,
     /// The most skills, and the most tools, that one message can suggest,
     /// from 1 to 16. The default is 4.
+    #[schemars(range(min = 1, max = MAX_MAX))]
     max: Option<usize>,
     /// Always suggest at least this many of the best-scoring skills, and
     /// of tools, even when none clears the threshold. The default, 0,
     /// suggests only the ones that clear it.
+    #[schemars(range(max = MAX_MAX))]
     at_least: Option<usize>,
     /// How long a message waits for the gate, in milliseconds, up to
     /// 30000. The default is 2000. When the gate is late, the message
     /// goes on with no suggestions.
+    #[schemars(range(min = 1, max = MAX_TIMEOUT_MS))]
     timeout_ms: Option<u64>,
 }
 

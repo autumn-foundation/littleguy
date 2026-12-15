@@ -10,6 +10,10 @@
 //! reads. A test parses a config with every default written out, and one
 //! with none, and checks that the two configs are equal. A wrong default
 //! fails that test.
+//!
+//! Each bound of a number key comes from `schemars(range)` on its raw
+//! field. A test writes each bound into a config, and the parse must take
+//! it. So a form never offers a number that `lg` refuses (issue 171).
 
 use autumn_harvest_agent::ToolEffect;
 use schemars::{Schema, SchemaGenerator, json_schema};

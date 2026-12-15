@@ -162,4 +162,45 @@ pub fn room_target(limit: u64, context: u64) -> (r: u64)
     // mirror-end room_target
 }
 
+// mirror: crates/littleguy-core/src/memory_room.rs owner_limit
+pub fn owner_limit(stored: u64, configured: u64) -> (r: u64)
+    ensures
+        // An unknown owner size leaves the stored size.
+        configured == 0 ==> r == stored,
+        // A known owner size gives the smaller of the two sizes.
+        configured > 0 ==> r == if configured < stored { configured } else { stored },
+{
+    // mirror-begin owner_limit
+    if configured > 0 && configured < stored {
+        configured
+    } else {
+        stored
+    }
+    // mirror-end owner_limit
+}
+
+// mirror: crates/littleguy-core/src/memory_room.rs owner_target
+pub fn owner_target(stored: u64, configured: u64, context: u64) -> (r: u64)
+    ensures
+        // A clean-up never aims past the stored size.
+        r <= stored,
+        // A clean-up never aims past a known owner size.
+        configured > 0 ==> r <= configured,
+        // A block at the target needs no room for a known context.
+        context > 0 ==> r as int * 100 <= context as int * 10,
+{
+    proof {
+        // A target of 70% never passes its size.
+        assert forall|x: int| 0 <= x implies #[trigger] (x * 70 / 100) <= x by {
+            assert(x * 70 / 100 <= x) by (nonlinear_arith)
+                requires
+                    0 <= x,
+            ;
+        }
+    }
+    // mirror-begin owner_target
+    room_target(owner_limit(stored, configured), context)
+    // mirror-end owner_target
+}
+
 } // verus!

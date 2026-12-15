@@ -97,6 +97,9 @@ pub(super) struct Kit {
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
+    /// `$HOME`. A reload expands `~` in a folder of the config to it (ADR
+    /// `folders-the-config-names`).
+    pub(super) home: Option<PathBuf>,
     /// The folder of the config file, where a relative `[projects] dir`
     /// starts (ADR `coding-in-a-project`).
     #[cfg(feature = "projects")]
@@ -150,6 +153,10 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The config folder, when it is not the folder of `file`. For the text
+    /// of `LG_CONFIG_TOML`, it is the data folder (issue #163). A reload
+    /// and the build sweep read it.
+    pub(super) folder: Option<PathBuf>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -591,6 +598,8 @@ impl Kit {
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
     /// folder of the config file when it is relative.
+    /// `Config::expand_folders` already joins a relative `dir` when a
+    /// config folder exists.
     #[cfg(feature = "projects")]
     pub(super) fn set_projects_dir(&self, config: &Config) {
         let Some(section) = &config.projects else {
@@ -785,10 +794,7 @@ impl Kit {
         expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
     )]
     fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
-        let limits = [
-            ("memory", config.memory.memory_chars),
-            ("user", config.memory.user_chars),
-        ];
+        let limits = config.memory.block_sizes();
         if let Some(stores) = stores {
             stores.set_limits(&limits)?;
         }
@@ -1139,6 +1145,31 @@ impl Daemon {
         self
     }
 
+    /// Sets the config folder. A relative path of the config starts there.
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.kit.folder = Some(dir);
+        self
+    }
+
+    /// The config folder: the folder that the start set, else the folder
+    /// of the config file.
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.kit
+            .folder
+            .as_deref()
+            .or_else(|| self.config_file().and_then(Path::parent))
+    }
+
+    /// Sets `$HOME`. A reload expands `~` in a folder of the config to it
+    /// (ADR `folders-the-config-names`).
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.kit.home = home;
+        self
+    }
+
     /// Looks at the config file every `every`, for a test.
     #[cfg(all(test, feature = "camel"))]
     #[must_use]
@@ -1168,7 +1199,13 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let mut next =
+            Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        // The config folder, not the folder of the file: for the text of
+        // `LG_CONFIG_TOML`, the file is beside the database (issue #163).
+        let folder = self.config_dir().map(crate::paths::absolute_folder);
+        next.expand_folders(folder.as_deref(), self.kit.home.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
         // file as it is later (ADR `a-skill-proves-its-gain`).
         #[cfg(feature = "skills")]
@@ -1202,7 +1239,9 @@ impl Daemon {
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
+        // A new assistant makes the kept list name the wrong run.
         self.quiet = None;
+        self.listed = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

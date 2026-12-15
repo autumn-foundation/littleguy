@@ -216,7 +216,7 @@ mod tests {
     fn the_list_puts_every_reason_in_order() {
         let stores = stores();
         stores
-            .add_wake("k1", NOW + 3 * HOUR, "the deploy", NOW, NOW)
+            .add_wake("k1", NOW + 3 * HOUR, "the deploy", NOW)
             .unwrap();
         let goal = stores
             .propose_goal("g", "Fix links", "Dead ends.", Some(2 * 3_600), None, NOW)
@@ -332,7 +332,7 @@ mod tests {
     fn a_booked_wake_with_goals_off_is_left_out() {
         let stores = stores();
         stores
-            .add_wake("k1", NOW + HOUR, "the deploy", NOW, NOW)
+            .add_wake("k1", NOW + HOUR, "the deploy", NOW)
             .unwrap();
         let off = answer(&config(false), Some(&stores), Timers::default(), None, NOW).unwrap();
         assert_eq!(entries(&off), [], "the daemon does not arm it");
@@ -343,9 +343,7 @@ mod tests {
     #[test]
     fn the_window_leaves_out_what_comes_later() {
         let stores = stores();
-        stores
-            .add_wake("k1", NOW + 5 * HOUR, "later", NOW, NOW)
-            .unwrap();
+        stores.add_wake("k1", NOW + 5 * HOUR, "later", NOW).unwrap();
         let early = answer(
             &config(true),
             Some(&stores),

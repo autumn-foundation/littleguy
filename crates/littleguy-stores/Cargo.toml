@@ -29,7 +29,7 @@ history = []
 # (`conversations::find`, ADR `the-owner-finds-a-past-conversation`).
 history-find = ["history"]
 # The notes of the assistant (`notes`, ADR 0029).
-notes = []
+notes = ["dep:littleguy-core"]
 # The entries that left a memory block (`memory_left`, ADR
 # `memory-makes-room`).
 memory-cleanup = []

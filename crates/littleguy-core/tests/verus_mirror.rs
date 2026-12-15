@@ -113,6 +113,14 @@ fn the_tenant_name_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_note_name_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/note_name.rs",
+        "formal/verus/src/note_name.rs",
+    )
+}
+
+#[test]
 fn the_argv_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/argv.rs",
@@ -389,5 +397,29 @@ fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/brief_wait.rs",
         "formal/verus/src/brief_wait.rs",
+    )
+}
+
+#[test]
+fn the_goal_check_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-stores/src/plans.rs",
+        "formal/verus/src/goal_check.rs",
+    )
+}
+
+#[test]
+fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/folder_path.rs",
+        "formal/verus/src/folder_path.rs",
+    )
+}
+
+#[test]
+fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/shelf.rs",
+        "formal/verus/src/shelf.rs",
     )
 }

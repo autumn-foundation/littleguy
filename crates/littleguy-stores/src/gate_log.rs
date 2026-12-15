@@ -116,6 +116,84 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
+
+    /// The loads of each skill at or after `since_ms`, by name: the ops
+    /// that loaded it, the ops whose gate line named it, and the newest
+    /// op that loaded it (ADR `the-owner-sees-which-skills-earn-their-place`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_uses(&self, since_ms: i64) -> Result<Vec<SkillUse>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT name, sum(loaded), sum(routed), max(CASE WHEN loaded THEN at_ms END) \
+                 FROM gate_log WHERE at_ms >= ?1 AND kind = 'skill' GROUP BY name ORDER BY name",
+            )?;
+            let rows = statement.query_map(params![since_ms], |row| {
+                Ok(SkillUse {
+                    name: row.get(0)?,
+                    loaded: count(row.get(1)?),
+                    named: count(row.get(2)?),
+                    last_loaded_ms: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// How far back the log reaches: its rows and the time of its oldest
+    /// row. The log keeps the newest [`MAX_ROWS`] rows, so a full log
+    /// whose oldest row is in a window lost the older rows of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn gate_log_reach(&self) -> Result<Reach, AgentError> {
+        self.read(|conn| {
+            // The ids rise with no gap, and a trim removes the lowest. So
+            // the two ends of the ids give the rows with no scan.
+            let reach = conn.query_row(
+                "SELECT at_ms, (SELECT max(id) FROM gate_log) - id + 1 FROM gate_log \
+                 WHERE id = (SELECT min(id) FROM gate_log)",
+                [],
+                |row| {
+                    Ok(Reach {
+                        oldest_ms: row.get(0)?,
+                        rows: count(row.get(1)?),
+                    })
+                },
+            );
+            match reach {
+                Ok(reach) => Ok(reach),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Reach::default()),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+}
+
+/// The loads of one skill in a window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillUse {
+    /// The name of the skill.
+    pub name: String,
+    /// The ops that loaded it.
+    pub loaded: u64,
+    /// The ops whose gate line named it.
+    pub named: u64,
+    /// The newest op that loaded it, in epoch milliseconds.
+    pub last_loaded_ms: Option<i64>,
+}
+
+/// How far back the log reaches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// The rows of the log.
+    pub rows: u64,
+    /// The time of its oldest row, in epoch milliseconds. `None` for an
+    /// empty log.
+    pub oldest_ms: Option<i64>,
 }
 
 /// A SQLite count, which is never negative.
@@ -185,6 +263,55 @@ mod tests {
     }
 
     #[test]
+    fn skill_uses_count_the_skills_of_the_window_by_name() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let mut tool = load(12, "off", "web_fetch", false, true);
+        tool.kind = String::from("tool");
+        stores
+            .record_loads(&[
+                load(5, "off", "triage", false, true),
+                load(10, "off", "triage", false, true),
+                load(11, "jev-a", "triage", true, false),
+                load(14, "jev-a", "triage", true, true),
+                load(15, "jev-a", "refund", true, false),
+                tool,
+            ])
+            .unwrap();
+        let uses = stores.skill_uses(10).unwrap();
+        assert_eq!(
+            uses,
+            vec![
+                SkillUse {
+                    name: String::from("refund"),
+                    loaded: 0,
+                    named: 1,
+                    last_loaded_ms: None,
+                },
+                SkillUse {
+                    name: String::from("triage"),
+                    loaded: 2,
+                    named: 2,
+                    last_loaded_ms: Some(14),
+                },
+            ]
+        );
+        assert_eq!(
+            stores.gate_log_reach().unwrap(),
+            Reach {
+                rows: 6,
+                oldest_ms: Some(5)
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_log_reaches_nowhere() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        assert_eq!(stores.skill_uses(0).unwrap(), Vec::new());
+        assert_eq!(stores.gate_log_reach().unwrap(), Reach::default());
+    }
+
+    #[test]
     fn the_log_keeps_its_size() {
         let stores = SqliteStores::open_in_memory().unwrap();
         let rows: Vec<Load> = (0..=MAX_ROWS)
@@ -193,5 +320,8 @@ mod tests {
         stores.record_loads(&rows).unwrap();
         let stats = stores.load_stats(0, 5).unwrap();
         assert_eq!(stats[0].routed, u64::try_from(MAX_ROWS).unwrap());
+        let reach = stores.gate_log_reach().unwrap();
+        assert_eq!(reach.rows, u64::try_from(MAX_ROWS).unwrap());
+        assert_eq!(reach.oldest_ms, Some(1), "the trim took the oldest row");
     }
 }

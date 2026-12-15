@@ -243,11 +243,42 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
 /// it finds only what is still ungraded.
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// One sweep: its call id, its instruction, its digest and its count
+/// among the sweeps with those three.
+type Sweep<'a> = (&'a str, &'a str, &'a str, usize);
+
+/// The sweep of each finding of `waiting`, oldest first.
+///
+/// The rows of one sweep share the call id, the instruction and the sweep
+/// digest, and each label comes once. A provider can use one call id again
+/// for a new sweep (issue #149). The digest tells most sweeps apart. A
+/// finding from before issue #149 has no digest. So a label that comes
+/// again starts the next sweep.
+fn sweeps_of(waiting: &[Unchecked]) -> Vec<Sweep<'_>> {
+    let mut open: BTreeMap<(&str, &str, &str), (usize, BTreeSet<&str>)> = BTreeMap::new();
+    let mut out = Vec::with_capacity(waiting.len());
+    for item in waiting {
+        let sweep = (
+            item.call.as_str(),
+            item.instruction.as_str(),
+            item.sweep.as_str(),
+        );
+        let (count, labels) = open.entry(sweep).or_default();
+        if !labels.insert(item.label.as_str()) {
+            *count += 1;
+            labels.clear();
+            labels.insert(item.label.as_str());
+        }
+        out.push((sweep.0, sweep.1, sweep.2, *count));
+    }
+    out
+}
+
 /// Runs the support pass over the ungraded findings of `scope`: one
-/// contradiction request per sweep call with two or more quoted findings,
-/// then one grade per finding. A failure logs and the next op tries again.
-/// A grade ends the wait of a finding, so a call whose contradiction
-/// request fails keeps its findings ungraded for the next pass.
+/// contradiction request per sweep with two or more quoted findings, then
+/// one grade per finding. A failure logs and the next op tries again. A
+/// grade ends the wait of a finding, so a sweep whose contradiction request
+/// fails keeps its findings ungraded for the next pass.
 pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn AgentModel) {
     let _one_at_a_time = RUNNING.lock().await;
     let waiting = match stores.unchecked_findings(scope).await {
@@ -260,13 +291,14 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
     if waiting.is_empty() {
         return;
     }
-    let mut calls: BTreeMap<&str, Vec<&Unchecked>> = BTreeMap::new();
-    for item in &waiting {
+    let sweeps = sweeps_of(&waiting);
+    let mut calls: BTreeMap<Sweep<'_>, Vec<&Unchecked>> = BTreeMap::new();
+    for (item, sweep) in waiting.iter().zip(&sweeps) {
         if item.quote.is_some() {
-            calls.entry(item.call.as_str()).or_default().push(item);
+            calls.entry(*sweep).or_default().push(item);
         }
     }
-    let mut failed: BTreeSet<&str> = BTreeSet::new();
+    let mut failed: BTreeSet<Sweep<'_>> = BTreeSet::new();
     for (call, items) in calls.iter().filter(|(_, items)| items.len() >= 2) {
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         let Some(answer) = ask(
@@ -276,7 +308,7 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
         )
         .await
         else {
-            failed.insert(call);
+            failed.insert(*call);
             continue;
         };
         let ids: BTreeMap<&str, u64> = items
@@ -292,8 +324,8 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             }
         }
     }
-    for item in &waiting {
-        if failed.contains(item.call.as_str()) {
+    for (item, sweep) in waiting.iter().zip(&sweeps) {
+        if failed.contains(sweep) {
             continue;
         }
         let grade = grade(model, item).await;

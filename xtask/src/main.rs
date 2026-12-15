@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use smop::prelude::*;
 
 mod ablation;
+mod chains;
 mod clones;
 mod container;
 mod deps;
@@ -422,6 +423,7 @@ fn run(command: &Command) -> Result<()> {
             drift::check(&repo_root())?;
             mirror::check(&repo_root())?;
             store_seam::check(&repo_root())?;
+            chains::check(&repo_root())?;
             clippy()?;
             test()
         }

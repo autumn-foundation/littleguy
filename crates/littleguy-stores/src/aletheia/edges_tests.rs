@@ -618,6 +618,7 @@ async fn a_clear_that_ends_edges_moves_the_meta_node_to_a_new_node() {
     // A node that changes at each clear would fill the version cap of one
     // node. So each change of the `Meta` node writes a new node.
     let store = store().await;
+    store.set_moved_digest("abc").await.unwrap();
     store
         .apply(&scope(), add("Mark likes tea"), &EditKey::new("r1:0:c"))
         .await
@@ -643,7 +644,15 @@ async fn a_clear_that_ends_edges_moves_the_meta_node_to_a_new_node() {
             .unwrap()
     );
     // The new node keeps each property, and the layout of this build.
-    for key in ["embedder", "dimensions", "imported", "embedded_ms", EDGES] {
+    let keys = [
+        "embedder",
+        "dimensions",
+        "imported",
+        "embedded_ms",
+        "moved_digest",
+        EDGES,
+    ];
+    for key in keys {
         assert_eq!(new.properties.get(key), old.properties.get(key), "{key}");
     }
     assert!(!store.needs_links().await.unwrap());

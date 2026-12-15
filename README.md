@@ -396,6 +396,10 @@ finds it at any earlier time
 ([ADR](docs/adr/a-moved-fact-has-no-add-time.md)). A directory that moved
 before this change has no mark, and its moved facts keep the move time.
 
+A hit with a score of zero or less shares no meaning with the query, so
+`recall` and `connect` leave it out. With the hashing embedder, a query
+that shares no word with the memory usually finds nothing.
+
 The owner reads the same search with `lg recall`. It calls no model and
 writes nothing, and it answers beside the loop, so a run in progress does
 not hold it. A page of another program, such as a game that shows what a
@@ -447,8 +451,10 @@ key_env = "OPENAI_API_KEY"          # a house key; leave out for a local server
 An edit lands even when the endpoint is down. The next start embeds what
 waited. The first start moves the memory rows of `memory.db` into the
 directory once, and leaves `memory.db` as it was, so `backend = "sqlite"`
-goes back. A change of `dimensions` moves the memory at the next start: a
-copy of the directory is embedded again with the new model, checked, and
+goes back. AletheiaDB does not read an edit to `memory.db` after the move.
+When `memory.db` changes after the move, each start logs a warning that
+names the file. Move `memory.db` away to stop the warning. A change of
+`dimensions` moves the memory at the next start: a copy of the directory is embedded again with the new model, checked, and
 switched in, and the old directory stays as `memory.aletheia.backup-*`. A
 crash resumes the move at the next start. `lg embeddings` shows how far it
 got. Set the old model back to roll back a move that has not switched yet
@@ -603,10 +609,11 @@ the design.
 
 littleguy can also book a **wake** with `wake`: "look at the deploy
 again in 20 minutes". At that time it wakes on its own, read-only, looks,
-and tells you only what you should know. It can book at most 10 wakes in a
-row before you write again. The `wakes` view of `run_log` shows each time it
-woke on its own (heartbeats, briefs, reflections and booked wakes) and how
-it went: the tools it called and the start of its answer;
+and tells you only what you should know. It can book at most 10 wakes after
+your last message. The count does not start again after a restart, and a
+cancelled wake does not count. The
+`wakes` view of `run_log` shows each time it woke on its own (heartbeats,
+briefs, reflections and booked wakes) and how it went: the tools it called and the start of its answer;
 [ADR 0025](docs/adr/0025-the-tick-log.md) and [ADR 0028](docs/adr/0028-the-tick-log-says-what-a-tick-did.md). [ADR 0023](docs/adr/0023-wakes-that-the-assistant-books.md)
 explains the design. Booked wakes come with the `followups` feature, which
 is on by default.
@@ -644,6 +651,12 @@ description: How Mark wants his inbox sorted. Load it before you triage.
 [skills]
 dir = "~/notes/skills"    # optional; the default is skills/ next to lg.toml
 ```
+
+`~` is your home folder. A relative `dir` starts at the folder of
+`lg.toml`. littleguy does not start when `dir` is empty, starts with
+`~user` (such as `~bob/skills`), or starts with `~` and `HOME` is not set.
+The error names the key. A reload with such a `dir` fails, and the old
+config stays ([ADR](docs/adr/folders-the-config-names.md)).
 
 Put a `SKILL.md` in the folder and the running littleguy has it within a
 second: its prompt lists each name and description, and it loads a body
@@ -909,6 +922,9 @@ dir = "~/notes/scripts"   # optional; the default is scripts/ next to lg.toml
 network = true            # optional; the default is the [sandbox] network
 ```
 
+`dir` follows the rules of `[skills] dir`: `~` is your home folder, and a
+relative path starts at the folder of `lg.toml`.
+
 littleguy proposes a script with `propose_script` when it does the same
 work on many ticks, such as a walk of a remote repository. The draft waits
 on the **Scripts** tab of the Workspace page, with its code. Accepting it
@@ -1114,7 +1130,9 @@ docker compose exec lg lg chat "hi"
     --exclude lg.db.lock --exclude lg.sock -cf - . \
     | docker cp - "$(docker compose ps -aq lg)":/data/share/littleguy
   # The skills and the scripts live next to the config, so they come over
-  # too. Skip `scripts` when you have none yet.
+  # too. Skip `scripts` when you have none yet. In the image, `~` is
+  # /home/lg, which is not on the volume. So remove a `~` from
+  # `[skills] dir` and `[scripts] dir`, or use the defaults.
   tar --no-xattrs --no-mac-metadata --no-acls --exclude .DS_Store \
     -C ~/.config/littleguy -cf - skills scripts \
     | docker cp - "$(docker compose ps -aq lg)":/data/config/littleguy
@@ -1173,16 +1191,18 @@ It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. With no config
 file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
-defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
+defaults. `lg run` parses `LG_CONFIG_TOML` in memory and writes no file.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
-relative `[projects] dir` starts there. It is the folder of the config
-file, of the default file even before it exists, or the data folder
-(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, where `lg serve` writes
-the text. With no `HOME`, there is no such folder: no skills or scripts
-folder by default, and a relative `[projects] dir` starts at the working
-folder. Nothing watches or reloads the file. With `[refine]`, the skills
-of the folder reach the overlay once, before the op, as the first tick of
+relative `dir` of `[skills]`, `[scripts]` or `[projects]` starts there.
+It is the folder of the config file, of the default file even before it
+exists, or the data folder (`~/.local/share/littleguy`) for
+`LG_CONFIG_TOML`, as in `lg serve`. With no `HOME` and no `--config`,
+there is no such folder: no skills or scripts folder by default, and a
+relative `dir` starts at the working folder. A relative `--skills-dir`
+always starts at the working folder. Nothing watches or reloads the file.
+With `[refine]`, the skills of the folder reach the overlay once, before
+the op, as the first tick of
 `lg serve` puts them there.
 
 - **The database.** Without `--db`, each task runs on a fresh database
@@ -1661,7 +1681,7 @@ key = "github"
 provider = "github"
 
 [projects]
-# dir = "projects"                         # beside the config
+# dir = "projects"                         # next to lg.toml; ~ works as in [skills]
 # git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 
@@ -1729,7 +1749,11 @@ News that littleguy sends on its own puts a badge on **Chat** and a
 `(n)` prefix on the tab title. Opening the chat clears both. While the
 chat is open, it polls each minute and adds each new turn to the thread.
 A hidden tab, or a window without the focus, keeps the badge until you
-look. **Notify me of news** asks
+look. News that leaves the window of the conversation before you look
+waits too. The chat shows it at the end, labelled "littleguy, on its
+own, earlier"
+([ADR: news outlives the window](docs/adr/news-outlives-the-window.md)).
+**Notify me of news** asks
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
@@ -1746,6 +1770,10 @@ The binary holds every script and style. The pages serve on a loopback address o
 [ui]
 bind = "127.0.0.1:3004"   # the default; a loopback address is required
 ```
+
+Two daemons cannot share one address. When another process holds it,
+`lg serve` stops before it opens the stores, and the error names the key
+to change.
 
 To sign a browser in, run `lg ui` and open the link that it prints. The
 link works once, for five minutes. Each action needs the session and the
@@ -1815,7 +1843,8 @@ disk too. AletheiaDB is the default memory with durability, as without
 it. The first start moves a `memory.aletheia` beside the database into
 the root. The first AletheiaDB start of a durable owner imports the
 memory rows of the tenant database, which stay there, so
-`backend = "sqlite"` goes back to them.
+`backend = "sqlite"` goes back to them. AletheiaDB does not read an edit
+to these rows after the move. When they change, each start logs a warning.
 [ADR aletheiadb-memory-is-durable](docs/adr/aletheiadb-memory-is-durable.md)
 explains the design.
 
@@ -2081,7 +2110,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | `--db` | `LG_DB` | `<data home>/littleguy/lg.db` |
 | `--config` | `LG_CONFIG` | `<config home>/littleguy/lg.toml` |
 | `--model` | `LG_MODEL` | `offline`. One of `offline`, `claude`, `openai`, `openrouter` |
-| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg` writes it to `<data home>/littleguy/lg.env.toml` and reads that. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
+| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg serve` writes it beside the database (`lg.db` gets `lg.env.toml`) after it locks the database. Then it reads that file. Other commands read the text in memory. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |

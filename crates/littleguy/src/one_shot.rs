@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::{Config, MessageId, OwnerName};
 
-use crate::paths::{CONFIG_TEXT_VAR, Env};
+use crate::paths::Env;
 use crate::protocol::{Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
@@ -114,8 +114,14 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         MessageId::new(id.clone()).context("--message-id")?;
     }
     let user = std::env::var("USER").ok();
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
-    let folder = args.config_folder.clone().or(folder);
+    // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
+    // starts at the working folder.
+    let RunConfig { mut config, folder } = run_config(
+        args.serve.config.as_deref(),
+        args.config_folder.as_deref(),
+        env,
+        user,
+    )?;
     crate::features::check(&config)?;
     if args.trial {
         drop_unstarted(&mut config);
@@ -475,9 +481,33 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// The config of a task, read as [`read_config`] reads it, with its
+/// folders expanded (ADR `folders-the-config-names`). `folder_flag` is
+/// `--config-folder`. It replaces the folder of the file, because an eval
+/// trial runs on a copy of the config. The folder becomes absolute.
+///
+/// # Errors
+///
+/// Returns an error when the config is not valid or a folder path is not
+/// valid.
+pub fn run_config(
+    explicit: Option<&Path>,
+    folder_flag: Option<&Path>,
+    env: &Env,
+    user: Option<String>,
+) -> Result<RunConfig> {
+    let RunConfig { mut config, folder } = read_config(explicit, env, user)?;
+    let folder = folder_flag
+        .map(Path::to_path_buf)
+        .or(folder)
+        .map(|folder| crate::paths::absolute_folder(&folder));
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok(RunConfig { config, folder })
+}
+
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
-/// is parsed in memory: `lg serve` writes it to its data folder, where a
+/// is parsed in memory: `lg serve` writes it beside its database, where a
 /// running daemon reloads it, and a task must not change that file. With no
 /// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
 /// takes its default. With no `HOME`, there is no default file to read.
@@ -491,13 +521,8 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
-    if let Some(text) = &env.config_text {
-        if explicit.is_some() {
-            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
-        }
-        let config =
-            Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
+fn read_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
+    if let Some(config) = env.text_config(explicit)? {
         return Ok(RunConfig {
             config,
             folder: env.data().ok(),

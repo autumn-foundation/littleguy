@@ -84,7 +84,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `mimalloc` | yes | `lg` allocates with mimalloc, not the allocator of the C library. Each thread keeps its own free lists, so the many small JSON values of a replay cost about a third fewer instructions, for about 36 MB more peak memory after 200 messages (ADR `lg-allocates-with-mimalloc`). | `mimalloc` |
-| `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | none |
+| `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | `littleguy-core` |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `op-plan` | yes | `update_plan`: an op keeps one plan, shown at the tail of each request, and a context reset keeps it (ADR `the-harness-fits-the-model`). | none |
 | `openai` | yes | `--model openai` and `--model openrouter`. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
@@ -103,6 +103,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `search-notes` | yes | `search_notes`: the assistant finds a file of its workspace by its words. | none |
 | `self-debug` | yes | `run_log` and `model_usage`: the assistant reads its own run log, tick log and fetch log to debug itself. | none |
 | `semantic-reasoning` | yes | `connect`: the assistant finds the facts and episodes that link two or more topics, through the Muse engine of AletheiaDB (ADR 0049). | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio`, `autumn-plugin-aletheiadb/semantic-reasoning` |
+| `shelf` | yes | `lg shelf` and the Shelf page: each kept skill beside the message ops that loaded it in a window, from the gate log, and the skills that no op read, with the characters that the idle ones add to each system prompt (ADR `the-owner-sees-which-skills-earn-their-place`). It changes nothing. Needs `gate`, which writes the log. | `reqwest`, `rustls`, `sha2`, `tracing`, `webpki-roots` |
 | `skill-catalog` | yes | `[skills] catalog`: only the core skills (`catalog_keep`) stay in the skill listing of the system prompt, and `discover_skills` finds the others. A new skill then leaves the system prompt as it was, and the prompt cache holds (ADR `skills-behind-a-catalog`). | `sha2` |
 | `skills` | yes | `[skills]`: SKILL.md files that reach the assistant through its profile overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab. With `mode = "metaskill"`, a skill written for each task from the metaskill too, dropped after the task (ADR `a-metaskill-writes-the-skill`). | `sha2` |
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing`, `webpki-roots` |
@@ -153,7 +154,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |
 | `history-find` | no | Find a phrase in the turns of the past conversations (`conversations::find`, ADR `the-owner-finds-a-past-conversation`). | none |
 | `memory-cleanup` | no | The entries that left a memory block (`memory_left`, ADR `memory-makes-room`). | none |
-| `notes` | no | The notes of the assistant (`notes`, ADR 0029). | none |
+| `notes` | no | The notes of the assistant (`notes`, ADR 0029). | `littleguy-core` |
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |
 | `plans` | no | The goals and ideas of the assistant (`plans`). | none |

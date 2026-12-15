@@ -651,6 +651,7 @@ pub fn tool(
 
 #[cfg(test)]
 mod tests {
+    use autumn_harvest_agent::ChatMessage;
     use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
     use littleguy_core::embed::HashingEmbedder;
 
@@ -745,6 +746,7 @@ mod tests {
         ];
         let research = crate::harvest::research_scope("mark");
         let learned = crate::harvest::learned(&transcript);
+        let row = learned[1].clone();
         assert_eq!(stores.keep_research(&research, learned).await.unwrap(), 2);
         let page = parse(
             &json!({"query": "high tide cove noon", "kind": "pages"}),
@@ -764,12 +766,115 @@ mod tests {
         assert_eq!(rows["hits"][0]["finding"], json!("cove"));
         assert_eq!(
             stores
-                .finding_source_page(&research, "s1", "cove")
+                .finding_source_page(&research, &row)
                 .await
                 .unwrap()
                 .as_deref(),
             Some("https://tides.example/cove")
         );
+    }
+
+    /// A sweep call over one item and its answered result.
+    fn sweep_turn(id: &str, instruction: &str, source: &str) -> Vec<ChatMessage> {
+        use autumn_harvest_agent::{ChatRole, ContentPart};
+        vec![
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: vec![ContentPart::ToolCall {
+                    id: id.to_owned(),
+                    name: String::from("sweep"),
+                    arguments: json!({"instruction": instruction, "items": [{"label": "a", "source": source}]}),
+                }],
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: vec![ContentPart::ToolResult {
+                    tool_call_id: id.to_owned(),
+                    content: json!({
+                        "text": format!("a: ANSWER {source}"),
+                        "items": [{"label": "a", "ok": true, "status": "completed", "tokens": 4}],
+                        "stopped": "completed",
+                        "spent": {"ceiling": 0, "input_tokens": 2, "output_tokens": 2, "total_tokens": 4, "cost_usd_micros": 0},
+                    })
+                    .to_string(),
+                }],
+            },
+        ]
+    }
+
+    /// Keeps each window of `windows` in turn, as the daemon does after
+    /// each op. Returns the sorted text of each finding that a recall of
+    /// one of `queries` finds. A recall leaves out a hit with no likeness
+    /// (issue 130), so each finding needs a query of its own.
+    async fn findings_after(windows: &[Vec<ChatMessage>], queries: &[&str]) -> Vec<String> {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let research = crate::harvest::research_scope("mark");
+        for window in windows {
+            let learned = crate::harvest::learned(window);
+            stores.keep_research(&research, learned).await.unwrap();
+        }
+        let mut found = std::collections::BTreeSet::new();
+        for query in queries {
+            let recall = parse(
+                &json!({"query": query, "kind": "findings", "limit": 5}),
+                &scope(),
+            )
+            .unwrap();
+            let rows = reply(&stores.recall(&recall).await.unwrap());
+            found.extend(
+                rows["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit["text"].as_str().unwrap_or_default().to_owned()),
+            );
+        }
+        found.into_iter().collect()
+    }
+
+    /// One query for each answer of `BOTH`.
+    const QUERIES: [&str; 2] = ["dentist Silva", "tide tables cove"];
+
+    /// The answers of the two sweeps of issue #149.
+    const BOTH: [&str; 2] = [
+        "ANSWER dentist Silva on Rua Augusta",
+        "ANSWER tide tables at the cove",
+    ];
+
+    // Issue #149, across ops: op 1 and op 2 each call `sweep` with the id
+    // `call_0`. The daemon keeps the window after each op. Both findings
+    // come back.
+    #[tokio::test]
+    async fn a_call_id_reused_across_ops_keeps_both_findings() {
+        let first = sweep_turn("call_0", "Tide?", "tide tables at the cove");
+        let both: Vec<ChatMessage> = first
+            .iter()
+            .cloned()
+            .chain(sweep_turn(
+                "call_0",
+                "Dentist?",
+                "dentist Silva on Rua Augusta",
+            ))
+            .collect();
+        let hits = findings_after(&[first, both], &QUERIES).await;
+        assert_eq!(hits, BOTH);
+    }
+
+    // Issue #149, within one op: two rounds of one op use `call_0`.
+    #[tokio::test]
+    async fn a_call_id_reused_within_one_op_keeps_both_findings() {
+        let window: Vec<ChatMessage> = sweep_turn("call_0", "Tide?", "tide tables at the cove")
+            .into_iter()
+            .chain(sweep_turn(
+                "call_0",
+                "Dentist?",
+                "dentist Silva on Rua Augusta",
+            ))
+            .collect();
+        let hits = findings_after(&[window], &QUERIES).await;
+        assert_eq!(hits, BOTH);
     }
 
     #[test]

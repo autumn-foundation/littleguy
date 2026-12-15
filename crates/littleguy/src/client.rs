@@ -397,6 +397,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
+        Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
@@ -450,6 +451,16 @@ pub fn render(response: &Response) -> (String, bool) {
             ..
         } => (
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
+            true,
+        ),
+        Response::Shelf {
+            now_ms,
+            days,
+            partial,
+            catalog,
+            shelf,
+        } => (
+            render_shelf(*now_ms, *days, *partial, *catalog, shelf),
             true,
         ),
         Response::BriefWait {
@@ -893,6 +904,9 @@ fn render_scripts(
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
             }
             let _ = write!(line, ": {}", code_text::text(&run.outcome));
+            if let Some(note) = run.runs_note() {
+                let _ = write!(line, ", {note}");
+            }
             line
         }));
     }
@@ -1125,6 +1139,53 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The shelf (ADR `the-owner-sees-which-skills-earn-their-place`): one
+/// line for each kept skill, the idle ones first, then the advice.
+fn render_shelf(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    catalog: bool,
+    shelf: &littleguy_core::shelf::Shelf,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    if shelf.rows.is_empty() {
+        return String::from("no kept skill");
+    }
+    let mut lines = vec![format!(
+        "{} kept skills, the last {days} days: {} idle",
+        shelf.rows.len(),
+        shelf.idle
+    )];
+    if partial {
+        lines.push(String::from(
+            "the gate log keeps its newest rows only, so older loads of the window are gone",
+        ));
+    }
+    for row in &shelf.rows {
+        let last = row
+            .last_ms
+            .map_or_else(String::new, |last| format!(", last {}", ago(last, now_ms)));
+        let named = if row.named > 0 {
+            format!(", named {}", row.named)
+        } else {
+            String::new()
+        };
+        let listed = if row.listed { "  [in the prompt]" } else { "" };
+        lines.push(format!(
+            "{:<6} {:<24} loaded {}{named}{last}{listed}",
+            row.standing.word(),
+            row.name,
+            row.loaded
+        ));
+    }
+    if let Some(advice) = littleguy_core::shelf::advice(shelf, catalog) {
+        lines.push(advice);
+    }
+    lines.join("\n")
+}
+
 /// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
 /// morning, the newest first, then the advice on the time of the brief.
 fn render_brief_wait(
@@ -1327,6 +1388,23 @@ fn render_workspace(files: &[WorkspaceEntry]) -> String {
         .map(|file| format!("{:>9}  {}", file.bytes, file.path))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The chat thread, then each kept news turn that left the window.
+fn render_thread(turns: &[Turn], earlier: &[crate::protocol::KeptNews]) -> String {
+    if earlier.is_empty() {
+        return render_history(turns);
+    }
+    turns
+        .iter()
+        .map(|turn| render_history(std::slice::from_ref(turn)))
+        .chain(
+            earlier
+                .iter()
+                .map(|row| format!("littleguy (on its own, earlier): {}", row.text)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// One block per turn, oldest first.
@@ -1546,6 +1624,36 @@ mod tests {
     use crate::protocol::{ScriptFault, chat_of};
 
     #[test]
+    fn the_thread_ends_with_the_news_that_left_the_window() {
+        let earlier = vec![crate::protocol::KeptNews {
+            id: 1,
+            anchor: crate::protocol::SeenMark::default(),
+            text: String::from("The build broke."),
+        }];
+        let turns = vec![Turn {
+            from: Speaker::Person,
+            text: String::from("hi"),
+        }];
+        let (text, ok) = render(&Response::Thread {
+            turns,
+            earlier: earlier.clone(),
+            kept: 1,
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "you: hi\n\nlittleguy (on its own, earlier): The build broke."
+        );
+        // A new conversation has no turns, but the news still shows.
+        let (text, _) = render(&Response::Thread {
+            turns: Vec::new(),
+            earlier,
+            kept: 1,
+        });
+        assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    #[test]
     fn the_listing_ends_with_the_metaskill_and_its_version() {
         let response: Response = serde_json::from_value(serde_json::json!({
             "kind": "skills", "skills": [], "invalid": [], "drafts": [],
@@ -1701,6 +1809,47 @@ mod tests {
              Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_shelf_lists_the_idle_skills_first_with_the_advice() {
+        use littleguy_core::shelf::{DAY_MS, Kept, Loads, listing_chars, since_ms, tally};
+
+        let now = 1_797_336_000_000;
+        let kept = |name: &str, listed: bool| Kept {
+            name: name.to_owned(),
+            changed_ms: Some(now - 60 * DAY_MS),
+            listed,
+            listing_chars: listing_chars(name, "Does it."),
+        };
+        let shelf = tally(
+            &[kept("read-a-page", false), kept("weekly-review", true)],
+            &[Loads {
+                name: String::from("read-a-page"),
+                loaded: 3,
+                named: 2,
+                last_ms: Some(now - 2 * 3_600_000),
+            }],
+            since_ms(now, 28),
+            now,
+        );
+        let text = render_shelf(now, 28, true, true, &shelf);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "2 kept skills, the last 28 days: 1 idle");
+        assert!(lines[1].contains("older loads of the window are gone"));
+        assert!(lines[2].starts_with("idle   weekly-review"));
+        assert!(lines[2].ends_with("loaded 0  [in the prompt]"));
+        assert!(lines[3].starts_with("used   read-a-page"));
+        assert!(
+            lines[3].contains("loaded 3, named 2, last 2 h ago"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[4].starts_with("1 idle skill sits in each system prompt"));
+        assert_eq!(
+            render_shelf(now, 28, false, true, &tally(&[], &[], 0, now)),
+            "no kept skill"
         );
     }
 
@@ -2018,6 +2167,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 4,
             at_ms: 0,
+            runs: 1,
         };
         let (text, ok) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2206,6 +2356,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 1,
         };
         let (text, _) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2220,6 +2371,39 @@ mod tests {
         );
     }
 
+    /// Issue 120: `lg scripts` says when a call ran more than its outcome
+    /// shows, as the Scripts tab does.
+    #[test]
+    fn the_run_log_says_when_a_call_ran_again() {
+        let run = |outcome: &str, runs: u32| ScriptRunEntry {
+            name: String::from("count"),
+            args: Vec::new(),
+            stdin: None,
+            outcome: outcome.to_owned(),
+            duration_ms: 0,
+            at_ms: 0,
+            runs,
+        };
+        let text = render_scripts(
+            "/s",
+            &[],
+            &[],
+            &[
+                run("exited 0", 2),
+                run("refused: changed", 1),
+                run("exited 0", 1),
+                run("refused: changed", 0),
+            ],
+        );
+        assert!(text.contains("count []: exited 0, ran 2 times\n"), "{text}");
+        assert!(
+            text.contains("count []: refused: changed, ran 1 time before\n"),
+            "{text}"
+        );
+        assert!(text.contains("count []: exited 0\n"), "{text}");
+        assert!(text.ends_with("count []: refused: changed"), "{text}");
+    }
+
     /// Issue 342: a refused run names the pattern of the model. Its escape
     /// and carriage return show as marks, as in the draft preview.
     #[test]
@@ -2231,6 +2415,7 @@ mod tests {
             outcome: String::from("refused: `w` must match `\u{1b}]0;x\u{7}\r[a-z]+`. Usage: <w>"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 0,
         };
         let text = render_scripts("/s", &[], &[], &[run]);
         assert!(

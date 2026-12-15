@@ -104,7 +104,8 @@ reflect = true
 ## A full block makes room: a clean-up tick merges and shortens entries.
 ## The Memory tab of the Workspace page shows each entry that left.
 cleanup = true
-## The sizes of the memory blocks, in characters.
+## The sizes of the memory blocks, in characters. A smaller size keeps
+## each entry. With `cleanup` on, a clean-up brings the block under it.
 memory_chars = 16000
 user_chars = 4000
 ## How many episodes one pass reads.
@@ -264,9 +265,10 @@ bind = "127.0.0.1:3004"
 # judge = "openai/gpt-5-mini"
 
 ## Where SKILL.md files live. The default is a skills folder next to this
-## file.
+## file. `~` is your home folder. A relative path starts at the folder of
+## this file.
 # [skills]
-# dir = "/home/mark/.config/littleguy/skills"
+# dir = "~/notes/skills"
 ## The system prompt lists only the core skills, and discover_skills finds
 ## the others. A new skill then keeps the prompt cache (ADR
 ## skills-behind-a-catalog). It is on by default. Set it to false to list
@@ -339,7 +341,7 @@ bind = "127.0.0.1:3004"
 ## the Scripts tab, and a heartbeat may then run it with run_script. They
 ## run on the [sandbox] backend. What a script changes stays changed.
 # [scripts]
-# dir = "/home/mark/.config/littleguy/scripts"   ## the default is scripts/ next to this file
+# dir = "~/notes/scripts"           ## the default is scripts/ next to this file; ~ as for [skills]
 # network = true                    ## the default is the [sandbox] network
 
 ## The limits of each run_code and run_script call. A missing key keeps the

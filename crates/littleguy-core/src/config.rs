@@ -314,6 +314,7 @@ use crate::ids::{IdError, OwnerName, SenderId};
 mod chat_relay;
 mod disk;
 mod editor;
+mod folders;
 mod gate;
 mod jobs;
 mod permissions;
@@ -379,12 +380,12 @@ pub const DEFAULT_MASK_OVER: u32 = 1000;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file did not read.
-    #[error("cannot read {path}: {source}")]
+    #[error("cannot read {path}: {error}")]
     Read {
         /// The path of the file.
         path: String,
-        /// The read error.
-        source: std::io::Error,
+        /// The read error. The message prints it, so it is not the `source`.
+        error: std::io::Error,
     },
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
@@ -394,7 +395,7 @@ pub enum ConfigError {
     BatchWait(u32),
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(toml::de::Error),
     /// The config names no owner. `$USER` names the owner only when there
     /// is no config file at all.
     #[error(
@@ -405,7 +406,7 @@ pub enum ConfigError {
     NoOwner,
     /// An id in the config is not valid.
     #[error("the config holds a bad id: {0}")]
-    Id(#[from] IdError),
+    Id(IdError),
     /// The window is zero.
     #[error("window must be at least 1")]
     Window,
@@ -595,6 +596,15 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
+    /// A folder path in the config is not valid (ADR
+    /// `folders-the-config-names`).
+    #[error("{key} {reason}")]
+    Folder {
+        /// The key, such as `[skills] dir`.
+        key: &'static str,
+        /// Why the path is not valid.
+        reason: crate::folder_path::FolderError,
+    },
     /// The jobs section is not valid.
     #[error("the jobs section is not valid: {0}")]
     Jobs(String),
@@ -672,6 +682,20 @@ pub enum ConfigError {
         /// What is wrong.
         why: String,
     },
+}
+
+// The messages of `Parse` and `Id` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
+impl From<toml::de::Error> for ConfigError {
+    fn from(error: toml::de::Error) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl From<IdError> for ConfigError {
+    fn from(error: IdError) -> Self {
+        Self::Id(error)
+    }
 }
 
 /// A San Mateo setting is not valid.
@@ -1701,6 +1725,14 @@ pub const DEFAULT_USER_CHARS: usize = 4_000;
 /// engine reads 20, and a reply to 20 can pass its 2048-token cap.
 pub const DEFAULT_PASS_EPISODES: u32 = 8;
 
+impl MemoryConfig {
+    /// The size of each block, in characters, by its label.
+    #[must_use]
+    pub const fn block_sizes(&self) -> [(&'static str, usize); 2] {
+        [("memory", self.memory_chars), ("user", self.user_chars)]
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -2542,7 +2574,8 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
-    /// the config file.
+    /// the config file. [`Config::expand_folders`] expands `~` and joins a
+    /// relative path to the config folder.
     pub dir: Option<std::path::PathBuf>,
     /// Whether the skills that are not core wait behind `discover_skills`
     /// (ADR `skills-behind-a-catalog`). `None` means on.
@@ -2686,7 +2719,8 @@ impl SkillsConfig {
 #[serde(deny_unknown_fields)]
 struct RawSkills {
     /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
-    /// the config file.
+    /// the config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether the skills that are not core wait behind `discover_skills`,
     /// so a new skill leaves the system prompt as it was. It is on by
@@ -3487,7 +3521,8 @@ fn sandbox_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsConfig {
     /// The folder of the accepted scripts. `None` is `scripts/` next to the
-    /// config file.
+    /// config file. [`Config::expand_folders`] expands `~` and joins a relative
+    /// path to the config folder.
     pub dir: Option<PathBuf>,
     /// Whether a script may use the network of the backend.
     pub network: bool,
@@ -3511,7 +3546,8 @@ impl ScriptsConfig {
 #[serde(deny_unknown_fields)]
 struct RawScripts {
     /// The folder of the accepted scripts. When unset, it is `scripts/` next to the
-    /// config file.
+    /// config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether a script may use the network of the backend.
     network: Option<bool>,
@@ -3749,12 +3785,22 @@ struct RawMcpServer {
     #[serde(default)]
     labels: Vec<String>,
     /// What each tool of the server can change.
+    #[serde(default = "external_effect")]
     #[schemars(schema_with = "schema::tool_effect")]
-    effect: Option<ToolEffect>,
+    effect: ToolEffect,
     /// The tools to keep, by their MCP names. When unset, it keeps every tool.
     tools: Option<Vec<String>>,
     /// How long one call may take, in seconds.
     timeout_secs: Option<u64>,
+}
+
+/// The effect of an MCP server with no `effect` key.
+///
+/// Do not make the field an `Option`. `schema_with` hides an `Option`
+/// from schemars, so the schema then requires the key (issue 170). The
+/// serde default keeps the key optional in the schema.
+const fn external_effect() -> ToolEffect {
+    ToolEffect::External
 }
 
 /// Whether `url` may carry a bearer token: https, or http to this machine.
@@ -3852,7 +3898,7 @@ fn mcp_server(raw: RawMcpServer) -> Result<McpServer, ConfigError> {
         id: raw.id,
         transport,
         labels: raw.labels,
-        effect: raw.effect.unwrap_or(ToolEffect::External),
+        effect: raw.effect,
         tools: raw.tools,
         timeout_secs,
     })
@@ -5035,9 +5081,9 @@ impl Config {
     ///
     /// Returns an error when the file does not read or does not parse.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error,
         })?;
         Self::parse(&text)
     }
@@ -5046,6 +5092,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The messages of `error` and each source below it, as `{:#}` of an
+    /// `anyhow::Error` joins them.
+    fn chain(error: &dyn std::error::Error) -> String {
+        let mut text = error.to_string();
+        let mut next = error.source();
+        while let Some(cause) = next {
+            text = format!("{text}: {cause}");
+            next = cause.source();
+        }
+        text
+    }
+
+    /// Issue 130: a config error prints its cause once.
+    #[test]
+    fn a_config_error_prints_its_cause_once() {
+        let missing = Config::load(Path::new("/no/such/dir/lg.toml")).unwrap_err();
+        let text = chain(&missing);
+        assert!(
+            text.starts_with("cannot read /no/such/dir/lg.toml: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("No such file").count(), 1, "{text}");
+        let bad = Config::parse("owner = [").unwrap_err();
+        assert!(bad.to_string().starts_with("the config is not valid: "));
+        assert_eq!(chain(&bad), bad.to_string());
+        let id = ConfigError::from(IdError::Empty { kind: "owner" });
+        assert_eq!(chain(&id), id.to_string());
+    }
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {
@@ -6207,6 +6281,11 @@ mod tests {
                 .unwrap()
                 .memory;
         assert_eq!((sized.memory_chars, sized.user_chars), (50_000, 8_000));
+        assert_eq!(
+            sized.block_sizes(),
+            [("memory", 50_000), ("user", 8_000)],
+            "the size of each block by its label"
+        );
         for zero in ["memory_chars = 0", "user_chars = 0"] {
             assert!(matches!(
                 Config::parse(&format!("owner = \"mark\"\n[memory]\n{zero}")),

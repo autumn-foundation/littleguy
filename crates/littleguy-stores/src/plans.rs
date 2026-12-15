@@ -41,6 +41,37 @@ pub const LISTED_NOTES: i64 = 5;
 /// The answered ideas in the owner's listing, the last concluded first.
 pub const LISTED_ANSWERED: i64 = 20;
 
+/// The longest time between two checks of a goal, in seconds: one year.
+/// A longer interval is refused (issue #140).
+pub const MAX_CHECK_EVERY_SECS: i64 = 365 * 24 * 60 * 60;
+
+/// The longest time between two checks, for messages.
+pub const MAX_CHECK_EVERY: &str = "one year";
+
+/// When the next check of a goal is due: `every_secs` after `now_ms`, in
+/// epoch milliseconds.
+///
+/// The sum runs in `i128` and stays in the bounds of an `i64`. So it never
+/// overflows, and SQLite never stores it as a REAL (issue #140). Verus
+/// proves it in `formal/verus/src/goal_check.rs`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the sum is in the bounds of an i64 before the cast"
+)]
+pub const fn next_check_ms(now_ms: i64, every_secs: i64) -> i64 {
+    // mirror-begin next_check_ms
+    let due = now_ms as i128 + every_secs as i128 * 1_000;
+    if due > i64::MAX as i128 {
+        i64::MAX
+    } else if due < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        due as i64
+    }
+    // mirror-end next_check_ms
+}
+
 /// Where a goal stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalStatus {
@@ -117,7 +148,8 @@ pub struct Goal {
     pub title: String,
     /// Why it matters.
     pub why: String,
-    /// The time between two checks, in seconds. `None`: no checks.
+    /// The time between two checks, in seconds, at most
+    /// [`MAX_CHECK_EVERY_SECS`]. `None`: no checks.
     pub check_every_secs: Option<i64>,
     /// When the next check is due, in epoch milliseconds. Only an active
     /// goal has one.
@@ -224,6 +256,62 @@ fn move_goal(
         "UPDATE goals SET status = ?3, next_check_ms = NULL WHERE id = ?1 AND status = ?2",
         params![id, from.as_str(), to.as_str()],
     )? == 1)
+}
+
+/// Sets the next check of goal `id` one interval after `now_ms`. A goal
+/// with no interval keeps no check. Rust computes the time, so SQL does
+/// not overflow it into a REAL (issue #140).
+fn plan_check(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), Failure> {
+    let every: Option<i64> = tx
+        .query_row(
+            "SELECT check_every_secs FROM goals WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(every) = every {
+        tx.execute(
+            "UPDATE goals SET next_check_ms = ?2 WHERE id = ?1",
+            params![id, next_check_ms(now_ms, every)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Repairs the goals that an older build stored (issue #140), at each
+/// open:
+///
+/// - An interval over [`MAX_CHECK_EVERY_SECS`] becomes the bound.
+/// - A next check that SQL overflowed into a REAL is due one interval
+///   after `now_ms`.
+///
+/// One read finds such rows. A store with none takes no write, so an open
+/// does not wait for a lock.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(crate) fn repair_goals(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<()> {
+    let broken: Vec<(i64, Option<i64>)> = conn
+        .prepare(
+            "SELECT id, check_every_secs FROM goals WHERE check_every_secs > ?1 \
+             OR typeof(next_check_ms) NOT IN ('integer', 'null')",
+        )?
+        .query_map(params![MAX_CHECK_EVERY_SECS], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, every) in broken {
+        let every = every.map(|every| every.min(MAX_CHECK_EVERY_SECS));
+        conn.execute(
+            "UPDATE goals SET check_every_secs = ?2, \
+             next_check_ms = CASE WHEN typeof(next_check_ms) IN ('integer', 'null') \
+             THEN next_check_ms ELSE ?3 END WHERE id = ?1",
+            params![id, every, every.map(|every| next_check_ms(now_ms, every))],
+        )?;
+    }
+    Ok(())
 }
 
 impl SqliteStores {
@@ -368,8 +456,8 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns a `Tool` error for an empty text, an interval under
-    /// a minute, an idea that is not open, or when [`MAX_PROPOSED_GOALS`]
-    /// wait. Returns an error when the store fails.
+    /// a minute or over [`MAX_CHECK_EVERY_SECS`], an idea that is not
+    /// open, or when [`MAX_PROPOSED_GOALS`] wait. Returns an error when the store fails.
     pub fn propose_goal(
         &self,
         key: &str,
@@ -383,6 +471,11 @@ impl SqliteStores {
         let why = checked("reason", why)?;
         if check_every_secs.is_some_and(|every| every < 60) {
             return Err(refuse("a check interval is at least one minute"));
+        }
+        if check_every_secs.is_some_and(|every| every > MAX_CHECK_EVERY_SECS) {
+            return Err(refuse(format!(
+                "a check interval is at most {MAX_CHECK_EVERY}"
+            )));
         }
         self.write(|tx| {
             if let Some(id) = keyed(tx, "goals", key)? {
@@ -435,10 +528,10 @@ impl SqliteStores {
                 ))));
             }
             tx.execute(
-                "UPDATE goals SET status = ?2, \
-                 next_check_ms = ?3 + check_every_secs * 1000 WHERE id = ?1",
-                params![id, GoalStatus::Active.as_str(), now_ms],
+                "UPDATE goals SET status = ?2 WHERE id = ?1",
+                params![id, GoalStatus::Active.as_str()],
             )?;
+            plan_check(tx, id, now_ms)?;
             tx.execute(
                 "UPDATE ideas SET status = 'promoted' WHERE status = 'open' \
                  AND id = (SELECT idea FROM goals WHERE id = ?1)",
@@ -493,11 +586,7 @@ impl SqliteStores {
             if finished {
                 move_goal(tx, id, GoalStatus::Active, GoalStatus::Done)?;
             } else {
-                tx.execute(
-                    "UPDATE goals SET next_check_ms = ?2 + check_every_secs * 1000 \
-                     WHERE id = ?1 AND check_every_secs IS NOT NULL",
-                    params![id, now_ms],
-                )?;
+                plan_check(tx, id, now_ms)?;
             }
             Ok(Ok(()))
         })?
@@ -843,6 +932,21 @@ mod tests {
         refused(stores.research_idea("k5", idea, "late", 12_000));
     }
 
+    proptest::proptest! {
+        /// The kernel is the exact sum, held in the bounds of an `i64`, and
+        /// never before now. Verus proves the same in `goal_check.rs`.
+        #[test]
+        fn the_next_check_is_the_held_sum(now in proptest::num::i64::ANY, every in proptest::num::i64::ANY) {
+            let exact = i128::from(now) + i128::from(every) * 1_000;
+            let held = exact.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            let next = next_check_ms(now, every);
+            proptest::prop_assert_eq!(i128::from(next), held);
+            if every >= 0 {
+                proptest::prop_assert!(next >= now);
+            }
+        }
+    }
+
     /// One year, in seconds. The tests use a literal, so they also check
     /// the value of the bound.
     const YEAR_SECS: i64 = 365 * 24 * 60 * 60;
@@ -859,7 +963,10 @@ mod tests {
         assert!(stores.accept_goal(goal, 1_000).unwrap());
         let plans = stores.plans().unwrap();
         assert_eq!(plans.goals[0].check_every_secs, Some(YEAR_SECS));
-        assert_eq!(plans.goals[0].next_check_ms, Some(1_000 + YEAR_SECS * 1_000));
+        assert_eq!(
+            plans.goals[0].next_check_ms,
+            Some(1_000 + YEAR_SECS * 1_000)
+        );
     }
 
     #[test]
@@ -870,12 +977,18 @@ mod tests {
             .unwrap();
         // An accept near the end of time holds the next check at the bound.
         assert!(stores.accept_goal(goal, i64::MAX - 1).unwrap());
-        assert_eq!(stores.plans().unwrap().goals[0].next_check_ms, Some(i64::MAX));
+        assert_eq!(
+            stores.plans().unwrap().goals[0].next_check_ms,
+            Some(i64::MAX)
+        );
         // A progress note moves the check in the same way.
         stores
             .goal_progress("b", goal, "Checked.", false, i64::MAX - 2)
             .unwrap();
-        assert_eq!(stores.plans().unwrap().goals[0].next_check_ms, Some(i64::MAX));
+        assert_eq!(
+            stores.plans().unwrap().goals[0].next_check_ms,
+            Some(i64::MAX)
+        );
         assert_eq!(stores.due_goals(i64::MAX).unwrap(), [goal]);
     }
 
@@ -902,12 +1015,18 @@ mod tests {
         let broken = goals.iter().find(|goal| goal.id == 1).unwrap();
         assert_eq!(broken.check_every_secs, Some(YEAR_SECS));
         let next = broken.next_check_ms.unwrap();
-        assert!(next > YEAR_SECS * 1_000, "due one year after the repair: {next}");
+        assert!(
+            next > YEAR_SECS * 1_000,
+            "due one year after the repair: {next}"
+        );
         let huge = goals.iter().find(|goal| goal.id == 2).unwrap();
         assert_eq!(huge.check_every_secs, Some(YEAR_SECS));
         assert_eq!(huge.next_check_ms, None, "a proposal has no check yet");
         let fine = goals.iter().find(|goal| goal.id == 3).unwrap();
-        assert_eq!((fine.check_every_secs, fine.next_check_ms), (Some(60), Some(5_000)));
+        assert_eq!(
+            (fine.check_every_secs, fine.next_check_ms),
+            (Some(60), Some(5_000))
+        );
     }
 
     #[test]

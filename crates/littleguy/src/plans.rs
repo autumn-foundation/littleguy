@@ -223,6 +223,25 @@ impl Default for WakeLinks {
     }
 }
 
+/// The longest time between two checks of a goal, in minutes.
+#[cfg(feature = "plans")]
+const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
+
+/// The check interval of `propose_goal`, in seconds. No value means no
+/// checks. A value that is not a whole number is refused, so it never
+/// reads as no checks (issue #140). The store refuses an interval out of
+/// bounds.
+#[cfg(feature = "plans")]
+fn check_every_secs(minutes: &Value) -> Result<Option<i64>, AgentError> {
+    if minutes.is_null() {
+        return Ok(None);
+    }
+    minutes
+        .as_i64()
+        .map(|minutes| Some(minutes.saturating_mul(60)))
+        .ok_or_else(|| refuse("`check_every_minutes` must be a whole number"))
+}
+
 /// The longest wait that `wake` books, in minutes.
 #[cfg(feature = "followups")]
 const MAX_WAKE_MINUTES: i64 = littleguy_stores::wakes::MAX_AHEAD_MS / 60_000;
@@ -1125,7 +1144,7 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
                 "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
                 "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
                 "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
-                "check_every_minutes": {"type": "integer", "minimum": 1, "description": "propose_goal: how often to check on it, if at all."},
+                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, if at all."},
                 "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
                 "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
                 "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
@@ -1158,9 +1177,7 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
                         Ok(json!({"idea": idea, "status": "answered"}))
                     }
                     "propose_goal" => {
-                        let every = input["check_every_minutes"]
-                            .as_i64()
-                            .map(|minutes| minutes.saturating_mul(60));
+                        let every = check_every_secs(&input["check_every_minutes"])?;
                         let goal = stores.propose_goal(
                             &key,
                             text(&input, "title")?,
@@ -1318,15 +1335,28 @@ mod tests {
         .enumerate()
         {
             let call = ctx(&format!("c{n}"), 0);
-            let error = plan.execute(propose(every.clone()), &call).await.unwrap_err();
-            assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Tool, "{every}");
+            let error = plan
+                .execute(propose(every.clone()), &call)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                autumn_harvest_agent::ErrorKind::Tool,
+                "{every}"
+            );
         }
         assert_eq!(stores.plans().unwrap().goals, []);
-        let goal = plan.execute(propose(json!(year)), &ctx("ok", 0)).await.unwrap()["goal"]
+        let goal = plan
+            .execute(propose(json!(year)), &ctx("ok", 0))
+            .await
+            .unwrap()["goal"]
             .as_i64()
             .unwrap();
         assert!(stores.accept_goal(goal, now_ms()).unwrap());
-        assert_eq!(stores.plans().unwrap().goals[0].check_every_secs, Some(year * 60));
+        assert_eq!(
+            stores.plans().unwrap().goals[0].check_every_secs,
+            Some(year * 60)
+        );
     }
 
     // Echo clone class `tool-call-key`: a retried call keeps its key, so the

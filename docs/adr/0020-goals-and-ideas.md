@@ -38,7 +38,9 @@ must not set its own agenda.
   an idea or a proposal, and the owner sees both.
 - **The store holds the rules.** `littleguy_stores::plans` keeps ideas,
   goals and their notes in `memory.db`. It refuses empty and long text, a
-  check under a minute, and a proposal from an idea that is not open. It
+  check under a minute or over one year, and a proposal from an idea that
+  is not open. Rust computes the next check, so it cannot overflow
+  (issue #140). It
   caps open ideas (100), proposed goals (20), active goals (50) and notes
   per item (50), so a run that loops stops at a cap.
 - **A retried call adds one row.** Each insert carries the key of its tool

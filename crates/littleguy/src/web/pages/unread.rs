@@ -5,10 +5,15 @@
 //! the chat polls the badge. The chat marks the thread seen when it renders
 //! it. While it is open, it polls for news and appends each new turn.
 //!
-//! The chat page carries its own mark: the turns that it shows. So a poll
-//! appends each turn once, and two tabs each get the news. The owner's mark
-//! moves only while the tab is visible and has the focus. A hidden tab
-//! keeps the badge and the title until the owner looks.
+//! The chat page carries its own mark: the turns that it shows, and the
+//! newest kept news row that it read. So a poll appends each turn once, and
+//! two tabs each get the news. The owner's mark moves only while the tab is
+//! visible and has the focus. A hidden tab keeps the badge and the title
+//! until the owner looks.
+//!
+//! News that left the window before the owner looked waits in the kept
+//! news (ADR `news-outlives-the-window`). The chat shows it at the end of
+//! the thread, labelled "littleguy, on its own, earlier".
 
 use autumn_web::AppState;
 use autumn_web::prelude::*;
@@ -17,8 +22,8 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::session::Session;
 use serde::Deserialize;
 
-use super::{Answer, Owner, Request, Speaker, Turn, ask, note, signed, turn};
-use crate::protocol::SeenMark;
+use super::{Answer, Owner, Request, Speaker, Turn, ask, earlier_turn, note, signed, turn};
+use crate::protocol::{KeptNews, SeenMark};
 
 /// The time between two polls of the badge and of the news.
 const EVERY: &str = "every 60s";
@@ -60,26 +65,30 @@ pub(super) fn badge(count: u64, poll: bool, oob: bool) -> Markup {
     }
 }
 
-/// Keeps `mark` as the point that the owner saw last. Returns whether the
-/// daemon kept it.
-pub(super) async fn see(web: &Owner, mark: &SeenMark) -> bool {
+/// Keeps `mark` as the point that the owner saw last, and drops the kept
+/// news up to the row `shown`. Returns whether the daemon kept it.
+pub(super) async fn see(web: &Owner, mark: &SeenMark, shown: u64) -> bool {
     let mark = mark.clone();
-    matches!(ask(web, Request::MarkSeen { mark }).await, Answer::Seen)
+    matches!(
+        ask(web, Request::MarkSeen { mark, shown }).await,
+        Answer::Seen
+    )
 }
 
-/// The element that polls the news of the chat page that shows `mark`.
-/// `fresh` is the count of turns that this poll appended, for the chat
-/// script. With `oob`, it replaces the poller of the page from an htmx
-/// answer.
+/// The element that polls the news of the chat page that shows `mark`,
+/// and that read the kept news up to the row `kept`. `fresh` is the count
+/// of turns that this poll appended, for the chat script. With `oob`, it
+/// replaces the poller of the page from an htmx answer.
 ///
 /// A new poll replaces one in flight. So the poll when the tab shows again
 /// is never lost behind a poll of the hidden tab.
-pub(super) fn poller(mark: &SeenMark, fresh: usize, oob: bool) -> Markup {
+pub(super) fn poller(mark: &SeenMark, kept: u64, fresh: usize, oob: bool) -> Markup {
     // Each value is a string, so a print keeps all of its 64 bits in JS.
     let tail: Vec<String> = mark.tail.iter().map(u64::to_string).collect();
     let vals = serde_json::json!({
         "turns": mark.turns.to_string(),
         "tail": tail.join(","),
+        "kept": kept.to_string(),
     })
     .to_string();
     html! {
@@ -107,6 +116,10 @@ pub(super) struct Since {
     /// The prints of the last turns that the page shows, oldest first, in
     /// decimal, with commas between them.
     tail: String,
+    /// The id of the newest kept news row that the page read. A page from
+    /// before the kept news sends none.
+    #[serde(default)]
+    kept: u64,
     /// 1 when the tab is hidden.
     hidden: u8,
 }
@@ -136,7 +149,8 @@ impl Since {
 ///
 /// A turn of a person or an answer to one shows on the page already, or
 /// belongs to another channel. So the poll appends only the turns that the
-/// assistant sent on its own.
+/// assistant sent on its own: first the kept news that left the window
+/// since the page read the kept news, then the news in the window.
 #[get("/chat/news")]
 pub(super) async fn news(
     State(state): State<AppState>,
@@ -150,11 +164,17 @@ pub(super) async fn news(
     let Some(shown) = since.mark() else {
         return (StatusCode::BAD_REQUEST, "a bad tail").into_response();
     };
-    let turns = match ask(&web, Request::History).await {
-        Answer::History { turns } => turns,
+    let (turns, earlier, kept) = match ask(&web, Request::Thread).await {
+        Answer::Thread {
+            turns,
+            earlier,
+            kept,
+        } => (turns, earlier, kept),
         // The old poller stays, and polls again.
         other => return (StatusCode::SERVICE_UNAVAILABLE, note(&other)).into_response(),
     };
+    // A row that the page read before stays out. The page showed it.
+    let earlier: Vec<&KeptNews> = earlier.iter().filter(|row| row.id > since.kept).collect();
     let from = crate::unread::resume(&turns, Some(&shown));
     let fresh: Vec<&Turn> = turns
         .iter()
@@ -162,15 +182,17 @@ pub(super) async fn news(
         .filter(|each| each.from == Speaker::Unprompted)
         .collect();
     let mark = crate::unread::mark_of(&turns);
-    let count = if since.hidden == 0 && see(&web, &mark).await {
+    let read = kept.max(since.kept);
+    let count = if since.hidden == 0 && see(&web, &mark, read).await {
         0
     } else {
         count(&web).await
     };
     html! {
-        (poller(&mark, fresh.len(), false))
-        @if !fresh.is_empty() {
+        (poller(&mark, read, earlier.len() + fresh.len(), false))
+        @if !earlier.is_empty() || !fresh.is_empty() {
             div.news hx-swap-oob="beforeend:#thread" {
+                @for row in &earlier { (earlier_turn(&row.text)) }
                 @for each in &fresh { (turn(each)) }
             }
         }

@@ -386,15 +386,9 @@ impl View {
                     turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
                 })
             }
-            // The seen mark is page bookkeeping in one row that no run
-            // owns, so the write needs no loop. Before the stores open, the
-            // loop opens them.
-            Request::Unread => {
-                let stores = self.stores.as_deref()?;
-                let state = self.state()?;
-                state.and_then(|state| super::unread_of(state.as_ref(), stores))
+            Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
+                return self.news(request);
             }
-            Request::MarkSeen { mark } => super::mark_seen(self.stores.as_deref()?, mark),
             Request::Workspace => {
                 let state = self.state()?;
                 match state {
@@ -492,6 +486,37 @@ impl View {
         #[cfg(not(feature = "scripts"))]
         let scripts: Option<Response> = None;
         Ok(super::skills::with_chains(listed, scripts.as_ref()))
+    }
+
+    /// The unread count, a seen mark and the chat thread (ADR 0052, ADR
+    /// `news-outlives-the-window`).
+    fn news(&self, request: &Request) -> Option<Result<Response>> {
+        Some(match request {
+            // The seen mark is page bookkeeping in one row that no run
+            // owns, so the write needs no loop. Before the stores open, the
+            // loop opens them.
+            Request::Unread => {
+                let stores = self.stores.as_deref()?;
+                // Read the kept news before the thread. Then the thread is
+                // at least as new as the anchor of each row.
+                let kept = stores.kept_news();
+                let state = self.state()?;
+                state.and_then(|state| super::unread_of(state.as_ref(), stores, &kept?))
+            }
+            Request::MarkSeen { mark, shown } => {
+                let stores = self.stores.as_deref()?;
+                let state = self.state()?;
+                state.and_then(|state| super::mark_seen(state.as_ref(), stores, mark, *shown))
+            }
+            Request::Thread => {
+                // Read the kept news before the thread. Then the thread is
+                // at least as new as the anchor of each row.
+                let kept = self.stores.as_deref()?.kept_news();
+                let state = self.state()?;
+                state.and_then(|state| Ok(super::thread_of(state.as_ref(), &kept?)))
+            }
+            _ => return None,
+        })
     }
 
     /// A dry run of the vet over the kept library (ADR

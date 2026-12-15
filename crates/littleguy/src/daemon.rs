@@ -1430,6 +1430,7 @@ impl Daemon {
             camel: extras.camel,
             #[cfg(feature = "patches")]
             patches: None,
+            home: None,
             #[cfg(feature = "projects")]
             projects_base: None,
             #[cfg(feature = "projects")]

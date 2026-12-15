@@ -1698,7 +1698,7 @@
       "description": "The `[projects]` section as the file holds it.",
       "properties": {
         "dir": {
-          "description": "The folder of the checkouts. A relative path starts at the folder\nof the config. The default is `projects` beside the config.",
+          "description": "The folder of the checkouts. `~` is the home folder. A relative path\nstarts at the folder of the config. The default is `projects` beside\nthe config.",
           "type": [
             "string",
             "null"
@@ -2118,7 +2118,7 @@
       "description": "The saved scripts of the assistant (ADR 0046). The scripts run on the\nbackend of `[sandbox]`.",
       "properties": {
         "dir": {
-          "description": "The folder of the accepted scripts. When unset, it is `scripts/` next to the\nconfig file.",
+          "description": "The folder of the accepted scripts. When unset, it is `scripts/` next to the\nconfig file. `~` is the home folder. A relative path starts at the\nfolder of the config.",
           "type": [
             "string",
             "null"
@@ -2305,7 +2305,7 @@
           "description": "The gates that keep the library of skills free of variants: a draft\nthat does what a kept skill does becomes a revision of it."
         },
         "dir": {
-          "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file.",
+          "description": "The folder of the `SKILL.md` files. When unset, it is `skills/` next to\nthe config file. `~` is the home folder. A relative path starts at the\nfolder of the config.",
           "type": [
             "string",
             "null"

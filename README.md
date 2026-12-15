@@ -644,6 +644,11 @@ description: How Mark wants his inbox sorted. Load it before you triage.
 dir = "~/notes/skills"    # optional; the default is skills/ next to lg.toml
 ```
 
+`~` is your home folder. A relative `dir` starts at the folder of
+`lg.toml`. A `dir` that cannot be read this way, such as `~bob/skills`,
+fails the start and names the key
+([ADR](docs/adr/folders-the-config-names.md)).
+
 Put a `SKILL.md` in the folder and the running littleguy has it within a
 second: its prompt lists each name and description, and it loads a body
 when it needs one. littleguy also drafts skills for itself when it finds a
@@ -907,6 +912,9 @@ backend = "process"
 dir = "~/notes/scripts"   # optional; the default is scripts/ next to lg.toml
 network = true            # optional; the default is the [sandbox] network
 ```
+
+`dir` follows the rule of `[skills] dir`: `~` is your home folder, and a
+relative path starts at the folder of `lg.toml`.
 
 littleguy proposes a script with `propose_script` when it does the same
 work on many ticks, such as a walk of a remote repository. The draft waits
@@ -1175,12 +1183,13 @@ file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
 defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
-relative `[projects] dir` starts there. It is the folder of the config
-file, of the default file even before it exists, or the data folder
-(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, where `lg serve` writes
-the text. With no `HOME`, there is no such folder: no skills or scripts
-folder by default, and a relative `[projects] dir` starts at the working
-folder. Nothing watches or reloads the file. With `[refine]`, the skills
+relative `dir` of `[skills]`, `[scripts]` or `[projects]` starts there.
+It is the folder of the config file, of the default file even before it
+exists, or the data folder (`~/.local/share/littleguy`) for
+`LG_CONFIG_TOML`, where `lg serve` writes the text. With no `HOME`, there
+is no such folder: no skills or scripts folder by default, and a relative
+`dir` starts at the working folder. `--skills-dir` starts at the working
+folder too. Nothing watches or reloads the file. With `[refine]`, the skills
 of the folder reach the overlay once, before the op, as the first tick of
 `lg serve` puts them there.
 

@@ -27,7 +27,8 @@ assistant read must not be able to plant one.
 - **The skills folder is the one source.** Each skill is
   `<dir>/<name>/SKILL.md`: frontmatter with `name` and `description`
   (and an optional `author`), then the body in markdown. `dir` is
-  `[skills] dir`, or `skills/` next to the config file. The frontmatter
+  `[skills] dir`, or `skills/` next to the config file (ADR
+  `folders-the-config-names` reads `~` and a relative path). The frontmatter
   reader takes plain, quoted and block (`>`, `|`) values of those keys and
   skips every other key, so a skill from another tool loads. littleguy adds
   no YAML dependency for it.

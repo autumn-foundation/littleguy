@@ -97,6 +97,9 @@ pub(super) struct Kit {
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
+    /// `$HOME`, where `~` in a folder of the config goes at a reload (ADR
+    /// `folders-the-config-names`).
+    pub(super) home: Option<PathBuf>,
     /// The folder of the config file, where a relative `[projects] dir`
     /// starts (ADR `coding-in-a-project`).
     #[cfg(feature = "projects")]
@@ -1138,6 +1141,14 @@ impl Daemon {
         self
     }
 
+    /// Sets `$HOME`, where `~` in a folder of the config goes at a reload
+    /// (ADR `folders-the-config-names`).
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.kit.home = home;
+        self
+    }
+
     /// Looks at the config file every `every`, for a test.
     #[cfg(all(test, feature = "camel"))]
     #[must_use]
@@ -1167,7 +1178,10 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let mut next =
+            Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        next.place_folders(file.parent(), self.kit.home.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
         // file as it is later (ADR `a-skill-proves-its-gain`).
         #[cfg(feature = "skills")]

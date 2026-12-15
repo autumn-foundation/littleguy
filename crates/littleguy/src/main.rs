@@ -1084,14 +1084,21 @@ struct ChatArgs {
 /// is `$USER` and every other key takes its default.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     if let Some(path) = explicit {
-        return Ok(Config::load(path)?);
+        return placed(Config::load(path)?, path, env);
     }
     let path = env.config()?;
     if path.exists() {
-        return Ok(Config::load(&path)?);
+        return placed(Config::load(&path)?, &path, env);
     }
     let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
     Ok(Config::for_owner(OwnerName::new(user)?))
+}
+
+/// `config` from the file `file`, with its folders placed (ADR
+/// `folders-the-config-names`).
+fn placed(mut config: Config, file: &Path, env: &Env) -> Result<Config> {
+    config.place_folders(file.parent(), env.home.as_deref())?;
+    Ok(config)
 }
 
 /// The config file that a reload reads: the explicit one, or the default
@@ -1799,6 +1806,8 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// `$HOME`, where `~` in a folder of the config goes at a reload.
+    home: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
     /// The socket of the owner.
@@ -2318,6 +2327,7 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        home,
         db,
         socket,
     } = owner;
@@ -2397,7 +2407,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon, file);
+        let daemon = with_config_file(daemon.with_home(home), file);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2514,6 +2524,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let owner = Owner {
         config,
         file,
+        home: env.home.clone(),
         db,
         socket: socket.clone(),
     };
@@ -3679,6 +3690,37 @@ mod tests {
         let config = load_config(None, &env).unwrap();
         assert_eq!(config.owner.as_str(), "default");
         assert_eq!(config.window, 3);
+    }
+
+    #[test]
+    fn the_folders_of_the_config_are_placed_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(
+            &path,
+            "owner = \"qa\"\n[sandbox]\nbackend = \"process\"\n\
+             [scripts]\ndir = \"scripts\"\n[skills]\ndir = \"~/notes/skills\"",
+        )
+        .unwrap();
+        let env = Env {
+            home: Some(PathBuf::from("/home/qa")),
+            ..Env::default()
+        };
+        let config = load_config(Some(&path), &env).unwrap();
+        assert_eq!(
+            config.skills.dir,
+            Some(PathBuf::from("/home/qa/notes/skills"))
+        );
+        assert_eq!(
+            config.scripts.unwrap().dir,
+            Some(dir.path().join("scripts"))
+        );
+        // With no HOME, `~` fails the start and names the key.
+        let error = load_config(Some(&path), &Env::default()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[skills] dir starts with `~`"),
+            "{error:#}"
+        );
     }
 
     #[test]

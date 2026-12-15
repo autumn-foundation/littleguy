@@ -108,8 +108,14 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         MessageId::new(id.clone()).context("--message-id")?;
     }
     let user = std::env::var("USER").ok();
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
-    let folder = args.config_folder.clone().or(folder);
+    // The flags apply after the placing, so `--skills-dir` starts at the
+    // working folder.
+    let RunConfig { mut config, folder } = placed_config(
+        args.serve.config.as_deref(),
+        args.config_folder.as_deref(),
+        env,
+        user,
+    )?;
     crate::features::check(&config)?;
     if args.trial {
         drop_unstarted(&mut config);
@@ -465,6 +471,26 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
         bail!("the task is empty");
     }
     Ok(text.to_owned())
+}
+
+/// [`run_config`], with the folders of the config placed (ADR
+/// `folders-the-config-names`). `folder_flag` is `--config-folder`. It
+/// wins over the folder of the file, as an eval trial runs on a copy.
+///
+/// # Errors
+///
+/// Returns an error when the config does not read or a folder does not
+/// place.
+fn placed_config(
+    explicit: Option<&Path>,
+    folder_flag: Option<&Path>,
+    env: &Env,
+    user: Option<String>,
+) -> Result<RunConfig> {
+    let RunConfig { mut config, folder } = run_config(explicit, env, user)?;
+    let folder = folder_flag.map(Path::to_path_buf).or(folder);
+    config.place_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok(RunConfig { config, folder })
 }
 
 /// The config of a task. It reads as `lg serve` does: `--config`, the text

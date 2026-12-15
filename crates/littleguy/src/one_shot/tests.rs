@@ -100,6 +100,38 @@ fn the_config_text_of_the_environment_is_read_in_memory() {
 }
 
 #[test]
+fn lg_run_places_the_folders_at_the_folder_of_the_original_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.toml");
+    std::fs::write(
+        &copy,
+        "owner = \"qa\"\n[skills]\ndir = \"skills\"\n[sandbox]\nbackend = \"process\"\n\
+         [scripts]\ndir = \"~/s\"",
+    )
+    .unwrap();
+    let env = Env {
+        home: Some(PathBuf::from("/home/qa")),
+        ..Env::default()
+    };
+    // An eval trial runs on a copy, and `--config-folder` names the folder
+    // of the original.
+    let original = Path::new("/etc/lg");
+    let loaded = placed_config(Some(&copy), Some(original), &env, None).unwrap();
+    assert_eq!(loaded.folder.as_deref(), Some(original));
+    assert_eq!(loaded.config.skills.dir, Some(original.join("skills")));
+    assert_eq!(
+        loaded.config.scripts.unwrap().dir,
+        Some(PathBuf::from("/home/qa/s"))
+    );
+    // With no flag, the folder of the file is the base.
+    let loaded = placed_config(Some(&copy), None, &env, None).unwrap();
+    assert_eq!(loaded.config.skills.dir, Some(dir.path().join("skills")));
+    // With no HOME, `~` fails the run.
+    let error = placed_config(Some(&copy), None, &Env::default(), None).unwrap_err();
+    assert!(format!("{error:#}").contains("[scripts] dir"), "{error:#}");
+}
+
+#[test]
 fn each_section_that_lg_run_does_not_start_is_refused_by_name() {
     let cases: [(&str, &[&str]); 7] = [
         ("[hooks]\n", &["[hooks]"]),

@@ -43,8 +43,9 @@ pub enum ProjectTools {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawProjects {
-    /// The folder of the checkouts. A relative path starts at the folder
-    /// of the config. The default is `projects` beside the config.
+    /// The folder of the checkouts. `~` is the home folder. A relative path
+    /// starts at the folder of the config. The default is `projects` beside
+    /// the config.
     dir: Option<String>,
     /// The base URL of the git proxy, such as `https://zerg.example/git`.
     /// The default takes the URL of `[san_mateo] remote` and puts `/git`
@@ -87,7 +88,8 @@ struct RawProject {
 /// The checkouts that the assistant codes in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectsConfig {
-    /// The folder of the checkouts, as the config names it.
+    /// The folder of the checkouts. [`super::Config::place_folders`] reads
+    /// `~` and a relative path.
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,

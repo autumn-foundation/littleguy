@@ -68,7 +68,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait"]
+default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -252,6 +252,12 @@ rhythm = ["history"]
 # that has the brief ready a quarter hour before them (ADR
 # `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`.
 brief-wait = ["rhythm"]
+# `lg shelf` and the Shelf page: each kept skill beside the message ops
+# that loaded it in a window, from the gate log, and the skills that no op
+# read, with the characters that the idle ones add to each system prompt
+# (ADR `the-owner-sees-which-skills-earn-their-place`). It changes
+# nothing. Needs `gate`, which writes the log.
+shelf = ["gate"]
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs

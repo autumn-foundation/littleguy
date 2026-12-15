@@ -334,12 +334,40 @@ impl View {
         })
     }
 
-    /// The look-ahead or the look-back list, for a request of either.
-    /// `None` for any other request.
+    /// Which kept skills the ops of the last `days` days loaded (ADR
+    /// `the-owner-sees-which-skills-earn-their-place`).
+    #[cfg(feature = "shelf")]
+    fn shelf(&self, days: Option<u32>) -> Result<Response> {
+        super::shelf::answer(
+            &self.config,
+            self.skills_dir.as_deref(),
+            self.refine.is_some(),
+            self.stores.as_deref(),
+            days,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The shelf is off in a build without it.
+    #[cfg(not(feature = "shelf"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the shelf reads the skills folder and the stores of the view, which can fail"
+    )]
+    fn shelf(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the shelf", "shelf"),
+        })
+    }
+
+    /// The look-ahead list, the look-back list or the shelf, for a request
+    /// of one of them. `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
+            Request::Shelf { days } => Some(self.shelf(*days)),
             _ => None,
         }
     }
@@ -422,7 +450,9 @@ impl View {
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
             Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
-            Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
+            Request::Ahead { .. } | Request::Lately { .. } | Request::Shelf { .. } => {
+                return self.looks(request);
+            }
             Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {

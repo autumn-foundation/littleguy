@@ -452,6 +452,16 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
+        Response::Shelf {
+            now_ms,
+            days,
+            partial,
+            catalog,
+            shelf,
+        } => (
+            render_shelf(*now_ms, *days, *partial, *catalog, shelf),
+            true,
+        ),
         Response::BriefWait {
             days,
             partial,
@@ -1128,6 +1138,53 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The shelf (ADR `the-owner-sees-which-skills-earn-their-place`): one
+/// line for each kept skill, the idle ones first, then the advice.
+fn render_shelf(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    catalog: bool,
+    shelf: &littleguy_core::shelf::Shelf,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    if shelf.rows.is_empty() {
+        return String::from("no kept skill");
+    }
+    let mut lines = vec![format!(
+        "{} kept skills, the last {days} days: {} idle",
+        shelf.rows.len(),
+        shelf.idle
+    )];
+    if partial {
+        lines.push(String::from(
+            "the gate log keeps its newest rows only, so older loads of the window are gone",
+        ));
+    }
+    for row in &shelf.rows {
+        let last = row
+            .last_ms
+            .map_or_else(String::new, |last| format!(", last {}", ago(last, now_ms)));
+        let named = if row.named > 0 {
+            format!(", named {}", row.named)
+        } else {
+            String::new()
+        };
+        let listed = if row.listed { "  [in the prompt]" } else { "" };
+        lines.push(format!(
+            "{:<6} {:<24} loaded {}{named}{last}{listed}",
+            row.standing.word(),
+            row.name,
+            row.loaded
+        ));
+    }
+    if let Some(advice) = littleguy_core::shelf::advice(shelf, catalog) {
+        lines.push(advice);
+    }
+    lines.join("\n")
+}
+
 /// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
 /// morning, the newest first, then the advice on the time of the brief.
 fn render_brief_wait(
@@ -1704,6 +1761,47 @@ mod tests {
              Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_shelf_lists_the_idle_skills_first_with_the_advice() {
+        use littleguy_core::shelf::{DAY_MS, Kept, Loads, listing_chars, since_ms, tally};
+
+        let now = 1_797_336_000_000;
+        let kept = |name: &str, listed: bool| Kept {
+            name: name.to_owned(),
+            changed_ms: Some(now - 60 * DAY_MS),
+            listed,
+            listing_chars: listing_chars(name, "Does it."),
+        };
+        let shelf = tally(
+            &[kept("read-a-page", false), kept("weekly-review", true)],
+            &[Loads {
+                name: String::from("read-a-page"),
+                loaded: 3,
+                named: 2,
+                last_ms: Some(now - 2 * 3_600_000),
+            }],
+            since_ms(now, 28),
+            now,
+        );
+        let text = render_shelf(now, 28, true, true, &shelf);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "2 kept skills, the last 28 days: 1 idle");
+        assert!(lines[1].contains("older loads of the window are gone"));
+        assert!(lines[2].starts_with("idle   weekly-review"));
+        assert!(lines[2].ends_with("loaded 0  [in the prompt]"));
+        assert!(lines[3].starts_with("used   read-a-page"));
+        assert!(
+            lines[3].contains("loaded 3, named 2, last 2 h ago"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[4].starts_with("1 idle skill sits in each system prompt"));
+        assert_eq!(
+            render_shelf(now, 28, false, true, &tally(&[], &[], 0, now)),
+            "no kept skill"
         );
     }
 

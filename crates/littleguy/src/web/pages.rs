@@ -38,6 +38,8 @@ mod metaskill;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
+#[cfg(feature = "shelf")]
+mod shelf;
 mod sql;
 mod unread;
 use crate::client::render;
@@ -134,6 +136,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(diary_routes())
     .chain(rhythm_routes())
     .chain(brief_wait_routes())
+    .chain(shelf_routes())
     .collect()
 }
 
@@ -200,6 +203,19 @@ fn brief_wait_routes() -> Vec<autumn_web::Route> {
 /// No Brief wait page in a build without the brief wait.
 #[cfg(not(feature = "brief-wait"))]
 const fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Shelf page (ADR
+/// `the-owner-sees-which-skills-earn-their-place`).
+#[cfg(feature = "shelf")]
+fn shelf_routes() -> Vec<autumn_web::Route> {
+    routes![shelf::shelf_page]
+}
+
+/// No Shelf page in a build without the shelf.
+#[cfg(not(feature = "shelf"))]
+const fn shelf_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -558,6 +574,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                     }
                 }
             }
+            @if cfg!(feature = "shelf") {
+                section {
+                    h2 { "Shelf" }
+                    p {
+                        a href="/shelf" { "Which skills earn their place" }
+                        ": each kept skill beside the conversations that read it, and \
+                         what the idle ones cost each prompt."
+                    }
+                }
+            }
             @if cfg!(feature = "brief-wait") {
                 section {
                     h2 { "Brief wait" }
@@ -663,7 +689,7 @@ fn note_url(name: &str) -> String {
 }
 
 /// The URL of the skills tab with the skill `name` open.
-fn skill_url(name: &str) -> String {
+pub(super) fn skill_url(name: &str) -> String {
     let mut url = String::from("/workspace?tab=skills&name=");
     url.extend(form_urlencoded::byte_serialize(name.as_bytes()));
     url

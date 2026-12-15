@@ -271,16 +271,16 @@ impl Kit {
     #[cfg(feature = "followups")]
     fn start_wake_chain(&self, stores: &SqliteStores) -> Result<()> {
         use std::sync::atomic::Ordering;
-        let stored = stores.person_mark()?;
+        let kept = stores.person_mark()?;
         let held = &self.wake_links.last_person_ms;
         // The wake tool dates each wake by the wall clock, so the start
         // does too.
         let start = littleguy_core::wake_chain::chain_start(
-            stored,
+            kept,
             held.load(Ordering::SeqCst),
             Timestamp::now().as_millisecond(),
         );
-        if stored != Some(start) {
+        if kept != Some(start) {
             stores.mark_person(start)?;
         }
         held.store(start, Ordering::SeqCst);

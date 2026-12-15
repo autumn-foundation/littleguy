@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 use autumn_harvest::sandbox::{
-    IDEMPOTENCY_KEY_ENV, NetworkPolicy, RunOptions, RunStatus, SandboxRequest, SandboxRuntime,
+    ATTEMPT_ENV, IDEMPOTENCY_KEY_ENV, NetworkPolicy, RunOptions, RunStatus, SandboxRequest,
+    SandboxRuntime,
 };
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::sandbox::{model_view, tool_error};
@@ -42,7 +43,7 @@ use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
 use littleguy_core::script_usage::{self, Usage};
 use littleguy_core::{Config, call_key};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::scripts::{NewScriptRun, Script, ScriptDraft};
+use littleguy_stores::scripts::{NewScriptRun, STARTED, Script, ScriptDraft};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -696,6 +697,7 @@ impl Scripts {
                 outcome: run.outcome,
                 duration_ms: run.duration_ms,
                 at_ms: run.at_ms,
+                runs: run.runs,
             })
             .collect();
         Ok(Response::Scripts {
@@ -709,6 +711,8 @@ impl Scripts {
 
     /// Runs the accepted script `name` with `args` as argv and `stdin`.
     /// Each run, and each refusal of an accepted name, goes in the log.
+    /// The start goes in the log before the code runs. So a retry that
+    /// runs again counts, and a run with no end shows (issue 120).
     ///
     /// # Errors
     ///
@@ -723,33 +727,24 @@ impl Scripts {
         timeout_ms: Option<u64>,
     ) -> Result<Value, AgentError> {
         let Some(script) = self.stores.script(name)? else {
-            let accepted: Vec<String> = self
-                .stores
-                .scripts()?
-                .into_iter()
-                .map(|script| script.name)
-                .collect();
-            return Err(refuse(format!(
-                "`{name}` is not a script that the owner accepted. Accepted: {}. Propose one \
-                 with propose_script",
-                if accepted.is_empty() {
-                    String::from("none")
-                } else {
-                    accepted.join(", ")
-                }
-            )));
+            return Err(self.not_accepted(name)?);
         };
         let key = call_key(ctx);
+        let start = NewScriptRun {
+            key: &key,
+            name,
+            args: &args,
+            stdin: stdin.as_deref(),
+            run_id: ctx.run_id.as_str(),
+            outcome: STARTED,
+            duration_ms: 0,
+            at_ms: now_ms(),
+        };
         let log = |outcome: &str, duration_ms: i64| {
             self.stores.record_script_run(&NewScriptRun {
-                key: &key,
-                name,
-                args: &args,
-                stdin: stdin.as_deref(),
-                run_id: ctx.run_id.as_str(),
                 outcome,
                 duration_ms,
-                at_ms: now_ms(),
+                ..start
             })
         };
         // A call that does not fit the declared usage never reaches the
@@ -790,8 +785,11 @@ impl Scripts {
         request.args.clone_from(&args);
         request.stdin.clone_from(&stdin);
         request.limits.timeout_ms = timeout_ms;
+        let runs = self.stores.start_script_run(&start)?;
         let mut engine_env = BTreeMap::new();
         engine_env.insert(IDEMPOTENCY_KEY_ENV.to_owned(), key.clone());
+        // The start count of the call: 2 for a retry that runs again.
+        engine_env.insert(ATTEMPT_ENV.to_owned(), runs.to_string());
         let options = RunOptions {
             engine_env,
             time_left: None,
@@ -824,6 +822,26 @@ impl Scripts {
                 Err(tool_error(&error))
             }
         }
+    }
+
+    /// The refusal of `name`, which the owner did not accept. It names
+    /// the accepted scripts.
+    fn not_accepted(&self, name: &str) -> Result<AgentError, AgentError> {
+        let accepted: Vec<String> = self
+            .stores
+            .scripts()?
+            .into_iter()
+            .map(|script| script.name)
+            .collect();
+        Ok(refuse(format!(
+            "`{name}` is not a script that the owner accepted. Accepted: {}. Propose one with \
+             propose_script",
+            if accepted.is_empty() {
+                String::from("none")
+            } else {
+                accepted.join(", ")
+            }
+        )))
     }
 
     /// The exit codes that runs of `script` returned since its accept and
@@ -959,15 +977,20 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     let runtimes = scripts.runtimes();
     FnTool::with_context(
         "propose_script",
-        "Propose a script: a program that you will run again with run_script, on a \
-         heartbeat too, where run_code is refused. Propose one when you do the same work on \
-         many ticks, such as a walk of a remote repository. It does nothing until the owner \
-         accepts it on the Scripts tab; tell them that it waits. A draft with the name of a \
-         waiting draft or of an accepted script revises it. The script gets its arguments as \
-         argv and its input as stdin. Never build a shell command from an argument. Declare \
-         its `usage`: each argument in argv order with a pattern that the whole argument \
-         matches, the required ones first, and each exit code with its meaning. run_script \
-         refuses a call that does not fit, and the docs of the script come from it.",
+        format!(
+            "Propose a script: a program that you will run again with run_script, on a \
+             heartbeat too, where run_code is refused. Propose one when you do the same work on \
+             many ticks, such as a walk of a remote repository. It does nothing until the owner \
+             accepts it on the Scripts tab; tell them that it waits. A draft with the name of a \
+             waiting draft or of an accepted script revises it. The script gets its arguments \
+             as argv and its input as stdin. Never build a shell command from an argument. A \
+             retry of a call can run the script again. Each run of one call gets the same \
+             `{IDEMPOTENCY_KEY_ENV}` and its run number in `{ATTEMPT_ENV}`. A script with a side \
+             effect uses the key to do it once. Declare its `usage`: each argument in argv \
+             order with a pattern that the whole argument matches, the required ones first, \
+             and each exit code with its meaning. run_script refuses a call that does not fit, \
+             and the docs of the script come from it."
+        ),
         json!({
             "type": "object",
             "properties": {

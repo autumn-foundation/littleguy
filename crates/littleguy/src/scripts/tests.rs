@@ -1,5 +1,7 @@
 //! The saved scripts: the proposal, the acceptance, the pin and the run.
 
+use std::sync::atomic::Ordering;
+
 use autumn_harvest::sandbox::SandboxBackend;
 use autumn_harvest_agent::RunId;
 use littleguy_core::{SandboxApprove, SandboxBackend as BackendKind, SandboxConfig};
@@ -156,6 +158,11 @@ fn the_tools_are_safe_on_a_tick_and_mark_what_they_read() {
             .description()
             .contains("no network")
     );
+    // Issue 120: a script with a side effect can do it once.
+    let propose = bench.tool("propose_script");
+    for name in [IDEMPOTENCY_KEY_ENV, ATTEMPT_ENV] {
+        assert!(propose.description().contains(name), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -441,6 +448,81 @@ async fn the_run_log_shows_what_ran_and_with_what_arguments() {
     assert_eq!(runs[0].args, ["owner/repo"]);
     assert_eq!(runs[0].stdin.as_deref(), Some("x"));
     assert_eq!(runs[0].outcome, "exited 0");
+}
+
+/// The engine variables of job `n` of the bench.
+fn engine_var(bench: &Bench, n: usize, name: &str) -> Option<String> {
+    bench.backend.jobs.lock().unwrap()[n]
+        .plan
+        .env
+        .get(name)
+        .cloned()
+}
+
+/// Issue 120: a retry runs the code again. The row of the call counts
+/// each run, and the script gets its run number.
+#[tokio::test]
+async fn a_retried_call_that_runs_again_shows_in_the_log() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    for _ in 0..2 {
+        bench
+            .call("run_script", json!({"name": "count"}), "same")
+            .await
+            .unwrap();
+    }
+    assert_eq!(bench.jobs(), 2, "a retry runs again");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1, "a call keeps one row");
+    assert_eq!(runs[0].runs, 2);
+    assert_eq!(runs[0].outcome, "exited 0");
+    let key = engine_var(&bench, 0, IDEMPOTENCY_KEY_ENV);
+    assert_eq!(engine_var(&bench, 1, IDEMPOTENCY_KEY_ENV), key);
+    assert_eq!(engine_var(&bench, 0, ATTEMPT_ENV).as_deref(), Some("1"));
+    assert_eq!(engine_var(&bench, 1, ATTEMPT_ENV).as_deref(), Some("2"));
+}
+
+/// Issue 120: the log has the start before the code runs. So a run that
+/// stops with no end, as in a crash, still shows.
+#[tokio::test]
+async fn a_run_that_stops_with_no_end_shows_that_it_started() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    bench.backend.hang.store(true, Ordering::SeqCst);
+    let call = bench.call("run_script", json!({"name": "count"}), "cut");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), call)
+            .await
+            .is_err(),
+        "the run does not end"
+    );
+    assert_eq!(bench.jobs(), 1, "the code started");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, STARTED);
+    assert_eq!(runs[0].runs, 1);
+}
+
+/// Issue 120: a retry that is refused after a run keeps the count. The
+/// row shows the refusal and the run before it.
+#[tokio::test]
+async fn a_retry_refused_after_a_run_keeps_the_run() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    let call = || bench.call("run_script", json!({"name": "count"}), "same");
+    call().await.unwrap();
+    std::fs::write(bench.folder().join("count.sh"), "true\n").unwrap();
+    call().await.unwrap_err();
+    assert_eq!(bench.jobs(), 1, "the retry did not run");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].runs, 1);
+    assert!(
+        runs[0].outcome.starts_with("refused: "),
+        "{}",
+        runs[0].outcome
+    );
+    assert_eq!(runs[0].runs_note().as_deref(), Some("ran 1 time before"));
 }
 
 #[tokio::test]

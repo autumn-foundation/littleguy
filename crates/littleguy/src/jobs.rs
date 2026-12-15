@@ -666,8 +666,7 @@ impl Waker for StoredWaker {
     fn book(&self, key: &str, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);
-        let since = self.links.last_person_ms.load(Ordering::SeqCst);
-        match self.stores.add_wake(key, at, about, now, since) {
+        match self.stores.add_wake(key, at, about, now) {
             Ok(id) => {
                 self.links.changed.store(true, Ordering::SeqCst);
                 Some(id)

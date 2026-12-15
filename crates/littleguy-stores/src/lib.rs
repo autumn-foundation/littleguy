@@ -470,7 +470,8 @@ CREATE TABLE IF NOT EXISTS script_runs (
     outcome     TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     at_ms       INTEGER NOT NULL,
-    key         TEXT UNIQUE
+    key         TEXT UNIQUE,
+    runs        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS wakes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -479,6 +480,10 @@ CREATE TABLE IF NOT EXISTS wakes (
     status     TEXT NOT NULL DEFAULT 'pending',
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS wake_chain (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    last_wake INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
@@ -595,7 +600,8 @@ CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
-CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
+-- Version 29 counts a wake chain by id, so this index serves no read.
+DROP INDEX IF EXISTS wakes_created;
 CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
 CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
 CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
@@ -620,7 +626,8 @@ pub enum StoreError {
 
 /// The tables of the stores, in the order an import copies them.
 ///
-/// Some rows change after a copy, such as the one row of `seen_marks`.
+/// Some rows change after a copy, such as the one row of `seen_marks` or
+/// of `wake_chain`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -631,7 +638,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 37] = [
+const TABLES: [&str; 38] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -643,6 +650,7 @@ const TABLES: [&str; 37] = [
     "goals",
     "goal_notes",
     "wakes",
+    "wake_chain",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",
@@ -1254,6 +1262,14 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     }
     add_missing_columns(conn)?;
     conn.execute_batch(SCHEMA)?;
+    if found < 29 {
+        // Version 29 (issue 120): an old row that is not a refusal ran
+        // once. So a retry of its call counts 2, not 1.
+        conn.execute(
+            "UPDATE script_runs SET runs = 1 WHERE runs = 0 AND outcome NOT LIKE 'refused%'",
+            [],
+        )?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
@@ -1307,6 +1323,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // script draft serves.
     ("script_drafts", "purpose", "TEXT NOT NULL DEFAULT ''"),
     ("script_drafts", "vet_verdict", "TEXT"),
+    // Version 29 (issue 120): how many times a call started the sandbox.
+    ("script_runs", "runs", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

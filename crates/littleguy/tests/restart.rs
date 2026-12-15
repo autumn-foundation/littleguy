@@ -840,3 +840,57 @@ fn each_database_has_its_own_config_text_file() -> TestResult {
     );
     Ok(())
 }
+
+/// The variables that a template can leave empty. An empty one counts as
+/// unset (ADR 0056, issue #164).
+const EMPTY: [&str; 8] = [
+    "LG_CONFIG",
+    "LG_DB",
+    "LG_SOCKET",
+    "LG_MODEL",
+    "LG_MODEL_NAME",
+    "LG_BASE_URL",
+    "LG_REASONING",
+    "LG_PREFIX_CACHE_TTL",
+];
+
+/// An `lg` call with each variable of [`EMPTY`] set to "", and its data
+/// home in the folder of `paths`.
+fn empty_lg(paths: &Paths) -> Command {
+    let mut command = Command::new(LG);
+    for name in EMPTY {
+        command.env(name, "");
+    }
+    command
+        .env("XDG_DATA_HOME", paths.db.with_file_name("data"))
+        .env("LG_OFFLINE_CALL_LOG", &paths.calls)
+        .env("LG_LOG", "warn")
+        .stdin(Stdio::null());
+    command
+}
+
+/// An empty variable counts as unset (ADR 0056, issue #164). So `lg
+/// serve` and `lg chat` start on the defaults: the offline model, and
+/// the database and the socket of the data home. Before, clap refused
+/// each empty path with "a value is required".
+#[test]
+fn an_empty_variable_counts_as_unset() -> TestResult {
+    let paths = paths()?;
+    let text = std::fs::read_to_string(&paths.config)?;
+    let child = Running(
+        empty_lg(&paths)
+            .arg("serve")
+            .env("LG_CONFIG_TOML", &text)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    let home = paths.db.with_file_name("data").join("littleguy");
+    wait_for(&home.join("lg.sock"))?;
+    assert!(home.join("lg.db").exists(), "the default database opens");
+    let hello = empty_lg(&paths)
+        .args(["chat", "--message-id", "m-1", "hello"])
+        .output()?;
+    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+    kill(child)
+}

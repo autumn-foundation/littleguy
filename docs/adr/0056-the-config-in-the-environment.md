@@ -3,7 +3,8 @@
 ## Status
 
 Accepted, 2026-12-04. It builds M5.12. Amended 2026-12-15: only `lg serve`
-writes the file, beside its database (issue #163).
+writes the file, beside its database (issue #163). Amended 2026-12-15: an
+empty variable of a flag counts as unset (issue #164).
 
 ## Context
 
@@ -78,3 +79,17 @@ daemon. The daemon then ran the config of another process, not its own.
 - Upgrade: with a custom `--db`, the old `<data home>/littleguy/lg.env.toml`
   stays, and nothing reads it. Remove it. Edit the file beside the
   database.
+
+## Amendment: an empty variable of a flag counts as unset (issue #164)
+
+clap read `LG_DB=` as the value "". So a path failed with "a value is
+required", and a model name or a URL got the value "". This was not
+true to the rule "an empty variable counts as unset".
+
+- Before it reads the command line, `lg` removes the variable of each
+  flag when the variable is set and empty. So `LG_DB=` is the same as no
+  `LG_DB`. This is true for each flag that reads a variable, also for a
+  new flag.
+- Only "" is empty. A value of spaces stays a value.
+- `LG_MODEL=` starts the default model, `offline`.
+- A flag on the command line still wins over its variable.

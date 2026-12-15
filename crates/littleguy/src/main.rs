@@ -69,6 +69,7 @@ mod disk;
 mod durability;
 #[cfg(feature = "acp")]
 mod editor;
+mod empty_vars;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -2923,7 +2924,7 @@ async fn main() -> ExitCode {
     if let Some(late) = late {
         let _ = LATE.set(late);
     }
-    match Box::pin(run(Cli::parse())).await {
+    match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {

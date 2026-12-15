@@ -62,7 +62,6 @@ pub mod tls;
 pub mod trace_context;
 pub mod unread;
 pub mod vet_verdict;
-pub mod wake_chain;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,

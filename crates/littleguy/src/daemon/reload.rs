@@ -265,31 +265,6 @@ impl Kit {
         Ok(stores)
     }
 
-    /// Starts the chain of wakes from the mark in `memory.db` (#131). A
-    /// file with no mark gets the time now, so the next restart keeps it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store fails.
-    #[cfg(feature = "followups")]
-    fn start_wake_chain(&self, stores: &SqliteStores) -> Result<()> {
-        use std::sync::atomic::Ordering;
-        let kept = stores.person_mark()?;
-        let held = &self.wake_links.last_person_ms;
-        // The wake tool dates each wake by the wall clock, so the start
-        // does too.
-        let start = littleguy_core::wake_chain::chain_start(
-            kept,
-            held.load(Ordering::SeqCst),
-            Timestamp::now().as_millisecond(),
-        );
-        if kept != Some(start) {
-            stores.mark_person(start)?;
-        }
-        held.store(start, Ordering::SeqCst);
-        Ok(())
-    }
-
     /// Every tool of the assistant, and which of them always wait.
     fn assistant_tools(
         &mut self,
@@ -431,11 +406,8 @@ impl Kit {
         #[cfg(feature = "skills")]
         self.share_skill_context(config);
         if config.tools.plans {
-            let stores = self.stores()?;
-            #[cfg(feature = "followups")]
-            self.start_wake_chain(&stores)?;
             tools = tools.with(crate::plans::tools(
-                &stores,
+                &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
                 #[cfg(feature = "skills")]

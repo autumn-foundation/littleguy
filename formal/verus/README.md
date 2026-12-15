@@ -26,7 +26,6 @@ skip the download.
 | `src/skill_gate.rs` `score`, `sum_from`, `mean_at_least`, `within_margin`, `case_holds`, `verdict`, two lemmas | `crates/littleguy-core/src/skill_gate.rs` | A trial never scores past full, and a failed trial scores nothing. A mean compares as exact integers with no overflow. A skill gains only when it was measured, its mean is at least the mean without it, and no trial falls past the margin below the mean of its case. Too few trials is never a gain. The case sums are exact at the bounds of the config |
 | `src/tenant_name.rs` `is_tenant_name_bytes`, two lemmas | `crates/littleguy-core/src/tenant_name.rs` | A tenant name holds no `/` and no `.`. So the database of one owner is never the runtime of an owner. Two names never share a file |
 | `src/unread.rs` `tail_at`, `resume_from`, `resume_at`, `count_on`, `count_from`, `lemma_one_more` | `crates/littleguy-core/src/unread.rs` | The unread point is the last point at or before the seen count where the turns end with the seen prints. A seen turn never counts as news. When no point matches, every turn that stays is new. The count never overflows |
-| `src/wake_chain.rs` `chain_start` | `crates/littleguy-core/src/wake_chain.rs` `chain_start` | A restart keeps a stored wake chain and starts no new one. A file with no mark, or a mark after now, starts the chain at the start time. A reload never moves the chain back past a message of a person |
 
 The test `verus_mirror` in `littleguy-core` fails when a mirrored body drifts
 from its Rust source.

@@ -30,7 +30,7 @@
 
 use std::sync::Arc;
 #[cfg(feature = "followups")]
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use autumn_harvest_agent::Tool;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
@@ -225,10 +225,6 @@ impl SkillsDir {
 pub struct WakeLinks {
     /// Set when a wake is booked or cancelled. The daemon then plans again.
     pub changed: Arc<AtomicBool>,
-    /// When a person last wrote, in epoch milliseconds. A chain of wakes
-    /// counts from there. The daemon loads it from `memory.db` when it
-    /// builds the tools.
-    pub last_person_ms: Arc<AtomicI64>,
 }
 
 #[cfg(feature = "followups")]
@@ -237,7 +233,6 @@ impl Default for WakeLinks {
     fn default() -> Self {
         Self {
             changed: Arc::new(AtomicBool::new(true)),
-            last_person_ms: Arc::default(),
         }
     }
 }
@@ -1084,8 +1079,7 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
         "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
          and look at something again, for example a deploy, a reply or a page. Say what to \
          look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
-         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. \
-         A due wake does not cancel.",
+         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need.",
         object(
             &json!({
                 "action": {"type": "string", "enum": ["book", "cancel"]},
@@ -1110,19 +1104,14 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
                             .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
                         let now = now_ms();
                         let at = now.saturating_add(minutes.saturating_mul(60_000));
-                        let id = stores.add_wake(
-                            &call_key(&ctx),
-                            at,
-                            text(&input, "about")?,
-                            now,
-                            links.last_person_ms.load(Ordering::SeqCst),
-                        )?;
+                        let id =
+                            stores.add_wake(&call_key(&ctx), at, text(&input, "about")?, now)?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": id, "at": time(Some(at))}))
                     }
                     "cancel" => {
                         let wake = id(&input, "wake")?;
-                        let cancelled = stores.cancel_wake(wake, now_ms())?;
+                        let cancelled = stores.cancel_wake(wake)?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": wake, "cancelled": cancelled}))
                     }

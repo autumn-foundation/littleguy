@@ -388,49 +388,23 @@ async fn a_sender_that_no_route_names_is_dropped_and_not_kept() {
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_route_is_no_person() {
-    use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lg.db");
     let config = ask_config(None, read_only(30));
-    // The owner writes an hour after the start, so the two marks differ.
-    let later = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
-    let mut daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false)
-        .unwrap()
-        .with_clock(move || later);
-    let before = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);
+    let mut daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false).unwrap();
     let stores = daemon.kit.stores().unwrap();
-    assert_eq!(
-        stores.person_mark().unwrap(),
-        Some(before),
-        "the start mark"
-    );
     let said = daemon
         .camel_reply(&inbound("camel:ask", "camel:ask:1", "hi"), false)
         .await
         .unwrap();
     assert!(said.is_ok(), "{said:?}");
     assert_eq!(
-        daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst),
-        before,
+        stores.person_mark().unwrap(),
+        None,
         "a route does not start a new chain of wakes"
     );
-    assert_eq!(
-        stores.person_mark().unwrap(),
-        Some(before),
-        "nor in the store"
-    );
     daemon.handle_request(UID, request("m-1", "hello")).await;
-    let owner = later.as_millisecond();
-    assert_eq!(
-        daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst),
-        owner,
-        "the owner does"
-    );
-    assert_eq!(
-        stores.person_mark().unwrap(),
-        Some(owner),
-        "in the store too"
-    );
+    assert!(stores.person_mark().unwrap().is_some(), "the owner does");
 }
 
 /// A failure after the op loses the reply. A redelivery finds the answer

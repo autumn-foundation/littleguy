@@ -2242,10 +2242,15 @@ impl Daemon {
         if let Some(approval) = self.waiting {
             return Ok(Response::Busy { approval });
         }
-        // A person wrote, so a new chain of wakes may start.
+        // A person wrote, so a new chain of wakes starts. The store keeps
+        // the mark, so a restart does not lose it (#131).
         #[cfg(feature = "followups")]
-        if from_person(inbound) {
-            self.mark_person();
+        if from_person(inbound)
+            && let Some(stores) = self.kit.stores.as_ref()
+            && let Err(error) = stores.mark_person()
+        {
+            // The message continues. The chain counts from the previous mark.
+            tracing::warn!(%error, "the store did not write the time of the message");
         }
         #[cfg(feature = "council")]
         let started = (self.clock)();
@@ -2878,24 +2883,6 @@ impl Daemon {
             wake.forget_arm();
         }
         Ok(None)
-    }
-
-    /// A person wrote, so a new chain of wakes starts. `memory.db` keeps
-    /// the mark when it is open, so a restart keeps the chain (#131). When
-    /// the write fails, the daemon holds the mark until it stops, and the
-    /// message still runs.
-    #[cfg(feature = "followups")]
-    fn mark_person(&self) {
-        let now = (self.clock)().as_millisecond();
-        self.kit
-            .wake_links
-            .last_person_ms
-            .store(now, std::sync::atomic::Ordering::SeqCst);
-        if let Some(stores) = &self.kit.stores
-            && let Err(error) = stores.mark_person(now)
-        {
-            tracing::warn!(%error, "the store did not keep the start of a wake chain");
-        }
     }
 
     /// Reads the next booked wake into the plan, when a wake tool changed
@@ -8710,6 +8697,45 @@ mod tests {
         assert_eq!(next, Some(utc("2026-11-14T13:00:00Z").as_millisecond()));
     }
 
+    /// Regression for #131: after a restart, the chain of wakes counts
+    /// from the last message of the owner, not from the first wake.
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_keeps_the_chain_of_wakes() {
+        use littleguy_stores::wakes::MAX_CHAIN;
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let now = Timestamp::now().as_millisecond();
+        let book =
+            |stores: &SqliteStores, key: String| stores.add_wake(&key, now + 5 * MINUTE, "x", now);
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let stores = daemon.kit.stores().unwrap();
+        // Book a full chain of old wakes before the owner writes.
+        for n in 0..MAX_CHAIN {
+            book(&stores, format!("old{n}")).unwrap();
+        }
+        stores.finish_wakes(now + 5 * MINUTE).unwrap();
+        daemon.handle_request(UID, request("m-1", "hello")).await;
+        assert_eq!(stores.person_mark().unwrap(), Some(MAX_CHAIN));
+        let half = MAX_CHAIN / 2;
+        for n in 0..half {
+            book(&stores, format!("before{n}")).unwrap();
+        }
+        drop((daemon, stores));
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let stores = daemon.kit.stores().unwrap();
+        // The wakes before the restart still count, and the old ones do not.
+        for n in half..MAX_CHAIN {
+            book(&stores, format!("after{n}")).unwrap();
+        }
+        let error = book(&stores, String::from("over")).unwrap_err();
+        assert!(
+            error.message().contains("since the owner last wrote"),
+            "{error}"
+        );
+    }
+
     #[cfg(any(feature = "discord", feature = "sandbox"))]
     #[cfg(feature = "followups")]
     #[tokio::test(flavor = "multi_thread")]
@@ -8877,76 +8903,6 @@ mod tests {
                 .await;
             assert!(reply_text(&seen).contains(r#""kind":"follow-up""#));
         }
-    }
-
-    /// #131: a restart keeps the chain of wakes. The wakes of ten earlier
-    /// owner messages do not refuse the next wake after a restart.
-    #[cfg(any(feature = "discord", feature = "sandbox"))]
-    #[cfg(feature = "followups")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_restart_keeps_the_chain_of_wakes() {
-        use littleguy_stores::wakes::MAX_CHAIN;
-        use std::sync::atomic::Ordering;
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("lg.db");
-        let model = Arc::new(MemoryModel::default());
-        // The tool reads the wall clock, so the daemon clock follows it.
-        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
-        let mut quiet = config();
-        quiet.memory.enabled = false;
-        let open = |clock: &HandClock| {
-            let hand = clock.clone();
-            Daemon::open(
-                &db,
-                &quiet,
-                Arc::clone(&model) as Arc<dyn AgentModel>,
-                UID,
-                false,
-            )
-            .unwrap()
-            .with_clock(move || hand.now())
-        };
-
-        // Each owner message starts a new chain and books one wake.
-        let marked = {
-            let mut daemon = open(&clock);
-            let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-            assert!(
-                stores.person_mark().unwrap().is_some(),
-                "the first start marks the start of a chain"
-            );
-            for n in 0..MAX_CHAIN {
-                clock.set(&crate::stamp::rfc3339(Timestamp::now()));
-                let booked = daemon
-                    .handle_request(
-                        UID,
-                        request(
-                            &format!("c-{n}"),
-                            r#"use wake {"action": "book", "in_minutes": 60, "about": "check CI"}"#,
-                        ),
-                    )
-                    .await;
-                assert!(
-                    reply_text(&booked).starts_with(r#"log: {"at":"#),
-                    "owner message {n} books its wake"
-                );
-            }
-            let marked = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);
-            assert_eq!(stores.person_mark().unwrap(), Some(marked));
-            marked
-        };
-
-        // After a restart, the chain counts from the last owner message.
-        // A tick books the next wake as the wake tool does. An owner
-        // message here would start a new chain, so the test books directly.
-        let daemon = open(&clock);
-        let since = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);
-        assert_eq!(since, marked, "a restart keeps the chain");
-        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-        let now = Timestamp::now().as_millisecond();
-        stores
-            .add_wake("tick", now + 5 * 60_000, "check CI", now, since)
-            .unwrap();
     }
 
     /// A model that moves the hand clock once, during the next call it

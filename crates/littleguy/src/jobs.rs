@@ -666,8 +666,7 @@ impl Waker for StoredWaker {
     fn book(&self, key: &str, about: &str) -> Option<i64> {
         let now = now_ms();
         let at = now.saturating_add(littleguy_stores::wakes::MIN_AHEAD_MS + 1000);
-        let since = self.links.last_person_ms.load(Ordering::SeqCst);
-        match self.stores.add_wake(key, at, about, now, since) {
+        match self.stores.add_wake(key, at, about, now) {
             Ok(id) => {
                 self.links.changed.store(true, Ordering::SeqCst);
                 Some(id)
@@ -680,7 +679,7 @@ impl Waker for StoredWaker {
     }
 
     fn cancel(&self, wake: i64) {
-        match self.stores.cancel_wake(wake, now_ms()) {
+        match self.stores.cancel_wake(wake) {
             Ok(_) => self.links.changed.store(true, Ordering::SeqCst),
             Err(error) => tracing::warn!(%error, wake, "the wake of a job did not cancel"),
         }

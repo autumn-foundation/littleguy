@@ -2,62 +2,42 @@
 
 ## Status
 
-Accepted, 2026-12-15. Fixes #131 and two problems of #132.
-
-It changes the bounds of
-[ADR 0023: Wakes that the assistant books](0023-wakes-that-the-assistant-books.md).
+Accepted, 2026-12-15. Fixes #131. Changes one rule of
+[ADR 0023](0023-wakes-that-the-assistant-books.md).
 
 ## Context
 
-ADR 0023 lets the assistant book 10 wakes since a person last wrote.
-The daemon kept the time of that message in memory only. After a
-restart, the time was 0, so the chain counted every wake in the table.
-An install with 10 old wakes refused each unattended `wake` call until
-the owner wrote again. The refusal gave the model a false reason.
-
-Issue #132 found two more problems:
-
-- A cancelled wake used a place in the chain, but it never runs.
-- The refusal did not say that a message from the owner starts a new
-  chain.
-
-## Options
-
-1. **Keep the mark in `memory.db`.** The daemon writes it at each
-   message of a person, and reads it at start.
-2. **Read the last user turn of the transcript.** Ticks and camel
-   replies are user turns too, so the reader must tell them apart.
-3. **Start a new chain at each start.** A daemon that crashes in a
-   wake tick and restarts gets a new chain each time. The bound then
-   stops nothing.
+ADR 0023 limits a chain to 10 wakes booked since the last message of a
+person. The daemon kept the time of that message in process memory only,
+and the time started at 0. After a restart, the chain counted each wake
+in the table. A store with 10 old wakes then refused each unattended
+`wake` until the owner wrote. The refusal text was also wrong: it said
+that the assistant booked 10 wakes since the owner last wrote.
 
 ## Decision
 
-- **Option 1.** `wake_marks` (schema 30) keeps one row: the time that a
-  person last wrote. The daemon updates it at each message of a person.
-  A camel reply is no person, as before.
-- **The wake tools start the chain from that mark.** The kernel
-  `chain_start` picks the stored mark, or the time now when the file has
-  no mark. It never goes back past the mark that the daemon holds.
-  `formal/verus/src/wake_chain.rs` proves it.
-- **A file with no mark gets the start time once.** An upgrade starts
-  one new chain. Each later restart keeps the stored mark.
-- **A mark after now starts the chain now.** A clock that was ahead
-  wrote it. Without this cap, no new wake counts until the owner writes.
-- **A cancelled wake is not in the chain.** Only a pending or done wake
-  counts. A cancelled wake never runs a tick, so it cannot make the
-  chain longer.
-- **A due wake does not cancel.** It ran or runs now. Without this rule,
-  each tick cancels its own wake and books the next, and the chain
-  never ends.
-- **The refusal says what to do.** The next message of the owner starts
-  a new chain.
+- **The store keeps the mark.** A one-row table `wake_chain` in
+  `memory.db` holds the mark: the id of the last wake before a person
+  last wrote. The daemon writes it before the op of each message from a
+  person. A camel route is not a person, as before.
+- **The mark is a wake id, not a time.** The chain counts the wakes with
+  a larger id. Wake ids only increase, so a change of the clock does not
+  open or close the chain.
+- **The booking reads the mark.** `add_wake` reads the mark in the same
+  transaction that counts the chain. The daemon and the tools share no
+  mark in memory now.
+- **With no mark, the next wake starts the chain.** A new file, or a file
+  of an older version, has no mark. The first booking writes the id of
+  the last wake as the mark. Thus the old wakes do not count. The bound
+  applies from that booking.
+- **A failed write does not stop the message.** The daemon logs it. The
+  chain counts from the previous mark.
 
 ## Consequences
 
-- The bound of 10 holds across a restart.
-- Each message of a person updates one row in `memory.db`.
-- A failed write of the mark at a message logs a warning. The message
-  still runs, and the daemon holds the mark until it stops. A failed read
-  or write at start fails the start, as other store errors do.
-- `cancel` of a due wake answers `"cancelled": false`.
+- A restart keeps the chain. A restart also does not start a new chain,
+  so a daemon that restarts many times cannot book more than 10 wakes in
+  a chain.
+- Each message from a person updates the one row of `wake_chain`.
+- The schema is version 29. An import copies `wake_chain` and the wake
+  ids.

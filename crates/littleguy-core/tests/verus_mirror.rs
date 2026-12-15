@@ -393,14 +393,6 @@ fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
-fn the_wake_chain_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/wake_chain.rs",
-        "formal/verus/src/wake_chain.rs",
-    )
-}
-
-#[test]
 fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/folder_path.rs",

@@ -435,7 +435,7 @@ impl Daemon {
                 return Outcome::Escalated;
             }
         };
-        match scripts.accept(id, &crate::scripts::digest(&draft)) {
+        match scripts.accept(id, &crate::scripts::digest(&draft, None)) {
             Ok(name) => {
                 tracing::info!(script = %name, "the council accepted a script");
                 Outcome::Accepted

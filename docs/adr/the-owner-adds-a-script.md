@@ -5,6 +5,9 @@
 Accepted, 2026-12-06. It amends ADR 0046. Mark asked for it from zerg:
 "Shared scripts?", after the shared skill library of zerg.
 
+Amended 2026-12-15 (issue 202): a hash matches without case, and a retire
+of a missing name says that no script has the name.
+
 ## Context
 
 A saved script reaches the scripts folder one way only: the assistant
@@ -34,7 +37,12 @@ over a script that the owner did not read.
   name that no script has is refused too. The old file goes to the retired
   folder first. Nothing is deleted.
 - **`retire_script` takes an optional `sha256`** with the same rule. A
-  script with another hash stays.
+  script with another hash stays. A retire of a name that no script has
+  says "no accepted script is named", with or without `sha256` (issue
+  202). So a retry after a lost answer reads "gone", not "changed".
+- **A hash is hex, in any case** (issue 202). `replace`, `sha256` and the
+  digest of an accept match without case. The daemon writes and lists
+  lower-case hex only.
 - **One lock orders every owner write.** An accept, an add and a retire
   each check the row, write the file, then write the row. A lock in the
   process holds across the three steps. A reload builds a new `Scripts`,

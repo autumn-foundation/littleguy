@@ -118,7 +118,7 @@ fn hex(bytes: &[u8]) -> String {
 /// with the digest of what the owner read. Code in the sandbox can write
 /// `memory.db`, so a draft can change between a read and a press.
 #[must_use]
-pub fn digest(draft: &ScriptDraft) -> String {
+pub fn digest(draft: &ScriptDraft, _revised: Option<&str>) -> String {
     let mut hash = Sha256::new();
     // An empty usage or purpose adds nothing, so the digest of an older
     // draft stays the same.
@@ -314,7 +314,7 @@ impl Scripts {
             .script_draft(id)
             .map_err(|error| error.message().to_owned())?
             .ok_or_else(|| format!("{id} is not a script draft that waits"))?;
-        if self::digest(&draft) != digest {
+        if self::digest(&draft, None) != digest {
             return Err(format!(
                 "draft {id} changed since you read it. Read it again before you accept it"
             ));
@@ -404,6 +404,15 @@ impl Scripts {
         tracing::info!(script = %name, "the owner retired a script");
         self.refresh_docs(name);
         Ok(())
+    }
+
+    /// The digest of `draft` as the listing shows it now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the store fails.
+    pub fn draft_digest(&self, draft: &ScriptDraft) -> Result<String, String> {
+        Ok(digest(draft, None))
     }
 
     /// The accepted script `name`, if any.
@@ -636,7 +645,7 @@ impl Scripts {
             .into_iter()
             .map(|draft| {
                 Ok(ScriptDraftEntry {
-                    digest: digest(&draft),
+                    digest: digest(&draft, None),
                     revises: scripts.iter().any(|script| script.name == draft.name),
                     usage: usage_of(&draft.usage).ok().flatten(),
                     vet: self.draft_vet_entry(&draft)?,

@@ -12,6 +12,10 @@ the owner can also write an accepted script with no draft, through the
 Amended 2026-12-15 (issue 120): a retry that runs a script again shows
 in the run log. See [A retry that runs again](#a-retry-that-runs-again).
 
+Amended 2026-12-15 (issue 202): the digest of a draft that revises a
+script also covers the SHA-256 of that script. See
+[The owner accepts](#the-owner-accepts).
+
 ## Context
 
 A tick cannot call `run_code`, and that is correct. `run_code` is `Write`
@@ -81,6 +85,11 @@ The owner settled three questions on 2026-11-23:
   The daemon recomputes it and refuses a draft that changed. Code in a run
   can write `memory.db`, so a draft can change between the read and the
   press.
+- **The digest covers the script that a draft revises** (issue 202).
+  When a script has the name of the draft, the digest also covers the
+  SHA-256 of that script. An add, a replace or a retire of the name
+  changes the digest. So an Accept never replaces a script that the owner
+  did not read. A draft that revises no script keeps its digest.
 - **The owner sees each code point** (issue 119). The digest covers the
   bytes. The view must show them too. A browser turns CR LF into LF, and a
   terminal moves back on a CR. So each view of a script shows a

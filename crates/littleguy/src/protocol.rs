@@ -645,8 +645,9 @@ pub enum Request {
     RetireScript {
         /// The script.
         name: String,
-        /// The SHA-256 of the script that the owner means to retire. When
-        /// it is set, a script with another hash stays.
+        /// The SHA-256 of the script that the owner means to retire, in
+        /// hex of any case. When it is set, a script with another hash
+        /// stays.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
@@ -663,10 +664,10 @@ pub enum Request {
         description: String,
         /// The program. The daemon writes these exact bytes.
         code: String,
-        /// The SHA-256 of the accepted script that this one replaces. When
-        /// it is absent, the daemon refuses a name that a script has. When
-        /// it is set, the daemon refuses unless the script of the name has
-        /// this hash.
+        /// The SHA-256 of the accepted script that this one replaces, in
+        /// hex of any case. When it is absent, the daemon refuses a name
+        /// that a script has. When it is set, the daemon refuses unless the
+        /// script of the name has this hash.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<String>,
     },
@@ -1467,8 +1468,9 @@ pub struct ScriptDraftEntry {
     pub description: String,
     /// The program.
     pub code: String,
-    /// The digest of the name, the runtime, the description and the code.
-    /// Accepting sends it back.
+    /// The digest of the name, the runtime, the description and the code,
+    /// and of the hash of the script that it revises. Accepting sends it
+    /// back.
     pub digest: String,
     /// Whether an accepted script has the name, so accepting replaces it.
     pub revises: bool,

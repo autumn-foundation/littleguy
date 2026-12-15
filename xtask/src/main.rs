@@ -17,9 +17,11 @@ mod container;
 mod deps;
 mod drift;
 mod features;
+mod labels;
 mod mirror;
 mod onramp;
 mod profile;
+mod proof_table;
 mod release;
 mod reruns;
 mod roadmap;
@@ -54,7 +56,8 @@ enum Command {
     Verus,
     /// Check that each Verus mirror body matches the Rust kernel that it
     /// mirrors. `cargo xtask verus` proves the mirror; this checks that the
-    /// mirror is the kernel.
+    /// mirror is the kernel. Then check that `formal/verus/README.md` lists
+    /// each proof.
     Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
@@ -67,8 +70,7 @@ enum Command {
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
-    /// Run fmt, the feature docs check, the roadmap check, the docs drift
-    /// check, the mirror check, clippy and test, in that order. The
+    /// Run fmt and every repository check, then clippy and test. The
     /// pre-push gate.
     Ci,
     /// Check the roadmap entries and the ADR names, then print the roadmap
@@ -77,6 +79,8 @@ enum Command {
     /// Check that each `LG_` environment variable that the docs name is in
     /// the code. A page that names a dropped variable fails.
     Drift,
+    /// Check that no list of `README.md` repeats a bullet label.
+    Labels,
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
@@ -398,7 +402,12 @@ fn run(command: &Command) -> Result<()> {
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
-        Command::Mirror => mirror::check(&repo_root()),
+        Command::Mirror => {
+            // Run both checks, so that one failure does not hide the other.
+            let bodies = mirror::check(&repo_root());
+            let table = proof_table::check(&repo_root());
+            bodies.and(table)
+        }
         Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
@@ -412,6 +421,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Roadmap => roadmap::print(&repo_root()),
         Command::Deps => deps::print(&repo_root()),
         Command::Drift => drift::check(&repo_root()),
+        Command::Labels => labels::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
         Command::Reruns(args) => reruns::run(&repo_root(), args),
         Command::Clones(args) => clones::run(&repo_root(), args),
@@ -421,7 +431,9 @@ fn run(command: &Command) -> Result<()> {
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
             drift::check(&repo_root())?;
+            labels::check(&repo_root())?;
             mirror::check(&repo_root())?;
+            proof_table::check(&repo_root())?;
             store_seam::check(&repo_root())?;
             chains::check(&repo_root())?;
             clippy()?;
@@ -501,6 +513,7 @@ mod tests {
             "container",
             "roadmap",
             "drift",
+            "labels",
             "onramp",
             "dist-acp",
         ] {

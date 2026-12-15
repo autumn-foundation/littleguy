@@ -7,6 +7,14 @@ use crate::protocol::{Request, Response};
 
 impl Daemon {
     /// Runs one `memory_merge` or `memory_unmerge` of the owner.
+    #[cfg_attr(
+        not(feature = "entity-graph"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only the entity graph build awaits the store"
+        )
+    )]
     pub(super) async fn merge_request(&mut self, request: Request) -> Response {
         #[cfg(feature = "entity-graph")]
         {

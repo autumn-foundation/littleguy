@@ -1244,10 +1244,7 @@
             "write",
             "external"
           ],
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "env": {
           "default": [],
@@ -1298,8 +1295,7 @@
         }
       },
       "required": [
-        "id",
-        "effect"
+        "id"
       ],
       "type": "object"
     },

@@ -36,7 +36,7 @@ pub(super) fn tool_effect(_: &mut SchemaGenerator) -> Schema {
         .iter()
         .map(|effect| effect.as_str())
         .collect();
-    json_schema!({ "type": ["string", "null"], "enum": names })
+    json_schema!({ "type": "string", "enum": names })
 }
 
 /// A default value: the key path from the root, and its value.

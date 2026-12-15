@@ -50,4 +50,9 @@ that the running `lg` refuses.
 - A new default needs a line in `config::schema`, or the form shows the
   key with no default. The round trip test catches a wrong default, not a
   missing one.
+- A key with `schemars(schema_with)` that the config may leave out needs
+  a serde default. `schema_with` hides an `Option` from schemars, so the
+  derive makes the key required (issue 170). Two tests fail on such a
+  key: one on a required key with a default, and one on a required key
+  that a config that parses does not have.
 - `littleguy-core` depends on `schemars`.

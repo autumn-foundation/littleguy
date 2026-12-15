@@ -1344,7 +1344,7 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   a message from another channel never reaches these files. A file that
   you add to a prompt goes as a link, and the assistant reads it with
   `editor_read`.
-- **Commands.** With `[editor] run = true`, `editor_run` runs a command
+- **Terminal.** With `[editor] run = true`, `editor_run` runs a command
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each

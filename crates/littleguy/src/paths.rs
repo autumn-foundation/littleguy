@@ -50,7 +50,7 @@ impl Env {
     /// A control plane such as zerg cannot write a file on the host. It
     /// can set the environment of the service. So `$LG_CONFIG_TOML` holds
     /// the whole config. The text must parse, so a bad config fails the
-    /// start. This function writes no file: only the daemon that holds the
+    /// start. This function writes no file. Only the daemon that holds the
     /// database writes the text (see [`write_env_config`], issue #163).
     ///
     /// # Errors

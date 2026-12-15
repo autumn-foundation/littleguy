@@ -480,8 +480,9 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 ///
 /// The folder of the config is the one that `lg serve` uses: the folder of
 /// the file, or of the default file even before it exists. For the text of
-/// `LG_CONFIG_TOML`, it is the folder of `db`, else the data folder. With
-/// no `HOME`, the defaults and the text have no folder.
+/// `LG_CONFIG_TOML`, it is the folder of `db`, else the data folder. `db`
+/// is `--db` only: `lg run` does not read `LG_DB`. With no `HOME`, the
+/// defaults and the text have no folder.
 ///
 /// # Errors
 ///

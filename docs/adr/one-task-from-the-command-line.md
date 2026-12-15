@@ -59,7 +59,8 @@ database, where a running daemon reloads it, and a task must not change it.
 The folder of the config is the one that `lg serve` uses: the folder of
 the config file, or of the default file even before it exists. For the
 text of `LG_CONFIG_TOML`, it is the folder of `--db`, else the data
-folder. `lg serve` writes the text there (ADR 0056, issue #163). So a
+folder. `lg serve` writes the text there (ADR 0056, issue #163). `lg run`
+does not read `LG_DB`, so it takes `--db` to use that folder. So a
 deployment that moves from `lg serve` to `lg run` keeps its skills. The
 skills folder defaults to `skills/` in that folder and the scripts folder
 to `scripts/`, unless `[skills]` or `[scripts]` names one, and a relative

@@ -1097,9 +1097,9 @@ fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     Ok(Config::for_owner(OwnerName::new(user)?))
 }
 
-/// The config file that a reload reads: the file beside `db` for the text
-/// of `LG_CONFIG_TOML`, the explicit one, or the default path, even before
-/// it exists.
+/// The config file that a reload reads. For the text of `LG_CONFIG_TOML`,
+/// it is the file beside `db`. Else it is the explicit file, or the default
+/// path, even before it exists.
 fn config_file(explicit: Option<&Path>, env: &Env, db: &Path) -> Option<PathBuf> {
     if env.config_text.is_some() {
         return Some(paths::env_config_file(db));
@@ -1806,8 +1806,8 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
-    /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` once it
-    /// holds the database.
+    /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
+    /// opens the database.
     text: Option<String>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
@@ -2380,8 +2380,8 @@ async fn start_owner(
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
-        // The daemon holds the database now. So no other process writes
-        // this file, and the watch sees no text of another process.
+        // The daemon holds the lock of the database now. No other
+        // `lg serve` writes this file, so a reload reads only this text.
         if let (Some(text), Some(file)) = (&text, &file) {
             paths::write_env_config(file, text)?;
         }

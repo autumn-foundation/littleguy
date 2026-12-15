@@ -675,7 +675,7 @@ fn only_the_daemon_that_holds_the_database_writes_its_config_text() -> TestResul
     assert_eq!(std::fs::read_to_string(&file)?, ours);
 
     // 1. A second start on the same database fails on the lock.
-    // A top key goes before the `[ui]` table of `ours`.
+    // Put the top-level key before the `[ui]` table of `ours`.
     let theirs = format!("window = 9\n{ours}");
     let other_socket = paths.db.with_file_name("other.sock");
     let output = serve(&theirs, &paths.db, &other_socket).output()?;

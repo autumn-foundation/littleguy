@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-12-04. It builds M5.12.
+Accepted, 2026-12-04. It builds M5.12. Amended 2026-12-15: only `lg serve`
+writes the file, beside its database (issue #163).
 
 ## Context
 
@@ -17,7 +18,7 @@ all.
 ## Decision
 
 **`LG_CONFIG_TOML` holds the whole config as text.** When it is set,
-`lg serve` and `lg keys import` use it in place of a file.
+each `lg` command that reads a config uses it in place of a file.
 
 - The text must parse, or the start fails and names the variable. A bad
   config never runs.
@@ -59,15 +60,17 @@ the model, as it picks the config.
 Each `lg` call with `LG_CONFIG_TOML` wrote `lg.env.toml` first. The
 running daemon watches that file. So a failed start, `lg keys import`
 and an agent on another database changed the config of the running
-daemon. The process did not run its own `LG_CONFIG_TOML`.
+daemon. So the daemon ran the config of another process, not its own.
 
 - Each call parses the text in memory. Only `lg serve` writes the file.
-- `lg serve` writes the file after it opens the database. Then it holds
-  the lock of the database, so no other `lg serve` writes the file. A
-  start that fails before that point writes nothing.
-- The file is beside the database: `lg.db` gets `lg.env.toml`. The
-  default database keeps the old path. Each database has its own file.
-- The folder of the file is the folder of the config: `skills/`,
-  `scripts/` and a relative `[projects] dir` start there. With `--db`,
-  that is the folder of the database. `lg run` with `--db` uses the same
-  folder.
+- `lg serve` writes the file after it opens the database. At that point
+  it holds the lock of the database, so no other `lg serve` writes the
+  file. A start that fails before that point writes nothing.
+- The file is beside the database: `lg.db` gets `lg.env.toml`. For the
+  default database, the file keeps its old path,
+  `<data home>/littleguy/lg.env.toml`. Each database has its own file.
+- The folder of the database is the folder of the config. `skills/`,
+  `scripts/` and a relative `[projects] dir` start there. The default
+  root of `[durability]` is in that folder too, as before.
+- `lg run --db X` uses the folder of `X`. `lg run` does not read
+  `LG_DB`, so give it `--db` to use the folder of `lg serve`.

@@ -100,7 +100,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -479,6 +479,10 @@ CREATE TABLE IF NOT EXISTS wakes (
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS wake_chain (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    last_wake INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     turns INTEGER NOT NULL,
@@ -594,7 +598,8 @@ CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
-CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
+-- Version 29 counts a wake chain by id, so this index serves no read.
+DROP INDEX IF EXISTS wakes_created;
 CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
 CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
 CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
@@ -619,7 +624,8 @@ pub enum StoreError {
 
 /// The tables of the stores, in the order an import copies them.
 ///
-/// Some rows change after a copy, such as the one row of `seen_marks`.
+/// Some rows change after a copy, such as the one row of `seen_marks` or
+/// of `wake_chain`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -630,7 +636,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 37] = [
+const TABLES: [&str; 38] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -642,6 +648,7 @@ const TABLES: [&str; 37] = [
     "goals",
     "goal_notes",
     "wakes",
+    "wake_chain",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",

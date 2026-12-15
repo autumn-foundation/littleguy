@@ -30,7 +30,7 @@
 
 use std::sync::Arc;
 #[cfg(feature = "followups")]
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use autumn_harvest_agent::Tool;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
@@ -207,9 +207,6 @@ impl SkillsDir {
 pub struct WakeLinks {
     /// Set when a wake is booked or cancelled. The daemon then plans again.
     pub changed: Arc<AtomicBool>,
-    /// When a person last wrote, in epoch milliseconds. A chain of wakes
-    /// counts from there.
-    pub last_person_ms: Arc<AtomicI64>,
 }
 
 #[cfg(feature = "followups")]
@@ -218,7 +215,6 @@ impl Default for WakeLinks {
     fn default() -> Self {
         Self {
             changed: Arc::new(AtomicBool::new(true)),
-            last_person_ms: Arc::default(),
         }
     }
 }
@@ -1047,13 +1043,8 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
                             .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
                         let now = now_ms();
                         let at = now.saturating_add(minutes.saturating_mul(60_000));
-                        let id = stores.add_wake(
-                            &call_key(&ctx),
-                            at,
-                            text(&input, "about")?,
-                            now,
-                            links.last_person_ms.load(Ordering::SeqCst),
-                        )?;
+                        let id =
+                            stores.add_wake(&call_key(&ctx), at, text(&input, "about")?, now)?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": id, "at": time(Some(at))}))
                     }

@@ -288,3 +288,38 @@ Step 3, edits of the metaskill (2026-12-14):
   `--accept EDIT [--anyway]` or `--decline EDIT` decides one.
 
 Left for step 4: `scope` on `propose_skill` and `compare_skill_modes`.
+
+Step 4, scope and the comparison of the modes (2026-12-14):
+
+- `propose_skill` requires `scope`: `invariant` or `procedure`. Any
+  other value, or none, is refused with both words explained. In
+  `metaskill` mode a `procedure` is refused with a message that names
+  `propose_metaskill_edit` and the `invariant` scope. `skill_drafts`
+  keeps the scope (schema 29, `''` for an old draft or an owner draft).
+  `list_plans` shows it on a draft.
+- The scope of a kept skill is the scope of the draft that its file
+  holds: an accept clears the scope of the other accepted drafts of the
+  name, since the owner may accept an older draft over a newer one. An
+  owner add and a retire clear it too. A skill that the owner added, that zerg pushed, or whose draft came
+  before this step has no scope, and both arms keep it.
+- The owner request `CompareSkillModes` queues one eval run with the
+  subject `modes` and the name `modes:compare`. Its cases are the kept
+  cases of every skill, the first of each skill first, up to 30. An open
+  comparison is not queued twice. It needs the skill evals on and at
+  least one kept case. The newest comparison stays past the bound of the
+  run log.
+- The `with` arm is the skills folder without the procedure skills, and
+  each op writes a task skill (`lg run --trial --task-skill`). The
+  `without` arm is the folder as it is, in shelf mode (`lg run --trial
+  --shelf`), whatever the mode of the agent. The verdict is the
+  `metaskill_gate` of step 3: the metaskill wins when it fixes more than
+  twice as many cases as it breaks.
+- The metaskill item of the Skills tab shows the procedure skills that
+  the metaskill arm drops, the newest comparison with its verdict, its
+  means and the means of each case, and a button that asks for a new one
+  while none runs. lg has no config writer, so the switch is the
+  `[skills] mode` key on the Config tab, and zerg renders it.
+  `lg skills metaskill --compare` asks from the command line, and
+  `lg skills metaskill` prints the result.
+
+Left for zerg: the mode switch and the comparison on its Skills page.

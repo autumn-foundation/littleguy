@@ -718,6 +718,7 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         overlay: None,
         trajectory: false,
         task_skill: false,
+        shelf: false,
     };
     let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);
@@ -745,6 +746,14 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
     runner.run(metaskill).await;
     let sent = std::fs::read_to_string(&args).unwrap();
     assert!(sent.contains("--task-skill --trial --skills-dir"), "{sent}");
+    // The shelf arm of a comparison keeps the shelf.
+    let shelf = TrialSpec {
+        shelf: true,
+        ..spec(&pinned)
+    };
+    runner.run(shelf).await;
+    let sent = std::fs::read_to_string(&args).unwrap();
+    assert!(sent.contains("--shelf --trial --skills-dir"), "{sent}");
     assert_eq!(
         std::fs::read_to_string(&seen).unwrap(),
         "system = \"old\"\n"
@@ -1171,4 +1180,96 @@ async fn an_edit_of_an_old_metaskill_goes_stale_unmeasured() {
     let edit = stores.metaskill_edit(id).unwrap().unwrap();
     assert_eq!(edit.status, "stale");
     assert_eq!(stores.next_eval_run().unwrap(), None);
+}
+
+/// A runner that answers "done" when its trial writes a task skill, and
+/// keeps what each arm held: its flags and its skills.
+#[derive(Default)]
+struct ModesFake {
+    seen: Mutex<Vec<(bool, bool, Vec<String>)>>,
+}
+
+impl Trials for ModesFake {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            let names = crate::skills::load(spec.skills)
+                .unwrap()
+                .skills
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((spec.task_skill, spec.shelf, names));
+            TrialResult {
+                answer: String::from(if spec.task_skill { "done" } else { "nope" }),
+                status: 0,
+                ..TrialResult::default()
+            }
+        })
+    }
+}
+
+/// ADR `a-metaskill-writes-the-skill`, step 4: a comparison of the modes
+/// drops the procedure skills from the metaskill arm only, and keeps a
+/// skill with no scope in both.
+#[tokio::test]
+async fn a_comparison_of_the_modes_drops_only_the_procedure_skills() {
+    use littleguy_stores::skill_drafts::{DraftShape, INVARIANT, PROCEDURE};
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    for (key, name, scope) in [
+        ("k1", "fix-ci", PROCEDURE),
+        ("k2", "plain-words", INVARIANT),
+    ] {
+        let id = stores
+            .add_shaped_skill_draft(
+                key,
+                name,
+                "A skill.",
+                "1. Do it.",
+                DraftEvals::NONE,
+                DraftShape {
+                    scope,
+                    ..DraftShape::NONE
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+    }
+    for name in ["fix-ci", "plain-words", "owner-rule"] {
+        crate::skills::write(dir.path(), name, "A skill.", "1. Do it.", "owner").unwrap();
+    }
+    stores.queue_mode_comparison(CASES, 3).unwrap();
+    let fake = ModesFake::default();
+    let settings = settings(dir.path());
+    let ended = pass(&stores, &settings, &fixed(&settings), &fake, clock)
+        .await
+        .unwrap();
+    assert_eq!(ended, Pass::Ended);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 20, "five trials per arm per case, two cases");
+    for (task_skill, shelf, names) in &seen {
+        assert_ne!(task_skill, shelf, "each arm is one mode");
+        let mut names = names.clone();
+        names.sort();
+        if *task_skill {
+            assert_eq!(names, ["owner-rule", "plain-words"]);
+        } else {
+            assert_eq!(names, ["fix-ci", "owner-rule", "plain-words"]);
+        }
+    }
+    let run = stores.mode_comparison().unwrap().unwrap();
+    assert_eq!(run.state, "gain");
+    assert_eq!(run.with_mean, Some(1000));
+    assert_eq!(
+        run.note.as_deref(),
+        Some("fixed 2, broken 0, held 0 of 2 cases")
+    );
+    assert!(
+        crate::skills::load(dir.path()).unwrap().skills.len() == 3,
+        "the agent's folder is untouched"
+    );
 }

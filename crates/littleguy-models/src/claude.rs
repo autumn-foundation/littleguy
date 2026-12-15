@@ -231,7 +231,7 @@ impl ClaudeModel {
     async fn send(&self, body: &Value) -> Result<reqwest::Response, AgentError> {
         let mut call = self
             .client
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION);
         if self.model == DEFAULT_MODEL {

@@ -42,6 +42,10 @@ name = "http_models"
 required-features = ["claude", "openai", "jev"]
 
 [[test]]
+name = "no_system_roots"
+required-features = ["claude", "openai", "jev"]
+
+[[test]]
 name = "batch_model"
 required-features = ["batch"]
 

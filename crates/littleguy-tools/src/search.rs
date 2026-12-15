@@ -25,7 +25,9 @@ const DEFAULT_COUNT: u64 = 5;
 pub struct SearchTool {
     key: String,
     endpoint: String,
-    client: reqwest::Client,
+    /// The HTTP client, or why it did not build. A search then fails and
+    /// never panics (issue #378).
+    client: Result<reqwest::Client, String>,
     labels: Vec<String>,
 }
 
@@ -48,10 +50,15 @@ impl SearchTool {
     #[must_use]
     pub fn with_endpoint(key: impl Into<String>, endpoint: impl Into<String>) -> Self {
         tls();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+        // A machine with no CA bundle gets the bundled roots (issue #378).
+        let client = littleguy_core::tls::with_roots(|tls| {
+            let builder = reqwest::Client::builder().timeout(Duration::from_secs(30));
+            match tls {
+                Some(config) => builder.tls_backend_preconfigured(config),
+                None => builder,
+            }
             .build()
-            .unwrap_or_default();
+        });
         Self {
             key: key.into(),
             endpoint: endpoint.into(),
@@ -72,8 +79,11 @@ impl SearchTool {
         url.query_pairs_mut()
             .append_pair("q", query)
             .append_pair("count", &count.clamp(1, MAX_COUNT).to_string());
-        let response = self
+        let client = self
             .client
+            .as_ref()
+            .map_err(|e| refuse(format!("the HTTP client did not start: {e}")))?;
+        let response = client
             .get(url)
             .header("Accept", "application/json")
             .header("X-Subscription-Token", &self.key)

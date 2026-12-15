@@ -750,10 +750,15 @@ enum SkillsCommand {
     /// proposed. With `--write`, check the text of a file and write it as
     /// the metaskill. With `--accept` or `--decline`, decide an edit. A
     /// write or an accept moves the last version to the retired folder.
+    /// With `--compare`, compare the shelf of skills with task skills on
+    /// the kept eval cases; the metaskill prints the result.
     Metaskill {
         /// The file to write as the metaskill.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline", "compare"])]
         write: Option<PathBuf>,
+        /// Compare the skill modes on the kept eval cases of every skill.
+        #[arg(long, conflicts_with_all = ["accept", "decline"])]
+        compare: bool,
         /// Accept the edit with this number. It needs a gain, or
         /// `--anyway`.
         #[arg(long, value_name = "EDIT", conflicts_with = "decline")]
@@ -804,6 +809,9 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 anyway: false,
             };
             ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill { compare: true, .. } => {
+            ask(socket, &Request::CompareSkillModes).await
         }
         SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
@@ -1092,6 +1100,20 @@ fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     }
     let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
     Ok(Config::for_owner(OwnerName::new(user)?))
+}
+
+/// The config of `lg serve`, with its folders expanded, and the config
+/// file that a reload reads (ADR `folders-the-config-names`). A reload
+/// expands the folders from the same file and the same `HOME`.
+fn serve_config(explicit: Option<&Path>, env: &Env) -> Result<(Config, Option<PathBuf>)> {
+    let mut config = load_config(explicit, env)?;
+    let file = config_file(explicit, env);
+    let folder = file
+        .as_deref()
+        .and_then(Path::parent)
+        .map(paths::absolute_folder);
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok((config, file))
 }
 
 /// The config file that a reload reads: the explicit one, or the default
@@ -1596,7 +1618,7 @@ fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Da
     let Some(file) = file else {
         return daemon;
     };
-    let folder = file.parent().map(Path::to_path_buf);
+    let folder = file.parent().map(paths::absolute_folder);
     let daemon = daemon.with_config_file(file);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
@@ -1799,6 +1821,8 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// `$HOME`. A reload expands `~` in a folder of the config to it.
+    home: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
     /// The socket of the owner.
@@ -2318,6 +2342,7 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        home,
         db,
         socket,
     } = owner;
@@ -2397,7 +2422,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon, file);
+        let daemon = with_config_file(daemon.with_home(home), file);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2477,7 +2502,7 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
-    let config = load_config(explicit.as_deref(), env)?;
+    let (config, file) = serve_config(explicit.as_deref(), env)?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
@@ -2492,7 +2517,6 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         Some(db) => db,
         None => env.db()?,
     };
-    let file = config_file(explicit.as_deref(), env);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2518,6 +2542,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let owner = Owner {
         config,
         file,
+        home: env.home.clone(),
         db,
         socket: socket.clone(),
     };
@@ -2907,6 +2932,11 @@ mod tests {
             _ => panic!("not the metaskill"),
         }
         assert!(parse(&["lg", "skills", "metaskill", "--anyway"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--compare"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { compare, .. }) => assert!(compare),
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--compare", "--accept", "1"]).is_err());
         assert!(
             parse(&[
                 "lg",
@@ -3686,6 +3716,40 @@ mod tests {
     }
 
     #[test]
+    fn the_folders_of_the_config_are_placed_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(
+            &path,
+            "owner = \"qa\"\n[sandbox]\nbackend = \"process\"\n\
+             [scripts]\ndir = \"scripts\"\n[skills]\ndir = \"~/notes/skills\"",
+        )
+        .unwrap();
+        let env = Env {
+            home: Some(PathBuf::from("/home/qa")),
+            ..Env::default()
+        };
+        let (config, file) = serve_config(Some(&path), &env).unwrap();
+        assert_eq!(file, Some(path.clone()));
+        assert_eq!(
+            config.skills.dir,
+            Some(PathBuf::from("/home/qa/notes/skills"))
+        );
+        assert_eq!(
+            config.scripts.unwrap().dir,
+            Some(dir.path().join("scripts"))
+        );
+        // With no HOME, `~` fails the start and names the key. Other
+        // commands read the config as it is.
+        assert!(load_config(Some(&path), &Env::default()).is_ok());
+        let error = serve_config(Some(&path), &Env::default()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[skills] dir starts with `~`"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn a_bad_explicit_config_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bad.toml");
@@ -3725,6 +3789,12 @@ mod tests {
         assert!(args.trial);
         assert!(args.task_skill);
         assert!(!run_args(&["lg", "run", "-"]).task_skill);
+        let args = run_args(&["lg", "run", "--trial", "--shelf", "-"]);
+        assert!(args.shelf && !args.task_skill);
+        assert!(
+            Cli::try_parse_from(["lg", "run", "--task-skill", "--shelf", "-"]).is_err(),
+            "a trial is one mode or the other"
+        );
     }
 
     #[test]

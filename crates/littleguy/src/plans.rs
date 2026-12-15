@@ -1291,6 +1291,44 @@ mod tests {
         assert_eq!(stores.plans().unwrap().ideas.len(), 0);
     }
 
+    // Issue #140: an interval past the bound never reaches the store, and
+    // a value that is not a whole number is refused, not read as no checks.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn propose_goal_refuses_a_check_interval_out_of_bounds() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let year = 365 * 24 * 60;
+        assert_eq!(
+            plan.input_schema()["properties"]["check_every_minutes"]["maximum"],
+            year
+        );
+        let propose = |every: Value| {
+            json!({"action": "propose_goal", "title": "g", "why": "w",
+                   "check_every_minutes": every})
+        };
+        for (n, every) in [
+            json!(200_000_000_000_000_i64),
+            json!(year + 1),
+            json!(u64::MAX),
+            json!(1.5),
+            json!("60"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = ctx(&format!("c{n}"), 0);
+            let error = plan.execute(propose(every.clone()), &call).await.unwrap_err();
+            assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Tool, "{every}");
+        }
+        assert_eq!(stores.plans().unwrap().goals, []);
+        let goal = plan.execute(propose(json!(year)), &ctx("ok", 0)).await.unwrap()["goal"]
+            .as_i64()
+            .unwrap();
+        assert!(stores.accept_goal(goal, now_ms()).unwrap());
+        assert_eq!(stores.plans().unwrap().goals[0].check_every_secs, Some(year * 60));
+    }
+
     // Echo clone class `tool-call-key`: a retried call keeps its key, so the
     // store adds one row.
     #[cfg(feature = "plans")]

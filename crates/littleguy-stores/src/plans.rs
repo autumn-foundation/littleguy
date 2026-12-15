@@ -843,6 +843,73 @@ mod tests {
         refused(stores.research_idea("k5", idea, "late", 12_000));
     }
 
+    /// One year, in seconds. The tests use a literal, so they also check
+    /// the value of the bound.
+    const YEAR_SECS: i64 = 365 * 24 * 60 * 60;
+
+    #[test]
+    fn a_check_interval_over_one_year_is_refused() {
+        let stores = stores();
+        // Issue #140: the tool saturates `minutes * 60` to `i64::MAX`.
+        refused(stores.propose_goal("a", "G", "w", Some(i64::MAX), None, 0));
+        refused(stores.propose_goal("b", "G", "w", Some(YEAR_SECS + 1), None, 0));
+        let goal = stores
+            .propose_goal("c", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        assert!(stores.accept_goal(goal, 1_000).unwrap());
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].check_every_secs, Some(YEAR_SECS));
+        assert_eq!(plans.goals[0].next_check_ms, Some(1_000 + YEAR_SECS * 1_000));
+    }
+
+    #[test]
+    fn the_next_check_never_overflows_into_a_real() {
+        let stores = stores();
+        let goal = stores
+            .propose_goal("a", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        // An accept near the end of time holds the next check at the bound.
+        assert!(stores.accept_goal(goal, i64::MAX - 1).unwrap());
+        assert_eq!(stores.plans().unwrap().goals[0].next_check_ms, Some(i64::MAX));
+        // A progress note moves the check in the same way.
+        stores
+            .goal_progress("b", goal, "Checked.", false, i64::MAX - 2)
+            .unwrap();
+        assert_eq!(stores.plans().unwrap().goals[0].next_check_ms, Some(i64::MAX));
+        assert_eq!(stores.due_goals(i64::MAX).unwrap(), [goal]);
+    }
+
+    #[test]
+    fn an_open_repairs_the_goals_that_an_older_build_broke() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        drop(SqliteStores::open(&path).unwrap());
+        // An older build stored these rows (issue #140): an active goal
+        // whose next check overflowed into a REAL, and a proposed goal
+        // with an interval far over the bound. A done goal keeps its row.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO goals (id, title, why, status, check_every_secs, next_check_ms, created_ms) \
+             VALUES (1, 'Broken', 'w', 'active', 12000000000000000, 1.2e19, 0), \
+                    (2, 'Huge', 'w', 'proposed', 12000000000000000, NULL, 0), \
+                    (3, 'Fine', 'w', 'active', 60, 5000, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let stores = SqliteStores::open(&path).unwrap();
+        let goals = stores.plans().unwrap().goals;
+        let broken = goals.iter().find(|goal| goal.id == 1).unwrap();
+        assert_eq!(broken.check_every_secs, Some(YEAR_SECS));
+        let next = broken.next_check_ms.unwrap();
+        assert!(next > YEAR_SECS * 1_000, "due one year after the repair: {next}");
+        let huge = goals.iter().find(|goal| goal.id == 2).unwrap();
+        assert_eq!(huge.check_every_secs, Some(YEAR_SECS));
+        assert_eq!(huge.next_check_ms, None, "a proposal has no check yet");
+        let fine = goals.iter().find(|goal| goal.id == 3).unwrap();
+        assert_eq!((fine.check_every_secs, fine.next_check_ms), (Some(60), Some(5_000)));
+    }
+
     #[test]
     fn a_declined_goal_leaves_its_idea_open() {
         let stores = stores();

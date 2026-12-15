@@ -391,3 +391,11 @@ fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/brief_wait.rs",
     )
 }
+
+#[test]
+fn the_goal_check_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-stores/src/plans.rs",
+        "formal/verus/src/goal_check.rs",
+    )
+}

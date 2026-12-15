@@ -22,6 +22,7 @@ pub mod diary;
 pub mod fact_key;
 pub mod find;
 pub mod gate;
+pub mod goal_check;
 pub mod held;
 pub mod house_keys;
 pub mod ics;

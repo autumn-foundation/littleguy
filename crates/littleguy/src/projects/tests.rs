@@ -416,8 +416,8 @@ async fn a_bad_topic_is_refused_before_a_commit_and_the_retry_keeps_its_message(
 
 #[tokio::test]
 async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
-    // Issue 214: a push can fail after the topic check, such as on the
-    // clash of `a/b` with the branch `a`.
+    // Issue 214: a push can fail after the topic check. Here `a/b`
+    // clashes with the branch `a`.
     let rig = rig(false);
     rig.ok("project_sync", json!({"project": "app"})).await;
     std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
@@ -434,7 +434,7 @@ async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
             json!({"project": "app", "topic": "a/b", "message": "two"}),
         )
         .await;
-    assert!(refused.contains("nothing was committed"), "{refused}");
+    assert!(refused.contains("HEAD did not move"), "{refused}");
     assert!(rig.remote_branch("lg/mark/a/b").is_none());
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert_eq!(status["head"], first["commit"]);
@@ -450,6 +450,59 @@ async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert_eq!(status["head"], pushed["commit"]);
     assert_eq!(status["changed"], json!([]), "{status}");
+}
+
+#[tokio::test]
+async fn a_push_with_no_new_change_says_that_it_did_not_use_the_message() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
+    let first = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "a", "message": "one"}),
+        )
+        .await;
+    assert_eq!(first["note"], Value::Null, "{first}");
+    let again = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "b", "message": "unused"}),
+        )
+        .await;
+    assert_eq!(again["commit"], first["commit"]);
+    assert!(
+        again["note"].as_str().unwrap().contains("did not use"),
+        "{again}"
+    );
+    assert_eq!(
+        rig.remote_branch("lg/mark/b"),
+        rig.remote_branch("lg/mark/a")
+    );
+    // A failed push with no new change leaves HEAD where it was.
+    let refused = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "a/c", "message": "x"}),
+        )
+        .await;
+    assert!(refused.contains("HEAD did not move"), "{refused}");
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], first["commit"]);
+}
+
+#[tokio::test]
+async fn a_commit_message_is_clean_text() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "subject  \r\n\n\n\nbody\t\r\nend"}),
+    )
+    .await;
+    let message = sh_git(&rig.remote, &["log", "--format=%B", "-1", "lg/mark/a"]);
+    assert_eq!(message, "subject\n\nbody\nend\n\n");
 }
 
 #[tokio::test]

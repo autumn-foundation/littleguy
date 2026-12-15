@@ -39,7 +39,7 @@ pub open spec fn local_ok(p: Seq<u8>, i: int) -> bool {
         && !lock_end(p, i)
 }
 
-/// What a topic is, read plainly.
+/// The rules of a topic.
 pub open spec fn topic(p: Seq<u8>) -> bool {
     1 <= p.len() <= MAX_TOPIC && (forall|i: int| 0 <= i < p.len() ==> #[trigger] local_ok(p, i))
 }

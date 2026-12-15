@@ -2,17 +2,21 @@
 //!
 //! `propose_branch` pushes the branch `lg/<agent>/<topic>`. git takes a ref
 //! name only by the rules of `git check-ref-format`. The kernel takes a
-//! topic only when its branch obeys those rules, so no push fails on the
-//! name.
+//! topic only when its branch obeys those rules, so git takes the name of
+//! the branch.
 //!
 //! A topic holds 1 to 64 bytes. Each byte is an ASCII letter, a digit, `-`,
 //! `_`, `.` or `/`. A `.` or a `/` is never first, never last and never
 //! next to another `.` or `/`. No part ends with `.lock` in any case. So no
 //! part is empty, starts with `.` or ends with `.`, and no topic holds `..`.
 //!
-//! `formal/verus/src/branch_topic.rs` proves that the kernel is exactly that
-//! reading, and that each of these git rules holds. Each body between the
-//! mirror markers matches the proof.
+//! The kernel is stricter than git. It also refuses `a./b`, `x.LOCK` and
+//! bytes that are not ASCII. These rules are short, and the same on a file
+//! system that folds case.
+//!
+//! `formal/verus/src/branch_topic.rs` proves that the kernel obeys these
+//! rules, and only these rules. Each body between the mirror markers
+//! matches the proof.
 
 /// The longest topic, in bytes.
 pub const MAX_TOPIC: usize = 64;
@@ -24,7 +28,7 @@ const fn is_mark(b: u8) -> bool {
     // mirror-end is_mark
 }
 
-/// Whether `b` may appear in a topic.
+/// Whether a topic can hold `b`.
 const fn is_topic_byte(b: u8) -> bool {
     // mirror-begin is_topic_byte
     (48 <= b && b <= 57)
@@ -120,12 +124,10 @@ mod tests {
             ".x",
             "x.",
             "a/.b",
-            "a./b",
             "..",
             "a..b",
             ".lock",
             "x.lock",
-            "x.LoCk",
             "a.lock/b",
             "a b",
             "a~b",
@@ -134,9 +136,16 @@ mod tests {
             "a@{b",
             "a\\b",
             "a*b",
-            "é",
             &"a".repeat(MAX_TOPIC + 1),
         ] {
+            assert!(!is_topic(topic), "{topic:?}");
+        }
+    }
+
+    #[test]
+    fn a_topic_is_stricter_than_git() {
+        // git takes each of these names. The kernel does not.
+        for topic in ["a./b", "x.LoCk", "é"] {
             assert!(!is_topic(topic), "{topic:?}");
         }
     }

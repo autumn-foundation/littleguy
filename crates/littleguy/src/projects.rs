@@ -266,9 +266,9 @@ fn topic_of(input: &Value) -> Result<Option<&str>, AgentError> {
         None => Ok(None),
         Some(topic) if is_topic(topic) => Ok(Some(topic)),
         Some(topic) => Err(refuse(format!(
-            "`{topic}` is not a topic: letters, digits, `-`, `_`, `.` and `/`, {MAX_TOPIC} \
-             characters at most. A `.` or `/` is not first, not last and not next to a `.` or \
-             `/`. No part ends with `.lock`"
+            "`{topic}` is not a topic. Use only ASCII letters, digits, `-`, `_`, `.` and `/`, \
+             {MAX_TOPIC} characters at most. Do not put a `.` or `/` first, last or next to a \
+             `.` or `/`. No part between `/` can end with `.lock`, in any case."
         ))),
     }
 }
@@ -629,7 +629,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
                 let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
-                let message = text(&input, "message")?.trim().to_owned();
+                let message = clean_message(text(&input, "message")?);
                 if message.is_empty() {
                     return Err(refuse("`message` is the commit message"));
                 }
@@ -707,28 +707,54 @@ async fn push_branch(
         ));
     }
     let branch = projects.branch(topic);
-    let head = commit_and_push(&git, &branch, message).await?;
+    let (head, committed) = commit_and_push(&git, &branch, message).await?;
     let stat = git
         .ok(&["diff", "--stat", fork, &head], false)
         .await
         .unwrap_or_default();
-    Ok(json!({
+    let mut answer = json!({
         "branch": branch,
         "commit": head,
         "files": names,
         "stat": cut(&stat, MAX_DIFF_CHARS),
         "next": "open a draft PR with open_pr, or push more commits to the same topic",
-    }))
+    });
+    if !committed {
+        answer["note"] = json!(
+            "the checkout has no new change, so the push sent HEAD as it is and did not use \
+             `message`"
+        );
+    }
+    Ok(answer)
+}
+
+/// `message` as `git commit` keeps it: no space at the end of a line, no
+/// blank line first or last, and no two blank lines next to each other.
+fn clean_message(message: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in message.lines().map(str::trim_end) {
+        if !line.is_empty() || lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 /// Commits the staged changes with `message` and pushes the result to
-/// `branch`, and returns the pushed commit. With nothing staged, it pushes
-/// HEAD as it is.
+/// `branch`. With nothing staged, it pushes HEAD as it is. It returns the
+/// pushed commit, and whether it made a new commit.
 ///
-/// The new commit stays off HEAD until the push lands (issue 214). So a
-/// failed push leaves no commit, and the next call commits its own
+/// HEAD moves to the new commit only after the push succeeds (issue 214).
+/// So a failed push adds no commit to HEAD, and the next call uses its own
 /// message.
-async fn commit_and_push(git: &Git, branch: &str, message: &str) -> Result<String, AgentError> {
+async fn commit_and_push(
+    git: &Git,
+    branch: &str,
+    message: &str,
+) -> Result<(String, bool), AgentError> {
     let staged = !git
         .run(&["diff", "--cached", "--quiet"], false)
         .await
@@ -758,14 +784,12 @@ async fn commit_and_push(git: &Git, branch: &str, message: &str) -> Result<Strin
         .await
     {
         git.run(&["reset", "-q"], false).await.ok();
+        // A push that timed out can still land, so the text does not say
+        // that the remote is unchanged.
         return Err(refuse(format!(
-            "{why}\nThe push failed, so nothing was committed. The changes stay in the checkout"
+            "{why}\nThe push did not succeed, so HEAD did not move. The changes stay in the \
+             checkout. A push to the same topic replaces the branch"
         )));
-    }
-    if staged {
-        git.ok(&["update-ref", "HEAD", &head, old], false)
-            .await
-            .map_err(refuse)?;
     }
     git.ok(
         &[
@@ -777,7 +801,17 @@ async fn commit_and_push(git: &Git, branch: &str, message: &str) -> Result<Strin
     )
     .await
     .map_err(refuse)?;
-    Ok(head)
+    if staged {
+        // The old value guards against a move of HEAD during the push.
+        git.ok(&["update-ref", "HEAD", &head, old], false)
+            .await
+            .map_err(|why| {
+                refuse(format!(
+                    "{branch} holds {head} now, but HEAD moved during the push, so it stays: {why}"
+                ))
+            })?;
+    }
+    Ok((head, staged))
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.

@@ -273,7 +273,8 @@ impl Kit {
         use std::sync::atomic::Ordering;
         let stored = stores.person_mark()?;
         let held = &self.wake_links.last_person_ms;
-        // The wakes keep the wall clock, so the mark does too.
+        // The wake tool dates each wake by the wall clock, so the start
+        // does too.
         let start = littleguy_core::wake_chain::chain_start(
             stored,
             held.load(Ordering::SeqCst),

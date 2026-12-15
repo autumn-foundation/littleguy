@@ -2878,9 +2878,10 @@ impl Daemon {
         Ok(None)
     }
 
-    /// Starts a new chain of wakes: a person wrote. `memory.db` keeps the
-    /// mark, so a restart keeps the chain (#131). A failed write keeps the
-    /// mark for this start only, and the message still runs.
+    /// A person wrote, so a new chain of wakes starts. `memory.db` keeps
+    /// the mark when it is open, so a restart keeps the chain (#131). When
+    /// the write fails, the daemon holds the mark until it stops, and the
+    /// message still runs.
     #[cfg(feature = "followups")]
     fn mark_person(&self) {
         let now = (self.clock)().as_millisecond();
@@ -2888,15 +2889,10 @@ impl Daemon {
             .wake_links
             .last_person_ms
             .store(now, std::sync::atomic::Ordering::SeqCst);
-        let stores = self
-            .kit
-            .stores
-            .as_ref()
-            .filter(|_| self.kit.config.tools.plans);
-        if let Some(stores) = stores
+        if let Some(stores) = &self.kit.stores
             && let Err(error) = stores.mark_person(now)
         {
-            tracing::warn!(%error, "the start of a wake chain is not stored");
+            tracing::warn!(%error, "the store did not keep the start of a wake chain");
         }
     }
 
@@ -8939,12 +8935,13 @@ mod tests {
         };
 
         // After a restart, the chain counts from the last owner message.
+        // A tick books the next wake as the wake tool does. An owner
+        // message here would start a new chain, so the test books directly.
         let daemon = open(&clock);
-        let links = &daemon.kit.wake_links;
-        let since = links.last_person_ms.load(Ordering::SeqCst);
+        let since = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);
         assert_eq!(since, marked, "a restart keeps the chain");
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-        let now = Timestamp::now().as_millisecond() + 5;
+        let now = Timestamp::now().as_millisecond();
         stores
             .add_wake("tick", now + 5 * 60_000, "check CI", now, since)
             .unwrap();

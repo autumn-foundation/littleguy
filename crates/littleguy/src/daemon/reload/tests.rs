@@ -385,6 +385,53 @@ mod camel {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reload_places_the_folders_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "owner = \"mark\"").unwrap();
+    let config = Config::load(&file).unwrap();
+    let open = |home: Option<PathBuf>| {
+        Daemon::open(
+            &dir.path().join(format!("lg-{}.db", home.is_some())),
+            &config,
+            Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_home(home)
+        .with_config_file(file.clone())
+    };
+    let mut daemon = open(Some(PathBuf::from("/home/mark")));
+    std::fs::write(
+        &file,
+        "owner = \"mark\"\n[skills]\ndir = \"~/notes/skills\"",
+    )
+    .unwrap();
+    daemon.reload_file().unwrap();
+    assert_eq!(
+        daemon.config().skills.dir,
+        Some(PathBuf::from("/home/mark/notes/skills"))
+    );
+    std::fs::write(&file, "owner = \"mark\"\n[skills]\ndir = \"skills\"").unwrap();
+    daemon.reload_file().unwrap();
+    assert_eq!(daemon.config().skills.dir, Some(dir.path().join("skills")));
+    // With no HOME, a reload to `~` fails, and the old config runs on.
+    let mut homeless = open(None);
+    std::fs::write(
+        &file,
+        "owner = \"mark\"\n[skills]\ndir = \"~/notes/skills\"",
+    )
+    .unwrap();
+    let error = homeless.reload_file().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("[skills] dir starts with `~`"),
+        "{error:#}"
+    );
+    assert_eq!(homeless.config().skills.dir, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reload_keeps_the_durability_that_runs_until_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("lg.toml");

@@ -568,6 +568,7 @@ fn a_draft_whose_filled_body_would_not_fit_lands_as_drafted() {
                     variant_of: "",
                     proposed_name: "",
                     merge_of: "",
+                    scope: "",
                 },
                 1,
             )

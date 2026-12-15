@@ -35,6 +35,11 @@ pub const MAX_OWN_CASES: usize = skill_gate::MAX_CASES;
 /// the held-out set: the agent did not write them for this edit.
 pub const MAX_KEPT_CASES: usize = 10;
 
+/// The most kept cases that a comparison of the skill modes runs. Each
+/// case costs a trial per arm per round, so the bound keeps one
+/// comparison inside a day of trials.
+pub const MAX_COMPARED_CASES: usize = 30;
+
 /// What one case says of an edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {

@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 A metaskill writes the skill: one owner-editable guide in six sections

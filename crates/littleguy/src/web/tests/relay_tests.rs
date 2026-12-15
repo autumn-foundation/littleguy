@@ -233,3 +233,78 @@ async fn without_a_relay_the_relay_hooks_do_not_serve() {
     .await
     .assert_status(404);
 }
+
+/// Posts the raw `body` to `path`, with `token` in the hook header if
+/// there is one.
+async fn post_raw(rig: &Rig, path: &str, token: Option<&str>, body: &str) -> TestResponse {
+    let mut request = rig
+        .client
+        .post(path)
+        .header("Content-Type", "application/json");
+    if let Some(token) = token {
+        request = request.header("X-Lg-Hook-Token", token);
+    }
+    request.body(body.to_owned()).send().await
+}
+
+/// Bodies that are not a relayed call.
+const BAD_BODIES: [&str; 3] = ["{}", "invalid-json", r#"{"owner":"mark"}"#];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_hook_checks_the_token_before_it_reads_the_body() {
+    // Issue 389.
+    let (rig, fake) = relay_rig().await;
+    for path in [MESSAGE, PRESS] {
+        for body in BAD_BODIES {
+            for token in [None, Some("wrong"), Some(TOKEN)] {
+                let answer = post_raw(&rig, path, token, body).await;
+                answer.assert_status(401);
+                assert!(
+                    !answer.text().contains("not a relayed"),
+                    "{path} {body}: {}",
+                    answer.text()
+                );
+            }
+            // With the token, a bad body still answers 400.
+            post_raw(&rig, path, Some(OWNER_TOKEN), body)
+                .await
+                .assert_status(400);
+        }
+    }
+    assert_eq!(fake.sent().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_hook_that_does_not_serve_does_not_read_the_body() {
+    // Hooks but no owner hook: 404 for each body, with or without a token.
+    let mut no_owner_hook = config(false);
+    no_owner_hook.hooks = Some(HooksConfig {
+        bind: "0.0.0.0:0".parse().unwrap(),
+        ..HooksConfig::default()
+    });
+    let bare = rig(&no_owner_hook).await;
+    for path in [MESSAGE, PRESS] {
+        for body in BAD_BODIES {
+            post_raw(&bare, path, None, body).await.assert_status(404);
+            post_raw(&bare, path, Some(OWNER_TOKEN), body)
+                .await
+                .assert_status(404);
+        }
+    }
+    // An owner hook but no relay: 401 without the token, 404 with it.
+    let mut config = config(false);
+    config.hooks = Some(HooksConfig {
+        bind: "0.0.0.0:0".parse().unwrap(),
+        owner_token_env: Some(String::from("O")),
+        ..HooksConfig::default()
+    });
+    let hooked = rig(&config).await;
+    for path in [MESSAGE, PRESS] {
+        for body in BAD_BODIES {
+            post_raw(&hooked, path, None, body).await.assert_status(401);
+            post_raw(&hooked, path, Some(OWNER_TOKEN), body)
+                .await
+                .assert_status(404);
+        }
+    }
+}

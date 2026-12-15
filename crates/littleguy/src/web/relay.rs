@@ -9,6 +9,9 @@
 //! - `POST /hooks/relay/press` decides one button press, and answers with
 //!   the text that zerg shows.
 //!
+//! Each route checks the owner hook token before it reads the body. A
+//! caller without the token gets 401 and no detail about the body.
+//!
 //! The routes route nothing themselves. The daemon checks the sender as
 //! it checks a native Discord or Slack sender: pairing, `allowed` and the
 //! approver all hold.
@@ -19,6 +22,7 @@ use autumn_web::reexports::axum::http::{HeaderMap, StatusCode};
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use littleguy_channels::{DmMessage, Service};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::Web;
@@ -75,29 +79,78 @@ pub struct PressCall {
 /// shorter. The bound keeps a broken caller from filling the store.
 const MAX_FIELD: usize = 64 * 1024;
 
-/// The inbox of `state` for a call with `headers` and `owner`, or the
-/// answer that refuses it.
-fn admitted(
+/// A relayed call. It names the owner of the host.
+trait Relayed: DeserializeOwned {
+    /// The name of the call in a 400 answer.
+    const NAME: &'static str;
+    /// The owner that the call names.
+    fn owner(&self) -> &str;
+}
+
+impl Relayed for MessageCall {
+    const NAME: &'static str = "message";
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
+impl Relayed for PressCall {
+    const NAME: &'static str = "press";
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+}
+
+/// The answer that refuses a call with `status` and `text`.
+fn refused(status: StatusCode, text: &'static str) -> Response {
+    (status, text).into_response()
+}
+
+/// The inbox of `state` and the call in `body`, or the answer that
+/// refuses the call.
+///
+/// The token check comes before the parse. Thus a caller without the
+/// token gets no detail about the body (issue 389).
+fn admitted<T: Relayed>(
     state: &AppState,
     headers: &HeaderMap,
-    owner: &str,
-) -> Result<RelayInbox, (StatusCode, &'static str)> {
+    body: &str,
+) -> Result<(RelayInbox, T), Response> {
     let Some(web) = state.extension::<Web>() else {
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "the app is starting\n"));
+        return Err(refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the app is starting\n",
+        ));
     };
     let Some(token) = web.owner_hook.as_ref() else {
-        return Err((StatusCode::NOT_FOUND, "the owner hook does not serve\n"));
+        return Err(refused(
+            StatusCode::NOT_FOUND,
+            "the owner hook does not serve\n",
+        ));
     };
     if !token.admits(headers) {
-        return Err((StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n"));
+        return Err(refused(
+            StatusCode::UNAUTHORIZED,
+            "a hook needs its bearer token\n",
+        ));
     }
     let Some(relay) = web.relay.as_ref() else {
-        return Err((StatusCode::NOT_FOUND, "chat does not run through a relay\n"));
+        return Err(refused(
+            StatusCode::NOT_FOUND,
+            "chat does not run through a relay\n",
+        ));
     };
-    if relay.owner != owner {
-        return Err((StatusCode::NOT_FOUND, "no relayed chat for this owner\n"));
+    let call: T = serde_json::from_str(body).map_err(|error| {
+        let text = format!("not a relayed {}: {error}\n", T::NAME);
+        (StatusCode::BAD_REQUEST, text).into_response()
+    })?;
+    if relay.owner != call.owner() {
+        return Err(refused(
+            StatusCode::NOT_FOUND,
+            "no relayed chat for this owner\n",
+        ));
     }
-    Ok(relay.inbox.clone())
+    Ok((relay.inbox.clone(), call))
 }
 
 /// The answer to a call that names no chat service.
@@ -113,19 +166,9 @@ fn bounded(texts: &[&str]) -> bool {
 /// Runs one relayed message, and answers once its reply went out.
 #[post("/hooks/relay/message")]
 async fn message(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let call: MessageCall = match serde_json::from_str(&body) {
-        Ok(call) => call,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("not a relayed message: {error}\n"),
-            )
-                .into_response();
-        }
-    };
-    let inbox = match admitted(&state, &headers, &call.owner) {
-        Ok(inbox) => inbox,
-        Err(refused) => return refused.into_response(),
+    let (inbox, call) = match admitted::<MessageCall>(&state, &headers, &body) {
+        Ok(admitted) => admitted,
+        Err(refused) => return refused,
     };
     let Some(service) = Service::from_name(&call.service) else {
         return no_service();
@@ -165,19 +208,9 @@ async fn message(State(state): State<AppState>, headers: HeaderMap, body: String
 /// Decides one relayed button press, and answers what zerg shows.
 #[post("/hooks/relay/press")]
 async fn press(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let call: PressCall = match serde_json::from_str(&body) {
-        Ok(call) => call,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("not a relayed press: {error}\n"),
-            )
-                .into_response();
-        }
-    };
-    let inbox = match admitted(&state, &headers, &call.owner) {
-        Ok(inbox) => inbox,
-        Err(refused) => return refused.into_response(),
+    let (inbox, call) = match admitted::<PressCall>(&state, &headers, &body) {
+        Ok(admitted) => admitted,
+        Err(refused) => return refused,
     };
     let Some(service) = Service::from_name(&call.service) else {
         return no_service();

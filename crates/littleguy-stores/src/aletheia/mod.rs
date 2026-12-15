@@ -116,10 +116,10 @@ pub enum OpenError {
     Locked(PathBuf),
     /// The lock file does not open.
     #[error("the lock file of the memory directory does not open: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The database does not open.
     #[error("the memory directory does not open: {0}")]
-    Db(#[from] AletheiaDbError),
+    Db(AletheiaDbError),
     /// The directory holds vectors of other dimensions. [`open`](AletheiaStores::open)
     /// moves the directory to the new length on this error, so it reaches a
     /// caller only when the moved directory still holds the old length.
@@ -134,12 +134,26 @@ pub enum OpenError {
         configured: u32,
     },
     /// A store call failed while the store opened.
-    #[error("{0}")]
+    #[error(transparent)]
     Agent(#[from] AgentError),
     /// The move to an embedder of other dimensions stopped (ADR
     /// memory-moves-to-new-embeddings).
-    #[error("{0}")]
+    #[error(transparent)]
     Move(#[from] reembed::MoveError),
+}
+
+// The messages of `Io` and `Db` print the cause, so the cause is no
+// source. A `{:#}` chain then prints it once (issue 130).
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<AletheiaDbError> for OpenError {
+    fn from(error: AletheiaDbError) -> Self {
+        Self::Db(error)
+    }
 }
 
 /// The memory and the episode log of littleguy in AletheiaDB.

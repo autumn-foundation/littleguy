@@ -365,7 +365,14 @@ pub enum Line {
 /// Why a line does not read.
 #[derive(Debug, thiserror::Error)]
 #[error("the line of the assistant is not valid: {0}")]
-pub struct WireError(#[from] serde_json::Error);
+pub struct WireError(serde_json::Error);
+
+// The message prints the cause, so the cause is no source (issue 130).
+impl From<serde_json::Error> for WireError {
+    fn from(error: serde_json::Error) -> Self {
+        Self(error)
+    }
+}
 
 impl Line {
     /// Reads one line of a stream.

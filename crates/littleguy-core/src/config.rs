@@ -379,12 +379,12 @@ pub const DEFAULT_MASK_OVER: u32 = 1000;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file did not read.
-    #[error("cannot read {path}: {source}")]
+    #[error("cannot read {path}: {error}")]
     Read {
         /// The path of the file.
         path: String,
-        /// The read error.
-        source: std::io::Error,
+        /// The read error. The message prints it, so it is no source.
+        error: std::io::Error,
     },
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
@@ -394,10 +394,10 @@ pub enum ConfigError {
     BatchWait(u32),
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(toml::de::Error),
     /// An id in the config is not valid.
     #[error("the config holds a bad id: {0}")]
-    Id(#[from] IdError),
+    Id(IdError),
     /// The window is zero.
     #[error("window must be at least 1")]
     Window,
@@ -664,6 +664,20 @@ pub enum ConfigError {
         /// What is wrong.
         why: String,
     },
+}
+
+// The messages of `Parse` and `Id` print the cause, so the cause is no
+// source. A `{:#}` chain then prints it once (issue 130).
+impl From<toml::de::Error> for ConfigError {
+    fn from(error: toml::de::Error) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl From<IdError> for ConfigError {
+    fn from(error: IdError) -> Self {
+        Self::Id(error)
+    }
 }
 
 /// A San Mateo setting is not valid.
@@ -5018,9 +5032,9 @@ impl Config {
     ///
     /// Returns an error when the file does not read or does not parse.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error,
         })?;
         Self::parse(&text)
     }

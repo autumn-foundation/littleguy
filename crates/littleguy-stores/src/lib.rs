@@ -654,13 +654,21 @@ CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 pub enum StoreError {
     /// SQLite failed.
     #[error("the memory store failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     /// The file holds a newer schema than this build knows.
     #[error("the memory store has schema {found}, and this build knows {SCHEMA_VERSION} only")]
     Schema {
         /// The version in the file.
         found: i64,
     },
+}
+
+// The message prints the cause, so the cause is no source. A `{:#}` chain
+// then prints it once (issue 130).
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
 }
 
 /// The tables of the stores, in the order an import copies them.

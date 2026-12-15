@@ -167,13 +167,13 @@ pub struct Journal {
 pub enum MoveError {
     /// A file operation failed.
     #[error("the memory move failed on disk: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The copy does not open or write.
     #[error("the copy of the memory failed: {0}")]
-    Db(#[from] AletheiaDbError),
+    Db(AletheiaDbError),
     /// The journal does not decode.
     #[error("the journal of the memory move does not decode: {0}")]
-    Journal(#[from] serde_json::Error),
+    Journal(serde_json::Error),
     /// The copy failed its check.
     #[error(
         "the copy of the memory failed its check ({0}). The memory is untouched. Set \
@@ -185,6 +185,26 @@ pub enum MoveError {
         "the memory move cannot go on: {0}. Read the journal {1} and fix the directories by hand"
     )]
     Stuck(String, PathBuf),
+}
+
+// Each message prints the cause, so the cause is no source. A `{:#}` chain
+// then prints it once (issue 130).
+impl From<std::io::Error> for MoveError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<AletheiaDbError> for MoveError {
+    fn from(error: AletheiaDbError) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl From<serde_json::Error> for MoveError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Journal(error)
+    }
 }
 
 /// The journal of the directory `dir`.

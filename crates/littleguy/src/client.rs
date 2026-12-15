@@ -893,6 +893,9 @@ fn render_scripts(
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
             }
             let _ = write!(line, ": {}", code_text::text(&run.outcome));
+            if let Some(note) = run.runs_note() {
+                let _ = write!(line, ", {note}");
+            }
             line
         }));
     }
@@ -2018,6 +2021,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 4,
             at_ms: 0,
+            runs: 1,
         };
         let (text, ok) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2206,6 +2210,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 1,
         };
         let (text, _) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2220,6 +2225,39 @@ mod tests {
         );
     }
 
+    /// Issue 120: `lg scripts` says when a call ran more than its outcome
+    /// shows, as the Scripts tab does.
+    #[test]
+    fn the_run_log_says_when_a_call_ran_again() {
+        let run = |outcome: &str, runs: u32| ScriptRunEntry {
+            name: String::from("count"),
+            args: Vec::new(),
+            stdin: None,
+            outcome: outcome.to_owned(),
+            duration_ms: 0,
+            at_ms: 0,
+            runs,
+        };
+        let text = render_scripts(
+            "/s",
+            &[],
+            &[],
+            &[
+                run("exited 0", 2),
+                run("refused: changed", 1),
+                run("exited 0", 1),
+                run("refused: changed", 0),
+            ],
+        );
+        assert!(text.contains("count []: exited 0, ran 2 times\n"), "{text}");
+        assert!(
+            text.contains("count []: refused: changed, ran 1 time before\n"),
+            "{text}"
+        );
+        assert!(text.contains("count []: exited 0\n"), "{text}");
+        assert!(text.ends_with("count []: refused: changed"), "{text}");
+    }
+
     /// Issue 342: a refused run names the pattern of the model. Its escape
     /// and carriage return show as marks, as in the draft preview.
     #[test]
@@ -2231,6 +2269,7 @@ mod tests {
             outcome: String::from("refused: `w` must match `\u{1b}]0;x\u{7}\r[a-z]+`. Usage: <w>"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 0,
         };
         let text = render_scripts("/s", &[], &[], &[run]);
         assert!(

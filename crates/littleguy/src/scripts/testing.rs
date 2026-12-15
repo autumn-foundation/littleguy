@@ -1,5 +1,6 @@
 //! A sandbox backend for the tests of the saved scripts.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest::sandbox::{
@@ -13,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 pub struct EchoBackend {
     /// Each job that it ran.
     pub jobs: Mutex<Vec<SandboxJob>>,
+    /// When set, a job never ends, as in a crash during a run.
+    pub hang: AtomicBool,
 }
 
 impl SandboxBackend for EchoBackend {
@@ -41,6 +44,9 @@ impl SandboxBackend for EchoBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(job);
+        if self.hang.load(Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
         Box::pin(std::future::ready(Ok(SandboxOutcome {
             status: RunStatus::Exited { code: 0 },
             stdout_bytes: stdout.len() as u64,

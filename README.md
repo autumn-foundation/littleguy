@@ -1747,7 +1747,11 @@ News that littleguy sends on its own puts a badge on **Chat** and a
 `(n)` prefix on the tab title. Opening the chat clears both. While the
 chat is open, it polls each minute and adds each new turn to the thread.
 A hidden tab, or a window without the focus, keeps the badge until you
-look. **Notify me of news** asks
+look. News that leaves the window of the conversation before you look
+waits too. The chat shows it at the end, labelled "littleguy, on its
+own, earlier"
+([ADR: news outlives the window](docs/adr/news-outlives-the-window.md)).
+**Notify me of news** asks
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the

@@ -397,6 +397,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
+        Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
@@ -1332,6 +1333,23 @@ fn render_workspace(files: &[WorkspaceEntry]) -> String {
         .join("\n")
 }
 
+/// The chat thread, then each kept news turn that left the window.
+fn render_thread(turns: &[Turn], earlier: &[crate::protocol::KeptNews]) -> String {
+    if earlier.is_empty() {
+        return render_history(turns);
+    }
+    turns
+        .iter()
+        .map(|turn| render_history(std::slice::from_ref(turn)))
+        .chain(
+            earlier
+                .iter()
+                .map(|row| format!("littleguy (on its own, earlier): {}", row.text)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// One block per turn, oldest first.
 fn render_history(turns: &[Turn]) -> String {
     if turns.is_empty() {
@@ -1547,6 +1565,36 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_thread_ends_with_the_news_that_left_the_window() {
+        let earlier = vec![crate::protocol::KeptNews {
+            id: 1,
+            anchor: crate::protocol::SeenMark::default(),
+            text: String::from("The build broke."),
+        }];
+        let turns = vec![Turn {
+            from: Speaker::Person,
+            text: String::from("hi"),
+        }];
+        let (text, ok) = render(&Response::Thread {
+            turns,
+            earlier: earlier.clone(),
+            kept: 1,
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "you: hi\n\nlittleguy (on its own, earlier): The build broke."
+        );
+        // A new conversation has no turns, but the news still shows.
+        let (text, _) = render(&Response::Thread {
+            turns: Vec::new(),
+            earlier,
+            kept: 1,
+        });
+        assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
 
     #[test]
     fn the_listing_ends_with_the_metaskill_and_its_version() {

@@ -44,10 +44,34 @@ fn poll_url(page: &TestResponse, hidden: bool) -> String {
     // Each value is a string, so a print keeps all of its 64 bits in JS.
     let turns = vals["turns"].as_str().unwrap();
     let tail = vals["tail"].as_str().unwrap();
+    let kept = vals["kept"].as_str().unwrap();
     format!(
-        "/chat/news?turns={turns}&tail={tail}&hidden={}",
+        "/chat/news?turns={turns}&tail={tail}&kept={kept}&hidden={}",
         u8::from(hidden)
     )
+}
+
+/// A config whose window keeps four messages.
+fn small_window() -> Config {
+    let mut config = config(false);
+    config.window = 4;
+    config
+}
+
+/// Sends three notes as the owner on another channel. The news before
+/// them leaves a window of four messages.
+async fn push_out(rig: &Rig, id: &str) {
+    for n in 0..3 {
+        let answer = rig
+            .handle
+            .ask(Request::Chat {
+                message_id: format!("{id}-{n}"),
+                text: format!("note {n}"),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(answer, Response::Reply { .. }));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -132,7 +156,7 @@ async fn the_chat_offers_a_notification_and_the_poll_needs_the_owner() {
         .await
         .assert_status(401);
     rig.client
-        .get("/chat/news?turns=0&tail=&hidden=0")
+        .get("/chat/news?turns=0&tail=&kept=0&hidden=0")
         .send()
         .await
         .assert_status(401);
@@ -146,11 +170,13 @@ async fn the_chat_offers_a_notification_and_the_poll_needs_the_owner() {
     ] {
         rig.client.get(bad).send().await.assert_status(400);
     }
-    rig.client
-        .get("/chat/news?turns=0&tail=&hidden=0")
-        .send()
-        .await
-        .assert_status(200);
+    // A page from before the kept news sends no `kept`. Its poll still works.
+    for good in [
+        "/chat/news?turns=0&tail=&kept=0&hidden=0",
+        "/chat/news?turns=0&tail=&hidden=0",
+    ] {
+        rig.client.get(good).send().await.assert_status(200);
+    }
     let chat = rig.client.get("/").send().await;
     // The chat script shows the button only where the browser can notify.
     chat.assert_selector("button#notify[hidden]");
@@ -164,7 +190,10 @@ async fn a_new_conversation_starts_the_poll_over() {
     let token = sign_in(&rig).await;
     chat_on(&rig, &token, "hi").await;
     let chat = rig.client.get("/").send().await;
-    assert_ne!(poll_url(&chat, false), "/chat/news?turns=0&tail=&hidden=0");
+    assert_ne!(
+        poll_url(&chat, false),
+        "/chat/news?turns=0&tail=&kept=0&hidden=0"
+    );
 
     // The thread starts over, and so does the mark of the poller.
     let cleared = rig
@@ -177,7 +206,7 @@ async fn a_new_conversation_starts_the_poll_over() {
     cleared.assert_attr("#news", "hx-swap-oob", "true");
     assert_eq!(
         poll_url(&cleared, false),
-        "/chat/news?turns=0&tail=&hidden=0"
+        "/chat/news?turns=0&tail=&kept=0&hidden=0"
     );
 
     // News after the new start shows once, and nothing older comes back.
@@ -185,6 +214,51 @@ async fn a_new_conversation_starts_the_poll_over() {
     let polled = rig.client.get(&poll_url(&cleared, false)).send().await;
     polled.assert_selector_count("div.news .msg", 1);
     polled.assert_selector_count(".unprompted", 1);
+}
+
+/// News that left the window before the owner looked still counts. The
+/// chat shows it once (issue 160).
+#[tokio::test(flavor = "multi_thread")]
+async fn news_that_left_the_window_waits_in_the_chat() {
+    let rig = rig(&small_window()).await;
+    sign_in(&rig).await;
+    news(&rig, "n-1").await;
+    push_out(&rig, "w").await;
+    let page = rig.client.get("/workspace").send().await;
+    assert_eq!(badge(&page), "1");
+
+    // The chat shows the news as earlier news, and marks it seen.
+    let chat = rig.client.get("/").send().await;
+    chat.assert_selector_count("#thread .earlier", 1);
+    chat.assert_text_contains("#thread .earlier", "any news");
+    chat.assert_text_contains("#thread .earlier", "littleguy, on its own, earlier");
+    assert_eq!(badge(&chat), "0");
+    assert_eq!(badge(&rig.client.get("/workspace").send().await), "0");
+    // The owner saw it, so it does not come back.
+    let again = rig.client.get("/").send().await;
+    again.assert_selector_count("#thread .earlier", 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_poll_appends_news_that_left_the_window_once() {
+    let rig = rig(&small_window()).await;
+    sign_in(&rig).await;
+    let chat = rig.client.get("/").send().await;
+
+    // News comes and leaves the window while the tab is hidden.
+    news(&rig, "n-1").await;
+    push_out(&rig, "w").await;
+    let hidden = rig.client.get(&poll_url(&chat, true)).send().await;
+    hidden.assert_status(200);
+    hidden.assert_selector_count("div.news .earlier", 1);
+    hidden.assert_text_contains("div.news .earlier", "any news");
+    assert_eq!(badge(&hidden), "1");
+
+    // The next poll appends it no more, and marks it seen.
+    let shown = rig.client.get(&poll_url(&hidden, false)).send().await;
+    shown.assert_selector_count(".earlier", 0);
+    assert_eq!(badge(&shown), "0");
+    assert_eq!(badge(&rig.client.get("/workspace").send().await), "0");
 }
 
 /// Sends `text` as the owner from the chat page, and waits for its answer.

@@ -307,3 +307,22 @@ async fn a_commit_of_another_connection_lists_again() {
     assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
     assert_eq!(daemon.idle_lists, lists + 1, "a commit lists again");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_drops_the_kept_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    assert!(daemon.listed.is_some(), "an idle tick keeps its list");
+    // A reload can name another assistant, so the list may name the wrong
+    // run.
+    let mut next = config();
+    next.memory.memory_chars += 1;
+    daemon.reload(next).unwrap();
+    assert!(daemon.listed.is_none(), "a reload drops the kept list");
+    let lists = daemon.idle_lists;
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    assert_eq!(daemon.idle_lists, lists + 1, "the next check lists again");
+}

@@ -1322,6 +1322,9 @@ pub struct Daemon {
     /// The wait that the last idle drive ended in, while no connection
     /// committed since.
     quiet: Option<Quiet>,
+    /// The runs that the last idle check listed. No commit means no run
+    /// started or ended, so the next check reuses them.
+    listed: Option<Listed>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
@@ -1552,6 +1555,7 @@ impl Daemon {
             finish: one_shot::Finish::Ticker,
             commits,
             quiet: None,
+            listed: None,
             #[cfg(test)]
             idle_drives: 0,
             #[cfg(test)]
@@ -3361,14 +3365,49 @@ impl Daemon {
     /// when another run is running, or when a wake is due: a schedule
     /// slot, a timer, a retry or a deadline.
     ///
+    /// Only a commit starts or ends a run. So the check keeps its list with
+    /// the commit count, and lists again only after a commit (ADR
+    /// `a-quiet-tick-replays-nothing`). The wakes depend on the clock, so
+    /// the check reads them each time.
+    ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read its runs or its wakes.
     fn poll_plan(&mut self) -> Result<Poll> {
-        #[cfg(test)]
-        {
-            self.idle_lists += 1;
+        // The count comes before the list. A commit after it moves the
+        // count, so the next check lists again.
+        let count = self.commit_count();
+        let kept = self
+            .listed
+            .filter(|listed| !littleguy_core::quiet::relists(listed.count, count));
+        let listed = if let Some(listed) = kept {
+            listed
+        } else {
+            #[cfg(test)]
+            {
+                self.idle_lists += 1;
+            }
+            let listed = self.list_runs(count)?;
+            self.listed = Some(listed);
+            listed
+        };
+        if listed.others {
+            return Ok(Poll::Needed);
         }
+        let now = (self.clock)().as_millisecond();
+        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+            return Ok(Poll::Needed);
+        }
+        Ok(Poll::Idle(listed.run))
+    }
+
+    /// Lists the running runs for the idle check, with the commit count
+    /// `count` that the caller read before the list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its runs.
+    fn list_runs(&self, count: Option<i64>) -> Result<Listed> {
         let running = autumn_harvest_sqlite::ExecutionFilter::new()
             .state("RUNNING")
             .limit(2);
@@ -3380,19 +3419,14 @@ impl Daemon {
                     != Some(autumn_harvest_agent::AGENT_WORKFLOW_NAME)
                     || run.workflow_id.value().map(String::as_str) != Some(assistant)
             });
-        if others {
-            return Ok(Poll::Needed);
-        }
-        let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
-            return Ok(Poll::Needed);
-        }
         // Every run in the list is the assistant. The list reads the newest
         // run first, as `sqlite::current_run` does, so the first is the run
         // that a drive would find.
-        Ok(Poll::Idle(page.executions.iter().find_map(
-            autumn_harvest_sqlite::ExecutionSummary::execution_id,
-        )))
+        let run = page
+            .executions
+            .iter()
+            .find_map(autumn_harvest_sqlite::ExecutionSummary::execution_id);
+        Ok(Listed { count, others, run })
     }
 
     /// Drives the run `run` of an idle tick until it blocks, unless the
@@ -3533,6 +3567,18 @@ enum Poll {
     Needed,
     /// Only the assistant runs, if anything: its run, as the check found it.
     Idle(Option<ExecutionId>),
+}
+
+/// The runs that an idle check listed, kept with the commit count of the
+/// runtime database before the list (ADR `a-quiet-tick-replays-nothing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+    /// The commit count before the list, or `None` when the read failed.
+    count: Option<i64>,
+    /// Whether a run other than the assistant runs.
+    others: bool,
+    /// The run of the assistant, when only the assistant runs.
+    run: Option<ExecutionId>,
 }
 
 /// The wait that an idle drive ended in, kept with the commit count of the

@@ -47,12 +47,31 @@ drive, and the next idle tick reuses it, under these rules:
 proves them: a commit, a due wake, another run or an outcome that is not a
 wait always leads to a drive.
 
+### The idle check lists the runs once (2026-12-15)
+
+The idle check (`Daemon::poll_plan`) lists the running runs to see
+whether only the assistant runs. Callgrind on the same workload counted
+0.62M instructions for each idle second after the rule above, and that
+list was 0.18M of it (29%). Only a commit starts or ends a run. So:
+
+- The check reads the commit count first, then lists, and keeps the list
+  with that count. A commit after the read moves the count, so the next
+  check lists again.
+- The next check reuses the kept list only when both counts are known
+  and equal (`littleguy-core::quiet::relists`, proved in
+  `formal/verus/src/quiet.rs`). A count that fails leads to a list.
+- The wakes depend on the clock, so the check reads them each tick.
+- A reload can name another assistant, so it drops the kept list.
+
 ## Consequences
 
 - An idle second costs 0.74M instructions, down from 5.84M (-87.4%), at
   45 messages. The work of a message does not change.
-- Each idle tick reads `data_version` once and the wakes once more. Each
+- Each idle tick reads `data_version` twice and the wakes once more. Each
   drive reads `data_version` twice.
+- A quiet idle tick lists no runs. The mean tick costs 0.55M
+  instructions, down from 0.68M (-19.0%), at 45 messages and 60 idle
+  seconds.
 - A writer that changes what a waiting run would do without a commit to
   `lg.db` would go unseen. Only the registered code is such a writer
   today, and a reload drops the kept outcome.

@@ -804,8 +804,9 @@ mod tests {
 
     /// Keeps each window of `windows` in turn, as the daemon does after
     /// each op. Returns the sorted text of each finding that a recall of
-    /// `query` finds.
-    async fn findings_after(windows: &[Vec<ChatMessage>], query: &str) -> Vec<String> {
+    /// one of `queries` finds. A recall leaves out a hit with no likeness
+    /// (issue 130), so each finding needs a query of its own.
+    async fn findings_after(windows: &[Vec<ChatMessage>], queries: &[&str]) -> Vec<String> {
         let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
             .await
             .unwrap();
@@ -814,21 +815,27 @@ mod tests {
             let learned = crate::harvest::learned(window);
             stores.keep_research(&research, learned).await.unwrap();
         }
-        let recall = parse(
-            &json!({"query": query, "kind": "findings", "limit": 5}),
-            &scope(),
-        )
-        .unwrap();
-        let rows = reply(&stores.recall(&recall).await.unwrap());
-        rows["hits"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hit| hit["text"].as_str().unwrap_or_default().to_owned())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        let mut found = std::collections::BTreeSet::new();
+        for query in queries {
+            let recall = parse(
+                &json!({"query": query, "kind": "findings", "limit": 5}),
+                &scope(),
+            )
+            .unwrap();
+            let rows = reply(&stores.recall(&recall).await.unwrap());
+            found.extend(
+                rows["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit["text"].as_str().unwrap_or_default().to_owned()),
+            );
+        }
+        found.into_iter().collect()
     }
+
+    /// One query for each answer of `BOTH`.
+    const QUERIES: [&str; 2] = ["dentist Silva", "tide tables cove"];
 
     /// The answers of the two sweeps of issue #149.
     const BOTH: [&str; 2] = [
@@ -851,7 +858,7 @@ mod tests {
                 "dentist Silva on Rua Augusta",
             ))
             .collect();
-        let hits = findings_after(&[first, both], "dentist Silva").await;
+        let hits = findings_after(&[first, both], &QUERIES).await;
         assert_eq!(hits, BOTH);
     }
 
@@ -866,7 +873,7 @@ mod tests {
                 "dentist Silva on Rua Augusta",
             ))
             .collect();
-        let hits = findings_after(&[window], "tide tables cove").await;
+        let hits = findings_after(&[window], &QUERIES).await;
         assert_eq!(hits, BOTH);
     }
 

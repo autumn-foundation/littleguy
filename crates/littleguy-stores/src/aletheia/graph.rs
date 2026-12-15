@@ -71,11 +71,14 @@ pub const ENDS: &str = "ENDS";
 /// The edge from a fact to the entity that it is about.
 pub const SUBJECT: &str = "SUBJECT";
 /// The edge from a fact to each entity that it relates its subject to.
+#[cfg(feature = "entity-graph")]
 pub const OBJECT: &str = "OBJECT";
 /// The edge from an episode to an entity that its text names.
+#[cfg(feature = "entity-graph")]
 pub const MENTIONS: &str = "MENTIONS";
 /// The edge from an entity to another name of the same thing. Only the
 /// owner writes it.
+#[cfg(feature = "entity-graph")]
 pub const SAME_AS: &str = "SAME_AS";
 
 /// The property of the `Meta` node that records the edge layout of the
@@ -84,6 +87,7 @@ pub const EDGES: &str = "edges";
 
 /// The property of the `Meta` node that records that the episodes of the
 /// directory link their mentions.
+#[cfg(feature = "entity-graph")]
 pub const ENTITIES: &str = "entities";
 
 /// The property that carries the embedding of a fact, an episode or a
@@ -117,6 +121,7 @@ pub trait Reads {
     /// The current edges `label` out of the node `id`.
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
     /// The current edges `label` into the node `id`.
+    #[cfg(feature = "entity-graph")]
     fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
 }
 
@@ -138,6 +143,7 @@ impl Reads for WriteTx<'_> {
         self.outgoing(id, Some(label))
     }
 
+    #[cfg(feature = "entity-graph")]
     fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.incoming(id, Some(label))
     }
@@ -161,6 +167,7 @@ impl Reads for ReadTx<'_> {
         self.outgoing(id, Some(label))
     }
 
+    #[cfg(feature = "entity-graph")]
     fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.incoming(id, Some(label))
     }

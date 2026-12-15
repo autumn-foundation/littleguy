@@ -60,12 +60,15 @@ fn name_of(tx: &ReadTx<'_>, id: u64) -> Result<String, AletheiaDbError> {
     Ok(text(&tx.node(id)?, "name").unwrap_or_default())
 }
 
+/// The fewest facts that reach each entity, and the step that reaches it.
+type Best = HashMap<u64, (usize, Option<(u64, Step)>)>;
+
 /// Records the step to `to` at `depth` when no shorter route reaches it.
 /// A step through a fact goes to the back of the queue. A `SAME_AS` step
 /// costs no fact, so it goes to the front. The queue thus stays in depth
 /// order.
 fn offer(
-    best: &mut HashMap<u64, (usize, Option<(u64, Step)>)>,
+    best: &mut Best,
     queue: &mut VecDeque<(u64, usize)>,
     to: u64,
     depth: usize,
@@ -84,7 +87,7 @@ fn offer(
 }
 
 /// The steps from a start of the search to `end`, first step first.
-fn walk(best: &HashMap<u64, (usize, Option<(u64, Step)>)>, end: u64) -> Vec<Step> {
+fn walk(best: &Best, end: u64) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut at = end;
     while let Some((_, Some((from, step)))) = best.get(&at) {
@@ -106,7 +109,7 @@ fn search(
     starts: &[u64],
     goals: &[u64],
 ) -> Result<Option<Vec<Step>>, AletheiaDbError> {
-    let mut best: HashMap<u64, (usize, Option<(u64, Step)>)> = HashMap::new();
+    let mut best = Best::new();
     let mut queue = VecDeque::new();
     for start in starts {
         best.insert(*start, (0, None));

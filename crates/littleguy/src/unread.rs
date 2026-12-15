@@ -15,7 +15,7 @@ pub fn print(turn: &Turn) -> u64 {
         Speaker::Assistant => "assistant",
         Speaker::Unprompted => "unprompted",
     };
-    crate::fnv::fnv1a(&format!("{speaker}\n{}", turn.text))
+    littleguy_core::fnv::fnv1a(&format!("{speaker}\n{}", turn.text))
 }
 
 /// The seen mark of a page that shows `turns`: their count, and the

@@ -59,7 +59,7 @@ use littleguy_core::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::fnv::fnv1a;
+use littleguy_core::fnv::fnv1a;
 
 /// The channel id of camel routes.
 pub const CAMEL_CHANNEL: &str = "camel";

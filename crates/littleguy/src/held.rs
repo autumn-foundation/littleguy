@@ -535,7 +535,7 @@ pub fn digest(entry: &HeldEntry) -> String {
     text.push_str(entry.edit.old().unwrap_or(""));
     text.push('\n');
     text.push_str(entry.edit.text());
-    format!("{:016x}", crate::fnv::fnv1a(&text))
+    format!("{:016x}", littleguy_core::fnv::fnv1a(&text))
 }
 
 /// Keeps the held entry `id`: applies its edit to `store`, the memory store
@@ -613,7 +613,7 @@ pub async fn block_state(
                 text.push_str(line);
                 text.push('\n');
             }
-            crate::fnv::fnv1a(&text)
+            littleguy_core::fnv::fnv1a(&text)
         }))
 }
 

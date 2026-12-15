@@ -187,8 +187,9 @@ The order of the build:
   `agent:assistant/<owner>:research`. The sweep runs in the engine, so no
   tool of littleguy sees its rows. The daemon reads the transcript after
   each op, each tick, each approval and before each clear. The key of an
-  item is its tool call id and its label, so a transcript read twice
-  writes nothing new. Only the rows that the sweep accepted are kept. A
+  item is its tool call id and a digest of what it holds, so a transcript
+  read twice writes nothing new. A reused call id loses no research (ADR
+  `research-keys-hold-what-they-keep`). Only the rows that the sweep accepted are kept. A
   page keeps its URL after redirects and its first 8 000 characters. A
   finding whose source is the URL of a kept page gets a `FROM` edge to
   that page. `recall` takes the kinds `findings` and `pages`, and `connect`

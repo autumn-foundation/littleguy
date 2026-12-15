@@ -4,7 +4,13 @@
 //! op. Neither keeps what it read. So after each op the daemon reads the
 //! transcript: each answered row of a `sweep` call and the first window of
 //! each `web_fetch` call. [`AletheiaStores::keep_research`] keys each one by
-//! its tool call id, so handing the whole window over again writes nothing.
+//! its tool call id and a digest of what it holds, so handing the whole
+//! window over again writes nothing.
+//!
+//! A provider can use a call id again (issue #149). So a result does not
+//! find its call by id across the transcript. A result answers a call of
+//! the last assistant message before it, by the kernel
+//! [`littleguy_core::call_answer`].
 //!
 //! A sweep result has one paragraph for each answered item, and each one
 //! starts with `<label>: `. An answer can hold a blank line. So a paragraph
@@ -16,6 +22,7 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart, SWEEP_TOOL, SweepToolResult};
+use littleguy_core::call_answer;
 use littleguy_stores::aletheia::{AletheiaStores, Learned};
 use serde_json::Value;
 
@@ -34,38 +41,13 @@ pub fn research_scope(owner: &str) -> MemoryScope {
 /// Each finding and page in `transcript`, in call order.
 #[must_use]
 pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
-    let results: HashMap<&str, &str> = transcript
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult {
-                tool_call_id,
-                content,
-            } => Some((tool_call_id.as_str(), content.as_str())),
-            _ => None,
-        })
-        .collect();
     let mut found = Vec::new();
-    for message in transcript
-        .iter()
-        .filter(|message| message.role == ChatRole::Assistant)
-    {
-        for part in &message.content {
-            let ContentPart::ToolCall {
-                id,
-                name,
-                arguments,
-            } = part
-            else {
+    for (calls, results) in rounds(transcript) {
+        for (id, name, arguments, result) in answered_calls(&calls, &results) {
+            let Ok(result) = serde_json::from_str::<Value>(result) else {
                 continue;
             };
-            let Some(result) = results
-                .get(id.as_str())
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            else {
-                continue;
-            };
-            match name.as_str() {
+            match name {
                 FETCH_TOOL => found.extend(page(id, arguments, &result)),
                 SWEEP_TOOL => found.extend(findings(id, arguments, result)),
                 _ => {}
@@ -73,6 +55,71 @@ pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
         }
     }
     found
+}
+
+/// One tool call: its id, its name and its arguments.
+type Call<'a> = (&'a str, &'a str, &'a Value);
+
+/// One tool result: the id of its call and its text.
+type Answer<'a> = (&'a str, &'a str);
+
+/// The calls of each assistant message, with the results that follow it
+/// before the next assistant message.
+fn rounds(transcript: &[ChatMessage]) -> Vec<(Vec<Call<'_>>, Vec<Answer<'_>>)> {
+    let mut rounds: Vec<(Vec<Call<'_>>, Vec<Answer<'_>>)> = Vec::new();
+    for message in transcript {
+        if message.role == ChatRole::Assistant {
+            let calls = message
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => Some((id.as_str(), name.as_str(), arguments)),
+                    _ => None,
+                })
+                .collect();
+            rounds.push((calls, Vec::new()));
+        } else if let Some((_, results)) = rounds.last_mut() {
+            results.extend(message.content.iter().filter_map(|part| match part {
+                ContentPart::ToolResult {
+                    tool_call_id,
+                    content,
+                } => Some((tool_call_id.as_str(), content.as_str())),
+                _ => None,
+            }));
+        }
+    }
+    rounds
+}
+
+/// Each call of one round that has a result, with that result, in call
+/// order.
+fn answered_calls<'a>(
+    calls: &[Call<'a>],
+    results: &[Answer<'a>],
+) -> Vec<(&'a str, &'a str, &'a Value, &'a str)> {
+    // The kernel compares numbers. Each distinct id gets one.
+    let mut numbers: HashMap<&str, u64> = HashMap::new();
+    let mut number = |id: &'a str| {
+        let next = u64::try_from(numbers.len()).unwrap_or(u64::MAX);
+        *numbers.entry(id).or_insert(next)
+    };
+    let call_ids: Vec<u64> = calls.iter().map(|(id, ..)| number(id)).collect();
+    let result_ids: Vec<u64> = results.iter().map(|(id, _)| number(id)).collect();
+    let mut answer: Vec<Option<&str>> = vec![None; calls.len()];
+    for (at, (_, text)) in results.iter().enumerate() {
+        if let Some(k) = call_answer::answered(&call_ids, &result_ids, at) {
+            answer[k] = Some(text);
+        }
+    }
+    calls
+        .iter()
+        .zip(answer)
+        .filter_map(|(&(id, name, arguments), text)| Some((id, name, arguments, text?)))
+        .collect()
 }
 
 /// The page of a `web_fetch` call, when it read the first window.
@@ -346,6 +393,151 @@ mod tests {
             result("s1", &json!("not a sweep result")),
         ];
         assert_eq!(learned(&transcript), Vec::new());
+    }
+
+    /// A sweep call with one row, `label`, that answers `answer`.
+    fn sweep(id: &str, label: &str, answer: &str) -> [ChatMessage; 2] {
+        [
+            call(
+                id,
+                SWEEP_TOOL,
+                json!({
+                    "instruction": format!("Ask {label}."),
+                    "items": [{"label": label, "source": format!("{label}.example")}],
+                }),
+            ),
+            result(
+                id,
+                &sweep_result(&format!("{label}: {answer}"), &[(label, true)]),
+            ),
+        ]
+    }
+
+    /// The label, the instruction and the answer of each finding.
+    fn rows(found: &[Learned]) -> Vec<(String, String, String)> {
+        found
+            .iter()
+            .filter_map(|item| match item {
+                Learned::Finding {
+                    label,
+                    instruction,
+                    answer,
+                    ..
+                } => Some((label.clone(), instruction.clone(), answer.clone())),
+                Learned::Page { .. } => None,
+            })
+            .collect()
+    }
+
+    fn row(label: &str, answer: &str) -> (String, String, String) {
+        (label.into(), format!("Ask {label}."), answer.into())
+    }
+
+    /// Issue #149: a provider can use a call id again in a later round.
+    /// Each sweep keeps its own result.
+    #[test]
+    fn a_call_id_used_again_in_a_later_round_keeps_both_sweeps() {
+        let transcript: Vec<ChatMessage> = [
+            sweep("call_0", "tide", "Noon."),
+            sweep("call_0", "dentist", "Tuesday."),
+        ]
+        .concat();
+        assert_eq!(
+            rows(&learned(&transcript)),
+            [row("tide", "Noon."), row("dentist", "Tuesday.")]
+        );
+    }
+
+    /// A call with no result does not take the result of a later call
+    /// with the same id.
+    #[test]
+    fn a_call_with_no_result_does_not_take_a_later_result() {
+        let [first, _] = sweep("call_0", "tide", "Noon.");
+        let mut transcript = vec![first];
+        transcript.extend(sweep("call_0", "dentist", "Tuesday."));
+        assert_eq!(rows(&learned(&transcript)), [row("dentist", "Tuesday.")]);
+    }
+
+    /// Two calls with one id in one round take the results in order.
+    #[test]
+    fn two_calls_with_one_id_in_one_round_take_the_results_in_order() {
+        let [tide_call, tide_result] = sweep("call_0", "tide", "Noon.");
+        let [dentist_call, dentist_result] = sweep("call_0", "dentist", "Tuesday.");
+        let transcript = vec![
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: [tide_call.content, dentist_call.content].concat(),
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: [tide_result.content, dentist_result.content].concat(),
+            },
+        ];
+        assert_eq!(
+            rows(&learned(&transcript)),
+            [row("tide", "Noon."), row("dentist", "Tuesday.")]
+        );
+    }
+
+    /// Issue #149 from end to end: the window of each op goes to the
+    /// store, and no sweep is lost when a provider uses `call_0` again.
+    #[tokio::test]
+    async fn a_reused_call_id_loses_no_finding_in_the_store() {
+        let stores = AletheiaStores::open_in_memory(
+            Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+            0,
+        )
+        .await
+        .unwrap();
+        let scope = research_scope("mark");
+        let mut window = sweep("call_0", "a", "Noon.").to_vec();
+        let keep = async |window: &[ChatMessage]| {
+            stores.keep_research(&scope, learned(window)).await.unwrap()
+        };
+        assert_eq!(keep(&window).await, 1);
+        window.extend(sweep("call_0", "a", "Tuesday."));
+        assert_eq!(keep(&window).await, 1, "the second op keeps its sweep");
+        window.extend(sweep("call_0", "b", "Friday."));
+        window.extend(sweep("call_0", "c", "Monday."));
+        assert_eq!(keep(&window).await, 2, "two rounds of one op");
+        assert_eq!(keep(&window).await, 0, "a second read writes nothing");
+        let mut answers: Vec<String> = stores
+            .unchecked_findings(&scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|finding| finding.answer)
+            .collect();
+        answers.sort_unstable();
+        assert_eq!(answers, ["Friday.", "Monday.", "Noon.", "Tuesday."]);
+    }
+
+    proptest::proptest! {
+        /// Each sweep keeps its own result, in call order, whatever ids
+        /// the provider gives.
+        #[test]
+        fn each_sweep_keeps_its_own_result(
+            rounds in proptest::collection::vec(proptest::collection::vec(0_u8..3, 1..4), 0..6)
+        ) {
+            let mut transcript = Vec::new();
+            let mut want = Vec::new();
+            for ids in &rounds {
+                let mut calls = Vec::new();
+                let mut results = Vec::new();
+                for id in ids {
+                    let n = want.len();
+                    let label = format!("row{n}");
+                    let answer = format!("answer {n}.");
+                    let [call, result] = sweep(&format!("call_{id}"), &label, &answer);
+                    calls.extend(call.content);
+                    results.extend(result.content);
+                    want.push(row(&label, &answer));
+                }
+                transcript.push(ChatMessage { role: ChatRole::Assistant, content: calls });
+                transcript.push(ChatMessage { role: ChatRole::Tool, content: results });
+            }
+            proptest::prop_assert_eq!(rows(&learned(&transcript)), want);
+        }
     }
 
     #[test]

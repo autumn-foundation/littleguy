@@ -105,7 +105,7 @@ pub fn key(due: &[Due], blocks: &[MemoryBlock], refused_by: &[String]) -> String
     for pass in refused_by {
         let _ = writeln!(state, "{pass:?}");
     }
-    format!("{KEY}{:016x}", crate::fnv::fnv1a(&state))
+    format!("{KEY}{:016x}", littleguy_core::fnv::fnv1a(&state))
 }
 
 /// Whether an entry of `blocks` has flow labels. A run reads every block,

@@ -227,7 +227,7 @@ impl Writer {
             .unwrap_or_default();
         let user = request(metaskill.in_use(), task, &self.tools(), &kept);
         let written = ask(self.model.as_ref(), user).await?;
-        let digest = format!("{:016x}", crate::fnv::fnv1a(task.trim()));
+        let digest = format!("{:016x}", littleguy_core::fnv::fnv1a(task.trim()));
         self.stores
             .add_task_skill(&NewTaskSkill {
                 key,

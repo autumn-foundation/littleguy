@@ -436,7 +436,7 @@ pub(super) fn thread_window(count: usize, end: Option<usize>) -> std::ops::Range
 pub(super) fn turn_key(turn: &Turn) -> String {
     format!(
         "{:016x}",
-        crate::fnv::fnv1a(&format!("{:?}\n{}", turn.from, turn.text))
+        littleguy_core::fnv::fnv1a(&format!("{:?}\n{}", turn.from, turn.text))
     )
 }
 

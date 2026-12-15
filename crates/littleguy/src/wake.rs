@@ -254,7 +254,7 @@ fn digest(setting: &HeartbeatSetting) -> u64 {
     };
     // A setting always serializes. An empty text still leaves the kind and
     // the time in the key.
-    crate::fnv::fnv1a(&text.unwrap_or_default())
+    littleguy_core::fnv::fnv1a(&text.unwrap_or_default())
 }
 
 /// The op that turns the engine timer off, keyed by `now`.

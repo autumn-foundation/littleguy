@@ -14,15 +14,19 @@
 //! - A finding whose source is the URL of a kept page gets a `FROM` edge to
 //!   the newest page of that URL.
 //!
-//! The key of each item is its tool call id and its label, so the daemon
-//! can hand the whole transcript over after each op: an item that the
-//! store holds already writes nothing. A page or a finding is outside
-//! text, so each recall hit of one is untrusted, as each `recall` hit is.
+//! The key of each item is its tool call id and a digest of what it holds.
+//! So the daemon can hand the whole transcript over after each op: an item
+//! that the store holds already writes nothing. A provider can use a call
+//! id again (issue #149). Then the digest keeps the new item apart. The
+//! store finds the held keys from the fields of each node, so a node that
+//! an older build kept is still held. A page or a finding is outside text,
+//! so each recall hit of one is untrusted, as each `recall` hit is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::MemoryScope;
+use autumn_plugin_aletheiadb::NodeView;
 use serde_json::Value;
 
 use super::edges::link;
@@ -94,6 +98,38 @@ pub struct Grade {
     pub quote: Option<String>,
 }
 
+/// The key of an item of the call `call` in `scope`. A digest of `fields`
+/// keeps two items of one call id apart. Each field starts with its
+/// length, so no two lists of fields give one digest input.
+fn key(scope: &str, call: &str, fields: &[&str]) -> String {
+    let mut input = String::new();
+    for field in fields {
+        input.push_str(&field.len().to_string());
+        input.push(':');
+        input.push_str(field);
+    }
+    let digest = format!("{:016x}", littleguy_core::fnv::fnv1a(&input));
+    join(&[scope, call, &digest])
+}
+
+/// The key of the research node `node` with the label `label` in
+/// `scope`, from its fields.
+fn node_key(node: &NodeView, label: &str, scope: &str) -> String {
+    let field = |name: &str| text(node, name).unwrap_or_default();
+    let call = field("call");
+    if label == PAGE {
+        key(scope, &call, &[&field("name"), &field("text")])
+    } else {
+        let fields = [
+            field("name"),
+            field("source"),
+            field("instruction"),
+            field("text"),
+        ];
+        key(scope, &call, &fields.each_ref().map(String::as_str))
+    }
+}
+
 impl Learned {
     /// The label of its node.
     const fn label(&self) -> &'static str {
@@ -103,11 +139,22 @@ impl Learned {
         }
     }
 
-    /// Its key in `scope`: the call id and the label of a finding.
+    /// Its key in `scope`: the call id and a digest of what its node
+    /// holds.
     fn key(&self, scope: &str) -> String {
         match self {
-            Self::Page { call, .. } => join(&[scope, call]),
-            Self::Finding { call, label, .. } => join(&[scope, call, label]),
+            Self::Page { call, url, text } => {
+                let start: String = text.chars().take(EMBED_CHARS).collect();
+                key(scope, call, &[url, &start])
+            }
+            Self::Finding {
+                call,
+                label,
+                source,
+                instruction,
+                answer,
+                ..
+            } => key(scope, call, &[label, source, instruction, answer]),
         }
     }
 
@@ -194,7 +241,7 @@ impl AletheiaStores {
                     let mut keys = BTreeSet::new();
                     for label in [PAGE, FINDING] {
                         for node in find_all(tx, label, "scope", &scope)? {
-                            keys.extend(text(&node, "key"));
+                            keys.insert(node_key(&node, label, &scope));
                         }
                     }
                     Ok(keys)
@@ -246,8 +293,8 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))
     }
 
-    /// The URL of the page that the finding `label` of the call `call`
-    /// read, when the store linked one.
+    /// The URL of the page that the newest finding `label` of the call
+    /// `call` read, when the store linked one.
     ///
     /// # Errors
     ///
@@ -258,10 +305,18 @@ impl AletheiaStores {
         call: &str,
         label: &str,
     ) -> Result<Option<String>, AgentError> {
-        let key = join(&[scope.as_str(), call, label]);
+        let scope = scope.as_str().to_owned();
+        let (call, label) = (call.to_owned(), label.to_owned());
         self.db
             .read(move |tx| {
-                let Some(finding) = find_all(tx, FINDING, "key", &key)?.into_iter().next() else {
+                let finding = find_all(tx, FINDING, "scope", &scope)?
+                    .into_iter()
+                    .filter(|node| {
+                        text(node, "call").as_deref() == Some(call.as_str())
+                            && text(node, "name").as_deref() == Some(label.as_str())
+                    })
+                    .max_by_key(|node| node.id);
+                let Some(finding) = finding else {
                     return Ok(None);
                 };
                 let edges = tx.outgoing(finding.id, Some(FROM))?;
@@ -580,5 +635,101 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(edges.len(), 1);
+    }
+
+    /// Issue #149: a provider can use a call id again in a later op. The
+    /// new research is kept, and the old research stays.
+    #[tokio::test]
+    async fn a_call_id_used_again_in_a_later_op_keeps_the_new_research() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let first = vec![
+            finding("call_0", "a", "tide tables at the cove", "Noon."),
+            page("call_1", "https://tides.example/cove", "High tide at noon."),
+        ];
+        let second = vec![
+            finding("call_0", "a", "dentist Silva on Rua Augusta", "Tuesday."),
+            page("call_1", "https://dentist.example/", "Open on Tuesday."),
+        ];
+        assert_eq!(stores.keep_research(&scope(), first).await.unwrap(), 2);
+        assert_eq!(
+            stores
+                .keep_research(&scope(), second.clone())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(stores.keep_research(&scope(), second).await.unwrap(), 0);
+        let findings = stores
+            .recall(&recall("tuesday noon", vec![RecallKind::Finding]))
+            .await
+            .unwrap();
+        let mut answers: Vec<&str> = findings.iter().map(|hit| hit.text.as_str()).collect();
+        answers.sort_unstable();
+        assert_eq!(answers, ["Noon.", "Tuesday."]);
+        let pages = stores
+            .recall(&recall("tuesday noon", vec![RecallKind::Page]))
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), 2);
+    }
+
+    /// A node that an older build kept under the key of the call id and
+    /// the label stays held. So an upgrade does not keep the research of
+    /// the window a second time.
+    #[tokio::test]
+    async fn a_node_with_the_old_key_is_still_held() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let items = vec![
+            finding("c1", "cove", "https://tides.example/cove", "Noon."),
+            page("c2", "https://tides.example/cove", "High tide at noon."),
+        ];
+        assert_eq!(
+            stores.keep_research(&scope(), items.clone()).await.unwrap(),
+            2
+        );
+        let scope_text = scope().as_str().to_owned();
+        stores
+            .db
+            .write(move |tx| {
+                for node in find_all(tx, FINDING, "scope", &scope_text)? {
+                    let old = join(&[&scope_text, "c1", "cove"]);
+                    tx.update_node(node.id, &patch(vec![("key", Value::from(old))]))?;
+                }
+                for node in find_all(tx, PAGE, "scope", &scope_text)? {
+                    let old = join(&[&scope_text, "c2"]);
+                    tx.update_node(node.id, &patch(vec![("key", Value::from(old))]))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(stores.keep_research(&scope(), items).await.unwrap(), 0);
+    }
+
+    /// Each field of an item changes its key. A field that holds the
+    /// separator of the key never makes two items share one.
+    #[test]
+    fn each_field_changes_the_key() {
+        let base = finding("c1", "a", "s", "x");
+        let key = base.key("scope");
+        for other in [
+            finding("c2", "a", "s", "x"),
+            finding("c1", "b", "s", "x"),
+            finding("c1", "a", "t", "x"),
+            finding("c1", "a", "s", "y"),
+            page("c1", "a", "x"),
+        ] {
+            assert_ne!(other.key("scope"), key, "{other:?}");
+        }
+        assert_eq!(finding("c1", "a", "s", "x").key("scope"), key);
+        let joined = join(&["a", "b"]);
+        assert_ne!(
+            finding("c1", &joined, "s", "x").key("scope"),
+            finding("c1", "a", &join(&["b", "s"]), "x").key("scope"),
+        );
     }
 }

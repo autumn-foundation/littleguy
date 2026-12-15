@@ -158,7 +158,10 @@ pub fn idempotency_key(exchange: &Exchange, uri: &str) -> Option<String> {
     };
     let id = text(super::ID_HEADER)?;
     let route = text(super::ROUTE_HEADER).unwrap_or_default();
-    Some(format!("lg:{route}:{id}:{:016x}", crate::fnv::fnv1a(uri)))
+    Some(format!(
+        "lg:{route}:{id}:{:016x}",
+        littleguy_core::fnv::fnv1a(uri)
+    ))
 }
 
 /// Sets the idempotency key of the step `uri`, unless the exchange has one.

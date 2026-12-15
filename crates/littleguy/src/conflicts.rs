@@ -201,7 +201,8 @@ impl Checker {
             let candidate = &candidates[place];
             // The key names the candidate, not its rank. A check that runs
             // again after a restart may rank another entry in that place.
-            let identity = crate::fnv::fnv1a(&format!("{}\n{}", candidate.block, candidate.text));
+            let identity =
+                littleguy_core::fnv::fnv1a(&format!("{}\n{}", candidate.block, candidate.text));
             let key = EditKey::new(format!("{CHECK_KEY}{}:{identity:016x}", check.id));
             if conflict::may_end(new_tagged, held::tagged(&candidate.text)) {
                 if self.end(candidate, check, &key).await {

@@ -1,5 +1,5 @@
-//! A short hash that is stable across builds and platforms. Message ids
-//! and wake keys hold it, so its output must never change.
+//! A short hash that is stable across builds and platforms. Message ids,
+//! wake keys and research keys hold it, so its output must never change.
 
 /// The FNV-1a hash of `text`.
 #[must_use]

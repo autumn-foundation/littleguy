@@ -72,7 +72,6 @@ mod editor;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
-mod fnv;
 #[cfg(feature = "gate")]
 mod gate;
 mod guard;

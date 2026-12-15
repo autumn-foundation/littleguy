@@ -96,7 +96,7 @@ pub fn fingerprint(gate: &str, model: &str, config: &GateConfig, questions: &[Qu
         })
         .collect();
     offered.sort();
-    let digest = crate::fnv::fnv1a(&offered.join("\n"));
+    let digest = littleguy_core::fnv::fnv1a(&offered.join("\n"));
     format!(
         "{gate}/{model}/t{}/m{}/a{}/{digest:016x}",
         config.threshold, config.max, config.at_least

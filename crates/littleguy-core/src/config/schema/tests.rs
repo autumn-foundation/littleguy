@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::Config;
 
@@ -168,17 +170,233 @@ fn the_schema_describes_the_sections_and_their_keys() {
     assert_eq!(schema["additionalProperties"], json!(false));
 }
 
+/// The schema requires only the id of an MCP server. The parse fills
+/// `effect` (issue 170).
+#[test]
+fn the_schema_requires_only_the_id_of_an_mcp_server() {
+    let schema = config_schema();
+    assert_eq!(schema["$defs"]["RawMcpServer"]["required"], json!(["id"]));
+}
+
+/// Each object of the schema: the root, then each definition.
+fn objects(schema: &Value) -> Vec<(String, &Value)> {
+    let mut all = vec![("lg.toml".to_owned(), schema)];
+    if let Some(defs) = schema["$defs"].as_object() {
+        all.extend(defs.iter().map(|(name, def)| (name.clone(), def)));
+    }
+    all
+}
+
+/// A key with a default may be absent. So it is never required.
+#[test]
+fn no_required_key_has_a_default() {
+    let schema = config_schema();
+    let mut wrong = Vec::new();
+    for (name, object) in objects(&schema) {
+        let required = object["required"].as_array().into_iter().flatten();
+        for key in required.filter_map(Value::as_str) {
+            if object["properties"][key].get("default").is_some() {
+                wrong.push(format!("{name}.{key}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "required keys with a default: {wrong:?}");
+}
+
+/// The sections that [`SECTIONS`] cannot hold beside its own, such as a
+/// Firecracker sandbox and a remote San Mateo, and the sections that it
+/// leaves out. Each has its required keys.
+const MORE_SECTIONS: &str = r#"
+owner = "mark"
+
+[chat_relay]
+url = "https://zerg.example.com/chat/v1"
+bearer_env = "LG_CHAT_TOKEN"
+
+[hooks]
+owner_token_env = "LG_OWNER_TOKEN"
+
+[memory.embeddings]
+url = "https://api.example.com/v1"
+model = "embed"
+dimensions = 8
+
+[sandbox]
+backend = "firecracker"
+
+[sandbox.firecracker]
+firecracker = "/usr/bin/firecracker"
+jailer = "/usr/bin/jailer"
+kernel = "/var/lib/lg/vmlinux"
+rootfs = "/var/lib/lg/rootfs.ext4"
+uid = 1000
+gid = 1000
+
+[san_mateo.remote]
+url = "https://zerg.example.com/sm"
+bearer_env = "LG_SAN_MATEO_TOKEN"
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[[projects.project]]
+name = "littleguy"
+integration = "github"
+repo = "autumn-foundation/littleguy"
+
+[telemetry]
+endpoint = "https://zerg.example.com/otlp"
+"#;
+
+/// A walk of a config against the schema.
+#[derive(Default)]
+struct Walk {
+    /// Each required key that the config does not hold, as a path.
+    missing: Vec<String>,
+    /// Each definition that the walk gets to.
+    reached: BTreeSet<String>,
+}
+
+impl Walk {
+    /// Walks `config` from the root of `schema`.
+    fn of(schema: &Value, config: &str) -> Self {
+        let table: toml::Table = config.parse().expect("TOML");
+        let value = serde_json::to_value(table).expect("JSON");
+        let mut walk = Self::default();
+        walk.visit(schema, schema, &value, "lg.toml");
+        walk
+    }
+
+    /// Walks `value` against the schema `node`.
+    ///
+    /// An optional section is an `anyOf` of the section and `null`. A
+    /// section in the config is never `null`, so the walk skips that
+    /// branch. A key with no schema is a fault too.
+    fn visit(&mut self, root: &Value, node: &Value, value: &Value, path: &str) {
+        let name = node
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|target| target.strip_prefix("#/$defs/"));
+        let node = name.map_or(node, |name| {
+            self.reached.insert(name.to_owned());
+            &root["$defs"][name]
+        });
+        if node.is_null() {
+            self.missing.push(format!("{path} has no schema"));
+            return;
+        }
+        if let Some(branches) = node["anyOf"].as_array() {
+            let best = branches
+                .iter()
+                .filter(|branch| value.is_null() || branch["type"] != "null")
+                .map(|branch| {
+                    let mut walk = Self::default();
+                    walk.visit(root, branch, value, path);
+                    walk
+                })
+                .min_by_key(|walk| walk.missing.len());
+            if let Some(best) = best {
+                self.missing.extend(best.missing);
+                self.reached.extend(best.reached);
+            }
+            return;
+        }
+        match value {
+            Value::Array(entries) => {
+                for (index, entry) in entries.iter().enumerate() {
+                    self.visit(root, &node["items"], entry, &format!("{path}[{index}]"));
+                }
+            }
+            Value::Object(table) => {
+                let required = node["required"].as_array().into_iter().flatten();
+                for key in required.filter_map(Value::as_str) {
+                    if !table.contains_key(key) {
+                        self.missing.push(format!("{path}.{key}"));
+                    }
+                }
+                for (key, inner) in table {
+                    let property = &node["properties"][key];
+                    self.visit(root, property, inner, &format!("{path}.{key}"));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The walk looks inside an optional section, and inside a list of
+/// tables.
+#[test]
+fn the_walk_finds_a_missing_key_in_an_optional_section() {
+    let config = r#"
+owner = "mark"
+
+[sandbox]
+
+[[camel.route]]
+id = "lookup"
+from = "direct:lookup"
+to = ["san-mateo:github?path=/user"]
+
+[camel.route.tool]
+"#;
+    let walk = Walk::of(&config_schema(), config);
+    assert_eq!(
+        walk.missing,
+        [
+            "lg.toml.camel.route[0].tool.description",
+            "lg.toml.sandbox.backend"
+        ]
+    );
+}
+
+/// The walk refuses a key that has no schema.
+#[test]
+fn the_walk_finds_a_key_with_no_schema() {
+    let walk = Walk::of(&config_schema(), "owner = \"mark\"\nnot_a_key = 1\n");
+    assert_eq!(walk.missing, ["lg.toml.not_a_key has no schema"]);
+}
+
+/// A config that the parse accepts holds each key that the schema
+/// requires. Then a form that uses the schema accepts the config too.
+#[test]
+fn a_config_that_parses_holds_each_required_key() {
+    let schema = config_schema();
+    for config in [SECTIONS, MORE_SECTIONS] {
+        Config::parse(config).expect("the sections parse");
+        let missing = Walk::of(&schema, config).missing;
+        assert!(
+            missing.is_empty(),
+            "required keys that the parse does not need: {missing:?}"
+        );
+    }
+}
+
+/// The test configs get to each definition with a required key. So the
+/// check above sees each required key of the schema.
+#[test]
+fn the_test_configs_reach_each_definition_with_a_required_key() {
+    let schema = config_schema();
+    let mut reached = BTreeSet::new();
+    for config in [SECTIONS, MORE_SECTIONS] {
+        reached.extend(Walk::of(&schema, config).reached);
+    }
+    let defs = schema["$defs"].as_object().into_iter().flatten();
+    let unreached: Vec<&String> = defs
+        .filter(|(name, def)| def.get("required").is_some() && !reached.contains(*name))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(unreached.is_empty(), "no test config holds {unreached:?}");
+}
+
 /// Each key of every object in the schema has a description, so a page
 /// that renders the schema can say what the key does.
 #[test]
 fn each_key_has_a_description() {
     let schema = config_schema();
-    let mut objects = vec![("lg.toml".to_owned(), &schema)];
-    if let Some(defs) = schema["$defs"].as_object() {
-        objects.extend(defs.iter().map(|(name, def)| (name.clone(), def)));
-    }
     let mut missing = Vec::new();
-    for (name, object) in objects {
+    for (name, object) in objects(&schema) {
         let Some(properties) = object["properties"].as_object() else {
             continue;
         };

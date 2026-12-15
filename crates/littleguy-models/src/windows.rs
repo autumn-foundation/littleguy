@@ -136,7 +136,7 @@ pub fn window_in<S: std::hash::BuildHasher>(
 /// Returns an error when the request fails or the answer is not a list.
 #[cfg(feature = "openai")]
 pub async fn fetch_openrouter() -> Result<HashMap<String, u64>, AgentError> {
-    let response = crate::http::client()
+    let response = crate::http::client()?
         .get(OPENROUTER_MODELS_URL)
         .send()
         .await

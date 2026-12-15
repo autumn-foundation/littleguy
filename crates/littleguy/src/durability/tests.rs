@@ -1006,10 +1006,10 @@ impl Captured {
     }
 }
 
-/// A runtime of several threads whose every thread logs to `captured`.
-/// The engine says only in its log why a close lets a lease lapse
-/// instead of a release.
-fn logged_runtime(captured: &Captured) -> tokio::runtime::Runtime {
+/// A runtime of several threads whose every thread logs to `captured`,
+/// and the log for the thread that calls `block_on`. The engine says only
+/// in its log why a close lets a lease lapse instead of a release.
+fn logged_runtime(captured: &Captured) -> (tokio::runtime::Runtime, tracing::Dispatch) {
     let writer = captured.clone();
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::fmt()
@@ -1018,20 +1018,24 @@ fn logged_runtime(captured: &Captured) -> tokio::runtime::Runtime {
             .with_writer(move || writer.clone())
             .finish(),
     );
-    tokio::runtime::Builder::new_multi_thread()
+    let threads = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .on_thread_start(move || {
             // The guard lives as long as the thread of the runtime.
-            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+            std::mem::forget(tracing::dispatcher::set_default(&threads));
         })
         .build()
-        .unwrap()
+        .unwrap();
+    (runtime, dispatch)
 }
 
 #[test]
 fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
     let captured = Captured::default();
-    let runtime = logged_runtime(&captured);
+    let (runtime, dispatch) = logged_runtime(&captured);
+    // The close runs on this thread, so its log goes to `captured` too.
+    let _logged = tracing::dispatcher::set_default(&dispatch);
     let live = runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let replica = dir.path().join("replica");

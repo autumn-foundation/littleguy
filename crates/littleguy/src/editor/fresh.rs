@@ -43,7 +43,7 @@ impl Setup {
             bail!("lg acp --run takes no --db: each session gets a fresh database");
         }
         let one_shot::RunConfig { config, folder } =
-            one_shot::run_config(args.config.as_deref(), env)?;
+            one_shot::run_config(args.config.as_deref(), None, env)?;
         crate::features::check(&config)?;
         one_shot::refuse_unstarted(&config).context("lg acp --run starts what lg run starts")?;
         let serve = crate::with_model(args, &config.model);

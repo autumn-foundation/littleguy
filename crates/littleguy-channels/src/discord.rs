@@ -156,7 +156,7 @@ pub fn is_after(a: &str, b: &str) -> bool {
 pub struct DiscordRest {
     base: String,
     token: String,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, ChannelError>,
 }
 
 /// The token stays out of every log line.
@@ -339,6 +339,8 @@ impl DiscordRest {
         loop {
             let mut request = self
                 .client
+                .as_ref()
+                .map_err(Clone::clone)?
                 .request(method.clone(), format!("{}{path}", self.base));
             if bot {
                 request = request.header("Authorization", format!("Bot {}", self.token));

@@ -48,7 +48,7 @@ impl std::fmt::Display for Service {
 }
 
 /// Why a chat call failed.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ChannelError {
     /// The request did not reach the service, or the answer was lost.
     #[error("the chat request failed: {0}")]
@@ -155,14 +155,23 @@ pub fn is_after(a: &str, b: &str) -> bool {
 
 #[cfg(any(feature = "discord", feature = "slack", feature = "relay"))]
 /// A reqwest client with a 30 second bound, on the post-quantum provider.
-pub(crate) fn http_client() -> reqwest::Client {
+///
+/// A machine with no CA bundle gets the bundled roots (issue #378). A
+/// client that still does not build keeps its error, and each call of the
+/// channel returns it as a `Transport` error. It never panics.
+pub(crate) fn http_client() -> Result<reqwest::Client, ChannelError> {
     // Reqwest panics without a provider. This one offers a post-quantum
     // key exchange first (issue #158).
     littleguy_core::tls::install_default();
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+    littleguy_core::tls::with_roots(|tls| {
+        let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+        match tls {
+            Some(config) => builder.tls_backend_preconfigured(config),
+            None => builder,
+        }
         .build()
-        .unwrap_or_default()
+    })
+    .map_err(|error| ChannelError::Transport(format!("the HTTP client did not start: {error}")))
 }
 
 #[cfg(any(feature = "discord", feature = "slack"))]
@@ -210,7 +219,7 @@ mod pq_tls {
     /// A chat client offers a post-quantum key exchange first (issue #158).
     #[test]
     fn the_client_installs_the_post_quantum_provider() {
-        let _client = super::http_client();
+        assert!(super::http_client().is_ok());
         assert!(littleguy_core::tls::default_prefers_post_quantum());
     }
 }

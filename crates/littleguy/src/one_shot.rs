@@ -77,6 +77,12 @@ pub struct RunArgs {
     #[cfg(feature = "skills")]
     #[arg(long)]
     pub task_skill: bool,
+    /// Keep the shelf of skills and write no task skill, whatever the mode
+    /// of the agent. The shelf arm of a comparison of the skill modes uses
+    /// it (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[arg(long, conflicts_with = "task_skill")]
+    pub shelf: bool,
     /// Run the task under this overlay JSON file, with the skills of the
     /// skills folder. A trial of the prompt optimizer uses it (ADR
     /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
@@ -107,8 +113,13 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(id) = &args.message_id {
         MessageId::new(id.clone()).context("--message-id")?;
     }
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env)?;
-    let folder = args.config_folder.clone().or(folder);
+    // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
+    // starts at the working folder.
+    let RunConfig { mut config, folder } = run_config(
+        args.serve.config.as_deref(),
+        args.config_folder.as_deref(),
+        env,
+    )?;
     crate::features::check(&config)?;
     if args.trial {
         drop_unstarted(&mut config);
@@ -239,6 +250,8 @@ fn apply_flags(config: &mut Config, args: &RunArgs) {
     #[cfg(feature = "skills")]
     if args.task_skill {
         config.skills.mode = littleguy_core::config::SkillMode::Metaskill;
+    } else if args.shelf {
+        config.skills.mode = littleguy_core::config::SkillMode::Shelf;
     }
     if let Some(steps) = args.max_steps {
         config.max_steps = Some(steps);
@@ -466,6 +479,29 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// The config of a task, read as [`read_config`] reads it, with its
+/// folders expanded (ADR `folders-the-config-names`). `folder_flag` is
+/// `--config-folder`. It replaces the folder of the file, because an eval
+/// trial runs on a copy of the config. The folder becomes absolute.
+///
+/// # Errors
+///
+/// Returns an error when the config is not valid or a folder path is not
+/// valid.
+pub fn run_config(
+    explicit: Option<&Path>,
+    folder_flag: Option<&Path>,
+    env: &Env,
+) -> Result<RunConfig> {
+    let RunConfig { mut config, folder } = read_config(explicit, env)?;
+    let folder = folder_flag
+        .map(Path::to_path_buf)
+        .or(folder)
+        .map(|folder| crate::paths::absolute_folder(&folder));
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok(RunConfig { config, folder })
+}
+
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
 /// is parsed in memory: `lg serve` writes it to its data folder, where a
@@ -483,7 +519,7 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
+fn read_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
     let owner = Some(
         env.user
             .as_deref()

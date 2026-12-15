@@ -19,11 +19,13 @@ url = "2"
 regex = "1"
 rustls = { version = "0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tracing = { workspace = true, optional = true }
+webpki-roots = { version = "1.0.11", optional = true }
 
 [features]
 # The post-quantum TLS provider that every outbound client of littleguy
-# installs (issue #158). Each crate with a TLS client turns it on.
-pq-tls = ["dep:rustls", "dep:tracing"]
+# installs (issue #158). Each crate with a TLS client turns it on. It
+# bundles the Mozilla roots for a machine with no CA bundle (issue #378).
+pq-tls = ["dep:rustls", "dep:tracing", "dep:webpki-roots"]
 
 [dev-dependencies]
 gungraun = { workspace = true }

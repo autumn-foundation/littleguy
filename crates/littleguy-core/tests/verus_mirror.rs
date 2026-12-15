@@ -391,3 +391,11 @@ fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/brief_wait.rs",
     )
 }
+
+#[test]
+fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/folder_path.rs",
+        "formal/verus/src/folder_path.rs",
+    )
+}

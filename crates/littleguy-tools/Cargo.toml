@@ -59,6 +59,10 @@ proptest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
+name = "no_system_roots"
+required-features = ["web"]
+
+[[test]]
 name = "mcp_stdio"
 harness = false
 required-features = ["mcp"]

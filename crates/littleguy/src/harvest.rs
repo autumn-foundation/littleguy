@@ -8,9 +8,9 @@
 //! window over again writes nothing.
 //!
 //! A provider can use a call id again (issue #149). So a result does not
-//! find its call by id across the transcript. A result answers a call of
-//! the last assistant message before it, by the kernel
-//! [`littleguy_core::call_answer`].
+//! find its call by id across the transcript. The kernel
+//! [`littleguy_core::call_answer`] pairs each result with a call of the
+//! last assistant message before it.
 //!
 //! A sweep result has one paragraph for each answered item, and each one
 //! starts with `<label>: `. An answer can hold a blank line. So a paragraph
@@ -101,7 +101,8 @@ fn answered_calls<'a>(
     calls: &[Call<'a>],
     results: &[Answer<'a>],
 ) -> Vec<(&'a str, &'a str, &'a Value, &'a str)> {
-    // The kernel compares numbers. Each distinct id gets one.
+    // The kernel compares numbers. Each distinct id gets one. The length
+    // of a map always fits in a u64, so the fallback does not occur.
     let mut numbers: HashMap<&str, u64> = HashMap::new();
     let mut number = |id: &'a str| {
         let next = u64::try_from(numbers.len()).unwrap_or(u64::MAX);
@@ -456,6 +457,44 @@ mod tests {
         let mut transcript = vec![first];
         transcript.extend(sweep("call_0", "dentist", "Tuesday."));
         assert_eq!(rows(&learned(&transcript)), [row("dentist", "Tuesday.")]);
+    }
+
+    /// A page and a sweep that share a call id each keep their own result.
+    #[test]
+    fn a_page_and_a_sweep_under_one_call_id_keep_their_own_results() {
+        let mut transcript = vec![
+            call("call_0", FETCH_TOOL, json!({"url": "https://a.example/"})),
+            result(
+                "call_0",
+                &json!({"url": "https://a.example/", "offset": 0, "text": "Tides."}),
+            ),
+        ];
+        transcript.extend(sweep("call_0", "tide", "Noon."));
+        transcript.push(call(
+            "call_0",
+            FETCH_TOOL,
+            json!({"url": "https://b.example/"}),
+        ));
+        transcript.push(result(
+            "call_0",
+            &json!({"url": "https://b.example/", "offset": 0, "text": "Dentist."}),
+        ));
+        let found = learned(&transcript);
+        let pages: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|item| match item {
+                Learned::Page { url, text, .. } => Some((url.as_str(), text.as_str())),
+                Learned::Finding { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                ("https://a.example/", "Tides."),
+                ("https://b.example/", "Dentist.")
+            ]
+        );
+        assert_eq!(rows(&found), [row("tide", "Noon.")]);
     }
 
     /// Two calls with one id in one round take the results in order.

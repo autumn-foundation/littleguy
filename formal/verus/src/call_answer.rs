@@ -1,5 +1,5 @@
-//! The call answer kernel (ADR `research-keys-hold-what-they-keep`): which
-//! call of one round a tool result answers.
+//! The call answer kernel finds the call of one round that a tool result
+//! answers (ADR `research-keys-hold-what-they-keep`).
 //!
 //! Each function mirrors `littleguy-core/src/call_answer.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
@@ -8,7 +8,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// How many of the first `end` ids of `s` are `id`.
+/// The number of items equal to `id` in the first `end` items of `s`.
 pub open spec fn occ(s: Seq<u64>, id: u64, end: int) -> nat
     decreases end,
 {
@@ -19,7 +19,7 @@ pub open spec fn occ(s: Seq<u64>, id: u64, end: int) -> nat
     }
 }
 
-/// The count never falls as the end moves on.
+/// The count does not decrease when `end` increases.
 pub proof fn lemma_occ_grows(s: Seq<u64>, id: u64, a: int, b: int)
     requires
         0 <= a <= b,
@@ -32,7 +32,7 @@ pub proof fn lemma_occ_grows(s: Seq<u64>, id: u64, a: int, b: int)
     }
 }
 
-/// An id at `a` makes the count before each later end larger.
+/// An item equal to `id` at `a` makes the count at each later end larger.
 pub proof fn lemma_occ_passes(s: Seq<u64>, id: u64, a: int, b: int)
     requires
         0 <= a < b,
@@ -69,11 +69,11 @@ pub fn nth_from(ids: &[u64], id: u64, n: usize, from: usize) -> (r: Option<usize
     requires
         from <= ids@.len(),
     ensures
-        // A hit is the id that comes `n` places after `from`.
+        // A hit is the (n+1)-th item equal to `id`, from `from`.
         r.is_some() ==> from <= r.unwrap() && r.unwrap() < ids@.len()
             && ids@[r.unwrap() as int] == id
             && occ(ids@, id, r.unwrap() as int) == occ(ids@, id, from as int) + n,
-        // A miss means the id comes `n` times or fewer after `from`.
+        // A miss means that `n` or fewer items from `from` equal `id`.
         r.is_none() ==> occ(ids@, id, ids@.len() as int) <= occ(ids@, id, from as int) + n,
     decreases ids@.len() - from,
 {
@@ -92,8 +92,8 @@ pub fn nth_from(ids: &[u64], id: u64, n: usize, from: usize) -> (r: Option<usize
     // mirror-end nth_from
 }
 
-/// What `answered` gives, read plainly: the call with the id of the result
-/// `at` whose count before it equals the count of that id before `at`.
+/// The call `k` has the id of the result `at`, and the count of that id
+/// before `k` equals the count of that id before `at`.
 pub open spec fn answers(calls: Seq<u64>, results: Seq<u64>, at: int, k: int) -> bool {
     0 <= k < calls.len() && calls[k] == results[at]
         && occ(calls, results[at], k) == occ(results, results[at], at)
@@ -135,6 +135,77 @@ pub proof fn lemma_one_result_per_call(
     if results[b] == results[a] {
         lemma_occ_passes(results, results[a], a, b);
     }
+}
+
+/// One result answers at most one call.
+pub proof fn lemma_one_call_per_result(calls: Seq<u64>, results: Seq<u64>, at: int, k1: int, k2: int)
+    requires
+        answers(calls, results, at, k1),
+        answers(calls, results, at, k2),
+    ensures
+        k1 == k2,
+{
+    if k1 < k2 {
+        lemma_occ_passes(calls, results[at], k1, k2);
+    } else if k2 < k1 {
+        lemma_occ_passes(calls, results[at], k2, k1);
+    }
+}
+
+/// When `answered` gives `None`, no call answers the result. So a result
+/// with a call that waits for it always gets that call.
+pub proof fn lemma_a_miss_has_no_call(calls: Seq<u64>, results: Seq<u64>, at: int, k: int)
+    requires
+        0 <= at < results.len(),
+        occ(calls, results[at], calls.len() as int) <= occ(results, results[at], at),
+    ensures
+        !answers(calls, results, at, k),
+{
+    if answers(calls, results, at, k) {
+        lemma_occ_passes(calls, results[at], k, calls.len() as int);
+    }
+}
+
+/// Each count below the total occurs at an item equal to `id`.
+pub proof fn lemma_occ_reaches(s: Seq<u64>, id: u64, m: nat, end: int)
+    requires
+        0 <= end <= s.len(),
+        m < occ(s, id, end),
+    ensures
+        exists|a: int| 0 <= a < end && s[a] == id && occ(s, id, a) == m,
+    decreases end,
+{
+    if m < occ(s, id, end - 1) {
+        lemma_occ_reaches(s, id, m, end - 1);
+        let a = choose|a: int| 0 <= a < end - 1 && s[a] == id && occ(s, id, a) == m;
+        assert(0 <= a < end && s[a] == id && occ(s, id, a) == m);
+    } else {
+        assert(s[end - 1] == id && occ(s, id, end - 1) == m);
+    }
+}
+
+/// The calls answer in order: when the result `at` answers the call `k`,
+/// each earlier call with the same id has an earlier result.
+pub proof fn lemma_earlier_calls_answer_first(
+    calls: Seq<u64>,
+    results: Seq<u64>,
+    at: int,
+    k: int,
+    j: int,
+)
+    requires
+        0 <= at < results.len(),
+        answers(calls, results, at, k),
+        0 <= j < k,
+        calls[j] == results[at],
+    ensures
+        exists|a: int| 0 <= a < at && answers(calls, results, a, j),
+{
+    let id = results[at];
+    lemma_occ_passes(calls, id, j, k);
+    lemma_occ_reaches(results, id, occ(calls, id, j), at);
+    let a = choose|a: int| 0 <= a < at && results[a] == id && occ(results, id, a) == occ(calls, id, j);
+    assert(answers(calls, results, a, j));
 }
 
 } // verus!

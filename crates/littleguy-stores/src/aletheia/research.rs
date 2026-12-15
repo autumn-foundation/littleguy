@@ -17,7 +17,8 @@
 //! The key of each item is its tool call id and a digest of what it holds.
 //! So the daemon can hand the whole transcript over after each op: an item
 //! that the store holds already writes nothing. A provider can use a call
-//! id again (issue #149). Then the digest keeps the new item apart. The
+//! id again (issue #149). Then the digest gives the new item a different
+//! key. The
 //! store finds the held keys from the fields of each node, so a node that
 //! an older build kept is still held. A page or a finding is outside text,
 //! so each recall hit of one is untrusted, as each `recall` hit is.
@@ -675,9 +676,9 @@ mod tests {
         assert_eq!(pages.len(), 2);
     }
 
-    /// A node that an older build kept under the key of the call id and
-    /// the label stays held. So an upgrade does not keep the research of
-    /// the window a second time.
+    /// A check of the upgrade, not of the fix: a node that an older build
+    /// kept under the key of the call id and the label stays held. So an
+    /// upgrade does not keep the research of the window a second time.
     #[tokio::test]
     async fn a_node_with_the_old_key_is_still_held() {
         let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
@@ -730,6 +731,39 @@ mod tests {
         assert_ne!(
             finding("c1", &joined, "s", "x").key("scope"),
             finding("c1", "a", &join(&["b", "s"]), "x").key("scope"),
+        );
+        assert_ne!(
+            finding("c1", "ab", "", "x").key("scope"),
+            finding("c1", "a", "b", "x").key("scope"),
+        );
+    }
+
+    /// Two findings of one call id and label: the source page is the page
+    /// of the newest one.
+    #[tokio::test]
+    async fn the_source_page_is_the_page_of_the_newest_finding() {
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        for (url, answer) in [
+            ("https://tides.example/", "Noon."),
+            ("https://dentist.example/", "Tuesday."),
+        ] {
+            stores
+                .keep_research(
+                    &scope(),
+                    vec![page("p", url, answer), finding("call_0", "a", url, answer)],
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            stores
+                .finding_source_page(&scope(), "call_0", "a")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("https://dentist.example/")
         );
     }
 }

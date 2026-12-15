@@ -237,6 +237,30 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
     out
 }
 
+/// The sweep of a finding: its call id, its instruction, and the count of
+/// earlier findings with its label under them.
+type Sweep<'a> = (&'a str, &'a str, usize);
+
+/// The sweep of each finding of `waiting`, which is in id order. A
+/// provider can use a call id again (issue #149), so the call id alone
+/// does not find one sweep. One sweep has each label once. So the k-th
+/// finding with a label under one call id and instruction goes to the
+/// k-th sweep.
+fn sweeps(waiting: &[Unchecked]) -> Vec<Sweep<'_>> {
+    let mut seen: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+    waiting
+        .iter()
+        .map(|item| {
+            let count = seen
+                .entry((&item.call, &item.instruction, &item.label))
+                .or_default();
+            let sweep = (item.call.as_str(), item.instruction.as_str(), *count);
+            *count += 1;
+            sweep
+        })
+        .collect()
+}
+
 /// Holds while a support pass runs. Each op that keeps research starts a
 /// pass. Two passes at once would read the same ungraded findings and ask
 /// the judge twice. A pass that waits here reads after the first one, so
@@ -244,7 +268,7 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
 static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Runs the support pass over the ungraded findings of `scope`: one
-/// contradiction request per sweep call with two or more quoted findings,
+/// contradiction request per sweep with two or more quoted findings,
 /// then one grade per finding. A failure logs and the next op tries again.
 /// A grade ends the wait of a finding, so a call whose contradiction
 /// request fails keeps its findings ungraded for the next pass.
@@ -260,13 +284,14 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
     if waiting.is_empty() {
         return;
     }
-    let mut calls: BTreeMap<&str, Vec<&Unchecked>> = BTreeMap::new();
-    for item in &waiting {
+    let sweeps = sweeps(&waiting);
+    let mut calls: BTreeMap<Sweep<'_>, Vec<&Unchecked>> = BTreeMap::new();
+    for (item, sweep) in waiting.iter().zip(&sweeps) {
         if item.quote.is_some() {
-            calls.entry(item.call.as_str()).or_default().push(item);
+            calls.entry(*sweep).or_default().push(item);
         }
     }
-    let mut failed: BTreeSet<&str> = BTreeSet::new();
+    let mut failed: BTreeSet<Sweep<'_>> = BTreeSet::new();
     for (call, items) in calls.iter().filter(|(_, items)| items.len() >= 2) {
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         let Some(answer) = ask(
@@ -276,7 +301,7 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
         )
         .await
         else {
-            failed.insert(call);
+            failed.insert(*call);
             continue;
         };
         let ids: BTreeMap<&str, u64> = items
@@ -292,8 +317,8 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             }
         }
     }
-    for item in &waiting {
-        if failed.contains(item.call.as_str()) {
+    for (item, sweep) in waiting.iter().zip(&sweeps) {
+        if failed.contains(sweep) {
             continue;
         }
         let grade = grade(model, item).await;

@@ -1,19 +1,25 @@
-//! The call answer kernel (ADR `research-keys-hold-what-they-keep`): which
-//! call of one round a tool result answers.
+//! The call answer kernel finds the call of one round that a tool result
+//! answers (ADR `research-keys-hold-what-they-keep`).
 //!
 //! A round is one assistant message with its calls, and the results that
 //! follow it. A provider can give two calls the same id (issue #149). So
 //! the kernel does not find a call by its id alone. The k-th result with
-//! an id answers the k-th call with that id. The caller gives each
-//! distinct id of the round one number.
+//! an id answers the k-th call with that id. This is correct when the
+//! results of one id come in the order of their calls. The engine writes
+//! them in that order. The caller gives each distinct id of the round one
+//! number.
 //!
-//! `formal/verus/src/call_answer.rs` proves that a result answers only a
-//! call with its id, and that two results never answer the same call. Each
-//! body between the mirror markers matches the proof. `verus_mirror` fails
-//! when they drift.
+//! `formal/verus/src/call_answer.rs` proves four properties. A result
+//! answers only a call with its id. No call has two results. A result
+//! with a call that waits for it gets a call. The calls of one id answer
+//! in order. Each body between the mirror markers matches the proof.
+//! `verus_mirror` fails when the two bodies are different.
+//!
+//! Each function calls itself once for each item. A round holds few
+//! calls, so the stack stays small.
 
-/// How many of the first `end` ids of `ids` are `id`. The caller keeps
-/// `end` at or below the length of `ids`.
+/// Counts the items equal to `id` in the first `end` items of `ids`. The
+/// caller keeps `end` at or below the length of `ids`.
 #[must_use]
 pub fn count_before(ids: &[u64], id: u64, end: usize) -> usize {
     // mirror-begin count_before
@@ -27,8 +33,8 @@ pub fn count_before(ids: &[u64], id: u64, end: usize) -> usize {
     // mirror-end count_before
 }
 
-/// The index of the id after the first `n` ids that equal `id`, from
-/// `from` on, or `None` when fewer come.
+/// Finds the index of the (n+1)-th item equal to `id`, from the index
+/// `from`. Gives `None` when fewer items match.
 #[must_use]
 pub fn nth_from(ids: &[u64], id: u64, n: usize, from: usize) -> Option<usize> {
     // mirror-begin nth_from
@@ -46,9 +52,9 @@ pub fn nth_from(ids: &[u64], id: u64, n: usize, from: usize) -> Option<usize> {
     // mirror-end nth_from
 }
 
-/// The index of the call in `calls` that the result `at` of `results`
-/// answers, or `None` when it answers no call. The caller keeps `at`
-/// below the length of `results`.
+/// Finds the index of the call in `calls` that the result `at` of
+/// `results` answers. Gives `None` when it answers no call. The caller
+/// keeps `at` below the length of `results`.
 #[must_use]
 pub fn answered(calls: &[u64], results: &[u64], at: usize) -> Option<usize> {
     // mirror-begin answered

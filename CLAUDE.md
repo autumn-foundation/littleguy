@@ -68,6 +68,8 @@ across parallel branches.
 `formal/verus` proves the kernels. Each proved function mirrors a Rust
 function between `// mirror-begin` and `// mirror-end` markers. The test
 `verus_mirror` fails when the two drift. Change both in the same commit.
+A new proof module gets a row in `formal/verus/README.md`, in name order.
+`cargo xtask mirror` fails without it.
 
 ## Engine facts that bind this repository
 

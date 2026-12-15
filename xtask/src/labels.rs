@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn a_label_in_another_list_is_no_repeat() {
         let text = "- **Text.** One.\n\nA paragraph.\n\n- **Text.** Two.\n";
-        assert!(repeats(text).is_empty());
+        assert_eq!(repeats(text), []);
     }
 
     #[test]

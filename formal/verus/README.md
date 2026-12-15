@@ -55,3 +55,8 @@ skip the download.
 
 The test `verus_mirror` in `littleguy-core` fails when a mirrored body drifts
 from its Rust source.
+
+Each `pub mod` of `src/lib.rs` has one row in this table, in the order of the
+module names. The `Mirrors` column names the files of its `// mirror:` lines.
+`cargo xtask mirror` fails when a row is missing, extra, out of order or
+wrong. Do not put a `|` in a cell: it splits the cell.

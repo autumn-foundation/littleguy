@@ -48,29 +48,48 @@ fn quoted(cell: &str) -> impl Iterator<Item = &str> {
     cell.split('`').skip(1).step_by(2)
 }
 
-/// The rows of the table in `readme`, in order.
-fn rows(readme: &str) -> Vec<Row> {
+/// The cells of a row: proof, mirrors and property.
+const CELLS: usize = 3;
+
+/// The row on line `number` of the table, or `None` when `line` has not
+/// [`CELLS`] cells or its first cell names no `src/<name>.rs` file.
+///
+/// A `|` inside a cell splits the cell, also in a code span. So a row with
+/// more cells is a broken row.
+fn row(number: usize, line: &str) -> Option<Row> {
+    let cells: Vec<&str> = line.split('|').collect();
+    if cells.len() != CELLS + 2 {
+        return None;
+    }
+    let module = quoted(cells[1])
+        .next()?
+        .strip_prefix("src/")?
+        .strip_suffix(".rs")?
+        .to_string();
+    let kernels = quoted(cells[2])
+        .filter(|word| Path::new(word).extension() == Some(OsStr::new("rs")))
+        .map(str::to_string)
+        .collect();
+    Some(Row {
+        line: number,
+        module,
+        kernels,
+    })
+}
+
+/// The rows of the table in `readme`, in order. A broken row is an error
+/// that names its line.
+fn rows(readme: &str) -> Vec<Result<Row, String>> {
     readme
         .lines()
         .enumerate()
         .filter(|(_, line)| line.starts_with(ROW))
-        .filter_map(|(index, line)| {
-            let mut cells = line.split('|').skip(1);
-            let proof = cells.next()?;
-            let mirrors = cells.next()?;
-            let module = quoted(proof)
-                .next()?
-                .strip_prefix("src/")?
-                .strip_suffix(".rs")?
-                .to_string();
-            let kernels = quoted(mirrors)
-                .filter(|word| word.ends_with(".rs"))
-                .map(str::to_string)
-                .collect();
-            Some(Row {
-                line: index + 1,
-                module,
-                kernels,
+        .map(|(index, line)| {
+            row(index + 1, line).ok_or_else(|| {
+                format!(
+                    "{README}:{}: a row needs {CELLS} cells and a `src/<name>.rs` proof",
+                    index + 1
+                )
             })
         })
         .collect()
@@ -91,14 +110,20 @@ fn kernels(proof: &str) -> BTreeSet<String> {
 /// `proofs` maps the name of each proof file, with no `.rs`, to its text.
 fn problems(lib: &str, readme: &str, proofs: &BTreeMap<String, String>) -> Vec<String> {
     let modules = modules(lib);
-    let rows = rows(readme);
     let mut problems = Vec::new();
+    let mut table = Vec::new();
+    for row in rows(readme) {
+        match row {
+            Ok(row) => table.push(row),
+            Err(problem) => problems.push(problem),
+        }
+    }
     for name in proofs.keys().filter(|name| !modules.contains(*name)) {
         problems.push(format!(
             "src/{name}.rs is not a pub mod of src/{LIB}, so Verus never checks it"
         ));
     }
-    let listed: BTreeSet<&str> = rows.iter().map(|row| row.module.as_str()).collect();
+    let listed: BTreeSet<&str> = table.iter().map(|row| row.module.as_str()).collect();
     for name in modules
         .iter()
         .filter(|name| !listed.contains(name.as_str()))
@@ -107,7 +132,7 @@ fn problems(lib: &str, readme: &str, proofs: &BTreeMap<String, String>) -> Vec<S
     }
     let mut seen = BTreeSet::new();
     let mut last: Option<&str> = None;
-    for row in &rows {
+    for row in &table {
         let at = format!("{README}:{}", row.line);
         let name = &row.module;
         if !seen.insert(name.as_str()) {
@@ -194,11 +219,11 @@ mod tests {
         let found = rows(&table(&[ADDR]));
         assert_eq!(
             found,
-            [Row {
+            [Ok(Row {
                 line: 5,
                 module: "addr".to_string(),
                 kernels: BTreeSet::from(["crates/c/src/addr.rs".to_string()]),
-            }]
+            })]
         );
     }
 
@@ -211,13 +236,15 @@ mod tests {
 
     #[test]
     fn a_whole_table_has_no_problem() {
-        assert!(problems(LIB_TEXT, &table(&[ADDR, ROUTE]), &proofs()).is_empty());
+        let found = problems(LIB_TEXT, &table(&[ADDR, ROUTE]), &proofs());
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
     fn each_drift_is_a_problem() {
         let other = "| `src/other.rs` `g` | `crates/c/src/other.rs` | P |\n";
         let moved = "| `src/route.rs` `decide` | `crates/c/src/old.rs` | P |\n";
+        let piped = "| `src/route.rs` `decide` | `crates/c/src/route.rs` | a `x|y` key |\n";
         let mut loose = proofs();
         loose.insert("loose".to_string(), String::new());
         let cases = [
@@ -235,6 +262,7 @@ mod tests {
                 loose,
                 "src/loose.rs is not a pub mod",
             ),
+            (table(&[ADDR, piped]), proofs(), "a row needs 3 cells"),
         ];
         for (readme, proofs, want) in cases {
             let found = problems(LIB_TEXT, &readme, &proofs);

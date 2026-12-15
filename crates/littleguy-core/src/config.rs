@@ -1703,6 +1703,14 @@ pub const DEFAULT_USER_CHARS: usize = 4_000;
 /// engine reads 20, and a reply to 20 can pass its 2048-token cap.
 pub const DEFAULT_PASS_EPISODES: u32 = 8;
 
+impl MemoryConfig {
+    /// The size of each block, in characters, by its label.
+    #[must_use]
+    pub const fn block_sizes(&self) -> [(&'static str, usize); 2] {
+        [("memory", self.memory_chars), ("user", self.user_chars)]
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -6214,6 +6222,11 @@ mod tests {
                 .unwrap()
                 .memory;
         assert_eq!((sized.memory_chars, sized.user_chars), (50_000, 8_000));
+        assert_eq!(
+            sized.block_sizes(),
+            [("memory", 50_000), ("user", 8_000)],
+            "the size of each block by its label"
+        );
         for zero in ["memory_chars = 0", "user_chars = 0"] {
             assert!(matches!(
                 Config::parse(&format!("owner = \"mark\"\n[memory]\n{zero}")),

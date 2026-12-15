@@ -1,7 +1,8 @@
 //! A full memory block makes room (ADR `memory-makes-room`).
 //!
 //! - [`due`] names each block that needs room: a pass refused a fact for
-//!   it, it is 90% full, or it takes too much of the context.
+//!   it, it is 90% full, it holds more than the size that the owner set,
+//!   or it takes too much of the context.
 //! - [`section`] tells the assistant how to make room.
 //! - [`Recorded`] records each entry that leaves a block before the edit
 //!   applies, so no fact leaves without a record.
@@ -27,6 +28,8 @@ pub enum Why {
     Refused,
     /// The block holds 90% of its size or more.
     Full,
+    /// The block holds more than a smaller size that the owner set.
+    Over,
     /// The block holds more than a tenth of the context of the model.
     Context,
 }
@@ -38,7 +41,8 @@ pub struct Due {
     pub label: String,
     /// The characters that its entries use.
     pub used: u64,
-    /// Its size, in characters.
+    /// Its size, in characters: the size that the owner set, when it is
+    /// smaller than the stored size.
     pub limit: u64,
     /// Why it needs room.
     pub why: Why,
@@ -56,9 +60,15 @@ fn refused_block(reason: &str) -> Option<&str> {
 
 /// Each block of `blocks` that needs room. `refusals` are the reasons of
 /// the facts that passes refused. `context` is the context of the model in
-/// characters, or 0 when it is not known.
+/// characters, or 0 when it is not known. `sizes` are the sizes that the
+/// owner set, by label.
 #[must_use]
-pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due> {
+pub fn due(
+    blocks: &[MemoryBlock],
+    refusals: &[String],
+    context: u64,
+    sizes: &[(&str, usize)],
+) -> Vec<Due> {
     let refused: BTreeSet<&str> = refusals
         .iter()
         .filter_map(|reason| refused_block(reason))
@@ -67,12 +77,15 @@ pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due
         .iter()
         .filter_map(|block| {
             let used = block.used_chars() as u64;
-            let limit = block.limit_chars as u64;
+            let (stored, size) = (block.limit_chars as u64, configured(sizes, &block.label));
+            let limit = memory_room::owner_limit(stored, size);
             // A block that holds nothing cannot make room.
             let why = if used == 0 {
                 return None;
             } else if refused.contains(block.label.as_str()) {
                 Why::Refused
+            } else if used > limit {
+                Why::Over
             } else if memory_room::needs_room(used, limit, 0) {
                 Why::Full
             } else if memory_room::needs_room(used, limit, context) {
@@ -85,22 +98,52 @@ pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due
                 used,
                 limit,
                 why,
-                target: memory_room::room_target(limit, context),
+                target: memory_room::owner_target(stored, size, context),
             })
         })
         .collect()
 }
 
-/// The key of one clean-up of `due` in `blocks`, after the passes
-/// `refused_by` refused a fact. The same state gives the same key.
+/// The size that `sizes` names for `label`, or 0 when it names none.
+fn configured(sizes: &[(&str, usize)], label: &str) -> u64 {
+    sizes
+        .iter()
+        .find(|(name, _)| *name == label)
+        .map_or(0, |(_, size)| *size as u64)
+}
+
+/// Whether a block of `blocks` is larger than the size that `sizes` names
+/// for it, and holds less than its stored size. A resize then makes it
+/// smaller, and keeps each entry.
 #[must_use]
-pub fn key(due: &[Due], blocks: &[MemoryBlock], refused_by: &[String]) -> String {
+pub fn can_shrink(blocks: &[MemoryBlock], sizes: &[(&str, usize)]) -> bool {
+    blocks.iter().any(|block| {
+        let size = configured(sizes, &block.label);
+        let stored = block.limit_chars as u64;
+        size > 0 && size < stored && (block.used_chars() as u64) < stored
+    })
+}
+
+/// The key of one clean-up of `due` in `blocks`, after the passes
+/// `refused_by` refused a fact. The same state gives the same key. A new
+/// size in `sizes` is a new state. A later resize of the store is not.
+#[must_use]
+pub fn key(
+    due: &[Due],
+    blocks: &[MemoryBlock],
+    refused_by: &[String],
+    sizes: &[(&str, usize)],
+) -> String {
     let mut state = String::new();
     for block in blocks
         .iter()
         .filter(|block| due.iter().any(|due| due.label == block.label))
     {
         let _ = writeln!(state, "{:?}", (&block.label, &block.entries));
+        let size = configured(sizes, &block.label);
+        if size > 0 {
+            let _ = writeln!(state, "{size}");
+        }
     }
     for pass in refused_by {
         let _ = writeln!(state, "{pass:?}");
@@ -130,6 +173,7 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
         let why = match block.why {
             Why::Refused => "A pass refused a fact because the block is full.",
             Why::Full => "It is nearly full.",
+            Why::Over => "The owner set a smaller size.",
             Why::Context => "It takes too much of the context of the model.",
         };
         let _ = writeln!(
@@ -141,9 +185,10 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
     }
     text.push_str(
         "Make room with the memory tool:\n\
-         1. Merge entries that say the same thing. Replace one entry with the merged text, \
-         then remove the others.\n\
-         2. Shorten each long entry to one line.\n",
+         1. Shorten each long entry to one line.\n\
+         2. Merge entries that say the same thing. Replace one entry with the merged text, \
+         then remove the others. If the block refuses the merged text, remove the others \
+         first.\n",
     );
     if labelled {
         text.push_str(
@@ -358,7 +403,7 @@ mod tests {
             block("user", 100, &["y"]),
         ];
         assert_eq!(
-            due(&blocks, &[], 0),
+            due(&blocks, &[], 0, &[]),
             vec![Due {
                 label: String::from("memory"),
                 used: 90,
@@ -372,7 +417,7 @@ mod tests {
     #[test]
     fn a_refused_fact_makes_its_block_due_below_ninety_percent() {
         let blocks = [block("memory", 100, &["short"]), block("user", 100, &["y"])];
-        let found = due(&blocks, &[refusal("memory")], 0);
+        let found = due(&blocks, &[refusal("memory")], 0, &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "memory");
         assert_eq!(found[0].why, Why::Refused);
@@ -382,18 +427,74 @@ mod tests {
     fn a_refusal_of_an_empty_block_makes_no_clean_up() {
         // No clean-up can make room in a block that holds nothing.
         let blocks = [block("memory", 10, &[])];
-        assert_eq!(due(&blocks, &[refusal("memory")], 0), Vec::new());
+        assert_eq!(due(&blocks, &[refusal("memory")], 0, &[]), Vec::new());
     }
 
     #[test]
     fn a_block_past_a_tenth_of_the_context_is_due() {
         let blocks = [block("memory", 1_000, &["x".repeat(101).as_str()])];
-        let found = due(&blocks, &[], 1_000);
+        let found = due(&blocks, &[], 1_000, &[]);
         assert_eq!(found[0].why, Why::Context);
         // A clean-up aims under a tenth of the context, not 70% of the size.
         assert_eq!(found[0].target, 70);
         assert!(!memory_room::needs_room(found[0].target, 1_000, 1_000));
-        assert_eq!(due(&blocks, &[], 0), Vec::new(), "no context known");
+        assert_eq!(due(&blocks, &[], 0, &[]), Vec::new(), "no context known");
+    }
+
+    #[test]
+    fn a_block_over_the_owner_size_is_due_and_aims_under_it() {
+        // A resize never removes an entry, so the store keeps the old size.
+        let blocks = [
+            block("memory", 156, &["x".repeat(100).as_str()]),
+            block("user", 100, &["y"]),
+        ];
+        assert_eq!(due(&blocks, &[], 0, &[]), Vec::new(), "64% of the old size");
+        assert_eq!(
+            due(&blocks, &[], 0, &[("memory", 80), ("user", 100)]),
+            vec![Due {
+                label: String::from("memory"),
+                used: 100,
+                limit: 80,
+                why: Why::Over,
+                target: 56,
+            }]
+        );
+        // A block at 90% of the owner size is full, not over it.
+        let near = [block("memory", 156, &["x".repeat(90).as_str()])];
+        assert_eq!(due(&near, &[], 0, &[("memory", 100)])[0].why, Why::Full);
+        // A larger owner size waits for the store to resize.
+        assert_eq!(due(&blocks, &[], 0, &[("memory", 1_000)]), Vec::new());
+        // A block at the owner size is full, not over it.
+        let at = [block("memory", 156, &["x".repeat(100).as_str()])];
+        assert_eq!(due(&at, &[], 0, &[("memory", 100)])[0].why, Why::Full);
+        // A refusal names the reason, and the owner size still binds.
+        let refused = due(&blocks, &[refusal("memory")], 0, &[("memory", 80)]);
+        assert_eq!(
+            (refused[0].why, refused[0].limit, refused[0].target),
+            (Why::Refused, 80, 56)
+        );
+        // The `user` block takes its own size.
+        let user = [block("user", 156, &["x".repeat(100).as_str()])];
+        let found = due(&user, &[], 0, &[("memory", 1_000), ("user", 80)]);
+        assert_eq!((found[0].label.as_str(), found[0].why), ("user", Why::Over));
+    }
+
+    #[test]
+    fn only_a_block_over_the_owner_size_with_room_can_shrink() {
+        let sizes = [("memory", 80)];
+        let freed = [block("memory", 156, &["x".repeat(50).as_str()])];
+        assert!(can_shrink(&freed, &sizes));
+        let full = [block("memory", 156, &["x".repeat(156).as_str()])];
+        assert!(!can_shrink(&full, &sizes), "a resize frees nothing");
+        let fits = [block("memory", 80, &["x".repeat(50).as_str()])];
+        assert!(!can_shrink(&fits, &sizes), "it has the owner size");
+        assert!(!can_shrink(&freed, &[]), "no size known");
+        assert!(!can_shrink(&freed, &[("user", 10)]), "another block");
+        // A block between the two sizes shrinks to its entries, once.
+        let between = [block("memory", 156, &["x".repeat(120).as_str()])];
+        assert!(can_shrink(&between, &sizes));
+        let resized = [block("memory", 120, &["x".repeat(120).as_str()])];
+        assert!(!can_shrink(&resized, &sizes), "no write on each look");
     }
 
     #[test]
@@ -411,13 +512,21 @@ mod tests {
     #[test]
     fn the_key_changes_with_the_entries_and_the_refusing_passes() {
         let blocks = [block("memory", 10, &["123456789"])];
-        let found = due(&blocks, &[], 0);
-        let first = key(&found, &blocks, &[]);
+        let found = due(&blocks, &[], 0, &[]);
+        let first = key(&found, &blocks, &[], &[]);
         assert!(first.starts_with(KEY));
-        assert_eq!(first, key(&found, &blocks, &[]), "the same state");
+        assert_eq!(first, key(&found, &blocks, &[], &[]), "the same state");
         let other = [block("memory", 10, &["987654321"])];
-        assert_ne!(first, key(&found, &other, &[]));
-        assert_ne!(first, key(&found, &blocks, &[String::from("pass-2")]));
+        assert_ne!(first, key(&found, &other, &[], &[]));
+        assert_ne!(first, key(&found, &blocks, &[String::from("pass-2")], &[]));
+        // A new size from the owner is a new state.
+        let sized = [("memory", 8)];
+        let smaller = key(&due(&blocks, &[], 0, &sized), &blocks, &[], &sized);
+        assert_ne!(first, smaller);
+        // A store that resizes later changes no key.
+        let resized = [block("memory", 9, &["123456789"])];
+        let later = key(&due(&resized, &[], 0, &sized), &resized, &[], &sized);
+        assert_eq!(smaller, later);
     }
 
     #[test]
@@ -437,8 +546,16 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("Merge entries that say the same thing."));
-        assert!(text.contains("Shorten each long entry to one line."));
+        let shorten = text.find("1. Shorten each long entry to one line.");
+        let merge = text.find("2. Merge entries that say the same thing.");
+        assert!(
+            shorten.is_some() && shorten < merge,
+            "a short entry frees room for a merge: {text}"
+        );
+        assert!(
+            text.contains("If the block refuses the merged text, remove the others first."),
+            "{text}"
+        );
         assert!(text.contains("note tool"));
         assert!(text.contains("The owner sees each entry that leaves a block."));
         assert!(text.ends_with("unless the owner should know something now."));
@@ -446,6 +563,25 @@ mod tests {
         assert!(
             !inside.contains("HEARTBEAT_OK"),
             "the reflection has its own reply line"
+        );
+    }
+
+    #[test]
+    fn the_section_names_a_smaller_owner_size() {
+        let found = [Due {
+            label: String::from("memory"),
+            used: 156,
+            limit: 100,
+            why: Why::Over,
+            target: 70,
+        }];
+        let text = section(&found, false, false, true);
+        assert!(
+            text.contains(
+                "- Block \"memory\" holds 156 of 100 characters (156%). The owner set a \
+                 smaller size. Bring it to 70 characters or less.\n"
+            ),
+            "{text}"
         );
     }
 

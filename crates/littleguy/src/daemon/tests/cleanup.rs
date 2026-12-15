@@ -557,3 +557,71 @@ async fn a_restart_after_the_clean_up_plans_no_second_one() {
     }
     assert_eq!(model.tidies.load(Ordering::SeqCst), 1, "no second clean-up");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_size_from_the_owner_brings_the_block_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy::default());
+    let mut sized = config();
+    sized.memory.memory_chars = SIZE;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+
+    // The owner sets a size below what the block holds. The store keeps
+    // each entry, so the block keeps a larger size for now.
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 100;
+    daemon.reload(smaller).unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 156);
+
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon), Some(utc("2026-11-14T12:01:00Z")));
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(
+        prompt.contains(
+            "- Block \"memory\" holds 156 of 100 characters (156%). The owner set a smaller \
+             size. Bring it to 70 characters or less."
+        ),
+        "{prompt}"
+    );
+    assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
+    assert_eq!(stores.memory_left(10).unwrap().len(), 2);
+
+    // A look after the clean-up shrinks the block to the size of the owner.
+    clock.set("2026-11-14T12:02:30Z");
+    daemon.tick().await.unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 100);
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "no second clean-up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_size_after_an_idle_clean_up_asks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        idle: true,
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 1).await;
+
+    // The block is the same, but the owner sets a smaller size.
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 160;
+    daemon.reload(smaller).unwrap();
+    for minute in 2..7 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "one more clean-up");
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(prompt.contains("holds 156 of 160 characters"), "{prompt}");
+}

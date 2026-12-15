@@ -109,7 +109,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["flow", "recheck"], json!(FlowRecheck::default())),
         (
             &["mcp", "server", "effect"],
-            json!(ToolEffect::External.as_str()),
+            json!(super::external_effect().as_str()),
         ),
         (
             &["mcp", "server", "timeout_secs"],

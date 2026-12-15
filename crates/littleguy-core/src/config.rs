@@ -3752,8 +3752,9 @@ struct RawMcpServer {
 
 /// The effect of an MCP server with no `effect` key.
 ///
-/// The field has a serde default, so the schema does not require the key.
-/// `schema_with` hides an `Option` from schemars (issue 170).
+/// Do not make the field an `Option`. `schema_with` hides an `Option`
+/// from schemars, so the schema then requires the key (issue 170). The
+/// serde default keeps the key optional in the schema.
 const fn external_effect() -> ToolEffect {
     ToolEffect::External
 }

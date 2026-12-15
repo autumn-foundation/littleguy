@@ -104,6 +104,100 @@ fn a_path_reads_relative_to_the_folder() {
     );
 }
 
+/// Issue 390: a Windows editor sends `file:///C:/...` URIs (RFC 8089).
+#[test]
+fn a_windows_file_uri_reads_relative_to_the_folder() {
+    let cwd = "C:\\Users\\m\\p";
+    for uri in [
+        "file:///C:/Users/m/p/src/a.rs",
+        "file://localhost/C:/Users/m/p/src/a.rs",
+        "file://LOCALHOST/C:/Users/m/p/src/a.rs",
+        "file:///c:/Users/m/p/src/a.rs",
+        "file:///c%3A/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/p/src/a.rs#L12",
+        "file:///C:/Users/m/p/src/a.rs?x=1",
+        "FILE:///C:/Users/m/p/src/a.rs",
+        "file:/C:/Users/m/p/src/a.rs",
+        "c:\\Users\\m\\p\\src\\a.rs",
+    ] {
+        assert_eq!(relative(cwd, uri).as_deref(), Ok("src/a.rs"), "{uri}");
+    }
+    assert_eq!(
+        relative("C:/Users/m/p", "file:///C:/Users/m/p/src/a.rs").as_deref(),
+        Ok("src/a.rs"),
+        "a folder with `/` and a drive letter is a Windows folder"
+    );
+    assert_eq!(
+        relative("\\\\srv\\share\\p", "file://srv/share/p/src/a.rs").as_deref(),
+        Ok("src/a.rs"),
+        "a host other than `localhost` is a UNC share"
+    );
+    for bad in [
+        "file:///D:/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/px/a.rs",
+        "file:///C:/Windows/win.ini",
+        "file:///C:/Users/m/p/src/%2E%2E/%2E%2E/a.rs",
+        "file:///C:/Users/m/p/src/%zz.rs",
+        "file:///C:/Users/m/p/src/%FF.rs",
+        "file:///C:/Users/m/p/src/%+1.rs",
+        "file:///C:/Users/m/p/src/a%2",
+        "file://srv/share/p/src/a.rs",
+        "D:\\Users\\m\\p\\src\\a.rs",
+        "D:/a.rs",
+        "src/a.rs:stream",
+    ] {
+        let error = relative(cwd, bad).unwrap_err();
+        assert!(error.contains("not a file inside"), "{bad:?}: {error}");
+        assert!(error.contains(bad), "the error quotes the input: {error}");
+    }
+}
+
+#[test]
+fn a_file_uri_on_unix_keeps_its_meaning() {
+    assert_eq!(
+        relative("/w", "file://localhost/w/src/a.rs").as_deref(),
+        Ok("src/a.rs")
+    );
+    assert_eq!(
+        relative("/w", "file:///w/my%20file.rs").as_deref(),
+        Ok("my file.rs")
+    );
+    assert_eq!(relative("/w", "file:///w/a.rs#L3").as_deref(), Ok("a.rs"));
+    for bad in [
+        "file:///C:/w/a.rs",
+        "file://host/w/a.rs",
+        "file://host/a.rs",
+        "file:///w/%2E%2E/a.rs",
+        "file:///w/.git%2Fconfig",
+    ] {
+        assert!(relative("/w", bad).is_err(), "{bad:?}");
+    }
+}
+
+proptest::proptest! {
+    /// Each path that `relative` gives passes the tree path kernel.
+    #[test]
+    fn each_answer_passes_the_kernel(
+        cwd in proptest::sample::select(vec!["/w", "C:\\Users\\m\\p", "\\\\srv\\s", "C:/p"]),
+        path in "(file://(localhost)?/?)?[a-zA-Z:/\\\\.%0-9#?]{0,24}",
+    ) {
+        if let Ok(rest) = relative(cwd, &path) {
+            proptest::prop_assert!(littleguy_core::patch_path::is_tree_path(&rest), "{rest}");
+        }
+    }
+
+    /// A file URI of a path in a Windows folder gives that path back.
+    #[test]
+    fn a_windows_file_uri_round_trips(
+        rest in "[a-z][a-z0-9_]{0,6}(/[a-z][a-z0-9_]{0,6}){0,3}\\.rs",
+        drive in "[a-zA-Z]",
+    ) {
+        let cwd = format!("{}:\\Users\\m\\p", drive.to_ascii_uppercase());
+        let uri = format!("file:///{drive}:/Users/m/p/{rest}");
+        proptest::prop_assert_eq!(relative(&cwd, &uri), Ok(rest));
+    }
+}
+
 #[test]
 fn the_tools_read_and_write_with_outside_text() {
     let live = Arc::new(Live::default());

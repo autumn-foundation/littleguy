@@ -1176,9 +1176,9 @@ defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
 relative `[projects] dir` starts there. It is the folder of the config
-file, of the default file even before it exists, or the data folder
-(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, where `lg serve` writes
-the text. With no `HOME`, there is no such folder: no skills or scripts
+file, or of the default file even before it exists. For
+`LG_CONFIG_TOML`, it is the folder of `--db`, else the data folder
+(`~/.local/share/littleguy`). `lg serve` writes the text there. With no `HOME`, there is no such folder: no skills or scripts
 folder by default, and a relative `[projects] dir` starts at the working
 folder. Nothing watches or reloads the file. With `[refine]`, the skills
 of the folder reach the overlay once, before the op, as the first tick of
@@ -2080,7 +2080,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | `--db` | `LG_DB` | `<data home>/littleguy/lg.db` |
 | `--config` | `LG_CONFIG` | `<config home>/littleguy/lg.toml` |
 | `--model` | `LG_MODEL` | `offline`. One of `offline`, `claude`, `openai`, `openrouter` |
-| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg` writes it to `<data home>/littleguy/lg.env.toml` and reads that. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
+| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg serve` writes it beside the database (`lg.db` gets `lg.env.toml`) once it holds the database, and reads that. Other commands read it in memory. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |

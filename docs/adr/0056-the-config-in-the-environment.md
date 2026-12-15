@@ -21,11 +21,11 @@ all.
 
 - The text must parse, or the start fails and names the variable. A bad
   config never runs.
-- `lg` writes the text to `<data home>/littleguy/lg.env.toml`, then reads
+- `lg serve` writes the text to a file beside its database, then reads
   that file as if `--config` named it. A rename replaces the file whole.
   So a reload, the camel route check and the tenant paths of `[fleet]`
-  work as with a file. A relative tenant path is relative to the data
-  folder.
+  work as with a file. See the amendment on issue #163 for the path and
+  the time of the write.
 - `--config` (or `LG_CONFIG`) beside `LG_CONFIG_TOML` fails the start.
   Two sources of one config are a mistake, not a precedence rule.
 - An empty variable counts as unset.
@@ -38,8 +38,8 @@ does: it writes the service again and restarts it.
 - The config holds no secret: each secret is a variable named by an `_env`
   key, as before. So the text may sit in the environment of the service
   and in the database of zerg.
-- An edit of `lg.env.toml` on the host lasts until the next start, which
-  writes the text again.
+- An edit of `lg.env.toml` on the host lasts until the next start that
+  holds the database. That start writes the text again.
 - The environment of a process has a size limit of about 128 KiB per
   variable on Linux. A config, even with a long system prompt, fits.
 
@@ -53,3 +53,21 @@ release. zerg downloads, checks and runs it (zerg ADR 0008).
 
 `--model` also reads `LG_MODEL`, so the service environment alone picks
 the model, as it picks the config.
+
+## Amendment: only the owner of the database writes the file (issue #163)
+
+Each `lg` call with `LG_CONFIG_TOML` wrote `lg.env.toml` first. The
+running daemon watches that file. So a failed start, `lg keys import`
+and an agent on another database changed the config of the running
+daemon. The process did not run its own `LG_CONFIG_TOML`.
+
+- Each call parses the text in memory. Only `lg serve` writes the file.
+- `lg serve` writes the file after it opens the database. Then it holds
+  the lock of the database, so no other `lg serve` writes the file. A
+  start that fails before that point writes nothing.
+- The file is beside the database: `lg.db` gets `lg.env.toml`. The
+  default database keeps the old path. Each database has its own file.
+- The folder of the file is the folder of the config: `skills/`,
+  `scripts/` and a relative `[projects] dir` start there. With `--db`,
+  that is the folder of the database. `lg run` with `--db` uses the same
+  folder.

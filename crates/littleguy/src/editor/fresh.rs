@@ -44,7 +44,7 @@ impl Setup {
         }
         let user = std::env::var("USER").ok();
         let one_shot::RunConfig { config, folder } =
-            one_shot::run_config(args.config.as_deref(), env, user)?;
+            one_shot::run_config(args.config.as_deref(), env, user, None)?;
         crate::features::check(&config)?;
         one_shot::refuse_unstarted(&config).context("lg acp --run starts what lg run starts")?;
         let serve = crate::with_model(args, &config.model);

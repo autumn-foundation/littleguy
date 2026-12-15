@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 /// The variable that holds the whole config as text (ADR 0056).
 pub const CONFIG_TEXT_VAR: &str = "LG_CONFIG_TOML";
 
-/// The file in the data folder that the text of [`CONFIG_TEXT_VAR`] goes to.
-pub const ENV_CONFIG_FILE: &str = "lg.env.toml";
+/// The extension of the file beside the database that holds the text of
+/// [`CONFIG_TEXT_VAR`]. `lg.db` gets `lg.env.toml`.
+const ENV_CONFIG_EXTENSION: &str = "env.toml";
 
 /// The environment that the defaults read.
 #[derive(Debug, Clone, Default)]
@@ -44,36 +45,28 @@ impl Env {
         }
     }
 
-    /// The config file that `explicit` or `$LG_CONFIG_TOML` names.
+    /// The config in `$LG_CONFIG_TOML`, or `None` when it is unset.
     ///
     /// A control plane such as zerg cannot write a file on the host. It
     /// can set the environment of the service. So `$LG_CONFIG_TOML` holds
     /// the whole config. The text must parse, so a bad config fails the
-    /// start. It is written to [`ENV_CONFIG_FILE`] in the data folder, and
-    /// that file then acts as `--config`. A reload reads that file, so a
-    /// new config takes a restart with a new environment.
+    /// start. This function writes no file: only the daemon that holds the
+    /// database writes the text (see [`write_env_config`], issue #163).
     ///
     /// # Errors
     ///
-    /// Returns an error when both name a config, the text does not parse,
-    /// or the file cannot be written.
-    pub fn explicit_config(&self, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    /// Returns an error when `explicit` and the text both name a config,
+    /// or the text does not parse.
+    pub fn text_config(&self, explicit: Option<&Path>) -> Result<Option<littleguy_core::Config>> {
         let Some(text) = &self.config_text else {
-            return Ok(explicit.map(Path::to_path_buf));
+            return Ok(None);
         };
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
         }
-        littleguy_core::Config::parse(text)
+        let config = littleguy_core::Config::parse(text)
             .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
-        let dir = self.data()?;
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let file = dir.join(ENV_CONFIG_FILE);
-        // A rename replaces the file whole, so a reader never sees half.
-        let next = dir.join(format!("{ENV_CONFIG_FILE}.next"));
-        std::fs::write(&next, text).with_context(|| format!("writing {}", next.display()))?;
-        std::fs::rename(&next, &file).with_context(|| format!("writing {}", file.display()))?;
-        Ok(Some(file))
+        Ok(Some(config))
     }
 
     fn base(&self, xdg: Option<&PathBuf>, fallback: &str) -> Result<PathBuf> {
@@ -86,8 +79,7 @@ impl Env {
         Ok(home.join(fallback).join("littleguy"))
     }
 
-    /// `<data home>/littleguy`: the folder of the database, and of the
-    /// file that the text of [`CONFIG_TEXT_VAR`] goes to.
+    /// `<data home>/littleguy`: the folder of the default database.
     ///
     /// # Errors
     ///
@@ -124,6 +116,29 @@ impl Env {
     pub fn socket(&self) -> Result<PathBuf> {
         Ok(self.data()?.join("lg.sock"))
     }
+}
+
+/// The file that holds the text of [`CONFIG_TEXT_VAR`] for the database
+/// `db`. It is beside `db`, so each database has its own file.
+#[must_use]
+pub fn env_config_file(db: &Path) -> PathBuf {
+    db.with_extension(ENV_CONFIG_EXTENSION)
+}
+
+/// Writes `text` to `file`. A rename replaces the file whole, so a reader
+/// never sees half. Only the daemon that holds the database calls this.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the file cannot be written.
+pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let next = companion(file, ".next");
+    std::fs::write(&next, text).with_context(|| format!("writing {}", next.display()))?;
+    std::fs::rename(&next, file).with_context(|| format!("writing {}", file.display()))?;
+    Ok(())
 }
 
 /// Renames the SQLite file at `old` to `name` in the same folder, and
@@ -228,30 +243,57 @@ mod tests {
     }
 
     #[test]
-    fn the_config_text_becomes_the_config_file() {
+    fn the_config_text_is_read_in_memory() {
         let dir = tempfile::tempdir().unwrap();
         let env = Env {
             data_home: Some(dir.path().to_path_buf()),
             config_text: Some(String::from("owner = \"mark\"\n")),
             ..Env::default()
         };
-        let file = env.explicit_config(None).unwrap().unwrap();
-        assert_eq!(file, dir.path().join("littleguy").join(ENV_CONFIG_FILE));
+        let config = env.text_config(None).unwrap().unwrap();
+        assert_eq!(config.owner.as_str(), "mark");
+        // A read writes no file (issue #163).
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_config_text_file_is_beside_the_database() {
+        let env = Env {
+            data_home: Some(PathBuf::from("/d")),
+            ..Env::default()
+        };
+        // The default database keeps the old path.
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "owner = \"mark\"\n"
+            env_config_file(&env.db().unwrap()),
+            PathBuf::from("/d/littleguy/lg.env.toml")
         );
+        // Two databases in one folder get two files.
+        assert_eq!(
+            env_config_file(Path::new("/a/one.db")),
+            PathBuf::from("/a/one.env.toml")
+        );
+        assert_eq!(
+            env_config_file(Path::new("/a/two.db")),
+            PathBuf::from("/a/two.env.toml")
+        );
+    }
+
+    #[test]
+    fn a_write_replaces_the_config_text_file_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("home").join("lg.env.toml");
+        write_env_config(&file, "owner = \"mark\"\n").unwrap();
         assert_eq!(
             littleguy_core::Config::load(&file).unwrap().owner.as_str(),
             "mark"
         );
-        // A second start writes the new text over the old.
-        let next = Env {
-            config_text: Some(String::from("owner = \"ana\"\n")),
-            ..env
-        };
-        next.explicit_config(None).unwrap();
+        write_env_config(&file, "owner = \"ana\"\n").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "owner = \"ana\"\n");
+        // The temporary file does not stay.
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1
+        );
     }
 
     #[test]
@@ -262,23 +304,23 @@ mod tests {
             config_text: Some(String::from("owner = \"mark\"\n")),
             ..Env::default()
         };
-        let both = env.explicit_config(Some(Path::new("/etc/lg.toml")));
+        let both = env.text_config(Some(Path::new("/etc/lg.toml")));
         assert!(both.unwrap_err().to_string().contains("not both"));
         let bad = Env {
             config_text: Some(String::from("owner = [")),
             ..env
         };
-        let error = bad.explicit_config(None).unwrap_err();
+        let error = bad.text_config(None).unwrap_err();
         assert!(format!("{error:#}").contains(CONFIG_TEXT_VAR), "{error:#}");
-        assert!(!dir.path().join("littleguy").join(ENV_CONFIG_FILE).exists());
-        // Without the text, the explicit path stands.
-        assert_eq!(
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        // Without the text, there is no config of the environment.
+        assert!(
             Env::default()
-                .explicit_config(Some(Path::new("/etc/lg.toml")))
-                .unwrap(),
-            Some(PathBuf::from("/etc/lg.toml"))
+                .text_config(Some(Path::new("/etc/lg.toml")))
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(Env::default().explicit_config(None).unwrap(), None);
+        assert!(Env::default().text_config(None).unwrap().is_none());
     }
 
     #[test]

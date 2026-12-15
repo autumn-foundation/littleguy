@@ -616,12 +616,139 @@ fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let written = std::fs::read_to_string(data.join("littleguy").join("lg.env.toml"))?;
-    assert_eq!(written, text, "the config file holds the text");
+    let written = std::fs::read_to_string(paths.db.with_extension("env.toml"))?;
+    assert_eq!(written, text, "the file beside the database holds the text");
     let (head, _) = get(paths.port, "/", None)?;
     assert!(
         !head.is_empty(),
         "the pages serve on the bind of the config text"
     );
     kill(child)
+}
+
+/// Only the daemon that holds the database writes the file of its
+/// `LG_CONFIG_TOML` (issue #163). A failed start, `lg keys import` and an
+/// agent on another database do not change it, so the running daemon
+/// does not reload a config of another process.
+#[test]
+fn only_the_daemon_that_holds_the_database_writes_its_config_text() -> TestResult {
+    let paths = paths()?;
+    let ours = std::fs::read_to_string(&paths.config)?;
+    let data = paths.db.with_file_name("data");
+    let file = paths.db.with_extension("env.toml");
+    let lg = |text: &str, socket: &Path| {
+        let mut command = Command::new(LG);
+        command
+            .arg("--socket")
+            .arg(socket)
+            .env_remove("LG_CONFIG")
+            .env_remove("LG_DB")
+            .env("LG_CONFIG_TOML", text)
+            .env("XDG_DATA_HOME", &data)
+            .env("LG_OFFLINE_CALL_LOG", &paths.calls)
+            .env("LG_LOG", "warn")
+            .stdin(Stdio::null());
+        command
+    };
+    let serve = |text: &str, db: &Path, socket: &Path| {
+        let mut command = lg(text, socket);
+        command.arg("serve").arg("--db").arg(db);
+        command
+    };
+    let wait = |socket: &Path| -> TestResult {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::os::unix::net::UnixStream::connect(socket).is_err() {
+            if Instant::now() > deadline {
+                return Err("lg serve did not start".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    };
+    let _child = Running(
+        serve(&ours, &paths.db, &paths.socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    wait(&paths.socket)?;
+    assert_eq!(std::fs::read_to_string(&file)?, ours);
+
+    // 1. A second start on the same database fails on the lock.
+    // A top key goes before the `[ui]` table of `ours`.
+    let theirs = format!("window = 9\n{ours}");
+    let other_socket = paths.db.with_file_name("other.sock");
+    let output = serve(&theirs, &paths.db, &other_socket).output()?;
+    assert!(!output.status.success(), "the second start fails");
+    assert!(
+        String::from_utf8(output.stderr)?.contains("holds the lock"),
+        "the second start fails on the lock"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file)?,
+        ours,
+        "a failed start writes no file"
+    );
+
+    // 2. A start that the features check refuses.
+    #[cfg(not(feature = "durability"))]
+    {
+        let refused = format!("{ours}[durability.replica]\npath = \"/tmp/replica\"\n");
+        let output = serve(&refused, &paths.db, &other_socket).output()?;
+        assert!(
+            !output.status.success(),
+            "the features check fails the start"
+        );
+        assert!(String::from_utf8(output.stderr)?.contains("feature"));
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            ours,
+            "a refused start writes no file"
+        );
+    }
+
+    // 3. `lg keys import` reads the text in memory.
+    #[cfg(feature = "sealed-keys")]
+    {
+        let output = lg(&theirs, &other_socket)
+            .args(["keys", "--db"])
+            .arg(&paths.db)
+            .arg("import")
+            .env("LG_SAN_MATEO_KEY", RING_KEY)
+            .env_remove("LG_SAN_MATEO_KEY_ID")
+            .env_remove("LG_SAN_MATEO_KEY_RETIRED")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file)?,
+            ours,
+            "lg keys import writes no file"
+        );
+    }
+
+    // 4. An agent on its own database writes its own file.
+    let port = free_port()?;
+    let second = format!("owner = \"tester\"\n[ui]\nbind = \"127.0.0.1:{port}\"\n");
+    let second_db = paths.db.with_file_name("second").join("lg.db");
+    let _second = Running(
+        serve(&second, &second_db, &other_socket)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    wait(&other_socket)?;
+    assert_eq!(
+        std::fs::read_to_string(second_db.with_extension("env.toml"))?,
+        second
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file)?,
+        ours,
+        "each agent has its own file"
+    );
+    assert!(
+        !data.join("littleguy").join("lg.env.toml").exists(),
+        "no agent with --db writes the file of the data folder"
+    );
+    Ok(())
 }

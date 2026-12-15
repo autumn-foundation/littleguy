@@ -459,10 +459,9 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
         None => env.db()?,
     };
     let config = match &args.command {
-        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => Some(load_config(
-            env.explicit_config(args.config.as_deref())?.as_deref(),
-            env,
-        )?),
+        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => {
+            Some(load_config(args.config.as_deref(), env)?)
+        }
         _ => None,
     };
     let store = house_keys::Store::beside(&db);
@@ -1080,9 +1079,13 @@ struct ChatArgs {
     message_id: Option<String>,
 }
 
-/// Reads the config. Without `--config` and with no default file, the owner
-/// is `$USER` and every other key takes its default.
+/// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
+/// default file. It writes no file. Without a config, the owner is `$USER`
+/// and every other key takes its default.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
+    if let Some(config) = env.text_config(explicit)? {
+        return Ok(config);
+    }
     if let Some(path) = explicit {
         return Ok(Config::load(path)?);
     }
@@ -1094,9 +1097,13 @@ fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     Ok(Config::for_owner(OwnerName::new(user)?))
 }
 
-/// The config file that a reload reads: the explicit one, or the default
-/// path, even before it exists.
-fn config_file(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
+/// The config file that a reload reads: the file beside `db` for the text
+/// of `LG_CONFIG_TOML`, the explicit one, or the default path, even before
+/// it exists.
+fn config_file(explicit: Option<&Path>, env: &Env, db: &Path) -> Option<PathBuf> {
+    if env.config_text.is_some() {
+        return Some(paths::env_config_file(db));
+    }
     explicit
         .map(Path::to_path_buf)
         .or_else(|| env.config().ok())
@@ -1799,6 +1806,9 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` once it
+    /// holds the database.
+    text: Option<String>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
     /// The socket of the owner.
@@ -2318,6 +2328,7 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        text,
         db,
         socket,
     } = owner;
@@ -2369,6 +2380,11 @@ async fn start_owner(
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
+        // The daemon holds the database now. So no other process writes
+        // this file, and the watch sees no text of another process.
+        if let (Some(text), Some(file)) = (&text, &file) {
+            paths::write_env_config(file, text)?;
+        }
         // The runtime is open now, so it can ship beside its tenant (ADR 0053).
         #[cfg(feature = "durability")]
         if let Some(host) = durable {
@@ -2476,8 +2492,7 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
 }
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let explicit = env.explicit_config(args.config.as_deref())?;
-    let config = load_config(explicit.as_deref(), env)?;
+    let config = load_config(args.config.as_deref(), env)?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
@@ -2492,7 +2507,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         Some(db) => db,
         None => env.db()?,
     };
-    let file = config_file(explicit.as_deref(), env);
+    let file = config_file(args.config.as_deref(), env, &db);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2514,6 +2529,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let owner = Owner {
         config,
         file,
+        text: env.config_text.clone(),
         db,
         socket: socket.clone(),
     };

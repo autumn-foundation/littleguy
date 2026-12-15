@@ -27,20 +27,20 @@ fn a_dash_reads_the_task_from_stdin_and_a_task_is_trimmed() {
 fn with_no_config_the_owner_is_the_user_else_lg() {
     let dir = tempfile::tempdir().unwrap();
     let homeless = Env::default();
-    let loaded = run_config(None, &homeless, None).unwrap();
+    let loaded = run_config(None, &homeless, None, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
     // With no home, there is no folder of a default file.
     assert_eq!(loaded.folder, None);
-    let loaded = run_config(None, &homeless, Some(String::from(" "))).unwrap();
+    let loaded = run_config(None, &homeless, Some(String::from(" ")), None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
-    let loaded = run_config(None, &homeless, Some(String::from("ana"))).unwrap();
+    let loaded = run_config(None, &homeless, Some(String::from("ana")), None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "ana");
     // A home with no config file is the same.
     let home = Env {
         home: Some(dir.path().to_path_buf()),
         ..Env::default()
     };
-    let loaded = run_config(None, &home, Some(String::from("ana"))).unwrap();
+    let loaded = run_config(None, &home, Some(String::from("ana")), None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "ana");
     // `lg serve` uses the folder of the default file before the file
     // exists, so a task does too.
@@ -59,12 +59,12 @@ fn the_default_file_and_an_explicit_file_are_read_and_reported() {
     let default = dir.path().join("littleguy/lg.toml");
     std::fs::create_dir_all(default.parent().unwrap()).unwrap();
     std::fs::write(&default, "owner = \"dora\"\n").unwrap();
-    let loaded = run_config(None, &env, None).unwrap();
+    let loaded = run_config(None, &env, None, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "dora");
     assert_eq!(loaded.folder, default.parent().map(Path::to_path_buf));
     let explicit = dir.path().join("other.toml");
     std::fs::write(&explicit, "owner = \"eve\"\nmax_steps = 9\n").unwrap();
-    let loaded = run_config(Some(&explicit), &env, None).unwrap();
+    let loaded = run_config(Some(&explicit), &env, None, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "eve");
     assert_eq!(loaded.config.max_steps, Some(9));
     assert_eq!(loaded.folder, Some(dir.path().to_path_buf()));
@@ -78,25 +78,31 @@ fn the_config_text_of_the_environment_is_read_in_memory() {
         config_text: Some(String::from("owner = \"fay\"\n")),
         ..Env::default()
     };
-    let loaded = run_config(None, &env, None).unwrap();
+    let loaded = run_config(None, &env, None, None).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "fay");
-    // `lg serve` writes the text to its data folder and uses that folder.
-    // A task uses the folder too, but writes nothing.
+    // `lg serve` writes the text beside its database and uses that
+    // folder. A task uses the folder too, but writes nothing.
     assert_eq!(loaded.folder, Some(dir.path().join("littleguy")));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    // With `--db`, the folder is the folder of the database.
+    let beside = run_config(None, &env, None, Some(Path::new("/a/one.db"))).unwrap();
+    assert_eq!(beside.folder, Some(PathBuf::from("/a")));
     // With no home, the text has no folder.
     let homeless = Env {
         config_text: env.config_text.clone(),
         ..Env::default()
     };
-    assert_eq!(run_config(None, &homeless, None).unwrap().folder, None);
-    let error = run_config(Some(Path::new("/c.toml")), &env, None).unwrap_err();
+    assert_eq!(
+        run_config(None, &homeless, None, None).unwrap().folder,
+        None
+    );
+    let error = run_config(Some(Path::new("/c.toml")), &env, None, None).unwrap_err();
     assert!(error.to_string().contains("not both"), "{error}");
     let bad = Env {
         config_text: Some(String::from("owner = ")),
         ..Env::default()
     };
-    assert!(run_config(None, &bad, None).is_err());
+    assert!(run_config(None, &bad, None, None).is_err());
 }
 
 #[test]

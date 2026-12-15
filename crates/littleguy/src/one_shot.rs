@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::{Config, MessageId, OwnerName};
 
-use crate::paths::{CONFIG_TEXT_VAR, Env};
+use crate::paths::Env;
 use crate::protocol::{Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
@@ -108,7 +108,12 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         MessageId::new(id.clone()).context("--message-id")?;
     }
     let user = std::env::var("USER").ok();
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
+    let RunConfig { mut config, folder } = run_config(
+        args.serve.config.as_deref(),
+        env,
+        user,
+        args.serve.db.as_deref(),
+    )?;
     let folder = args.config_folder.clone().or(folder);
     crate::features::check(&config)?;
     if args.trial {
@@ -469,31 +474,31 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
-/// is parsed in memory: `lg serve` writes it to its data folder, where a
-/// running daemon reloads it, and a task must not change that file. With no
-/// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
-/// takes its default. With no `HOME`, there is no default file to read.
+/// is parsed in memory: a task writes no file. With no config, the owner
+/// is `user`, else [`DEFAULT_OWNER`], and each other key takes its default.
+/// With no `HOME`, there is no default file to read.
 ///
 /// The folder of the config is the one that `lg serve` uses: the folder of
-/// the file, of the default file even before it exists, or the data folder
-/// for the text of `LG_CONFIG_TOML`. With no `HOME`, the defaults and the
-/// text have no folder.
+/// the file, or of the default file even before it exists. For the text of
+/// `LG_CONFIG_TOML`, it is the folder of `db`, else the data folder. With
+/// no `HOME`, the defaults and the text have no folder.
 ///
 /// # Errors
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
-    if let Some(text) = &env.config_text {
-        if explicit.is_some() {
-            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
-        }
-        let config =
-            Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
-        return Ok(RunConfig {
-            config,
-            folder: env.data().ok(),
-        });
+pub fn run_config(
+    explicit: Option<&Path>,
+    env: &Env,
+    user: Option<String>,
+    db: Option<&Path>,
+) -> Result<RunConfig> {
+    if let Some(config) = env.text_config(explicit)? {
+        let folder = match db {
+            Some(db) => db.parent().map(Path::to_path_buf),
+            None => env.data().ok(),
+        };
+        return Ok(RunConfig { config, folder });
     }
     if let Some(path) = explicit {
         return Ok(RunConfig {
@@ -529,10 +534,10 @@ pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> R
 pub struct RunConfig {
     /// The config.
     pub config: Config,
-    /// The folder of the config file, or the data folder for the text of
-    /// `LG_CONFIG_TOML`. `None` with no `HOME`: then the skills and the
-    /// scripts take no default folder, and a relative `[projects] dir`
-    /// starts at the working folder.
+    /// The folder of the config file. For the text of `LG_CONFIG_TOML`, the
+    /// folder of `--db`, else the data folder. `None` with no `HOME`: then
+    /// the skills and the scripts take no default folder, and a relative
+    /// `[projects] dir` starts at the working folder.
     pub folder: Option<PathBuf>,
 }
 

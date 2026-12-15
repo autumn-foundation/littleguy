@@ -35,6 +35,9 @@ pub const MAX_TOPIC: usize = 64;
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
 
+/// The most file names that `propose_branch` returns.
+const MAX_LISTED_FILES: usize = 200;
+
 /// The most pages of 100 check runs that `project_checks` reads.
 const MAX_CHECK_PAGES: usize = 10;
 
@@ -217,31 +220,22 @@ impl Projects {
 }
 
 /// Whether the staged change from `fork`, or `message`, holds the value of
-/// a house key, in a file name or in a file. It reads each staged file
-/// whole, as bytes, so no cut or redaction of display output hides a key.
-/// A deleted file has no blob.
+/// a house key, in a file name or in a file. `all` is the full name list
+/// of [`staged_names`]. The scan reads each staged file whole, as bytes,
+/// so no cut or redaction of display output hides a key. A deleted file
+/// has no blob.
 async fn holds_secret_staged(
     projects: &Projects,
     git: &Git,
     fork: &str,
+    all: &[u8],
     message: &str,
 ) -> Result<bool, AgentError> {
     if projects.holds_secret(&[message]) {
         return Ok(true);
     }
     // The names count too: a key in a file name is in the tree.
-    let all = git
-        .bytes(&[
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            fork,
-        ])
-        .await
-        .map_err(refuse)?;
-    if projects.bytes_hold_secret(&all) {
+    if projects.bytes_hold_secret(all) {
         return Ok(true);
     }
     let names = git
@@ -661,6 +655,22 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
+/// The names that the index changes from `fork`: the earlier commits and
+/// the new changes together. Each name ends in a NUL. It is the whole
+/// stdout of git, with no cut, so each check sees every name.
+async fn staged_names(git: &Git, fork: &str) -> Result<Vec<u8>, AgentError> {
+    git.bytes(&[
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        fork,
+    ])
+    .await
+    .map_err(refuse)
+}
+
 /// Commits the checkout and pushes it to the branch of `topic`.
 async fn push_branch(
     projects: &Projects,
@@ -682,23 +692,8 @@ async fn push_branch(
         .await
         .map_err(refuse)?;
     let fork = fork.trim();
-    // The index against the fork point: the earlier commits and the new
-    // changes together.
-    let names = git
-        .ok(
-            &[
-                "diff",
-                "--cached",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                fork,
-            ],
-            false,
-        )
-        .await
-        .map_err(refuse)?;
-    let names: Vec<&str> = names.split('\0').filter(|n| !n.is_empty()).collect();
+    let all = staged_names(&git, fork).await?;
+    let names: Vec<&[u8]> = all.split(|b| *b == 0).filter(|n| !n.is_empty()).collect();
     if names.is_empty() {
         return Err(refuse(format!(
             "the checkout does not differ from {}, so there is nothing to push",
@@ -707,15 +702,17 @@ async fn push_branch(
     }
     if let Some(bad) = names
         .iter()
-        .find(|name| !littleguy_core::patch_path::is_patch_path(name))
+        .find(|name| !littleguy_core::patch_path::is_patch_path_bytes(name))
     {
         git.run(&["reset", "-q"], false).await.ok();
+        let bad = shown_name(projects, bad);
         return Err(refuse(format!(
-            "the branch would change `{bad}`. A branch never changes .github/ or .git. Restore it \
-             with project_edit, or sync with `discard`"
+            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+             with project_edit, or sync with `discard`",
+            cut(&bad, MAX_NOTE_CHARS)
         )));
     }
-    if holds_secret_staged(projects, &git, fork, message).await? {
+    if holds_secret_staged(projects, &git, fork, &all, message).await? {
         git.run(&["reset", "-q"], false).await.ok();
         return Err(refuse(
             "the branch holds the value of a house key. Take it out before you push",
@@ -754,10 +751,16 @@ async fn push_branch(
         .ok(&["diff", "--stat", fork, "HEAD"], false)
         .await
         .unwrap_or_default();
+    let listed: Vec<_> = names
+        .iter()
+        .take(MAX_LISTED_FILES)
+        .map(|name| shown_name(projects, name))
+        .collect();
     Ok(json!({
         "branch": branch,
         "commit": head.trim(),
-        "files": names,
+        "files": listed,
+        "files_total": names.len(),
         "stat": cut(&stat, MAX_DIFF_CHARS),
         "next": "open a draft PR with open_pr, or push more commits to the same topic",
     }))
@@ -977,6 +980,11 @@ fn redact(projects: &Projects, text: &str) -> String {
         .fold(text.to_owned(), |text, secret| {
             text.replace(secret.as_str(), "<secret>")
         })
+}
+
+/// The file name `name` as text for the model: no house key and no token.
+fn shown_name(projects: &Projects, name: &[u8]) -> String {
+    redact(projects, &String::from_utf8_lossy(name)).replace(&projects.token, "<token>")
 }
 
 /// The last `max` characters of `text`, with a note when it was cut.

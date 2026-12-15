@@ -9,7 +9,7 @@ use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
-use super::{Projects, agent_of_token, is_topic, tools};
+use super::{MAX_LISTED_FILES, Projects, agent_of_token, cut, is_topic, tools};
 use crate::patches::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
@@ -303,6 +303,8 @@ async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
         )
         .await;
     assert_eq!(pushed["branch"], "lg/mark/fix-b");
+    assert_eq!(pushed["files"], json!(["src/lib.rs", "src/new.rs"]));
+    assert_eq!(pushed["files_total"], 2);
     assert_eq!(
         rig.remote_branch("lg/mark/fix-b").as_deref(),
         pushed["commit"].as_str()
@@ -432,6 +434,19 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(ci.contains(".github/"), "{ci}");
     assert!(rig.remote_branch("lg/mark/ci").is_none());
+    // The refusal names the path, but never the value of a house key.
+    for key in [SECRET, TOKEN] {
+        std::fs::write(rig.checkout().join(format!(".github/{key}.yml")), "").unwrap();
+        let named = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "ci", "message": "x"}),
+            )
+            .await;
+        assert!(named.contains(".github/"), "{named}");
+        assert!(!named.contains(key), "{named}");
+        std::fs::remove_file(rig.checkout().join(format!(".github/{key}.yml"))).unwrap();
+    }
     // A rename out of .github/ deletes the workflow, so it is refused too.
     rig.ok("project_sync", json!({"project": "app", "discard": true}))
         .await;
@@ -509,6 +524,66 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(draft.contains("was not pushed"), "{draft}");
     assert!(rig.api.calls.lock().unwrap().is_empty());
+}
+
+/// Writes `count` empty files under `root`, and returns the length of
+/// the shortest path. Each path is about 3,600 bytes long and starts with
+/// `-`, so it sorts before `.github`.
+fn long_names(root: &Path, count: usize) -> usize {
+    let mut dir = root.to_path_buf();
+    for level in 0..14 {
+        dir.push(format!("-{level:02}{}", "d".repeat(240)));
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shortest = usize::MAX;
+    for n in 0..count {
+        let file = dir.join(format!("{n:05}{}", "f".repeat(200)));
+        std::fs::write(&file, "").unwrap();
+        let path = file.strip_prefix(root).unwrap().as_os_str().len();
+        shortest = shortest.min(path);
+    }
+    shortest
+}
+
+#[tokio::test]
+async fn a_change_to_ci_past_the_output_cut_is_refused() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    // The names sort before `.github/`, so in display output past 4 MiB
+    // the workflow change is cut off.
+    let count = 5 * 1024 * 1024 / 3_000;
+    let each = long_names(&rig.checkout(), count);
+    assert!(each * count > 5 * 1024 * 1024, "{each} * {count}");
+    std::fs::write(
+        rig.checkout().join(".github/workflows/ci.yml"),
+        "on: [push, pull_request]\n",
+    )
+    .unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "big", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains(".github/"), "{}", cut(&refusal, 300));
+    assert!(rig.remote_branch("lg/mark/big").is_none());
+    // Without the workflow change, the push goes on, and the result lists
+    // only the first names.
+    std::fs::write(
+        rig.checkout().join(".github/workflows/ci.yml"),
+        "on: push\n",
+    )
+    .unwrap();
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "big", "message": "x"}),
+        )
+        .await;
+    assert!(rig.remote_branch("lg/mark/big").is_some());
+    assert_eq!(pushed["files_total"], count);
+    assert_eq!(pushed["files"].as_array().unwrap().len(), MAX_LISTED_FILES);
+    assert!(pushed.to_string().len() < 1024 * 1024);
 }
 
 #[tokio::test]

@@ -150,6 +150,8 @@ pub struct Shelf {
     pub rows: Vec<Row>,
     /// The idle skills.
     pub idle: u32,
+    /// The idle skills that the system prompt lists.
+    pub idle_listed: u32,
     /// The characters that the idle skills add to each system prompt.
     pub idle_listing_chars: u64,
 }
@@ -185,13 +187,15 @@ pub fn tally(kept: &[Kept], loads: &[Loads], since_ms: i64, now_ms: i64) -> Shel
             .then_with(|| a.name.cmp(&b.name))
     });
     let idle_rows = rows.iter().filter(|row| row.standing == Standing::Idle);
-    let idle = u32::try_from(idle_rows.clone().count()).unwrap_or(u32::MAX);
-    let idle_listing_chars = idle_rows
-        .filter(|row| row.listed)
-        .fold(0_u64, |sum, row| sum.saturating_add(row.listing_chars));
+    let listed_rows = idle_rows.clone().filter(|row| row.listed);
+    let idle = u32::try_from(idle_rows.count()).unwrap_or(u32::MAX);
+    let idle_listed = u32::try_from(listed_rows.clone().count()).unwrap_or(u32::MAX);
+    let idle_listing_chars =
+        listed_rows.fold(0_u64, |sum, row| sum.saturating_add(row.listing_chars));
     Shelf {
         rows,
         idle,
+        idle_listed,
         idle_listing_chars,
     }
 }
@@ -200,26 +204,43 @@ pub fn tally(kept: &[Kept], loads: &[Loads], since_ms: i64, now_ms: i64) -> Shel
 /// skill catalog is `catalog`. `None` with no idle skill.
 #[must_use]
 pub fn advice(shelf: &Shelf, catalog: bool) -> Option<String> {
-    let (count, sit, wait, them) = match shelf.idle {
-        0 => return None,
-        1 => (String::from("1 idle skill"), "sits", "waits", "it"),
-        n => (format!("{n} idle skills"), "sit", "wait", "them"),
-    };
-    if shelf.idle_listing_chars == 0 {
-        return Some(format!(
-            "{count} {wait} behind the skill catalog, out of the prompt. Retire {them} to keep \
-             `discover_skills` short."
+    let hidden = shelf.idle.saturating_sub(shelf.idle_listed);
+    let mut parts = Vec::new();
+    if shelf.idle_listed > 0 {
+        let (count, sit, them) = idle_words(shelf.idle_listed, "", ("sits", "sit"));
+        let way = if catalog {
+            format!("take {them} out of `[skills] catalog_keep`")
+        } else {
+            String::from("turn `[skills] catalog` on, so only the core skills stay")
+        };
+        parts.push(format!(
+            "{count} {sit} in each system prompt, about {} characters. Retire {them}, or {way}.",
+            shelf.idle_listing_chars
         ));
     }
-    let way = if catalog {
-        format!("take {them} out of `[skills] catalog_keep`")
+    if hidden > 0 {
+        let more = if shelf.idle_listed > 0 { " more" } else { "" };
+        let (count, wait, them) = idle_words(hidden, more, ("waits", "wait"));
+        parts.push(format!(
+            "{count} {wait} behind the skill catalog, out of the prompt. Retire {them} \
+             to keep `discover_skills` short."
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// The count, the verb and the pronoun of `n` idle skills, with `more`
+/// after the number. `verbs` holds the verb for one skill and for many.
+fn idle_words(
+    n: u32,
+    more: &str,
+    verbs: (&'static str, &'static str),
+) -> (String, &'static str, &'static str) {
+    if n == 1 {
+        (format!("1{more} idle skill"), verbs.0, "it")
     } else {
-        String::from("turn `[skills] catalog` on, so only the core skills stay")
-    };
-    Some(format!(
-        "{count} {sit} in each system prompt, about {} characters. Retire {them}, or {way}.",
-        shelf.idle_listing_chars
-    ))
+        (format!("{n}{more} idle skills"), verbs.1, "them")
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +342,19 @@ mod tests {
             "1 idle skill waits behind the skill catalog, out of the prompt. Retire it to keep \
              `discover_skills` short."
         );
+        let both = tally(
+            &[kept("a", 60, true), kept("b", 60, false)],
+            &[],
+            since,
+            NOW,
+        );
+        let text = advice(&both, true).unwrap();
+        assert!(
+            text.starts_with("1 idle skill sits in each system prompt, about "),
+            "{text}"
+        );
+        assert!(text.contains("Retire it, or take it out of `[skills] catalog_keep`. "));
+        assert!(text.ends_with("1 more idle skill waits behind the skill catalog, out of the prompt. Retire it to keep `discover_skills` short."));
         let used = tally(&[kept("a", 60, true)], &[loads("a", 1, 0)], since, NOW);
         assert_eq!(advice(&used, true), None);
     }
@@ -382,6 +416,7 @@ mod tests {
             prop_assert_eq!(shelf.rows.len(), books.len());
             let idle: Vec<&Row> = shelf.rows.iter().filter(|row| row.standing == Standing::Idle).collect();
             prop_assert_eq!(shelf.idle as usize, idle.len());
+            prop_assert_eq!(shelf.idle_listed as usize, idle.iter().filter(|row| row.listed).count());
             prop_assert_eq!(
                 shelf.idle_listing_chars,
                 idle.iter().filter(|row| row.listed).map(|row| row.listing_chars).sum::<u64>()

@@ -1655,7 +1655,7 @@ impl AletheiaStores {
         self.db
             .write(move |tx| {
                 if let Some(meta) = find_one(tx, META, "kind", META)? {
-                    tx.update_node(meta.id, &patch(vec![(MOVED_DIGEST, digest.clone())]))?;
+                    tx.update_node(meta.id, &patch(vec![(MOVED_DIGEST, digest)]))?;
                 }
                 Ok(())
             })

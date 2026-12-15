@@ -168,7 +168,7 @@ pub(super) struct RawGate {
     max: Option<usize>,
     /// Always suggest at least this many of the best-scoring skills, and
     /// of tools, even when none clears the threshold. The default, 0,
-    /// suggests only the ones that clear it.
+    /// suggests only the ones that clear it. It must not pass `max`.
     #[schemars(range(max = MAX_MAX))]
     at_least: Option<usize>,
     /// How long a message waits for the gate, in milliseconds, up to

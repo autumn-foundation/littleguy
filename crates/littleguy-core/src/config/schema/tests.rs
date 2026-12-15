@@ -95,10 +95,28 @@ to = ["san-mateo:github?path=/user"]
 description = "Looks a thing up."
 "#;
 
+/// The path part that stands for each key of a map, such as each tool of
+/// `[permissions.caps]`.
+const MAP_KEY: &str = "*";
+
 /// Writes `value` at `path` of `table`. A list of tables gets it in each
-/// entry that holds the last table of the path.
+/// entry that holds the last table of the path. [`MAP_KEY`] writes it at
+/// each key of a map.
 fn write(table: &mut toml::Table, path: &[&str], value: &toml::Value) -> usize {
     let (key, rest) = path.split_first().expect("a path has a key");
+    if *key == MAP_KEY {
+        return table
+            .iter_mut()
+            .map(|(_, inner)| match inner {
+                _ if rest.is_empty() => {
+                    *inner = value.clone();
+                    1
+                }
+                toml::Value::Table(inner) => write(inner, rest, value),
+                _ => 0,
+            })
+            .sum();
+    }
     if rest.is_empty() {
         table.insert((*key).to_owned(), value.clone());
         return 1;
@@ -112,6 +130,20 @@ fn write(table: &mut toml::Table, path: &[&str], value: &toml::Value) -> usize {
             .map(|entry| write(entry, rest, value))
             .sum(),
         _ => 0,
+    }
+}
+
+/// Each map of [`map_bounds`] is a map of the schema.
+#[test]
+fn each_map_bound_names_a_map_of_the_schema() {
+    let mut schema = schemars::schema_for!(Raw).to_value();
+    for (path, _) in map_bounds() {
+        let values = key_mut(&mut schema, path).and_then(|key| key.get("additionalProperties"));
+        assert!(
+            values.is_some_and(Value::is_object),
+            "lg.toml has no map {}",
+            path.join(".")
+        );
     }
 }
 
@@ -460,6 +492,12 @@ backend = "process"
 [skills.evals]
 
 [refine.optimize]
+
+[permissions]
+tools = ["board__board_post"]
+
+[permissions.caps]
+board__board_post = 1
 "#;
 
 /// A number key of the schema: its path, its bounds and whether it is
@@ -519,34 +557,47 @@ fn collect(root: &Value, node: &Value, path: &mut Vec<String>, keys: &mut Vec<Nu
     };
     for (key, property) in properties {
         path.push(key.clone());
-        // An optional number is `"type": ["integer", "null"]`.
-        let types: Vec<&str> = match &property["type"] {
-            Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
-            Value::String(one) => vec![one.as_str()],
-            _ => Vec::new(),
+        visit(root, property, path, keys);
+        path.pop();
+    }
+}
+
+/// Adds the number keys of the key `property` at `path` to `keys`.
+fn visit(root: &Value, property: &Value, path: &mut Vec<String>, keys: &mut Vec<NumberKey>) {
+    // An optional number is `"type": ["integer", "null"]`.
+    let types: Vec<&str> = match &property["type"] {
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+        Value::String(one) => vec![one.as_str()],
+        _ => Vec::new(),
+    };
+    let integer = types.contains(&"integer");
+    if integer || types.contains(&"number") {
+        let (low_limit, high_limit) = if integer {
+            type_bounds(property["format"].as_str())
+        } else {
+            (f64::MIN, f64::MAX)
         };
-        let integer = types.contains(&"integer");
-        if integer || types.contains(&"number") {
-            let (low_limit, high_limit) = if integer {
-                type_bounds(property["format"].as_str())
-            } else {
-                (f64::MIN, f64::MAX)
-            };
-            let low = property["minimum"].as_f64().unwrap_or(low_limit);
-            let high = property["maximum"].as_f64().unwrap_or(high_limit);
-            keys.push(NumberKey {
-                path: path.clone(),
-                low,
-                high,
-                tight_low: low > low_limit,
-                tight_high: high < high_limit,
-                integer,
-            });
-        } else if let Some(name) = reference(property)
-            && path.len() < MAX_DEPTH
-        {
-            collect(root, &root["$defs"][name.as_str()], path, keys);
-        }
+        let low = property["minimum"].as_f64().unwrap_or(low_limit);
+        let high = property["maximum"].as_f64().unwrap_or(high_limit);
+        keys.push(NumberKey {
+            path: path.clone(),
+            low,
+            high,
+            tight_low: low > low_limit,
+            tight_high: high < high_limit,
+            integer,
+        });
+    } else if let Some(name) = reference(property)
+        && path.len() < MAX_DEPTH
+    {
+        collect(root, &root["$defs"][name.as_str()], path, keys);
+    } else if let Some(values) = property
+        .get("additionalProperties")
+        .filter(|values| values.is_object())
+    {
+        // A map, such as `[permissions.caps]`: each value has one schema.
+        path.push(MAP_KEY.to_owned());
+        visit(root, values, path, keys);
         path.pop();
     }
 }
@@ -619,6 +670,7 @@ fn the_walk_finds_each_number_key_and_its_bounds() {
     assert!(!threshold.integer);
     find("camel.route.reply.timeout_secs");
     find("sandbox.limits.default.cpu_secs");
+    find("permissions.caps.*");
 }
 
 /// Each bound of a number key in the schema is a value that the parse

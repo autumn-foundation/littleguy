@@ -222,6 +222,15 @@ fn choices() -> Vec<KeyValue> {
     ]
 }
 
+/// The bounds of each value of a map, from the parse. A derive cannot
+/// bound the value of a map.
+fn map_bounds() -> Vec<KeyValue> {
+    vec![(
+        &["permissions", "caps"],
+        json!({ "minimum": 1, "maximum": crate::tick_calls::MAX_TICK_CALLS }),
+    )]
+}
+
 /// The JSON Schema of `lg.toml`, with the defaults of the parse.
 ///
 /// Each key of a section is under `properties`. A section that the
@@ -235,6 +244,14 @@ pub fn config_schema() -> Value {
     }
     for (path, value) in choices() {
         set(&mut schema, path, "enum", value);
+    }
+    for (path, bounds) in map_bounds() {
+        let values = key_mut(&mut schema, path)
+            .and_then(|key| key.get_mut("additionalProperties"))
+            .and_then(Value::as_object_mut);
+        if let (Some(values), Value::Object(bounds)) = (values, bounds) {
+            values.extend(bounds);
+        }
     }
     schema
 }

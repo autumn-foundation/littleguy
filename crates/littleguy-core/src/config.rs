@@ -2332,7 +2332,8 @@ pub struct CompactionConfig {
     /// without the `compaction` feature refuses a section that is on.
     pub enabled: bool,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
     pub at_percent: u8,
     /// A request that reaches this percent of the request cap moves the
     /// mask of old tool results inside the op. `None` keeps the mask at the
@@ -2404,7 +2405,8 @@ struct RawCompaction {
     /// Whether compaction runs. It is on by default. `false` turns it off.
     enabled: Option<bool>,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
     #[schemars(range(min = 1, max = 100))]
     at_percent: Option<u8>,
     /// A request that reaches this percent of the request cap moves the

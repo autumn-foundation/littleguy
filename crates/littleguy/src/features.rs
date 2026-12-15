@@ -357,6 +357,17 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "host-code",
         ),
         (config.model.batches(), "[model] batch", "batch"),
+        // A side model of a missing feature would apply nothing (issue 171).
+        (
+            config.model.council_name.is_some(),
+            "[model] council_name",
+            "council",
+        ),
+        (
+            config.model.reviewer_name.is_some(),
+            "[model] reviewer_name",
+            "auto-approve",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
@@ -554,6 +565,16 @@ mod tests {
                 "owner = \"mark\"\n[model]\nbatch = \"unattended\"",
                 "[model] batch",
                 "batch",
+            ),
+            (
+                "owner = \"mark\"\n[model]\ncouncil_name = \"vendor/small\"",
+                "[model] council_name",
+                "council",
+            ),
+            (
+                "owner = \"mark\"\n[model]\nreviewer_name = \"vendor/judge\"",
+                "[model] reviewer_name",
+                "auto-approve",
             ),
             ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
             (

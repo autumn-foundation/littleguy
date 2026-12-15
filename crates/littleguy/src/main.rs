@@ -1185,7 +1185,7 @@ fn build_bare_model(
         key(var)
             .filter(|key| !key.trim().is_empty())
             .with_context(|| {
-                format!("set {var} to use provider {model} ([model] provider or --model)")
+                format!("set {var} to use provider {model} ([model] provider, --model or LG_MODEL)")
             })
     };
     #[cfg(not(any(feature = "claude", feature = "openai")))]
@@ -1197,8 +1197,8 @@ fn build_bare_model(
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
         anyhow::bail!(
-            "reasoning ([model] reasoning or --reasoning) works only with provider openai or \
-             openrouter"
+            "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
+             openai or openrouter"
         );
     }
     Ok(match args.model {
@@ -1209,18 +1209,18 @@ fn build_bare_model(
         ),
         #[cfg(not(feature = "claude"))]
         ModelChoice::Claude => anyhow::bail!(features::missing(
-            "provider claude ([model] provider or --model)",
+            "provider claude ([model] provider, --model or LG_MODEL)",
             "claude"
         )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenAi => anyhow::bail!(features::missing(
-            "provider openai ([model] provider or --model)",
+            "provider openai ([model] provider, --model or LG_MODEL)",
             "openai"
         )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenRouter => {
             anyhow::bail!(features::missing(
-                "provider openrouter ([model] provider or --model)",
+                "provider openrouter ([model] provider, --model or LG_MODEL)",
                 "openai"
             ))
         }
@@ -1247,7 +1247,10 @@ fn build_bare_model(
             };
             let api_key = key_of(provider.key_var(), label)?;
             let name = args.model_name.as_deref().with_context(|| {
-                format!("provider {label} needs a model name: set [model] name or --model-name")
+                format!(
+                    "provider {label} needs a model name: set [model] name, --model-name or \
+                     LG_MODEL_NAME"
+                )
             })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).

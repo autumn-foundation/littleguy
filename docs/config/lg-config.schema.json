@@ -527,7 +527,7 @@
       "properties": {
         "at_percent": {
           "default": 80,
-          "description": "A request that reaches this percent of the request cap makes a reset\ndue. From 1 to 100.",
+          "description": "A request that reaches this percent of the request cap makes a reset\ndue. From 1 to 100. At 100 the notes have no room, so 100 needs\n`enabled = false`.",
           "format": "uint8",
           "maximum": 100,
           "minimum": 1,
@@ -902,7 +902,7 @@
       "properties": {
         "at_least": {
           "default": 0,
-          "description": "Always suggest at least this many of the best-scoring skills, and\nof tools, even when none clears the threshold. The default, 0,\nsuggests only the ones that clear it.",
+          "description": "Always suggest at least this many of the best-scoring skills, and\nof tools, even when none clears the threshold. The default, 0,\nsuggests only the ones that clear it. It must not pass `max`.",
           "format": "uint",
           "maximum": 16,
           "minimum": 0,
@@ -1610,7 +1610,8 @@
         "caps": {
           "additionalProperties": {
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 1000,
+            "minimum": 1,
             "type": "integer"
           },
           "description": "Optional daily caps on the unattended calls of a tool, such as\n`board__board_post = 10`. There is no cap unless the owner sets one.",

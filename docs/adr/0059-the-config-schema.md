@@ -62,5 +62,6 @@ that the running `lg` refuses.
   parse must take the bound and refuse one step past it (issue 171). A
   rule across two keys, such as `soft_percent` under `at_percent`, is
   not in the schema. The test sets the other key, and a comment names
-  the rule.
+  the rule. A derive cannot bound the value of a map, such as
+  `[permissions.caps]`. `config::schema` sets that bound.
 - `littleguy-core` depends on `schemars`.

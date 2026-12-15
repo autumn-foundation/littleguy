@@ -750,10 +750,15 @@ enum SkillsCommand {
     /// proposed. With `--write`, check the text of a file and write it as
     /// the metaskill. With `--accept` or `--decline`, decide an edit. A
     /// write or an accept moves the last version to the retired folder.
+    /// With `--compare`, compare the shelf of skills with task skills on
+    /// the kept eval cases; the metaskill prints the result.
     Metaskill {
         /// The file to write as the metaskill.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline", "compare"])]
         write: Option<PathBuf>,
+        /// Compare the skill modes on the kept eval cases of every skill.
+        #[arg(long, conflicts_with_all = ["accept", "decline"])]
+        compare: bool,
         /// Accept the edit with this number. It needs a gain, or
         /// `--anyway`.
         #[arg(long, value_name = "EDIT", conflicts_with = "decline")]
@@ -804,6 +809,9 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 anyway: false,
             };
             ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill { compare: true, .. } => {
+            ask(socket, &Request::CompareSkillModes).await
         }
         SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
@@ -2903,6 +2911,11 @@ mod tests {
             _ => panic!("not the metaskill"),
         }
         assert!(parse(&["lg", "skills", "metaskill", "--anyway"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--compare"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { compare, .. }) => assert!(compare),
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--compare", "--accept", "1"]).is_err());
         assert!(
             parse(&[
                 "lg",
@@ -3721,6 +3734,12 @@ mod tests {
         assert!(args.trial);
         assert!(args.task_skill);
         assert!(!run_args(&["lg", "run", "-"]).task_skill);
+        let args = run_args(&["lg", "run", "--trial", "--shelf", "-"]);
+        assert!(args.shelf && !args.task_skill);
+        assert!(
+            Cli::try_parse_from(["lg", "run", "--task-skill", "--shelf", "-"]).is_err(),
+            "a trial is one mode or the other"
+        );
     }
 
     #[test]

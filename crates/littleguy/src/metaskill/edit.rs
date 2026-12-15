@@ -31,14 +31,14 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
         .ok_or_else(|| refuse(format!("`{name}` must be text")))
 }
 
-/// Up to [`MAX_KEPT_CASES`] kept cases of the skill evals: the first case
+/// Up to `most` kept cases of the skill evals: the first case
 /// of each skill, then the second, and so on, so the set spreads over the
 /// skills.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
-pub fn kept_cases(stores: &SqliteStores) -> Result<Vec<EvalCase>, AgentError> {
+pub fn kept_cases(stores: &SqliteStores, most: usize) -> Result<Vec<EvalCase>, AgentError> {
     let by_skill: Vec<Vec<EvalCase>> = stores
         .kept_skill_evals()?
         .into_iter()
@@ -47,7 +47,7 @@ pub fn kept_cases(stores: &SqliteStores) -> Result<Vec<EvalCase>, AgentError> {
     let deepest = by_skill.iter().map(Vec::len).max().unwrap_or(0);
     Ok((0..deepest)
         .flat_map(|at| by_skill.iter().filter_map(move |cases| cases.get(at)))
-        .take(MAX_KEPT_CASES)
+        .take(most)
         .cloned()
         .collect())
 }
@@ -105,7 +105,7 @@ fn propose(
         .map_err(|problems| refuse(format!("the edit is refused: {}", problems.join(" "))))?;
     let mut cases: Vec<EvalCase> = serde_json::from_str(&own)
         .map_err(|error| refuse(format!("the evals do not read: {error}")))?;
-    let kept = kept_cases(stores)?;
+    let kept = kept_cases(stores, MAX_KEPT_CASES)?;
     let kept_count = kept.len();
     cases.extend(kept);
     let run_evals = serde_json::to_string(&cases)

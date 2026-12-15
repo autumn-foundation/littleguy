@@ -100,7 +100,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -193,7 +193,8 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     trace       TEXT NOT NULL DEFAULT '[]',
     variant_of  TEXT NOT NULL DEFAULT '',
     proposed_name TEXT NOT NULL DEFAULT '',
-    merge_of    TEXT NOT NULL DEFAULT ''
+    merge_of    TEXT NOT NULL DEFAULT '',
+    scope       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1284,6 +1285,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 22 (ADR `skills-consolidate-before-accept`): the kept skills
     // that a draft merges.
     ("skill_drafts", "merge_of", "TEXT NOT NULL DEFAULT ''"),
+    // Version 29 (ADR `a-metaskill-writes-the-skill`): whether a draft is a
+    // rule for every task or the steps of a kind of task.
+    ("skill_drafts", "scope", "TEXT NOT NULL DEFAULT ''"),
     // Version 23 (ADR `skills-consolidate-before-accept`): the declared
     // interface of a script.
     ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),

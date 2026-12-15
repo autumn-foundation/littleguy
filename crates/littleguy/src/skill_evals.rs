@@ -18,6 +18,11 @@
 //! skill: `with` is the folder as it is, and `without` is the folder with
 //! the skill retired.
 //!
+//! A comparison of the skill modes (ADR `a-metaskill-writes-the-skill`):
+//! `with` is the folder without its procedure skills, where each op gets a
+//! task skill from the metaskill, and `without` is the folder as it is, in
+//! shelf mode.
+//!
 //! A run that stops, at the daily cap or with the daemon, keeps its trials.
 //! The next pass runs only the trials that it lacks.
 
@@ -33,7 +38,7 @@ use littleguy_core::metaskill_gate;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::metaskill_edits::{self, METASKILL, edit_of_run};
-use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, MODES, Trial, TrialUsage};
 use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
@@ -313,6 +318,10 @@ pub struct TrialSpec<'a> {
     /// Whether each op of the trial gets a task skill from the metaskill
     /// of its skills folder (ADR `a-metaskill-writes-the-skill`).
     pub task_skill: bool,
+    /// Whether the trial keeps the shelf of skills and writes no task
+    /// skill, whatever the mode of the agent. The shelf arm of a
+    /// comparison of the skill modes uses it.
+    pub shelf: bool,
 }
 
 /// What one trial left.
@@ -696,8 +705,9 @@ fn verdict_of(
 ) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
     let by_case = scores(done, cases);
     // An edit of the metaskill gains by the ratio of fixed to broken cases
-    // (ADR `a-metaskill-writes-the-skill`).
-    if run.subject == METASKILL {
+    // (ADR `a-metaskill-writes-the-skill`). So does the metaskill over the
+    // shelf in a comparison of the modes.
+    if run.subject == METASKILL || run.subject == MODES {
         let judged = metaskill_gate::judge(&by_case, config.trials, config.margin());
         let means = skill_gate::Judgement {
             verdict: judged.verdict,
@@ -950,7 +960,8 @@ async fn one_trial(
         config: &settings.config,
         overlay: None,
         trajectory: false,
-        task_skill: arms.task_skill,
+        task_skill: arms.task_skill || (arms.compare && slot.arm == Arm::With),
+        shelf: arms.compare && slot.arm == Arm::Without,
     };
     let result = trials.run(spec).await;
     if result.stale {
@@ -980,6 +991,8 @@ fn prepare(
 ) -> Result<(Arms, String), &'static str> {
     let arms = if run.subject == METASKILL {
         metaskill_arms(stores, run, dir, now)?
+    } else if run.subject == MODES {
+        modes_arms(stores, run, dir)?
     } else {
         build_arms(stores, run, dir)?
     };
@@ -1050,6 +1063,30 @@ fn metaskill_arms(
     });
     made.map_err(|error| {
         tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of an edit do not build");
+        "its skills folders could not be made"
+    })
+}
+
+/// The two arms of the comparison `run` of the skill modes, or the note of
+/// an unmeasured run (ADR `a-metaskill-writes-the-skill`). The `with` arm
+/// drops each skill whose newest accepted draft named the scope
+/// `procedure`, and writes a task skill for each op. The `without` arm is
+/// the shelf as it is. A skill with no scope, such as one that the owner
+/// added, stays in both.
+fn modes_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, &'static str> {
+    use littleguy_stores::skill_drafts::PROCEDURE;
+    let made = Arms::copies(dir).and_then(|mut arms| {
+        for (name, scope) in stores.skill_scopes()? {
+            if scope == PROCEDURE {
+                crate::skills::retire(&arms.with, &name)?;
+            }
+        }
+        arms.compare = true;
+        arms.text = Some(crate::metaskill::load(&arms.with)?.digest);
+        Ok(arms)
+    });
+    made.map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a comparison of the modes do not build");
         "its skills folders could not be made"
     })
 }
@@ -1176,6 +1213,18 @@ fn scores(trials: &[Trial], cases: usize) -> Vec<CaseScores> {
     by_case
 }
 
+/// The flag of `lg run` that sets the skills mode of the trial `spec`, if
+/// it sets one.
+const fn mode_flag(spec: &TrialSpec<'_>) -> Option<&'static str> {
+    if spec.task_skill {
+        Some("--task-skill")
+    } else if spec.shelf {
+        Some("--shelf")
+    } else {
+        None
+    }
+}
+
 /// The two skills folders of a run, in a temp folder that goes with it.
 struct Arms {
     root: PathBuf,
@@ -1183,6 +1232,9 @@ struct Arms {
     without: PathBuf,
     /// Each trial writes a task skill from the metaskill of its arm.
     task_skill: bool,
+    /// The arms compare the skill modes: `with` writes task skills, and
+    /// `without` keeps the shelf.
+    compare: bool,
     /// The digest of what the `with` arm measures, when it is not a skill:
     /// the edited metaskill.
     text: Option<String>,
@@ -1197,6 +1249,7 @@ impl Arms {
             without: root.join("without"),
             root,
             task_skill: false,
+            compare: false,
             text: None,
         };
         copy_dir(dir, &arms.with)?;
@@ -1366,9 +1419,7 @@ impl Process {
         if spec.overlay.is_some() {
             anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
         }
-        if spec.task_skill {
-            command.arg("--task-skill");
-        }
+        command.args(mode_flag(&spec));
         command
             .arg("--trial")
             .arg("--skills-dir")

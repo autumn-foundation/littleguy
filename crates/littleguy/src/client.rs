@@ -704,6 +704,32 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
             skill.text.trim_end()
         );
     }
+    if let Some(found) = &metaskill.comparison {
+        let _ = write!(out, "\n\nmodes compared #{} · {}", found.run, found.state);
+        if let (Some(task), Some(shelf)) = (found.metaskill_mean, found.shelf_mean) {
+            let _ = write!(out, " · {task} metaskill, {shelf} shelf, of 1000");
+        }
+        if let Some(note) = &found.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+        for case in &found.cases {
+            let _ = write!(
+                out,
+                "\n  {} metaskill, {} shelf: {}",
+                mean(case.metaskill_mean),
+                mean(case.shelf_mean),
+                case.task
+            );
+        }
+    }
+    if !metaskill.procedure_skills.is_empty() {
+        let _ = write!(
+            out,
+            "\nprocedure skills, dropped in the metaskill arm: {}",
+            metaskill.procedure_skills.join(", ")
+        );
+    }
     for edit in &metaskill.edits {
         let _ = write!(
             out,
@@ -1582,6 +1608,27 @@ mod tests {
             ),
             "{}",
             render(&edited).0
+        );
+        let compared: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "procedure_skills": ["fix-ci"],
+                          "comparison": {"run": 9, "state": "no_gain", "metaskill_mean": 400,
+                                         "shelf_mean": 600, "note": "fixed 0, broken 1, held 0 of 1 cases",
+                                         "cases": [{"task": "Ship it.", "metaskill_mean": 400}],
+                                         "created_ms": 1}},
+        }))
+        .unwrap();
+        assert!(
+            render(&compared).0.ends_with(
+                "modes compared #9 · no_gain · 400 metaskill, 600 shelf, of 1000\n\
+                 fixed 0, broken 1, held 0 of 1 cases\n  \
+                 400 metaskill, - shelf: Ship it.\n\
+                 procedure skills, dropped in the metaskill arm: fix-ci"
+            ),
+            "{}",
+            render(&compared).0
         );
     }
 

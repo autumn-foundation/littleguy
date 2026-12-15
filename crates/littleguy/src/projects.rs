@@ -228,13 +228,24 @@ struct Change {
     path: Vec<u8>,
     /// The id of the new blob. A deleted file has none.
     blob: Option<String>,
+    /// Whether the new entry is a submodule: a commit, not a blob.
+    submodule: bool,
 }
 
 /// The files that `tree` changes from `fork`. It reads the whole stdout of
 /// git, with no cut, so each check sees every file.
 async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, AgentError> {
     let raw = git
-        .bytes(&["diff-tree", "-r", "-z", "--no-renames", fork, tree])
+        .bytes(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            // A `.gitmodules` in the tree must not hide a submodule.
+            "--ignore-submodules=none",
+            fork,
+            tree,
+        ])
         .await
         .map_err(refuse)?;
     let mut parts = raw.split(|b| *b == 0).filter(|part| !part.is_empty());
@@ -244,12 +255,16 @@ async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, 
         // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
         let meta = std::str::from_utf8(meta).map_err(|_| bad())?;
         let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
-        let [_, _, _, new_id, status] = fields.as_slice() else {
+        let [_, new_mode, _, new_id, status] = fields.as_slice() else {
             return Err(bad());
         };
         let path = parts.next().ok_or_else(bad)?.to_vec();
         let blob = (!status.starts_with('D')).then(|| (*new_id).to_owned());
-        changes.push(Change { path, blob });
+        changes.push(Change {
+            path,
+            blob,
+            submodule: *new_mode == "160000",
+        });
     }
     Ok(changes)
 }
@@ -722,14 +737,18 @@ async fn push_branch(
     let commit = if head_tree.trim() == tree {
         head.to_owned()
     } else {
+        let message = clean_message(message);
         let commit = git
-            .ok(&["commit-tree", &tree, "-p", head, "-m", message], false)
+            .ok(&["commit-tree", &tree, "-p", head, "-m", &message], false)
             .await
             .map_err(refuse)?;
         let commit = commit.trim().to_owned();
-        git.ok(&["update-ref", "HEAD", &commit, head], false)
-            .await
-            .map_err(refuse)?;
+        git.ok(
+            &["update-ref", "-m", "propose_branch", "HEAD", &commit, head],
+            false,
+        )
+        .await
+        .map_err(refuse)?;
         commit
     };
     let branch = projects.branch(topic);
@@ -765,6 +784,24 @@ async fn push_branch(
         "stat": cut(&stat, MAX_DIFF_CHARS),
         "next": "open a draft PR with open_pr, or push more commits to the same topic",
     }))
+}
+
+/// `message` with the clean-up of `git commit -m`: no space at the end of
+/// a line, no blank line at the start or the end, and no two blank lines
+/// in a row.
+fn clean_message(message: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in message.lines().map(str::trim_end) {
+        let blank = line.is_empty();
+        if blank && lines.last().is_none_or(|last| last.is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 /// A tree that may be pushed.
@@ -815,6 +852,13 @@ async fn check_tree(
             "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
              with project_edit, or sync with `discard`",
             shown_name(projects, &bad.path)
+        )));
+    }
+    if let Some(sub) = changes.iter().find(|change| change.submodule) {
+        return Err(refuse(format!(
+            "the branch would add the submodule `{}`. A branch never holds a submodule. Remove \
+             it, or sync with `discard`",
+            shown_name(projects, &sub.path)
         )));
     }
     if tree_holds_secret(projects, git, &changes, message).await? {
@@ -1037,23 +1081,49 @@ async fn github_get(
 
 /// `text` with the value of each house key taken out.
 fn redact(projects: &Projects, text: &str) -> String {
-    // The longest key goes first, so no part of it stays when it holds a
-    // shorter key.
-    let mut secrets: Vec<&String> = projects
-        .secrets
-        .iter()
-        .filter(|secret| !secret.is_empty())
-        .collect();
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    secrets.into_iter().fold(text.to_owned(), |text, secret| {
-        text.replace(secret.as_str(), "<secret>")
-    })
+    hide(text, projects.secrets.iter().map(String::as_str))
+}
+
+/// `text` with each part that a value of `values` covers changed to
+/// `<secret>`. It marks each match first, so values that overlap leave no
+/// part of either.
+fn hide<'a>(text: &str, values: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hidden = vec![false; text.len()];
+    for value in values.into_iter().filter(|value| !value.is_empty()) {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(value) {
+            let at = from + found;
+            hidden[at..at + value.len()].fill(true);
+            // The next search starts one character on, so a match that
+            // overlaps this one is found too.
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_mark = false;
+    for (at, ch) in text.char_indices() {
+        if hidden[at] {
+            if !in_mark {
+                out.push_str("<secret>");
+            }
+            in_mark = true;
+        } else {
+            out.push(ch);
+            in_mark = false;
+        }
+    }
+    out
 }
 
 /// The file name `name` as text for the model: no house key, no token,
 /// and at most [`MAX_NAME_CHARS`] characters and a `…`.
 fn shown_name(projects: &Projects, name: &[u8]) -> String {
-    let name = redact(projects, &String::from_utf8_lossy(name)).replace(&projects.token, "<token>");
+    let values = projects
+        .secrets
+        .iter()
+        .map(String::as_str)
+        .chain([projects.token.as_str()]);
+    let name = hide(&String::from_utf8_lossy(name), values);
     match name.char_indices().nth(MAX_NAME_CHARS) {
         Some((at, _)) => format!("{}…", &name[..at]),
         None => name,

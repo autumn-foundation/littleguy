@@ -88,9 +88,9 @@ impl Git {
     }
 
     /// Runs `git` with `args`. With `remote`, the call carries the token
-    /// and may reach the proxy. It keeps at most 4 MiB of each stream,
-    /// replaces the token and changes bad UTF-8. Do not use its output for
-    /// a check. Use [`Git::bytes`].
+    /// and may reach the proxy. It keeps at most [`MAX_OUTPUT`] bytes of
+    /// each stream, replaces the token and changes bad UTF-8. Do not use
+    /// its output for a check. Use [`Git::bytes`].
     ///
     /// # Errors
     ///

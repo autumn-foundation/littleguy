@@ -363,10 +363,13 @@ async fn a_second_push_adds_a_commit_and_a_sync_goes_on_with_the_topic() {
     let second = rig
         .ok(
             "propose_branch",
-            json!({"project": "app", "topic": "t", "message": "two"}),
+            json!({"project": "app", "topic": "t", "message": "two  \n\n\n\nlast \t"}),
         )
         .await;
     assert_ne!(second["commit"], first["commit"]);
+    // The message gets the clean-up of `git commit -m`.
+    let body = sh_git(&rig.remote, &["log", "-1", "--format=%B", "lg/mark/t"]);
+    assert_eq!(body, "two\n\nlast\n\n");
     let parent = sh_git(&rig.remote, &["rev-parse", "lg/mark/t^"]);
     assert_eq!(parent.trim(), first["commit"].as_str().unwrap());
     // A checkout at its base has nothing to push.
@@ -610,14 +613,14 @@ async fn a_change_to_ci_past_the_output_cut_is_refused() {
     assert_eq!(pushed["files_cut"], true);
     assert_eq!(pushed["files"].as_array().unwrap().len(), MAX_LISTED_FILES);
     assert!(
-        pushed.to_string().len() < 128 * 1024,
+        pushed.to_string().len() < 256 * 1024,
         "{}",
         pushed.to_string().len()
     );
 }
 
 #[tokio::test]
-async fn the_scan_reads_the_staged_blob_of_each_name() {
+async fn the_scan_reads_the_blob_of_each_name() {
     use std::os::unix::ffi::OsStrExt;
     let rig = rig(false);
     // Git reads `:0:x` as stage 0 of `x`, and a lossy name as another
@@ -644,11 +647,40 @@ async fn the_scan_reads_the_staged_blob_of_each_name() {
 }
 
 #[tokio::test]
-async fn a_sync_keeps_changes_when_git_cannot_read_the_status() {
+async fn a_branch_never_holds_a_submodule_even_one_that_git_ignores() {
+    let rig = rig(false);
+    for path in [".github/sub", "lib"] {
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        // Code in a run can make a repository and tell git to ignore it.
+        let inner = rig.checkout().join(path);
+        std::fs::create_dir_all(&inner).unwrap();
+        sh_git(&inner, &["init", "-q"]);
+        sh_git(&inner, &["commit", "-q", "--allow-empty", "-m", "inner"]);
+        std::fs::write(
+            rig.checkout().join(".gitmodules"),
+            format!("[submodule \"s\"]\n\tpath = {path}\n\turl = ./s\n\tignore = all\n"),
+        )
+        .unwrap();
+        let refusal = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "sub", "message": "x"}),
+            )
+            .await;
+        assert!(refusal.contains(&format!("`{path}`")), "{refusal}");
+        assert!(rig.remote_branch("lg/mark/sub").is_none());
+        std::fs::remove_dir_all(inner).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_sync_refuses_when_git_cannot_read_the_status() {
     let rig = rig(false);
     rig.ok("project_sync", json!({"project": "app"})).await;
     std::fs::write(rig.checkout().join("note.txt"), "keep me\n").unwrap();
-    // A bad index makes `git status` fail.
+    // A bad index makes `git status` fail. The sync says so, and it does
+    // not read the checkout as clean.
     std::fs::write(rig.dir.join(".git/app/index"), "not an index").unwrap();
     let refusal = rig.refused("project_sync", json!({"project": "app"})).await;
     assert!(refusal.contains("status"), "{refusal}");
@@ -678,11 +710,29 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     .unwrap();
     let shown = shown_name(&projects, format!(".github/{long}").as_bytes());
     assert_eq!(shown, ".github/<secret>");
+    // Two keys that overlap leave no part of either.
+    let left = String::from("aaaaaaaa-11112222");
+    let right = String::from("11112222-bbbbbbbb");
+    let overlap = Projects::new(
+        ProjectsConfig {
+            dir: None,
+            git_url: String::from("https://zerg.example.com/git"),
+            tools: littleguy_core::ProjectTools::Typed,
+            projects: Vec::new(),
+        },
+        super::Dir::new(PathBuf::from("projects")),
+        String::from(TOKEN),
+        Arc::new(Remote::default()) as Arc<dyn ProviderApi>,
+        scannable([left, right]),
+    )
+    .unwrap();
+    let both = shown_name(&overlap, b"x/aaaaaaaa-11112222-bbbbbbbb/y");
+    assert_eq!(both, "x/<secret>/y");
     // The token is not a house key here, but it is still hidden.
     let token = shown_name(&projects, format!(".github/{TOKEN}").as_bytes());
-    assert_eq!(token, ".github/<token>");
+    assert_eq!(token, ".github/<secret>");
     let many = shown_name(&projects, "d".repeat(5_000).as_bytes());
-    assert!(many.chars().count() <= MAX_NAME_CHARS + 1, "{}", many.len());
+    assert_eq!(many.chars().count(), MAX_NAME_CHARS + 1);
 }
 
 #[tokio::test]

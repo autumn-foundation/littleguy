@@ -1383,6 +1383,8 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    #[cfg(feature = "plans")]
+    plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
     if found != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

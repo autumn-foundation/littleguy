@@ -53,9 +53,18 @@ pub const UNTRUSTED_CODE_REASON: &str =
 /// A restart can lose a tool: an MCP server that does not answer at start
 /// brings none, and a config or a build can drop or rename one. Its result
 /// is still in the transcript, and the model still reads it.
+///
+/// Code with the network brings outside text too: a page that `curl`
+/// prints steers the model as a page that `web_fetch` reads does. Its
+/// call marks the conversation after it runs, not before, so the code
+/// that the owner's words led to still runs unasked ([`MarksAfter`]).
 #[derive(Debug, Default)]
 pub struct Untrusted {
     seen: AtomicBool,
+    /// Whether the code of `run_code` had the network under any config of
+    /// this daemon. A reload never clears it, so a call of code from an
+    /// earlier config still counts.
+    code_reaches_out: AtomicBool,
     /// The mark of a message from a colleague, which is untrusted input
     /// from an agent (ADR `a-colleague-is-not-the-owner`).
     colleague: Arc<Colleague>,
@@ -104,9 +113,77 @@ impl Preapproved {
     }
 }
 
+/// The `run_code` tool of code with the network. Its result may hold a
+/// page, so each call marks the conversation once it ran (ADR 0033, ADR
+/// 0036). The mark comes after the call and not before. So the code that
+/// the owner's words led to runs unasked, and the next call waits. A job
+/// marks the same way: `job_status` and `job_wait` carry
+/// [`labels::UNTRUSTED_INPUT`].
+#[cfg(feature = "sandbox")]
+#[derive(Debug)]
+pub struct MarksAfter {
+    inner: Arc<dyn Tool>,
+    mark: Arc<Untrusted>,
+}
+
+#[cfg(feature = "sandbox")]
+impl MarksAfter {
+    /// `inner`, with each call that ran marking `mark`.
+    #[must_use]
+    pub fn wrap(inner: Arc<dyn Tool>, mark: Arc<Untrusted>) -> Arc<dyn Tool> {
+        Arc::new(Self { inner, mark })
+    }
+}
+
+#[cfg(feature = "sandbox")]
+impl Tool for MarksAfter {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        self.inner.input_schema()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, autumn_harvest_agent::AgentError>> {
+        Box::pin(async move {
+            let result = self.inner.execute(input, ctx).await;
+            // A failed call can carry the output of the code too.
+            self.mark.see();
+            result
+        })
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.inner.effect()
+    }
+
+    fn labels(&self) -> &[String] {
+        self.inner.labels()
+    }
+
+    fn interruptible(&self) -> bool {
+        self.inner.interruptible()
+    }
+
+    fn uses_workspace(&self) -> bool {
+        self.inner.uses_workspace()
+    }
+}
+
 /// The tools that the engine adds to the harness itself, and `run_code`.
 /// None brings outside text that the mark counts. A sweep returns the
-/// answer of a quarantined run (ADR 0044).
+/// answer of a quarantined run (ADR 0044). Code with no network prints
+/// only what the owner's words led to. Code with the network counts
+/// ([`Untrusted::learn_network`]).
 const ENGINE_TOOLS: [&str; 7] = [
     autumn_harvest_agent::memory::MEMORY_TOOL,
     autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
@@ -166,11 +243,24 @@ impl Untrusted {
         }
     }
 
+    /// Learns that the code of `run_code` has the network, so the result
+    /// of each call may hold outside text.
+    pub fn learn_network(&self) {
+        self.code_reaches_out.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether `name` is the code tool and its code had the network.
+    fn code_marks(&self, name: &str) -> bool {
+        name == crate::sandbox::TOOL && self.code_reaches_out.load(Ordering::SeqCst)
+    }
+
     /// Whether a call of the tool `name` marks the conversation.
     fn marks_name(&self, name: &str) -> bool {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
         let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
-        names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
+        self.code_marks(name)
+            || names.contains(name)
+            || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
     }
 
     /// Sets the mark from `transcript`, at the start of an op.
@@ -178,7 +268,9 @@ impl Untrusted {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
         let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
         let marks = |name: &String| {
-            names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
+            self.code_marks(name)
+                || names.contains(name)
+                || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
         };
         let seen = transcript
             .iter()
@@ -321,6 +413,10 @@ pub struct Guard {
     pub colleague: Arc<Colleague>,
     /// The code calls that an unattended grant approved ahead of time.
     pub preapproved: Arc<Preapproved>,
+    /// The mark of outside text, whatever `approve` says. A call of code
+    /// with the network marks it after it runs, so the council sees the
+    /// taint under `approve = "always"` too.
+    pub mark: Arc<Untrusted>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -382,7 +478,17 @@ impl Guard {
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
+        // Code with the network can print a page. Its call marks the
+        // conversation once it ran.
+        let reaches_out = self
+            .sandbox
+            .as_ref()
+            .is_some_and(crate::sandbox::has_network);
+        if reaches_out {
+            self.mark.learn_network();
+        }
+        let marked = reaches_out.then(|| Arc::clone(&self.mark));
+        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref(), marked);
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
             .with_colleague(self.colleague)
             .with_preapproved(self.preapproved);

@@ -126,32 +126,66 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
     }
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
-/// the work folder of the `host` backend, the tool says what the host does
-/// and returns each stream whole ([`host_code::HostCode`]).
+/// Whether the code of `runtime` has the network.
 #[cfg(feature = "sandbox")]
 #[must_use]
-pub fn give(harness: AgentHarness, runtime: Option<Runtime>, host: Option<&Path>) -> AgentHarness {
+pub fn has_network(runtime: &Runtime) -> bool {
+    runtime.policy().network == NetworkPolicy::Allow
+}
+
+/// Whether the code of `runtime` has the network. This build has no
+/// runtime, so it never does.
+#[cfg(not(feature = "sandbox"))]
+#[must_use]
+pub const fn has_network(runtime: &Runtime) -> bool {
+    match *runtime {}
+}
+
+/// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
+/// the work folder of the `host` backend, the tool says what the host does
+/// and returns each stream whole ([`host_code::HostCode`]). With `mark`,
+/// each call marks the conversation once it ran
+/// ([`crate::guard::MarksAfter`]).
+#[cfg(feature = "sandbox")]
+#[must_use]
+pub fn give(
+    harness: AgentHarness,
+    runtime: Option<Runtime>,
+    host: Option<&Path>,
+    mark: Option<Arc<crate::guard::Untrusted>>,
+) -> AgentHarness {
     let Some(runtime) = runtime else {
         return harness;
     };
+    let tool = code_tool(runtime, host);
+    match mark {
+        Some(mark) => harness.tool(crate::guard::MarksAfter::wrap(tool, mark)),
+        None => harness.tool(tool),
+    }
+}
+
+/// The `run_code` tool on `runtime`: in the work folder `host` of the
+/// `host` backend, or the engine tool.
+#[cfg(feature = "sandbox")]
+fn code_tool(runtime: Runtime, host: Option<&Path>) -> Arc<dyn autumn_harvest_agent::Tool> {
     #[cfg(all(feature = "host-code", target_os = "linux"))]
     if let Some(dir) = host {
-        return harness.tool(host_code::HostCode::new(runtime, dir).shared());
+        return host_code::HostCode::new(runtime, dir).shared();
     }
     #[cfg(not(all(feature = "host-code", target_os = "linux")))]
     let _ = host;
-    harness.tool(SandboxTool::new(runtime).shared())
+    SandboxTool::new(runtime).shared()
 }
 
 /// Gives `harness` the `run_code` tool on `runtime`. This build has no
 /// runtime, so `harness` stays as it is.
 #[cfg(not(feature = "sandbox"))]
 #[must_use]
-pub const fn give(
+pub fn give(
     harness: AgentHarness,
     runtime: Option<Runtime>,
     _host: Option<&Path>,
+    _mark: Option<std::sync::Arc<crate::guard::Untrusted>>,
 ) -> AgentHarness {
     match runtime {
         Some(runtime) => match runtime {},

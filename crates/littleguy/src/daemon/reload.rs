@@ -781,6 +781,7 @@ impl Kit {
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
             preapproved: Arc::clone(self.untrusted.preapproved()),
+            mark: Arc::clone(&self.untrusted),
         }
     }
 

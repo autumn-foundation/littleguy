@@ -69,3 +69,24 @@ labels of the run.
   the assistant wrote from a page in an earlier conversation does not mark
   a new one when it reads the file again. Notes do, and the note store is
   the place for text from outside (ADR 0029).
+
+## Amended 2026-12-15: code with the network brings outside text
+
+A Warden test showed a gap. With `network = true`, a `run_code` call can
+fetch a page (`curl`, `git clone`, a package install), and the model reads
+what it prints. The mark counted `run_code` as a tool that brings no
+outside text. So the code that the page asked for ran unasked, in the same
+op and in the next one. A job of the same code already marked the
+conversation, because `job_status` and `job_wait` carry `untrusted_input`.
+
+- **A call of code with the network marks the conversation once it ran.**
+  The mark comes after the call and not before. So the code that the
+  owner's words led to runs unasked, and each later call waits.
+- **The transcript counts it too.** At the start of an op, a `run_code`
+  call in the transcript marks it while the code has the network. A reload
+  never clears that, as with the other tools that the mark learns.
+- **The mark holds under `approve = "always"`.** The owner approves the
+  fetch, not the page that it prints. So the council keeps a proposal of
+  that run for the owner (ADR 0027).
+- Code with no network still brings no outside text. `approve = "local"`
+  with no network and `approve = "dangerous"` never wait, as before.

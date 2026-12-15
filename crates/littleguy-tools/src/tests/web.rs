@@ -47,6 +47,15 @@ async fn site() -> SocketAddr {
         )
         .route("/plain", get(|| async { "just text" }))
         .route(
+            "/plain-html",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/plain")],
+                    "<html><title>日本語</title><p>Tea</p></html>",
+                )
+            }),
+        )
+        .route(
             "/json",
             get(|| async { ([(header::CONTENT_TYPE, "application/json")], "{\"a\":1}") }),
         )
@@ -165,6 +174,19 @@ async fn text_and_json_pass_and_a_binary_body_is_refused() {
         .unwrap_err();
     assert_eq!(image.kind(), ErrorKind::Tool);
     assert!(image.to_string().contains("not text"));
+}
+
+/// Regression for issue 388: an HTML body that a server sends as plain
+/// text, with a wide character near its start, becomes text.
+#[tokio::test]
+async fn an_html_body_sent_as_plain_text_becomes_text() {
+    let addr = site().await;
+    let page = local_fetch(1000)
+        .fetch(&format!("http://{addr}/plain-html"))
+        .await
+        .unwrap();
+    assert_eq!(page["content_type"], "text/plain");
+    assert_eq!(page["text"], "日本語\nTea");
 }
 
 #[tokio::test]

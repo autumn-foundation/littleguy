@@ -235,13 +235,17 @@ fn is_text(content_type: &str) -> bool {
         )
 }
 
+/// Whether `body` starts with `<!doctype html` or `<html`, in any case.
+/// The check skips a byte order mark and white space before the tag.
 fn looks_like_html(body: &str) -> bool {
-    let head = body
-        .trim_start()
-        .get(..15)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html")
+    // Compare bytes, not a cut of the text. A cut fails on a short body
+    // or in a wide character (issue 388).
+    let head = body.strip_prefix('\u{feff}').unwrap_or(body).trim_start();
+    ["<!doctype html", "<html"].iter().any(|prefix| {
+        head.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
 }
 
 /// At most [`MAX_BODY_BYTES`] of the body, and whether it was cut.
@@ -307,5 +311,96 @@ impl Tool for FetchTool {
 
     fn interruptible(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::looks_like_html;
+
+    #[test]
+    fn a_page_with_an_html_head_is_html() {
+        assert!(looks_like_html("<!DOCTYPE html><p>Tea</p>"));
+        assert!(looks_like_html(
+            "  \n<HTML lang=\"en\"><body>Tea</body></HTML>"
+        ));
+    }
+
+    /// Regression for issue 388: a body shorter than 15 bytes.
+    #[test]
+    fn a_short_page_is_html() {
+        assert!(looks_like_html("<html>x"));
+        assert!(looks_like_html("<html>"));
+        assert!(looks_like_html("<!doctype html>"));
+    }
+
+    /// Regression for issue 388: a code point that crosses byte 15.
+    #[test]
+    fn a_page_with_a_wide_character_at_byte_15_is_html() {
+        assert!(looks_like_html("<html><title>日本語</title>"));
+        assert!(looks_like_html("<!doctype html>é"));
+        assert!(looks_like_html("<html>ééééééééé"));
+    }
+
+    #[test]
+    fn a_page_after_a_byte_order_mark_is_html() {
+        assert!(looks_like_html("\u{feff}<!doctype html><p>Tea</p>"));
+        assert!(looks_like_html("\u{feff} <html>"));
+    }
+
+    #[test]
+    fn text_that_is_not_html_is_not_html() {
+        for body in [
+            "",
+            " ",
+            "<",
+            "<htm",
+            "<!doctype htm",
+            "<!doctype xml>",
+            "just text",
+            "{\"html\": 1}",
+            "<p><html>",
+            "日本語<html>",
+            "\u{feff}\u{feff}<html>",
+            "<\u{212a}tml>",
+            "<ht\u{2c96}l>",
+        ] {
+            assert!(!looks_like_html(body), "{body:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn any_body_is_checked_without_a_panic(body in "\\PC{0,40}") {
+            let _ = looks_like_html(&body);
+        }
+
+        #[test]
+        fn an_html_head_with_any_case_and_tail_is_html(
+            space in "[ \t\r\n]{0,4}",
+            doctype in any::<bool>(),
+            upper in proptest::collection::vec(any::<bool>(), 14),
+            tail in "\\PC{0,20}",
+        ) {
+            let prefix = if doctype { "<!doctype html" } else { "<html" };
+            let head: String = prefix
+                .chars()
+                .zip(&upper)
+                .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c })
+                .collect();
+            let body = format!("{space}{head}{tail}");
+            prop_assert!(looks_like_html(&body), "{:?}", body);
+        }
+
+        #[test]
+        fn a_body_that_does_not_open_with_a_tag_is_not_html(
+            first in "[^<\\s\u{feff}]",
+            tail in "\\PC{0,20}",
+        ) {
+            let body = format!("{first}<html>{tail}");
+            prop_assert!(!looks_like_html(&body), "{:?}", body);
+        }
     }
 }

@@ -187,8 +187,8 @@ pub enum MoveError {
     Stuck(String, PathBuf),
 }
 
-// Each message prints the cause, so the cause is no source. A `{:#}` chain
-// then prints it once (issue 130).
+// Each message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
 impl From<std::io::Error> for MoveError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)

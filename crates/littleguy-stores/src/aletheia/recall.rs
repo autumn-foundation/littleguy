@@ -26,8 +26,8 @@
 //!
 //! A node that both searches find counts once, with the higher score.
 //!
-//! A hit with a score at or below zero shares no meaning with the query.
-//! A recall keeps it out ([`alike`]).
+//! A hit with a score of zero or less shares no meaning with the query.
+//! A recall keeps it out, and so does a seed of `connect` ([`alike`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -355,9 +355,10 @@ impl AletheiaStores {
                 .semantic_search(&search)
                 .await
                 .map_err(|e| agent(&e))?;
-            let exhausted = hits.len() < want;
+            let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
+                .filter(|hit| alike(hit.score))
                 .filter_map(|hit| {
                     keep(&hit.node, hit.score, Window::Now, recall, kinds).map(|r| (hit.node.id, r))
                 })
@@ -371,11 +372,11 @@ impl AletheiaStores {
     }
 }
 
-/// Whether a hit of `score` shares some meaning with the query. A score
-/// at or below zero shares none, as two texts with no common word under
-/// the hashing embedder. A recall keeps such a hit out, so a model does
-/// not take filler for a match (issue 130). The index answers the closest
-/// nodes first, so a hit at or below zero also ends the search.
+/// Whether a hit of `score` shares meaning with the query. A score of
+/// zero or less shares none. For example, the hashing embedder gives zero
+/// to two texts with no common word. A recall keeps such a hit out, so the
+/// model does not get an unrelated fact (issue 130). The index gives the
+/// closest nodes first, so such a hit also ends the search.
 const fn alike(score: f32) -> bool {
     score > 0.0
 }

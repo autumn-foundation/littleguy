@@ -367,7 +367,8 @@ pub enum Line {
 #[error("the line of the assistant is not valid: {0}")]
 pub struct WireError(serde_json::Error);
 
-// The message prints the cause, so the cause is no source (issue 130).
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
 impl From<serde_json::Error> for WireError {
     fn from(error: serde_json::Error) -> Self {
         Self(error)

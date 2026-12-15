@@ -383,7 +383,7 @@ pub enum ConfigError {
     Read {
         /// The path of the file.
         path: String,
-        /// The read error. The message prints it, so it is no source.
+        /// The read error. The message prints it, so it is not the `source`.
         error: std::io::Error,
     },
     /// A model name is empty.
@@ -666,8 +666,8 @@ pub enum ConfigError {
     },
 }
 
-// The messages of `Parse` and `Id` print the cause, so the cause is no
-// source. A `{:#}` chain then prints it once (issue 130).
+// The messages of `Parse` and `Id` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
 impl From<toml::de::Error> for ConfigError {
     fn from(error: toml::de::Error) -> Self {
         Self::Parse(error)

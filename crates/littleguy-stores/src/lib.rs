@@ -622,8 +622,8 @@ pub enum StoreError {
     },
 }
 
-// The message prints the cause, so the cause is no source. A `{:#}` chain
-// then prints it once (issue 130).
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
 impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Sqlite(error)
@@ -879,18 +879,19 @@ impl SqliteStores {
     /// AletheiaDB keeps it, so a later start sees an edit made after the
     /// move (issue 130).
     ///
+    /// Of each block, the digest reads what the owner wrote: the label, the
+    /// entries and their flow labels. It does not read the size or the
+    /// description. Each start sets the sizes in this file, also on
+    /// AletheiaDB, so a new size is no edit.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the store cannot read.
+    /// Returns an error when the store cannot read, or a block does not
+    /// decode.
     #[cfg(feature = "aletheia")]
     pub fn memory_digest(&self) -> Result<String, AgentError> {
         // Each query has three columns, so each row frames the same way.
-        const QUERIES: [(&str, &str); 4] = [
-            (
-                "memory_scopes",
-                "SELECT scope, blocks, NULL FROM memory_scopes ORDER BY scope \
-                 /* scan: the digest reads each row */",
-            ),
+        const QUERIES: [(&str, &str); 3] = [
             (
                 "memory_edits",
                 "SELECT scope, key, error FROM memory_edits ORDER BY scope, key \
@@ -909,6 +910,25 @@ impl SqliteStores {
         ];
         self.read(|conn| {
             let mut digest = digest::Digest::default();
+            let mut statement = conn.prepare(
+                "SELECT scope, blocks FROM memory_scopes ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                digest.frame(Some("memory_scopes"));
+                digest.frame(Some(&row.get::<_, String>(0)?));
+                let blocks: Vec<MemoryBlock> = decode(&row.get::<_, String>(1)?)?;
+                digest.frame(Some(&blocks.len().to_string()));
+                for block in &blocks {
+                    digest.frame(Some(&block.label));
+                    digest.frame(Some(&block.entries.len().to_string()));
+                    for entry in &block.entries {
+                        digest.frame(Some(entry));
+                    }
+                    digest.frame(Some(&encode(&block.labels)?));
+                }
+            }
             for (table, sql) in QUERIES {
                 let mut statement = conn.prepare(sql)?;
                 let mut rows = statement.query([])?;

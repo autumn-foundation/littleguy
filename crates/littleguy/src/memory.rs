@@ -427,7 +427,7 @@ enum Moved {
     Now,
     /// No source: the store is marked, and nothing moved.
     Marked,
-    /// The move ran before, and the source did not change since.
+    /// The move ran before, and the source is gone or did not change.
     Same,
     /// The move ran before, and the source changed since. The store does
     /// not read the change.
@@ -443,10 +443,11 @@ enum Moved {
 /// marks the store imported. With no `source`, it only marks it. `from` and
 /// `to` name the two places for the log.
 ///
-/// The store keeps a digest of the rows that it moved. A later start
-/// compares it with `source`. An edit made on `backend = "sqlite"` after
-/// the move changes the digest, and the store does not read it. So each
-/// start logs a warning, as the tenant move does (issue 130).
+/// The store keeps a digest of the rows that it moved. Each later start
+/// compares that digest with `source` (issue 130). When the owner edits
+/// the memory on `backend = "sqlite"` after the move, the digests differ.
+/// The store does not read the edit, so each start logs a warning. The
+/// check only warns: when it fails, the start goes on.
 #[cfg(feature = "aletheia")]
 async fn import_once(
     stores: &littleguy_stores::aletheia::AletheiaStores,
@@ -455,27 +456,17 @@ async fn import_once(
     to: &Path,
 ) -> Result<Moved> {
     if stores.imported().await? {
-        let Some(source) = source else {
-            return Ok(Moved::Same);
-        };
-        let digest = source.memory_digest()?;
-        let moved = match stores.moved_digest().await? {
-            None => {
-                stores.set_moved_digest(&digest).await?;
-                Moved::Baseline
-            }
-            Some(kept) if kept == digest => Moved::Same,
-            Some(_) => {
+        return Ok(match compare(stores, source, from).await {
+            Ok(moved) => moved,
+            Err(error) => {
                 tracing::warn!(
+                    error = %format!("{error:#}"),
                     file = %from.display(),
-                    to = %to.display(),
-                    "the memory rows of this file changed after the move into AletheiaDB. \
-                     AletheiaDB does not read the change"
+                    "the check of the memory rows of this file failed, and the start goes on"
                 );
-                Moved::Changed
+                Moved::Unchecked
             }
-        };
-        return Ok(moved);
+        });
     }
     let Some(source) = source else {
         stores.mark_imported().await?;
@@ -490,6 +481,36 @@ async fn import_once(
     }
     stores.set_moved_digest(&digest).await?;
     Ok(Moved::Now)
+}
+
+/// Compares the digest of `source` with the digest that `stores` kept at
+/// the move. With no `source`, nothing waits unread. A store with no
+/// digest takes the digest of `source` as its baseline.
+#[cfg(feature = "aletheia")]
+async fn compare(
+    stores: &littleguy_stores::aletheia::AletheiaStores,
+    source: Option<&SqliteStores>,
+    from: &Path,
+) -> Result<Moved> {
+    let digest = match source {
+        Some(source) => source.memory_digest()?,
+        None => littleguy_stores::EMPTY_MEMORY_DIGEST.to_owned(),
+    };
+    Ok(match stores.moved_digest().await? {
+        None => {
+            stores.set_moved_digest(&digest).await?;
+            Moved::Baseline
+        }
+        Some(kept) if kept == digest || source.is_none() => Moved::Same,
+        Some(_) => {
+            tracing::warn!(
+                file = %from.display(),
+                "the memory rows of this file changed after the move into AletheiaDB. \
+                 AletheiaDB does not read the change. To use it, set backend = \"sqlite\""
+            );
+            Moved::Changed
+        }
+    })
 }
 
 /// Opens the AletheiaDB store of the owner on the memory fleet of

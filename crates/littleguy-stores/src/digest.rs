@@ -1,9 +1,9 @@
 //! A stable digest of framed values: 64-bit FNV-1a.
 //!
 //! The move to AletheiaDB keeps the digest of the memory rows that it read
-//! (issue 130). A later build compares it with the rows of that time, so
-//! the digest must not change between builds. FNV-1a is stable, and the
-//! standard hasher is not.
+//! (issue 130). Each later start compares it with the rows that it finds,
+//! and a later build can run that start. So the digest must not change
+//! between builds. FNV-1a is stable, and the standard hasher is not.
 
 use std::fmt;
 
@@ -14,7 +14,7 @@ const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const PRIME: u64 = 0x0100_0000_01b3;
 
 /// The digest of a file with no memory row, as
-/// [`memory_digest`](crate::SqliteStores::memory_digest) writes it.
+/// [`memory_digest`](crate::SqliteStores::memory_digest) returns it.
 pub const EMPTY_MEMORY_DIGEST: &str = "cbf29ce484222325";
 
 /// A digest of framed values.

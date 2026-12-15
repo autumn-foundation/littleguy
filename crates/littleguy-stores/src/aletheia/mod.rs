@@ -142,8 +142,8 @@ pub enum OpenError {
     Move(#[from] reembed::MoveError),
 }
 
-// The messages of `Io` and `Db` print the cause, so the cause is no
-// source. A `{:#}` chain then prints it once (issue 130).
+// The messages of `Io` and `Db` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
 impl From<std::io::Error> for OpenError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)

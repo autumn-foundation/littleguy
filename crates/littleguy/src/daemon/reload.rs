@@ -790,10 +790,7 @@ impl Kit {
         expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
     )]
     fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
-        let limits = [
-            ("memory", config.memory.memory_chars),
-            ("user", config.memory.user_chars),
-        ];
+        let limits = config.memory.block_sizes();
         if let Some(stores) = stores {
             stores.set_limits(&limits)?;
         }

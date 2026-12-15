@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use self::edit::{Change, Edit};
 use self::github::{Github, is_sha};
+use crate::tool_input::{optional_text, optional_whole};
 
 /// The prefix of each branch that a patch pushes.
 pub const BRANCH_PREFIX: &str = "littleguy/";
@@ -589,7 +590,10 @@ fn proposal_of(input: &Value) -> Result<Proposal, AgentError> {
             "`edits` is a list of {{path, old, new}}, {{path, create}} or {{path, delete: true}}: {e}"
         ))
     })?;
-    let serves = match (input["goal"].as_i64(), input["idea"].as_i64()) {
+    let serves = match (
+        optional_whole(input, "goal")?,
+        optional_whole(input, "idea")?,
+    ) {
         (Some(_), Some(_)) => return Err(refuse("name a goal or an idea, not both")),
         (Some(goal), None) => Some(PatchFor::Goal(goal)),
         (None, Some(idea)) => Some(PatchFor::Idea(idea)),
@@ -598,9 +602,9 @@ fn proposal_of(input: &Value) -> Result<Proposal, AgentError> {
     Ok(Proposal {
         title: text("title")?,
         body: text("body")?,
-        base: input["base"].as_str().map(str::to_owned),
+        base: optional_text(input, "base")?.map(str::to_owned),
         edits,
-        revises: input["revises"].as_i64(),
+        revises: optional_whole(input, "revises")?,
         serves,
     })
 }

@@ -151,6 +151,8 @@ mod support;
 mod task_skill;
 mod telemetry;
 mod ticks;
+#[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
+mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
 mod tools;

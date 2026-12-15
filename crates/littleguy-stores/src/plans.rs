@@ -17,6 +17,10 @@
 //! it when they disagree. An accepted goal promotes its idea, and the owner
 //! drops an idea that is open or answered.
 //!
+//! An idea stays open while a goal from it waits (ADR
+//! `a-waiting-goal-keeps-its-idea-open`). The assistant cannot conclude
+//! it, and a drop declines the goal.
+//!
 //! Each insert of a tool call carries the key of that call. A retried call
 //! therefore adds one row, and gets back the same id.
 
@@ -346,8 +350,7 @@ impl SqliteStores {
             if count(tx, "ideas", "open")? >= MAX_OPEN_IDEAS {
                 return Ok(Err(refuse(format!(
                     "{MAX_OPEN_IDEAS} ideas are open. Conclude the ones that you answered, \
-                     propose a goal from one, or ask the owner to drop some, before you file \
-                     another"
+                     or ask the owner to drop some, before you file another"
                 ))));
             }
             tx.execute(
@@ -387,8 +390,9 @@ impl SqliteStores {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an empty note, or an idea that is not
-    /// open. Returns an error when the store fails.
+    /// Returns a `Tool` error for an empty note, an idea that is not open,
+    /// or an idea with a goal that waits for the owner (issue 141).
+    /// Returns an error when the store fails.
     pub fn conclude_idea(
         &self,
         key: &str,
@@ -408,6 +412,19 @@ impl SqliteStores {
                     return Ok(Err(refuse(format!("idea {id} is answered already"))));
                 }
                 _ => return Ok(Err(refuse(format!("idea {id} is not open")))),
+            }
+            let waiting: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM goals WHERE idea = ?1 AND status = ?2 ORDER BY id LIMIT 1",
+                    params![id, GoalStatus::Proposed.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(goal) = waiting {
+                return Ok(Err(refuse(format!(
+                    "goal {goal} from idea {id} waits for the owner. The owner decides on \
+                     it first"
+                ))));
             }
             add_note(tx, "idea_notes", id, key, note, now_ms)?;
             tx.execute(
@@ -443,19 +460,31 @@ impl SqliteStores {
         })?
     }
 
-    /// Drops the open or answered idea `id`. Returns whether it was open or
-    /// answered. Only the owner drops an idea.
+    /// Drops the open or answered idea `id`, and declines each goal that
+    /// waits on it (issue 141). Returns whether it was open or answered.
+    /// Only the owner drops an idea.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn drop_idea(&self, id: i64) -> Result<bool, AgentError> {
         self.write(|tx| {
-            Ok(tx.execute(
+            let dropped = tx.execute(
                 "UPDATE ideas SET status = 'dropped' WHERE id = ?1 \
                  AND status IN ('open', 'answered')",
                 params![id],
-            )? == 1)
+            )? == 1;
+            if dropped {
+                tx.execute(
+                    "UPDATE goals SET status = ?3 WHERE idea = ?1 AND status = ?2",
+                    params![
+                        id,
+                        GoalStatus::Proposed.as_str(),
+                        GoalStatus::Declined.as_str()
+                    ],
+                )?;
+            }
+            Ok(dropped)
         })
     }
 
@@ -520,8 +549,11 @@ impl SqliteStores {
     }
 
     /// Accepts the proposed goal `id` at `now_ms`. Its first check is due
-    /// one interval later, and its idea is promoted. Returns whether it was
-    /// proposed. Only the owner accepts.
+    /// one interval later. It promotes the idea of the goal in each status.
+    /// An older store can hold a waiting goal whose idea is answered or
+    /// dropped (ADR `a-waiting-goal-keeps-its-idea-open`). Returns whether
+    /// it was proposed. Only the owner, or the council for the owner,
+    /// accepts.
     ///
     /// # Errors
     ///
@@ -543,8 +575,8 @@ impl SqliteStores {
             )?;
             plan_check(tx, id, now_ms)?;
             tx.execute(
-                "UPDATE ideas SET status = 'promoted' WHERE status = 'open' \
-                 AND id = (SELECT idea FROM goals WHERE id = ?1)",
+                "UPDATE ideas SET status = 'promoted' \
+                 WHERE id = (SELECT idea FROM goals WHERE id = ?1)",
                 params![id],
             )?;
             Ok(Ok(true))
@@ -890,6 +922,49 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        /// The idea of a waiting goal is never answered or dropped, and
+        /// the idea of an accepted goal is promoted (issue 141). The ops mix owner and assistant
+        /// calls in any order. So the assistant tries to conclude an idea,
+        /// and the owner drops or reopens it, while a goal from it waits.
+        #[test]
+        fn the_idea_of_a_goal_follows_the_goal(
+            ops in proptest::collection::vec((0_u8..9, 1_i64..4), 0..40),
+        ) {
+            let stores = stores();
+            for (n, (op, target)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", 0).map(drop),
+                    1 => stores.conclude_idea(&key, target, "Answered.", 0),
+                    2 => stores.reopen_idea(target).map(drop),
+                    3 => stores.drop_idea(target).map(drop),
+                    4 => stores.propose_goal(&key, "Goal", "Why.", None, Some(target), 0).map(drop),
+                    5 => stores.accept_goal(target, 0).map(drop),
+                    6 => stores.decline_goal(target).map(drop),
+                    7 => stores.goal_progress(&key, target, "Done.", true, 0),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+                let stray: i64 = stores
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT COUNT(*) FROM goals JOIN ideas ON ideas.id = goals.idea \
+                             WHERE (goals.status = 'proposed' \
+                             AND ideas.status IN ('answered', 'dropped')) \
+                             OR (goals.status IN ('active', 'done', 'dropped') \
+                             AND ideas.status != 'promoted')",
+                            [],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                proptest::prop_assert_eq!(stray, 0, "after op {} on {}", op, target);
+            }
+        }
+    }
+
     fn stores() -> SqliteStores {
         SqliteStores::open_in_memory().unwrap()
     }
@@ -1072,6 +1147,95 @@ mod tests {
         let plans = stores.plans().unwrap();
         assert_eq!(plans.goals, []);
         assert_eq!(plans.ideas.len(), 1);
+    }
+
+    /// The status of the row `id` of `table`, read raw.
+    fn status_of(stores: &SqliteStores, table: &str, id: i64) -> String {
+        stores
+            .write(|tx| Ok(status(tx, table, id)?.unwrap_or_default()))
+            .unwrap()
+    }
+
+    // Issue 141: the assistant cannot conclude an idea while a goal from it
+    // waits. The owner decides on the goal first.
+    #[test]
+    fn an_idea_with_a_waiting_goal_is_not_concluded() {
+        let stores = stores();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        let goal = stores
+            .propose_goal("g", "G", "w", None, Some(idea), 0)
+            .unwrap();
+        let error = stores.conclude_idea("c1", idea, "No goal.", 1).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("goal {goal}")),
+            "{error}"
+        );
+        assert_eq!(status_of(&stores, "ideas", idea), "open");
+        assert_eq!(stores.plans().unwrap().ideas[0].notes, [], "no note");
+
+        assert!(stores.decline_goal(goal).unwrap());
+        stores.conclude_idea("c2", idea, "No goal.", 2).unwrap();
+        assert_eq!(status_of(&stores, "ideas", idea), "answered");
+    }
+
+    // Issue 141: an owner who drops an idea declines each goal that waits
+    // on it. So no accept, by the owner or the council, starts it later.
+    #[test]
+    fn a_dropped_idea_declines_its_waiting_goals() {
+        let stores = stores();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        let other = stores.add_idea("j", "J", "b", 0).unwrap();
+        let first = stores
+            .propose_goal("g1", "G1", "w", None, Some(idea), 0)
+            .unwrap();
+        let second = stores
+            .propose_goal("g2", "G2", "w", None, Some(idea), 0)
+            .unwrap();
+        let kept = stores
+            .propose_goal("g3", "G3", "w", None, Some(other), 0)
+            .unwrap();
+        let active = stores.propose_goal("g4", "G4", "w", None, None, 0).unwrap();
+        stores.accept_goal(active, 0).unwrap();
+
+        assert!(stores.drop_idea(idea).unwrap());
+        assert_eq!(status_of(&stores, "goals", first), "declined");
+        assert_eq!(status_of(&stores, "goals", second), "declined");
+        assert_eq!(status_of(&stores, "goals", kept), "proposed");
+        assert_eq!(status_of(&stores, "goals", active), "active");
+        assert!(!stores.accept_goal(first, 1).unwrap());
+        assert_eq!(status_of(&stores, "ideas", idea), "dropped");
+    }
+
+    // An older store can hold a waiting goal whose idea is answered or
+    // dropped. An accept promotes the idea in each status.
+    #[test]
+    fn an_accept_promotes_the_idea_of_an_older_row() {
+        let stores = stores();
+        let answered = stores.add_idea("a", "A", "b", 0).unwrap();
+        let dropped = stores.add_idea("b", "B", "b", 0).unwrap();
+        let first = stores
+            .propose_goal("g1", "G1", "w", None, Some(answered), 0)
+            .unwrap();
+        let second = stores
+            .propose_goal("g2", "G2", "w", None, Some(dropped), 0)
+            .unwrap();
+        stores
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE ideas SET status = CASE id WHEN ?1 THEN 'answered' ELSE 'dropped' END \
+                     WHERE id IN (?1, ?2)",
+                    params![answered, dropped],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(stores.accept_goal(first, 1).unwrap());
+        assert!(stores.accept_goal(second, 1).unwrap());
+        assert_eq!(status_of(&stores, "ideas", answered), "promoted");
+        assert_eq!(status_of(&stores, "ideas", dropped), "promoted");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.answered, [], "the idea leaves Answered");
+        assert!(!stores.reopen_idea(answered).unwrap(), "no Reopen");
     }
 
     #[test]

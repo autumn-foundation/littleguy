@@ -26,15 +26,19 @@ pub struct Note {
     pub updated_ms: i64,
 }
 
-/// `name`, trimmed, when it is a name: one line, not empty. The store
-/// bounds neither a name, nor a note, nor the count of notes (ADR 0034).
+/// `name`, trimmed, when it is a name: one line, not empty, with no bidi
+/// control (issue 141). The store bounds neither a name, nor a note, nor
+/// the count of notes (ADR 0034).
 fn checked(name: &str) -> Result<&str, AgentError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(refuse("a note name is not empty"));
     }
-    if name.chars().any(char::is_control) {
-        return Err(refuse("a note name is one line"));
+    if !littleguy_core::note_name::is_name_text(name) {
+        return Err(refuse(
+            "a note name is one line, with no control character and no bidi control, \
+             such as U+202E",
+        ));
     }
     Ok(name)
 }
@@ -152,10 +156,48 @@ mod tests {
     #[test]
     fn a_bad_name_is_refused() {
         let stores = SqliteStores::open_in_memory().unwrap();
-        for name in ["", "   ", "two\nlines"] {
+        for name in [
+            "",
+            "   ",
+            "two\nlines",
+            "a\u{2028}b",
+            "\u{202e}txt.live",
+            "a\u{2067}b\u{2069}",
+            "a\u{200f}",
+            "a\u{61c}",
+        ] {
             assert!(stores.write_note(name, "x", 1).is_err(), "{name:?}");
         }
         assert_eq!(stores.notes().unwrap(), []);
+    }
+
+    #[test]
+    fn a_right_to_left_or_emoji_name_is_kept() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for name in ["مرحبا", "👨\u{200d}👩\u{200d}👧", "a/b/../c"] {
+            assert!(stores.write_note(name, "x", 1).unwrap(), "{name:?}");
+            assert_eq!(stores.note(name).unwrap().unwrap().name, name);
+        }
+    }
+
+    /// A name from before issue 141 stays readable and deletable. A write
+    /// to it is refused, so the assistant moves the text to a new name.
+    #[test]
+    fn an_older_bidi_name_is_read_and_deleted() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let name = "\u{202e}txt.live";
+        stores
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO notes (name, text, updated_ms) VALUES (?1, 'x', 1)",
+                    params![name],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stores.note(name).unwrap().unwrap().text, "x");
+        assert!(stores.write_note(name, "y", 2).is_err());
+        assert!(stores.delete_note(name).unwrap());
     }
 
     #[test]

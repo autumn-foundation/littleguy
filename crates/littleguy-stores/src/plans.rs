@@ -180,6 +180,16 @@ pub struct Plans {
     pub answered: Vec<Idea>,
 }
 
+/// The goals that wait or are active and the open ideas: the working set
+/// of the assistant, without the answered ideas of the owner's listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Current {
+    /// The active goals, the first due first, then the proposed ones.
+    pub goals: Vec<Goal>,
+    /// The open ideas, the oldest first.
+    pub ideas: Vec<Idea>,
+}
+
 /// A refusal that the model can read and act on.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
@@ -673,6 +683,24 @@ impl SqliteStores {
                 [],
                 |row| row.get(0),
             )?)
+        })
+    }
+
+    /// The active and proposed goals and the open ideas, each with its
+    /// newest notes, as [`Self::plans`] lists them.
+    ///
+    /// The mirror of the plans reads it at each recall and connect. The
+    /// read of the agenda and the council read it too. None of them shows
+    /// an answered idea, so the read leaves them out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn current_plans(&self) -> Result<Current, AgentError> {
+        let plans = self.plans()?;
+        Ok(Current {
+            goals: plans.goals,
+            ideas: plans.ideas,
         })
     }
 

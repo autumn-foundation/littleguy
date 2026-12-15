@@ -16,7 +16,9 @@
 //! (`littleguy-stores/examples/plans_fixture.rs`). Their count grows with
 //! the turns. Then it reads the plans once, as the plans page, the plans
 //! tool, a recall and each heartbeat precheck do. After the daemon stops,
-//! it runs the heartbeat precheck once on the same file.
+//! it runs the heartbeat precheck once on the same file. A recall runs
+//! twice, and the run reports the second, which finds the mirror of the
+//! plans level.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -504,6 +506,33 @@ fn plans(socket: &Path, turns: u32, report: &mut String) -> Result<()> {
     phase(report, &title, &before, &after)
 }
 
+/// The query of the recall phase.
+const RECALL: &str = "Lisbon trip";
+
+/// Recalls twice, and reports the second recall. Each recall first
+/// brings the mirror of the ideas, goals and scripts level with
+/// `memory.db` (ADR 0050). The first recall fills the mirror. The second
+/// finds it level, as each later recall of the owner or the assistant
+/// does.
+fn recall(socket: &Path, report: &mut String) -> Result<()> {
+    let request = serde_json::json!({"kind": "recall", "query": RECALL});
+    let first = ask(socket, &request)?;
+    if first["kind"] == "error" {
+        bail!("the first recall failed: {first}");
+    }
+    let before = snapshot(socket)?;
+    let answer = ask(socket, &request)?;
+    let Some(hits) = answer["hits"].as_array() else {
+        bail!("the recall failed: {answer}");
+    };
+    let after = snapshot(socket)?;
+    let title = format!(
+        "Recall {RECALL:?} with the mirror level ({} hits)",
+        hits.len()
+    );
+    phase(report, &title, &before, &after)
+}
+
 /// Runs the heartbeat precheck once on the `memory.db` of `home`, and
 /// reports it. The daemon runs the precheck only when the engine fires a
 /// heartbeat, so an example of the store runs it on the same file after
@@ -598,6 +627,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let ids = reads(&socket, &mut report)?;
     finds(&socket, &mut report)?;
     plans(&socket, args.turns, &mut report)?;
+    recall(&socket, &mut report)?;
     pages(&socket, &mut report)?;
     phase(
         &mut report,

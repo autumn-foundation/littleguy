@@ -203,7 +203,7 @@ pub struct SlackApi {
     base: String,
     bot_token: String,
     app_token: String,
-    client: reqwest::Client,
+    client: Result<reqwest::Client, ChannelError>,
 }
 
 /// The tokens stay out of every log line.
@@ -461,6 +461,8 @@ impl SlackApi {
         loop {
             let response = self
                 .client
+                .as_ref()
+                .map_err(Clone::clone)?
                 .post(format!("{}/{method}", self.base))
                 .bearer_auth(token)
                 .form(params)

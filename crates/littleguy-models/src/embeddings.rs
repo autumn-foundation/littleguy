@@ -118,7 +118,7 @@ impl OpenAiEmbedder {
         }
         let mut request = self
             .client
-            .post(&self.endpoint)
+            .post(&self.endpoint)?
             .timeout(REQUEST_TIMEOUT)
             .json(&json!({
                 "model": self.model,

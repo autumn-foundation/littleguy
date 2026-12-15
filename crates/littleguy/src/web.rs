@@ -26,6 +26,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use anyhow::Context as _;
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{AutumnConfig, ConfigError, ConfigLoader};
 use autumn_web::config::{LogConfig, TelemetryConfig};
@@ -253,8 +254,21 @@ pub fn base_url(bind: SocketAddr) -> String {
 ///
 /// Returns an error when another process holds the address.
 pub fn check_port(plan: &Plan) -> anyhow::Result<()> {
-    let _ = plan;
-    Ok(())
+    let key = if plan.hooks {
+        "[hooks] bind"
+    } else {
+        "[ui] bind"
+    };
+    // The listener closes at once. autumn-web binds the address again.
+    std::net::TcpListener::bind(plan.bind)
+        .map(drop)
+        .with_context(|| {
+            format!(
+                "another process holds the web address {}, as an lg serve on another database can. \
+             Stop it, or set {key} to a free address",
+                plan.bind
+            )
+        })
 }
 
 /// The autumn-web settings of the app at `plan`.

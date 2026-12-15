@@ -735,6 +735,15 @@ enum SkillsCommand {
     /// Print the clusters of skills that do the same thing, their
     /// overlaps, and the categories over their cap. It writes nothing.
     Cluster,
+    /// Print each kept skill beside the message ops that loaded it, the
+    /// idle skills first, and what the idle ones cost each system prompt
+    /// (ADR `the-owner-sees-which-skills-earn-their-place`). It writes
+    /// nothing.
+    Shelf {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::shelf::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Vet each kept skill and script, or the one named, as a dry run
     /// (ADR `a-skill-is-vetted-for-its-use`). It prints each verdict and
     /// its ops, and changes no listing, label or accept.
@@ -784,6 +793,7 @@ enum SkillsCommand {
 async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
     match command {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
+        SkillsCommand::Shelf { days } => ask(socket, &Request::Shelf { days: Some(days) }).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
         SkillsCommand::Metaskill {
             write: Some(file), ..
@@ -2931,6 +2941,16 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_shelf_takes_a_count_of_days() {
+        let shelf = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Skills(SkillsCommand::Shelf { days }) => days,
+            _ => panic!("not the shelf"),
+        };
+        assert_eq!(shelf(&["lg", "skills", "shelf", "--days", "7"]), 7);
+        assert_eq!(shelf(&["lg", "skills", "shelf"]), 28);
+    }
+
     #[test]
     fn brief_wait_takes_a_count_of_days() {
         match Cli::try_parse_from(["lg", "brief-wait", "--days", "14"])

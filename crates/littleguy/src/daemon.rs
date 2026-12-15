@@ -1930,6 +1930,7 @@ impl Daemon {
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
+            | Request::Shelf { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -5113,6 +5114,8 @@ mod review;
 mod rhythm;
 mod runs;
 mod scripts;
+#[cfg(feature = "shelf")]
+mod shelf;
 #[cfg(feature = "skills")]
 mod skills;
 mod usage;
@@ -9969,6 +9972,26 @@ mod tests {
         assert_eq!(heartbeat, None, "the config has no heartbeat");
         assert!(matches!(
             daemon.handle_request(UID + 1, rhythm).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "shelf")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_the_shelf_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let shelf = Request::Shelf { days: Some(7) };
+        assert!(
+            matches!(
+                daemon.handle_request(UID, shelf.clone()).await,
+                Response::Off { message } if message.contains("skills")
+            ),
+            "the plain config has no [refine], so the skills are off"
+        );
+        assert!(matches!(
+            daemon.handle_request(UID + 1, shelf).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

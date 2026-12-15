@@ -415,3 +415,11 @@ fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/folder_path.rs",
     )
 }
+
+#[test]
+fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/shelf.rs",
+        "formal/verus/src/shelf.rs",
+    )
+}

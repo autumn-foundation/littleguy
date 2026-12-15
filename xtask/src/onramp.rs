@@ -12,6 +12,11 @@
 //! Each step goes to `target/onramp/onramp.log` with its exit code, its time
 //! and its output. The summary counts the steps, the failures and the
 //! seconds. The run fails when any step fails.
+//!
+//! Last it takes the inventory of the error messages: it meets each failure
+//! of [`FAILURES`] once, in a fresh home, and scores what `lg` prints. A
+//! message names the cause, states the fix and points to a doc: three
+//! booleans per failure. The inventory measures and does not fail the run.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -120,6 +125,150 @@ pub fn words(command: &str) -> Result<Vec<String>> {
         words.push(word);
     }
     Ok(words)
+}
+
+/// A failure that a first run meets, and the words of a message that helps.
+#[derive(Debug)]
+pub struct Failure {
+    /// A short name for the table.
+    pub name: &'static str,
+    /// The `lg.toml` of the run. `None` writes no config file.
+    pub config: Option<&'static str>,
+    /// The run unsets `USER`, as a container or a CI runner does.
+    pub no_user: bool,
+    /// More variables of the run.
+    pub env: &'static [(&'static str, &'static str)],
+    /// A daemon runs in the same home before the command.
+    pub daemon: bool,
+    /// The arguments of `lg`.
+    pub args: &'static [&'static str],
+    /// Text that names the cause.
+    pub cause: &'static str,
+    /// Text that states the fix.
+    pub fix: &'static str,
+}
+
+/// Text that points a reader to a doc: the README, the config example or a
+/// page under `docs/`.
+pub const DOC_MARKS: [&str; 3] = ["README", "lg.toml.example", "docs/"];
+
+/// The failures of a first run. Each one is a step of the README or the
+/// config example done a little wrong, as a reader at 2am does it.
+pub const FAILURES: [Failure; 8] = [
+    Failure {
+        name: "chat before serve",
+        config: None,
+        no_user: false,
+        env: &[],
+        daemon: false,
+        args: &["chat", "hello"],
+        cause: "no daemon answers",
+        fix: "lg serve",
+    },
+    Failure {
+        name: "no USER and no config",
+        config: None,
+        no_user: true,
+        env: &[],
+        daemon: false,
+        args: &["serve"],
+        cause: "USER",
+        fix: "set USER",
+    },
+    Failure {
+        name: "a config without owner",
+        config: Some("system = \"You are terse.\"\n"),
+        no_user: false,
+        env: &[],
+        daemon: false,
+        args: &["serve"],
+        cause: "owner",
+        fix: "owner = ",
+    },
+    Failure {
+        name: "a misspelt config key",
+        config: Some("owner = \"onramp\"\nsytem = \"You are terse.\"\n"),
+        no_user: false,
+        env: &[],
+        daemon: false,
+        args: &["serve"],
+        cause: "sytem",
+        fix: "`system`",
+    },
+    Failure {
+        name: "claude with no key",
+        config: None,
+        no_user: false,
+        env: &[],
+        daemon: false,
+        args: &["serve", "--model", "claude"],
+        cause: "ANTHROPIC_API_KEY",
+        fix: "set ANTHROPIC_API_KEY",
+    },
+    Failure {
+        name: "openai with no model name",
+        config: None,
+        no_user: false,
+        env: &[("OPENAI_API_KEY", "sk-onramp")],
+        daemon: false,
+        args: &["serve", "--model", "openai"],
+        cause: "--model-name",
+        fix: "--model-name",
+    },
+    Failure {
+        name: "a second serve",
+        config: None,
+        no_user: false,
+        env: &[],
+        daemon: true,
+        args: &["serve"],
+        cause: "lock",
+        fix: "stop",
+    },
+    Failure {
+        name: "pair with an unknown code",
+        config: None,
+        no_user: false,
+        env: &[],
+        daemon: true,
+        args: &["pair", "ABCD-1234"],
+        cause: "no live pairing",
+        fix: "new code",
+    },
+];
+
+/// What a message of a failure says: the three booleans of the inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Score {
+    /// The message names the cause.
+    pub cause: bool,
+    /// The message states the fix.
+    pub fix: bool,
+    /// The message points to a doc.
+    pub doc: bool,
+}
+
+impl Score {
+    /// The score of `message` for `failure`.
+    #[must_use]
+    pub fn of(failure: &Failure, message: &str) -> Self {
+        Self {
+            cause: message.contains(failure.cause),
+            fix: message.contains(failure.fix),
+            doc: DOC_MARKS.iter().any(|mark| message.contains(mark)),
+        }
+    }
+
+    /// All three hold.
+    #[must_use]
+    pub const fn full(self) -> bool {
+        self.cause && self.fix && self.doc
+    }
+}
+
+/// A mark for one boolean of the table.
+const fn mark(held: bool) -> &'static str {
+    if held { "✓" } else { "✗" }
 }
 
 /// The outcome of one step.
@@ -294,6 +443,128 @@ fn follow(root: &Path, home: &Home, steps: &[Step], log: &mut String) -> Result<
     Ok(outcomes)
 }
 
+/// The time that a command of the inventory gets. A `serve` that starts
+/// instead of failing runs until this cap.
+const FAILURE_CAP: Duration = Duration::from_secs(30);
+
+/// The step that runs `lg` with `words`, as the README runs it.
+fn lg_step(words: &[&str]) -> Step {
+    let mut argv: Vec<String> = ["cargo", "run", "--quiet", "--bin", "lg", "--"]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+    argv.extend(words.iter().map(|word| (*word).to_owned()));
+    Step {
+        line: argv.join(" "),
+        argv,
+        background: false,
+        expect: None,
+    }
+}
+
+/// The message of a failure: the output from its first `error` line on,
+/// or all of it when no line starts with `error`.
+#[must_use]
+pub fn message(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("error"))
+        .unwrap_or(0);
+    lines[start..].join("\n").trim().to_owned()
+}
+
+/// Meets `failure` in a fresh home and returns its exit and its message.
+/// The exit is `None` when the command still ran at the cap.
+fn meet(root: &Path, slot: u32, failure: &Failure) -> Result<(Option<i32>, String)> {
+    let home = Home::new(slot)?;
+    if let Some(text) = failure.config {
+        let dir = home.config().join("littleguy");
+        fs::create_dir_all(&dir)?;
+        fs::write_string(dir.join("lg.toml"), text)?;
+    }
+    let _daemon = if failure.daemon {
+        let out = home.dir.join("daemon.log");
+        let child = home
+            .command(root, &lg_step(&["serve"]))?
+            .stdin(Stdio::null())
+            .stdout(File::create(&out)?)
+            .stderr(File::create(&out)?)
+            .spawn()
+            .context("starting the daemon of a failure")?;
+        let daemon = Background { child };
+        let socket = home.dir.join("data").join("littleguy").join("lg.sock");
+        let deadline = Instant::now() + FAILURE_CAP;
+        while !socket.exists() {
+            if Instant::now() > deadline {
+                bail!("the daemon of `{}` did not start", failure.name);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Some(daemon)
+    } else {
+        None
+    };
+    let mut command = home.command(root, &lg_step(failure.args))?;
+    if failure.no_user {
+        command.env_remove("USER");
+    }
+    for (name, value) in failure.env {
+        command.env(name, value);
+    }
+    let out = home.dir.join("failure.log");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(File::create(&out)?)
+        .stderr(File::create(&out)?)
+        .spawn()
+        .with_context(|| format!("running the failure `{}`", failure.name))?;
+    let deadline = Instant::now() + FAILURE_CAP;
+    let code = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status.code().unwrap_or(-1));
+        }
+        if Instant::now() > deadline {
+            drop(Background { child });
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    Ok((code, message(&text)))
+}
+
+/// Takes the inventory of the error messages and writes it to `log`.
+/// Returns the table and the number of messages that hold all three.
+fn inventory(root: &Path, log: &mut String) -> Result<(String, usize)> {
+    let mut table = String::from(
+        "| failure | exit | names the cause | states the fix | points to a doc | first line |\n|---|---|---|---|---|---|\n",
+    );
+    let mut full = 0;
+    writeln!(log, "## the error messages")?;
+    for (slot, failure) in (1000..).zip(FAILURES.iter()) {
+        let (code, text) = meet(root, slot, failure)?;
+        let score = Score::of(failure, &text);
+        full += usize::from(score.full() && code.is_some_and(|code| code != 0));
+        let exit = code.map_or_else(|| String::from("still running"), |code| code.to_string());
+        writeln!(log, "$ lg {}   # {}", failure.args.join(" "), failure.name)?;
+        writeln!(log, "  exit {exit}")?;
+        for line in text.lines() {
+            writeln!(log, "  | {line}")?;
+        }
+        let first = text.lines().next().unwrap_or("").replace('|', "\\|");
+        writeln!(
+            table,
+            "| {} | {exit} | {} | {} | {} | `{first}` |",
+            failure.name,
+            mark(score.cause),
+            mark(score.fix),
+            mark(score.doc)
+        )?;
+    }
+    Ok((table, full))
+}
+
 /// The last line of `text` that is not blank.
 fn last_line(text: &str) -> &str {
     text.lines()
@@ -342,6 +613,7 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
             table.push((journey, run, copied + steps.len(), outcomes, seconds));
         }
     }
+    let (errors, full) = inventory(root, &mut log)?;
     let target = root.join("target").join("onramp");
     fs::create_dir_all(&target)?;
     let path = target.join("onramp.log");
@@ -364,6 +636,12 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
             failures.len()
         );
     }
+    println!();
+    print!("{errors}");
+    println!(
+        "{full} of {} error messages name the cause, state the fix and point to a doc",
+        FAILURES.len()
+    );
     println!(
         "{} runs in {:.1}s; the log is {}",
         table.len(),
@@ -411,6 +689,44 @@ mod tests {
         assert_eq!(steps[0].argv, ["a"]);
         assert_eq!(steps[0].expect, None);
         assert_eq!(steps[1].expect.as_deref(), Some("out"));
+    }
+
+    #[test]
+    fn a_message_starts_at_its_error_line() {
+        let output = "INFO started\nerror: no owner\n  add owner = \"x\"\n";
+        assert_eq!(message(output), "error: no owner\n  add owner = \"x\"");
+        assert_eq!(message("plain\n"), "plain");
+    }
+
+    #[test]
+    fn a_score_holds_each_boolean_on_its_own() {
+        let failure = &FAILURES[2];
+        assert_eq!(failure.name, "a config without owner");
+        let bare = Score::of(failure, "error: missing field `owner`");
+        assert_eq!(
+            bare,
+            Score {
+                cause: true,
+                fix: false,
+                doc: false
+            }
+        );
+        assert!(!bare.full());
+        let full = Score::of(
+            failure,
+            "error: the config names no `owner`. Add `owner = \"ada\"` (see lg.toml.example)",
+        );
+        assert!(full.full());
+    }
+
+    #[test]
+    fn each_failure_has_a_name_a_command_and_words_to_find() {
+        for failure in &FAILURES {
+            assert_ne!(failure.name, "");
+            assert_ne!(failure.args.len(), 0);
+            assert_ne!(failure.cause, "");
+            assert_ne!(failure.fix, "");
+        }
     }
 
     /// The journey that the run follows is the README as it stands. A

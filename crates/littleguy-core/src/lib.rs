@@ -56,6 +56,7 @@ pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
 pub mod sprite_hold;
+pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
 pub mod tick_calls;

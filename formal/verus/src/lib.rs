@@ -49,6 +49,7 @@ pub mod metaskill_gate;
 pub mod skill_gate;
 pub mod slot_watch;
 pub mod sprite_hold;
+pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;
 pub mod unread;

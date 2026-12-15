@@ -8,6 +8,8 @@
 //! server sent anyway: the description and title meta tags, JSON-LD, and
 //! the data blob of a Next.js page.
 
+use crate::html::tag_end;
+
 /// A page with fewer characters of text than this can be thin.
 pub const THIN_CHARS: usize = 200;
 
@@ -95,13 +97,14 @@ fn has_notice(text: &str) -> bool {
 /// The body of each `<noscript>` element of the lower-case `html`.
 ///
 /// Each search starts after the last body, so the bodies never overlap
-/// and the whole pass reads `html` once. A page can hold many open tags
+/// and the pass reads each byte at most three times
+/// ([`littleguy_core::tag_end`]). A page can hold many open tags
 /// with no close.
 fn noscripts(html: &str) -> Vec<&str> {
     let mut bodies = Vec::new();
     let mut from = 0;
     while let Some(at) = html[from..].find("<noscript").map(|at| from + at) {
-        let Some(start) = html[at..].find('>').map(|end| at + end + 1) else {
+        let Some(start) = tag_end(&html.as_bytes()[at + 1..]).map(|end| at + end + 2) else {
             break;
         };
         let end = html[start..]
@@ -123,11 +126,15 @@ fn has_empty_root(html: &str) -> bool {
 }
 
 /// Whether an element of `html` whose start tag holds `needle` is empty.
-/// Each search starts after the last tag, so `html` is read once.
+/// Each search starts after the last tag, so the pass reads each byte at
+/// most three times ([`littleguy_core::tag_end`]).
 fn holds_empty(html: &str, needle: &str) -> bool {
     let mut from = 0;
     while let Some(at) = html[from..].find(needle).map(|at| from + at) {
-        let Some(after) = html[at..].find('>').map(|end| at + end + 1) else {
+        // The scan starts at the space before the needle, so it reads the
+        // needle as an attribute.
+        let start = at.saturating_sub(1);
+        let Some(after) = tag_end(&html.as_bytes()[start..]).map(|end| start + end + 1) else {
             return false;
         };
         if html[after..].trim_start().starts_with("</") {
@@ -188,8 +195,9 @@ fn tags<'a>(html: &'a str, name: &str) -> Vec<&'a str> {
         if !boundary {
             continue;
         }
-        // With no `>` left, no later tag can close either.
-        let Some(end) = html[after..].find('>') else {
+        // With no end, the scan reads the whole rest. Stop here, because a
+        // scan of each later tag makes the pass quadratic.
+        let Some(end) = tag_end(&html.as_bytes()[after..]) else {
             break;
         };
         found.push(html[after..after + end].trim_end_matches('/'));
@@ -205,7 +213,7 @@ fn scripts(html: &str) -> Vec<(&str, &str)> {
     let mut from = 0;
     while let Some(at) = lower[from..].find("<script").map(|at| from + at) {
         let after = at + "<script".len();
-        let Some(end) = html[after..].find('>').map(|end| after + end) else {
+        let Some(end) = tag_end(&html.as_bytes()[after..]).map(|end| after + end) else {
             break;
         };
         let body_start = end + 1;
@@ -223,23 +231,57 @@ fn scripts(html: &str) -> Vec<(&str, &str)> {
 
 /// The value of the attribute `name` in the attribute text `tag`. It reads
 /// quoted values only, and matches the name without regard to case.
+///
+/// It reads the attributes in order, as the HTML tokenizer does. So a name
+/// in a quoted value is not an attribute, and the first attribute with
+/// the name wins.
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let lower = tag.to_ascii_lowercase();
-    let needle = format!("{name}=");
-    lower.match_indices(&needle).find_map(|(at, _)| {
-        let starts_word = at == 0
-            || lower[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_whitespace());
-        if !starts_word {
-            return None;
+    let bytes = tag.as_bytes();
+    let space = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_whitespace);
+    let mut at = 0;
+    while at < bytes.len() {
+        if space(at) || bytes[at] == b'/' {
+            at += 1;
+            continue;
         }
-        let rest = &tag[at + needle.len()..];
-        let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-        let value = &rest[1..];
-        value.find(quote).map(|end| &value[..end])
-    })
+        // A name can start with `=`, so the first byte is always in it.
+        let start = at;
+        at += 1;
+        while at < bytes.len() && !space(at) && !matches!(bytes[at], b'/' | b'=') {
+            at += 1;
+        }
+        let found = tag[start..at].eq_ignore_ascii_case(name);
+        while space(at) {
+            at += 1;
+        }
+        if bytes.get(at) != Some(&b'=') {
+            if found {
+                return None;
+            }
+            continue;
+        }
+        at += 1;
+        while space(at) {
+            at += 1;
+        }
+        match bytes.get(at) {
+            Some(&quote @ (b'"' | b'\'')) => {
+                let value = &tag[at + 1..];
+                let end = value.find(char::from(quote))?;
+                if found {
+                    return Some(&value[..end]);
+                }
+                at += end + 2;
+            }
+            _ if found => return None,
+            _ => {
+                while at < bytes.len() && !space(at) {
+                    at += 1;
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -334,6 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_gt_stays_in_its_tag() {
+        // Issue 177: a `>` in a quoted value does not end the tag.
+        let page = "<meta name=\"description\" content=\"Choose x > 5\">\
+            <meta property='og:title' content='a > b'>\
+            <script data-x=\"a>b\" type=\"application/ld+json\">{}</script>";
+        assert_eq!(
+            salvage(page),
+            "description: Choose x > 5\nog:title: a > b\njson-ld: {}"
+        );
+        let root = "<div id=\"root\" data-x=\"a>b\"></div>";
+        assert_eq!(assess_page(root), Some(Thin::EmptyRoot));
+        let full = "<div id=\"root\" data-x=\"a>b\"><p>Hi</p></div>";
+        assert_eq!(assess_page(full), None);
+        let notice = "<noscript data-x=\"enable javascript>\">x</noscript><p>Hi</p>";
+        assert_eq!(noscripts(notice), vec!["x"]);
+    }
+
+    #[test]
     fn salvage_is_empty_without_embedded_data() {
         assert_eq!(salvage("<p>plain</p><script>x()</script>"), "");
         assert_eq!(salvage("<meta name=\"description\" content=\"\">"), "");
@@ -360,6 +420,30 @@ mod tests {
             "an unquoted value is not read"
         );
         assert_eq!(attr(" name=\"open", "name"), None);
+        assert_eq!(attr(" NAME='y'", "name"), Some("y"));
+    }
+
+    #[test]
+    fn attributes_skip_quoted_values() {
+        // A name in a quoted value is not an attribute.
+        let tag = " property=\"og:title\" content=\"Say name='description' twice\"";
+        assert_eq!(attr(tag, "name"), None);
+        assert_eq!(attr(tag, "content"), Some("Say name='description' twice"));
+        assert_eq!(
+            attr(" content=\"a content='b'\" name=\"x\"", "content"),
+            Some("a content='b'")
+        );
+        assert_eq!(attr(" x=a name=\"y\"", "name"), Some("y"));
+        assert_eq!(attr(" x = 'a b' name = \"y\"", "name"), Some("y"));
+        assert_eq!(attr(" name name=\"y\"", "name"), None, "the first wins");
+        assert_eq!(attr("/name=\"y\"/", "name"), Some("y"));
+    }
+
+    #[test]
+    fn an_app_root_with_no_space_after_its_id_is_thin() {
+        let page = "<div id=\"root\"x=\"a>b\"></div>";
+        assert_eq!(assess_page(page), Some(Thin::EmptyRoot));
+        assert_eq!(assess_page("<div id='app'></div>"), Some(Thin::EmptyRoot));
     }
 
     #[test]
@@ -371,7 +455,14 @@ mod tests {
         );
         assert_eq!(assess_page(&amps), Some(Thin::EmptyRoot));
         assert_eq!(salvage(&amps).chars().count(), MAX_EMBEDDED_CHARS);
-        for unit in ["<noscript>", "<div id=\"root\"", "<meta name=\"x\""] {
+        for unit in [
+            "<noscript>",
+            "<div id=\"root\"",
+            "<meta name=\"x\"",
+            "<meta content=\"",
+            "<script x='>",
+            "<noscript a=\"",
+        ] {
             let page = unit.repeat(1024 * 1024 / unit.len());
             let _ = assess_page(&page);
             let _ = salvage(&page);

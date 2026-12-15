@@ -423,3 +423,11 @@ fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
         "formal/verus/src/shelf.rs",
     )
 }
+
+#[test]
+fn the_tag_end_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tag_end.rs",
+        "formal/verus/src/tag_end.rs",
+    )
+}

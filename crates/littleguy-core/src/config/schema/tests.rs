@@ -606,7 +606,7 @@ fn the_walk_finds_each_number_key_and_its_bounds() {
             .unwrap_or_else(|| panic!("no key {name}"))
     };
     let window = find("window");
-    assert!(window.integer && window.high == f64::from(u32::MAX));
+    assert!(window.integer && (window.high - f64::from(u32::MAX)).abs() < 0.5);
     let threshold = find("gate.threshold");
     assert!(!threshold.integer);
     find("camel.route.reply.timeout_secs");

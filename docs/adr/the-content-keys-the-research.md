@@ -50,26 +50,34 @@ no run id, no round and no op id. So the harvest cannot use that key.
 - **The key holds a digest.** The key is the scope, the call id, the label
   of a finding and a digest. The digest is the 64-bit FNV-1a hash of the
   node kind and of what the node keeps. For a finding, that is the label,
-  the source, the instruction and the answer. For a page, it is the URL
-  and the start of the text, at most 8 000 characters. FNV-1a gives the
-  same digest in each build.
+  the source, the instruction, the answer and the digest of the answer
+  text of the whole sweep. For a page, it is the URL and the start of the
+  text, at most 8 000 characters. FNV-1a gives the same digest in each
+  build.
+- **A finding belongs to one sweep.** Two sweeps with one call id can give
+  one row the same answer. The sweep digest gives that row a key for each
+  sweep. So the support pass reads the row with the rows of each sweep.
 - **An old node stays held.** A node from before this change has no
-  `digest` property. The store makes its key again from its properties.
-  So an upgrade writes no second copy of the research in the window.
+  `digest` property and no sweep digest. The store makes its old key again
+  from its properties: the digest without the sweep. A new item is held
+  when the store holds its key or its old key. So an upgrade writes no
+  second copy of the research in the window.
 - **A keep looks again before it writes.** Two keeps can run at once, for
   example an op and a clear right after it. Each keep reads the held keys
   again under the writer lock, so it writes each item once.
 - **The support pass compares the rows of one sweep.** The rows of one
-  sweep share the call id and the instruction, and each label comes once.
-  So the pass groups the findings by call id and instruction, and a label
-  that comes again starts the next sweep. It does not compare two sweeps
-  that use one call id.
+  sweep share the call id, the instruction and the sweep digest, and each
+  label comes once. So the pass groups the findings by these three, and a
+  label that comes again starts the next sweep. An old finding has no
+  sweep digest, and the label rule tells its sweeps apart. The pass does
+  not compare two sweeps that use one call id.
 
 ## Consequences
 
 - A provider that uses a call id again loses no research.
 - Two calls with one id and the same content keep one item. They hold the
-  same research, so nothing is lost.
+  same research, so nothing is lost. A row with the same answer in two
+  different sweeps keeps one item for each sweep.
 - Each op makes the key of each old node again from its properties. The
   store reads each node of the scope already, so the cost is small. New
   nodes use the stored key.

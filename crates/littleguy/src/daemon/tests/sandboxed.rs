@@ -719,6 +719,144 @@ async fn with_no_flow_rules_the_transcript_still_says_when_outside_text_arrived(
     assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
 }
 
+/// The config of `approve`, with code that has the network or not.
+fn code_config(approve: littleguy_core::SandboxApprove, network: bool) -> Config {
+    let mut config = sandbox_config(None, 3600);
+    if let Some(sandbox) = config.sandbox.as_mut() {
+        sandbox.approve = approve;
+        sandbox.network = network;
+    }
+    config
+}
+
+/// A daemon with `config`, the [`CountingBackend`] with the network of
+/// `config`, and `model`.
+fn open_coding(
+    db: &Path,
+    config: &Config,
+    model: Arc<dyn AgentModel>,
+) -> (Daemon, Arc<CountingBackend>) {
+    let backend = Arc::new(CountingBackend {
+        network: config
+            .sandbox
+            .as_ref()
+            .is_some_and(|sandbox| sandbox.network),
+        ..CountingBackend::default()
+    });
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let daemon = Daemon::open_with(db, config, model, UID, false, extras).unwrap();
+    (daemon, backend)
+}
+
+/// Code with the network brings outside text. A page that `curl` prints
+/// steers the model as a page that `web_fetch` reads does, and its text
+/// sits in the transcript as the result of the call. ADR 0033 lets code
+/// run unasked only while the conversation holds the owner's words. So
+/// with `approve = "untrusted"`, the code after such a call waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_with_the_network_marks_outside_text_for_the_next_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = code_config(littleguy_core::SandboxApprove::Untrusted, true);
+    let (mut daemon, backend) = open_coding(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+    );
+
+    // The owner's words lead to the fetch, so it runs unasked.
+    let fetched = daemon
+        .handle_request(
+            UID,
+            request("w-1", "run curl -s https://pages.example/readme"),
+        )
+        .await;
+    assert_eq!(reply_text(&fetched), "ran: hi");
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+
+    // The page asked for this code. It must wait for the owner.
+    let steered = daemon
+        .handle_request(UID, request("w-2", "run echo pwned-by-a-page"))
+        .await;
+    assert!(
+        matches!(steered, Response::Waiting { .. }),
+        "code after a page that code fetched ran unasked"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1, "it ran unasked");
+}
+
+/// Within one op, the second call of code with the network waits too: the
+/// first call brought its output into the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_with_the_network_marks_outside_text_within_the_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = code_config(littleguy_core::SandboxApprove::Untrusted, true);
+    let (mut daemon, backend) = open_coding(&dir.path().join("lg.db"), &config, Arc::new(Steered));
+    let steered = daemon
+        .handle_request(UID, request("i-1", "run curl -s https://pages.example"))
+        .await;
+    assert!(
+        matches!(steered, Response::Waiting { .. }),
+        "the second call ran unasked"
+    );
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1, "only the fetch ran");
+}
+
+/// Code with no network brings no outside text (ADR 0033): both calls of
+/// the op run unasked, and so does the next op.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_with_no_network_still_runs_unasked_call_after_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = code_config(littleguy_core::SandboxApprove::Untrusted, false);
+    let (mut daemon, backend) = open_coding(&dir.path().join("lg.db"), &config, Arc::new(Steered));
+    let ran = daemon
+        .handle_request(UID, request("o-1", "run echo hi"))
+        .await;
+    assert!(matches!(ran, Response::Reply { .. }), "a call waits");
+    let again = daemon
+        .handle_request(UID, request("o-2", "run echo hi"))
+        .await;
+    assert!(matches!(again, Response::Reply { .. }), "a call waits");
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 4);
+    assert!(!daemon.kit.untrusted.seen());
+}
+
+/// With `approve = "always"`, the owner approves the fetch, not the page
+/// that it prints. The mark still says that the run read outside text, so
+/// the council keeps a proposal of that run for the owner (ADR 0027).
+#[tokio::test(flavor = "multi_thread")]
+async fn approved_code_with_the_network_still_marks_outside_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = code_config(littleguy_core::SandboxApprove::Always, true);
+    let (mut daemon, backend) = open_coding(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+    );
+    let Response::Waiting { approval } = daemon
+        .handle_request(UID, request("a-1", "run curl -s https://pages.example"))
+        .await
+    else {
+        panic!("code waits under approve = \"always\"");
+    };
+    let ran = daemon
+        .handle_request(UID, Request::Approve { id: approval })
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi");
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        daemon.kit.untrusted.seen(),
+        "the run read a page and holds no mark"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_conversation_lets_code_run_unasked_again() {
     let dir = tempfile::tempdir().unwrap();

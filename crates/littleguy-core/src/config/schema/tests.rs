@@ -166,17 +166,108 @@ fn the_schema_describes_the_sections_and_their_keys() {
     assert_eq!(schema["additionalProperties"], json!(false));
 }
 
+/// An MCP server needs only its id. The parse fills `effect`
+/// (issue 170).
+#[test]
+fn an_mcp_server_needs_only_an_id() {
+    let schema = config_schema();
+    assert_eq!(schema["$defs"]["RawMcpServer"]["required"], json!(["id"]));
+}
+
+/// Each object of the schema: the root, then each definition.
+fn objects(schema: &Value) -> Vec<(String, &Value)> {
+    let mut all = vec![("lg.toml".to_owned(), schema)];
+    if let Some(defs) = schema["$defs"].as_object() {
+        all.extend(defs.iter().map(|(name, def)| (name.clone(), def)));
+    }
+    all
+}
+
+/// A key with a default may be absent. So it is never required.
+#[test]
+fn no_required_key_has_a_default() {
+    let schema = config_schema();
+    let mut wrong = Vec::new();
+    for (name, object) in objects(&schema) {
+        let required = object["required"].as_array().into_iter().flatten();
+        for key in required.filter_map(Value::as_str) {
+            if object["properties"][key].get("default").is_some() {
+                wrong.push(format!("{name}.{key}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "required keys with a default: {wrong:?}");
+}
+
+/// The schema node that `node` refers to, or `node`.
+fn resolve<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+    node.get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|target| target.strip_prefix("#/$defs/"))
+        .map_or(node, |name| &root["$defs"][name])
+}
+
+/// Each required key that `value` does not hold, as a dotted path.
+fn missing_required(root: &Value, node: &Value, value: &Value, path: &str) -> Vec<String> {
+    let node = resolve(root, node);
+    if let Some(branches) = node["anyOf"].as_array() {
+        let each = branches
+            .iter()
+            .map(|branch| missing_required(root, branch, value, path));
+        return each.min_by_key(Vec::len).unwrap_or_default();
+    }
+    match value {
+        Value::Array(entries) => entries
+            .iter()
+            .enumerate()
+            .flat_map(|(index, entry)| {
+                missing_required(root, &node["items"], entry, &format!("{path}[{index}]"))
+            })
+            .collect(),
+        Value::Object(table) => {
+            let required = node["required"].as_array().into_iter().flatten();
+            let mut missing: Vec<String> = required
+                .filter_map(Value::as_str)
+                .filter(|key| !table.contains_key(*key))
+                .map(|key| format!("{path}.{key}"))
+                .collect();
+            for (key, inner) in table {
+                let property = &node["properties"][key];
+                missing.extend(missing_required(
+                    root,
+                    property,
+                    inner,
+                    &format!("{path}.{key}"),
+                ));
+            }
+            missing
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A config that the parse accepts holds each key that the schema
+/// requires. A form built from the schema then accepts it too.
+#[test]
+fn a_config_that_parses_holds_each_required_key() {
+    Config::parse(SECTIONS).expect("the sections parse");
+    let table: toml::Table = SECTIONS.parse().expect("TOML");
+    let value = serde_json::to_value(table).expect("JSON");
+    let schema = config_schema();
+    let missing = missing_required(&schema, &schema, &value, "lg.toml");
+    assert!(
+        missing.is_empty(),
+        "required keys that the parse does not need: {missing:?}"
+    );
+}
+
 /// Each key of every object in the schema has a description, so a page
 /// that renders the schema can say what the key does.
 #[test]
 fn each_key_has_a_description() {
     let schema = config_schema();
-    let mut objects = vec![("lg.toml".to_owned(), &schema)];
-    if let Some(defs) = schema["$defs"].as_object() {
-        objects.extend(defs.iter().map(|(name, def)| (name.clone(), def)));
-    }
     let mut missing = Vec::new();
-    for (name, object) in objects {
+    for (name, object) in objects(&schema) {
         let Some(properties) = object["properties"].as_object() else {
             continue;
         };

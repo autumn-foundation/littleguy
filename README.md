@@ -17,9 +17,10 @@ cargo run --bin lg -- chat "hello"
 ```
 
 The default model is an offline echo, so it needs no key and no network.
-The owner is `$USER` unless a config file names one. To set one up, copy
+With no config file, the owner is `$USER`. A config file must name the
+owner itself, with `owner = "..."`. To set one up, copy
 [`lg.toml.example`](lg.toml.example) to `~/.config/littleguy/lg.toml`
-(see [Config](#config)).
+and put your own name in `owner` (see [Config](#config)).
 
 To talk to Claude, set the key and pick the model:
 

@@ -395,6 +395,14 @@ pub enum ConfigError {
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
     Parse(#[from] toml::de::Error),
+    /// The config names no owner. `$USER` names the owner only when there
+    /// is no config file at all.
+    #[error(
+        "the config names no `owner`. Add a line such as `owner = \"ada\"` at its top: \
+         the assistant works for that name. $USER names the owner only when there \
+         is no config file (see lg.toml.example)"
+    )]
+    NoOwner,
     /// An id in the config is not valid.
     #[error("the config holds a bad id: {0}")]
     Id(#[from] IdError),
@@ -3867,6 +3875,14 @@ fn mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, ConfigError> {
         .collect()
 }
 
+/// The error of a text that is TOML but names no owner. A reader who
+/// trusts the `$USER` default leaves the key out, and the parser then
+/// points at line 1, column 1. Text that is not TOML gets no such error.
+fn no_owner(text: &str) -> Option<ConfigError> {
+    let table: toml::Table = text.parse().ok()?;
+    (!table.contains_key("owner")).then_some(ConfigError::NoOwner)
+}
+
 /// The `lg.toml` of `lg serve`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -4911,7 +4927,8 @@ impl Config {
     /// holds a compaction setting that cannot save before a reset, or holds
     /// a bad camel route, memory or San Mateo setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let raw: Raw = toml::from_str(text)?;
+        let raw: Raw =
+            toml::from_str(text).map_err(|error| no_owner(text).unwrap_or_else(|| error.into()))?;
         let (window, max_steps) = loop_bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
         let compaction_section = request_cap(max_request_bytes, raw.compaction.as_ref())?;
@@ -7048,7 +7065,26 @@ mod tests {
             Config::parse("owner = \"m\"\nchannels = 1"),
             Err(ConfigError::Parse(_))
         ));
-        assert!(matches!(Config::parse(""), Err(ConfigError::Parse(_))));
+        assert!(matches!(Config::parse(""), Err(ConfigError::NoOwner)));
+    }
+
+    /// A file that names no owner says what line to add, and why `$USER`
+    /// does not apply. The bare TOML error pointed at line 1, column 1.
+    #[test]
+    fn a_config_without_owner_says_which_line_to_add() {
+        let error = Config::parse("system = \"You are terse.\"\n[ui]\n").unwrap_err();
+        assert!(matches!(error, ConfigError::NoOwner));
+        let text = error.to_string();
+        assert!(text.contains("owner = "), "{text}");
+        assert!(text.contains("$USER"), "{text}");
+        assert!(text.contains("lg.toml.example"), "{text}");
+        // Text that is not TOML keeps the error of the parser.
+        assert!(matches!(Config::parse("[ui"), Err(ConfigError::Parse(_))));
+        // A file with an owner and a bad key keeps the error of the key.
+        assert!(matches!(
+            Config::parse("owner = \"m\"\nsytem = \"x\""),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]

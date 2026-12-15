@@ -27,7 +27,8 @@
 ## A change to this file applies while the daemon runs (`lg reload`, or
 ## wait a moment). A few sections need a restart, and the log says which.
 
-## Who the assistant works for. The default is $USER.
+## Who the assistant works for: put your own name here. This file must
+## name the owner. $USER names it only when there is no file at all.
 owner = "mark"
 
 ## The system prompt: the voice and habits of the assistant. lg adds the

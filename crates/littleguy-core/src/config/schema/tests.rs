@@ -170,6 +170,40 @@ fn the_schema_describes_the_sections_and_their_keys() {
     assert_eq!(schema["additionalProperties"], json!(false));
 }
 
+/// The schema names `[durability]` and its keys. It has no `[fleet]`, so
+/// an editor does not suggest the old name.
+#[test]
+fn the_schema_names_durability_and_not_fleet() {
+    let schema = config_schema();
+    let top = &schema["properties"];
+    assert_eq!(
+        top["durability"]["anyOf"][0]["$ref"],
+        json!("#/$defs/RawDurability")
+    );
+    assert_eq!(top.get("fleet"), None, "the old name is in the schema");
+    let keys = |name: &str| -> BTreeSet<String> {
+        schema["$defs"][name]["properties"]
+            .as_object()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let names = |names: &[&str]| -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    };
+    let durability = [
+        "ownership",
+        "replica",
+        "restore_missing",
+        "root",
+        "rpo_secs",
+    ];
+    let replica = ["path", "prefix", "s3"];
+    let ownership = ["host", "lease_secs", "token_env", "url"];
+    assert_eq!(keys("RawDurability"), names(&durability));
+    assert_eq!(keys("RawReplica"), names(&replica));
+    assert_eq!(keys("RawOwnership"), names(&ownership));
+}
+
 /// The schema requires only the id of an MCP server. The parse fills
 /// `effect` (issue 170).
 #[test]

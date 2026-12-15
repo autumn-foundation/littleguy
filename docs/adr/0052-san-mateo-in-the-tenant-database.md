@@ -3,6 +3,8 @@
 ## Status
 
 Accepted, 2026-12-03.
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 

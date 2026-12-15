@@ -3,7 +3,9 @@
 ## Status
 
 Accepted, 2026-12-04. It builds M5.12. Amended 2026-12-15: only `lg serve`
-writes the file, beside its database (issue #163).
+writes the file, beside its database. The section `[fleet]` is
+`[durability]` ([ADR durability](durability.md)). The text below keeps
+the old name.
 
 ## Context
 

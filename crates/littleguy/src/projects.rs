@@ -21,16 +21,13 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
-use littleguy_core::config::is_name;
+pub use littleguy_core::branch_topic::{MAX_TOPIC, is_topic};
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
 use self::git::Git;
 use crate::patches::edit::{self, Edit};
-
-/// The longest topic of a branch.
-pub const MAX_TOPIC: usize = 64;
 
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
@@ -127,19 +124,6 @@ pub fn agent_of_token(token: &str) -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
     .then(|| agent.to_owned())
-}
-
-/// Whether `topic` names a branch topic: parts split by `/`, each a name.
-#[must_use]
-pub fn is_topic(topic: &str) -> bool {
-    (1..=MAX_TOPIC).contains(&topic.len())
-        && topic.split('/').all(|part| {
-            is_name(part)
-                && !std::path::Path::new(part)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
-        })
-        && !topic.contains("..")
 }
 
 impl Projects {
@@ -282,8 +266,9 @@ fn topic_of(input: &Value) -> Result<Option<&str>, AgentError> {
         None => Ok(None),
         Some(topic) if is_topic(topic) => Ok(Some(topic)),
         Some(topic) => Err(refuse(format!(
-            "`{topic}` is not a topic: parts of letters, digits, `-`, `_` and `.`, split by `/`, \
-             {MAX_TOPIC} characters at most"
+            "`{topic}` is not a topic: letters, digits, `-`, `_`, `.` and `/`, {MAX_TOPIC} \
+             characters at most. A `.` or `/` is not first, not last and not next to a `.` or \
+             `/`. No part ends with `.lock`"
         ))),
     }
 }
@@ -721,46 +706,78 @@ async fn push_branch(
             "the branch holds the value of a house key. Take it out before you push",
         ));
     }
+    let branch = projects.branch(topic);
+    let head = commit_and_push(&git, &branch, message).await?;
+    let stat = git
+        .ok(&["diff", "--stat", fork, &head], false)
+        .await
+        .unwrap_or_default();
+    Ok(json!({
+        "branch": branch,
+        "commit": head,
+        "files": names,
+        "stat": cut(&stat, MAX_DIFF_CHARS),
+        "next": "open a draft PR with open_pr, or push more commits to the same topic",
+    }))
+}
+
+/// Commits the staged changes with `message` and pushes the result to
+/// `branch`, and returns the pushed commit. With nothing staged, it pushes
+/// HEAD as it is.
+///
+/// The new commit stays off HEAD until the push lands (issue 214). So a
+/// failed push leaves no commit, and the next call commits its own
+/// message.
+async fn commit_and_push(git: &Git, branch: &str, message: &str) -> Result<String, AgentError> {
     let staged = !git
         .run(&["diff", "--cached", "--quiet"], false)
         .await
         .map_err(refuse)?
         .ok;
-    if staged {
-        git.ok(&["commit", "-q", "--no-verify", "-m", message], false)
-            .await
-            .map_err(refuse)?;
-    }
-    let branch = projects.branch(topic);
-    let head = git
+    let old = git
         .ok(&["rev-parse", "HEAD"], false)
         .await
         .map_err(refuse)?;
-    let spec = format!("+HEAD:refs/heads/{branch}");
-    git.ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
+    let old = old.trim();
+    let head = if staged {
+        let tree = git.ok(&["write-tree"], false).await.map_err(refuse)?;
+        let head = git
+            .ok(
+                &["commit-tree", tree.trim(), "-p", old, "-m", message],
+                false,
+            )
+            .await
+            .map_err(refuse)?;
+        head.trim().to_owned()
+    } else {
+        old.to_owned()
+    };
+    let spec = format!("+{head}:refs/heads/{branch}");
+    if let Err(why) = git
+        .ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
         .await
-        .map_err(refuse)?;
+    {
+        git.run(&["reset", "-q"], false).await.ok();
+        return Err(refuse(format!(
+            "{why}\nThe push failed, so nothing was committed. The changes stay in the checkout"
+        )));
+    }
+    if staged {
+        git.ok(&["update-ref", "HEAD", &head, old], false)
+            .await
+            .map_err(refuse)?;
+    }
     git.ok(
         &[
             "update-ref",
             &format!("refs/remotes/origin/{branch}"),
-            head.trim(),
+            &head,
         ],
         false,
     )
     .await
     .map_err(refuse)?;
-    let stat = git
-        .ok(&["diff", "--stat", fork, "HEAD"], false)
-        .await
-        .unwrap_or_default();
-    Ok(json!({
-        "branch": branch,
-        "commit": head.trim(),
-        "files": names,
-        "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a draft PR with open_pr, or push more commits to the same topic",
-    }))
+    Ok(head)
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.

@@ -121,7 +121,10 @@ workspace, that `run_code` can work in. Nothing in it names a language.
 - **The owner still opens the PR.** `propose_branch` extends ADR 0042:
   the daemon commits the project folder and pushes it to
   `lg/<agent>/<topic>` through zerg, and the proposal waits in the
-  inbox as a patch does, with its diff and digest. Open draft PR runs
+  inbox as a patch does, with its diff and digest. A topic obeys
+  `git check-ref-format` (kernel `branch_topic`). The new commit moves
+  HEAD only after the push lands, so a failed push leaves no commit
+  (issue 214). Open draft PR runs
   the same `POST /pulls`. No tool merges, marks ready or pushes to
   another branch, and zerg refuses such a push as well. The amendment
   below lets the agent open the draft PR itself.

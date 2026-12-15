@@ -8,7 +8,8 @@
 //!
 //! Three bounds keep a loop of wakes small: [`MAX_PENDING`] wakes at once,
 //! [`MAX_AHEAD`] into the future, and [`MAX_CHAIN`] booked since the last
-//! message of a person.
+//! message of a person. A cancelled wake is not in the chain. The time of
+//! that message is in `wake_marks`, so a restart keeps the chain.
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::{OptionalExtension, params};
@@ -19,7 +20,8 @@ use super::SqliteStores;
 pub const MAX_PENDING: i64 = 20;
 
 /// The most wakes that the assistant books since the last message of a
-/// person, as the engine caps a chain of follow-ups.
+/// person, as the engine caps a chain of follow-ups. A cancelled wake does
+/// not count.
 pub const MAX_CHAIN: i64 = 10;
 
 /// The furthest ahead that a wake may be, in milliseconds: seven days.
@@ -93,14 +95,17 @@ impl SqliteStores {
                     "{MAX_PENDING} wakes wait already. Cancel one first"
                 ))));
             }
+            // A cancelled wake never runs, so it is not in the chain.
             let chained: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM wakes WHERE created_ms > ?1",
+                "SELECT COUNT(*) FROM wakes WHERE created_ms > ?1 AND status != 'cancelled'",
                 params![since_person_ms],
                 |row| row.get(0),
             )?;
             if chained >= MAX_CHAIN {
                 return Ok(Err(refuse(format!(
-                    "you booked {MAX_CHAIN} wakes since the owner last wrote. Wait for them"
+                    "you booked {MAX_CHAIN} wakes since the owner last wrote, the limit of \
+                     one chain. The next message of the owner starts a new chain. To book \
+                     a different wake now, cancel a pending wake first"
                 ))));
             }
             tx.execute(
@@ -161,8 +166,14 @@ impl SqliteStores {
     ///
     /// Returns an error when the store cannot write.
     pub fn mark_person(&self, at_ms: i64) -> Result<(), AgentError> {
-        let _ = at_ms;
-        Ok(())
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO wake_marks (id, person_ms) VALUES (1, ?1) \
+                 ON CONFLICT (id) DO UPDATE SET person_ms = excluded.person_ms",
+                params![at_ms],
+            )?;
+            Ok(())
+        })
     }
 
     /// The time that a person last wrote, or `None` before the first mark.
@@ -171,7 +182,13 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn person_mark(&self) -> Result<Option<i64>, AgentError> {
-        Ok(None)
+        self.read(|conn| {
+            Ok(conn
+                .query_row("SELECT person_ms FROM wake_marks WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?)
+        })
     }
 
     /// Cancels the pending wake `id`. Returns whether it was pending.

@@ -21,8 +21,11 @@
 #[must_use]
 pub const fn chain_start(stored: Option<i64>, held: i64, start_ms: i64) -> i64 {
     // mirror-begin chain_start
-    let _ = (stored, start_ms);
-    held
+    let mark = match stored {
+        Some(mark) => mark,
+        None => start_ms,
+    };
+    if held > mark { held } else { mark }
     // mirror-end chain_start
 }
 

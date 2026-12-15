@@ -2243,10 +2243,7 @@ impl Daemon {
         // A person wrote, so a new chain of wakes may start.
         #[cfg(feature = "followups")]
         if from_person(inbound) {
-            self.kit.wake_links.last_person_ms.store(
-                (self.clock)().as_millisecond(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            self.mark_person();
         }
         #[cfg(feature = "council")]
         let started = (self.clock)();
@@ -2879,6 +2876,28 @@ impl Daemon {
             wake.forget_arm();
         }
         Ok(None)
+    }
+
+    /// Starts a new chain of wakes: a person wrote. `memory.db` keeps the
+    /// mark, so a restart keeps the chain (#131). A failed write keeps the
+    /// mark for this start only, and the message still runs.
+    #[cfg(feature = "followups")]
+    fn mark_person(&self) {
+        let now = (self.clock)().as_millisecond();
+        self.kit
+            .wake_links
+            .last_person_ms
+            .store(now, std::sync::atomic::Ordering::SeqCst);
+        let stores = self
+            .kit
+            .stores
+            .as_ref()
+            .filter(|_| self.kit.config.tools.plans);
+        if let Some(stores) = stores
+            && let Err(error) = stores.mark_person(now)
+        {
+            tracing::warn!(%error, "the start of a wake chain is not stored");
+        }
     }
 
     /// Reads the next booked wake into the plan, when a wake tool changed

@@ -2,11 +2,14 @@
 //!
 //! An item of a list can start with a bold label, such as `- **Cancel.**`.
 //! A reader scans the labels to find an item. Two items of one list with
-//! the same label hide the second item. `cargo xtask ci` and a test run
-//! `check`, so CI refuses a list that repeats a label.
+//! the same label hide the second item. `cargo xtask labels`,
+//! `cargo xtask ci` and a test run `check`, so CI refuses a list that
+//! repeats a label.
 //!
-//! A list ends at the first line that is not an item, not blank and not
-//! indented.
+//! The check reads the items that start a line with `- ` or `* `. A list
+//! ends at the first line that is not such an item, not blank and not
+//! indented. Labels match with case and a last `.` or `:` ignored. The
+//! check skips code blocks, numbered lists and nested lists.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,27 +18,65 @@ use smop::prelude::*;
 
 /// The page that the check reads, from the repository root.
 const README: &str = "README.md";
-/// The start of an item with a bold label.
-const ITEM: &str = "- **";
+/// The marks that start an item.
+const ITEMS: [&str; 2] = ["- ", "* "];
+/// The start and the end of a code block.
+const FENCE: &str = "```";
+/// The marks around a bold label.
+const BOLD: &str = "**";
+
+/// The label of an item line, or `None` when the line is not an item with
+/// a bold label.
+fn label(line: &str) -> Option<&str> {
+    let rest = ITEMS.iter().find_map(|item| line.strip_prefix(item))?;
+    let (label, _) = rest.strip_prefix(BOLD)?.split_once(BOLD)?;
+    Some(label)
+}
+
+/// The form of `label` that two labels share when they match.
+fn key(label: &str) -> String {
+    label
+        .trim()
+        .trim_end_matches(['.', ':'])
+        .trim_end()
+        .to_lowercase()
+}
+
+/// True when `line` keeps the list open: an item, a blank line or an
+/// indented line.
+fn in_list(line: &str) -> bool {
+    line.trim().is_empty()
+        || line.starts_with([' ', '\t'])
+        || ITEMS.iter().any(|item| line.starts_with(item))
+}
 
 /// Each item of `text` whose label an earlier item of its list has, as
 /// `(line, label, first line)`. Lines count from 1.
 fn repeats(text: &str) -> Vec<(usize, String, usize)> {
     let mut found = Vec::new();
-    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fenced = false;
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
-        if let Some(rest) = line.strip_prefix(ITEM) {
-            let Some(label) = rest.split("**").next() else {
-                continue;
-            };
-            if let Some(first) = seen.get(label) {
-                found.push((number, label.to_string(), *first));
-            } else {
-                seen.insert(label, number);
-            }
-        } else if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with("- ") {
+        if line.trim_start().starts_with(FENCE) {
+            fenced = !fenced;
             seen.clear();
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if !in_list(line) {
+            seen.clear();
+            continue;
+        }
+        let Some(label) = label(line) else {
+            continue;
+        };
+        if let Some(first) = seen.get(&key(label)) {
+            found.push((number, label.to_string(), *first));
+        } else {
+            seen.insert(key(label), number);
         }
     }
     found
@@ -76,6 +117,31 @@ mod tests {
     fn an_item_with_no_label_keeps_the_list() {
         let text = "- **Text.** One.\n- plain item\n- **Text.** Two.\n";
         assert_eq!(repeats(text), [(3, "Text.".to_string(), 1)]);
+    }
+
+    #[test]
+    fn case_and_a_last_stop_do_not_hide_a_repeat() {
+        let text = "- **Commands.** One.\n* **commands** Two.\n\tmore.\r\n- **Commands:** Three.\n";
+        assert_eq!(
+            repeats(text),
+            [
+                (2, "commands".to_string(), 1),
+                (4, "Commands:".to_string(), 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_code_block_is_not_a_list() {
+        let text = "```md\n- **Text.** One.\n- **Text.** Two.\n```\n";
+        assert_eq!(repeats(text), []);
+    }
+
+    #[test]
+    fn an_open_label_is_no_label() {
+        assert_eq!(label("- **Text. One."), None);
+        assert_eq!(label("- Text."), None);
+        assert_eq!(label("* **Text.** One."), Some("Text."));
     }
 
     #[test]

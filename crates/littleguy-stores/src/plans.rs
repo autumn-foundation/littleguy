@@ -689,6 +689,10 @@ impl SqliteStores {
     /// The active and proposed goals and the open ideas, each with its
     /// newest notes, as [`Self::plans`] lists them.
     ///
+    /// The read runs four statements: the goals, the open ideas, the notes
+    /// of the goals and the notes of the ideas. It reads no answered idea,
+    /// so its cost does not grow with them (ADR `sql-profiling`).
+    ///
     /// The mirror of the plans reads it at each recall and connect. The
     /// read of the agenda and the council read it too. None of them shows
     /// an answered idea, so the read leaves them out.
@@ -697,10 +701,12 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn current_plans(&self) -> Result<Current, AgentError> {
-        let plans = self.plans()?;
-        Ok(Current {
-            goals: plans.goals,
-            ideas: plans.ideas,
+        self.read(|conn| {
+            let plans = listing(conn, Answered::Skip)?;
+            Ok(Current {
+                goals: plans.goals,
+                ideas: plans.ideas,
+            })
         })
     }
 
@@ -716,71 +722,84 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn plans(&self) -> Result<Plans, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT id, status, title, why, check_every_secs, next_check_ms, idea, \
-                 created_ms FROM goals WHERE status IN ('active', 'proposed') \
-                 ORDER BY status = 'proposed', next_check_ms IS NULL, next_check_ms, id",
-            )?;
-            let mut goals = statement
-                .query_map([], |row| {
-                    let status: String = row.get(1)?;
-                    Ok(Goal {
-                        id: row.get(0)?,
-                        status: GoalStatus::parse(&status).unwrap_or(GoalStatus::Proposed),
-                        title: row.get(2)?,
-                        why: row.get(3)?,
-                        check_every_secs: row.get(4)?,
-                        next_check_ms: row.get(5)?,
-                        idea: row.get(6)?,
-                        created_ms: row.get(7)?,
-                        notes: Vec::new(),
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let ideas = |query: &str| -> rusqlite::Result<Vec<Idea>> {
-                let mut statement = conn.prepare(query)?;
-                statement
-                    .query_map([], |row| {
-                        Ok(Idea {
-                            id: row.get(0)?,
-                            title: row.get(1)?,
-                            body: row.get(2)?,
-                            created_ms: row.get(3)?,
-                            notes: Vec::new(),
-                        })
-                    })?
-                    .collect()
-            };
-            let mut open = ideas(
-                "SELECT id, title, body, created_ms FROM ideas WHERE status = 'open' ORDER BY id",
-            )?;
-            // The closing note is the newest note of an answered idea, so
-            // its time orders the list.
-            let mut answered = ideas(&format!(
-                "SELECT id, title, body, created_ms FROM ideas WHERE status = 'answered' \
-                 ORDER BY (SELECT MAX(id) FROM idea_notes WHERE idea = ideas.id) DESC, id DESC \
-                 LIMIT {LISTED_ANSWERED}"
-            ))?;
-            let mut goal_notes = newest_notes(conn, Notes::Goal, goals.iter().map(|goal| goal.id))?;
-            for goal in &mut goals {
-                goal.notes = goal_notes.remove(&goal.id).unwrap_or_default();
-            }
-            let mut idea_notes = newest_notes(
-                conn,
-                Notes::Idea,
-                open.iter().chain(&answered).map(|idea| idea.id),
-            )?;
-            for idea in open.iter_mut().chain(&mut answered) {
-                idea.notes = idea_notes.remove(&idea.id).unwrap_or_default();
-            }
-            Ok(Plans {
-                goals,
-                ideas: open,
-                answered,
-            })
-        })
+        self.read(|conn| listing(conn, Answered::List))
     }
+}
+
+/// Whether a read of the plans lists the newest answered ideas.
+#[derive(Debug, Clone, Copy)]
+enum Answered {
+    List,
+    Skip,
+}
+
+/// The goals and the open ideas, and the newest answered ideas when
+/// `answered` lists them, each with its newest notes.
+fn listing(conn: &rusqlite::Connection, answered: Answered) -> Result<Plans, Failure> {
+    let mut statement = conn.prepare(
+        "SELECT id, status, title, why, check_every_secs, next_check_ms, idea, \
+         created_ms FROM goals WHERE status IN ('active', 'proposed') \
+         ORDER BY status = 'proposed', next_check_ms IS NULL, next_check_ms, id",
+    )?;
+    let mut goals = statement
+        .query_map([], |row| {
+            let status: String = row.get(1)?;
+            Ok(Goal {
+                id: row.get(0)?,
+                status: GoalStatus::parse(&status).unwrap_or(GoalStatus::Proposed),
+                title: row.get(2)?,
+                why: row.get(3)?,
+                check_every_secs: row.get(4)?,
+                next_check_ms: row.get(5)?,
+                idea: row.get(6)?,
+                created_ms: row.get(7)?,
+                notes: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ideas = |query: &str| -> rusqlite::Result<Vec<Idea>> {
+        let mut statement = conn.prepare(query)?;
+        statement
+            .query_map([], |row| {
+                Ok(Idea {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    body: row.get(2)?,
+                    created_ms: row.get(3)?,
+                    notes: Vec::new(),
+                })
+            })?
+            .collect()
+    };
+    let mut open =
+        ideas("SELECT id, title, body, created_ms FROM ideas WHERE status = 'open' ORDER BY id")?;
+    // The closing note is the newest note of an answered idea, so its
+    // time orders the list.
+    let mut answered = match answered {
+        Answered::List => ideas(&format!(
+            "SELECT id, title, body, created_ms FROM ideas WHERE status = 'answered' \
+             ORDER BY (SELECT MAX(id) FROM idea_notes WHERE idea = ideas.id) DESC, id DESC \
+             LIMIT {LISTED_ANSWERED}"
+        ))?,
+        Answered::Skip => Vec::new(),
+    };
+    let mut goal_notes = newest_notes(conn, Notes::Goal, goals.iter().map(|goal| goal.id))?;
+    for goal in &mut goals {
+        goal.notes = goal_notes.remove(&goal.id).unwrap_or_default();
+    }
+    let mut idea_notes = newest_notes(
+        conn,
+        Notes::Idea,
+        open.iter().chain(&answered).map(|idea| idea.id),
+    )?;
+    for idea in open.iter_mut().chain(&mut answered) {
+        idea.notes = idea_notes.remove(&idea.id).unwrap_or_default();
+    }
+    Ok(Plans {
+        goals,
+        ideas: open,
+        answered,
+    })
 }
 
 /// The notes of goals, or of ideas.
@@ -947,6 +966,43 @@ mod tests {
             let listing = !stores.due_goals(now).unwrap().is_empty()
                 || (research && !stores.plans().unwrap().ideas.is_empty());
             proptest::prop_assert_eq!(stores.heartbeat_has_work(now, research), listing);
+        }
+    }
+
+    proptest::proptest! {
+        /// The current plans are the goals and the open ideas of the whole
+        /// listing, notes and order included: open, researched, answered,
+        /// reopened and dropped ideas, goals that wait, are active, are
+        /// done or are dropped, goals with no check interval, and equal
+        /// times.
+        #[test]
+        fn the_current_plans_match_the_listing(
+            ops in proptest::collection::vec((0_u8..10, 1_i64..7, 0_i64..12), 0..60),
+        ) {
+            let stores = stores();
+            for (n, (op, target, at)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", at).map(drop),
+                    1 => stores.research_idea(&key, target, &format!("Note {n}."), at),
+                    2 => stores.conclude_idea(&key, target, "Answered.", at),
+                    3 => stores.reopen_idea(target).map(drop),
+                    4 => stores.drop_idea(target).map(drop),
+                    5 => stores
+                        .propose_goal(&key, "Goal", "Why.", (target % 3 != 0).then_some(target), None, at)
+                        .map(drop),
+                    6 => stores.accept_goal(target, at).map(drop),
+                    7 => stores.goal_progress(&key, target, &format!("Check {n}."), false, at),
+                    8 => stores.goal_progress(&key, target, "Done.", true, at),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+            }
+            let plans = stores.plans().unwrap();
+            let current = stores.current_plans().unwrap();
+            proptest::prop_assert_eq!(current.goals, plans.goals);
+            proptest::prop_assert_eq!(current.ideas, plans.ideas);
         }
     }
 

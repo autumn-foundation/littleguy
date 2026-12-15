@@ -235,11 +235,12 @@ fn is_text(content_type: &str) -> bool {
         )
 }
 
-/// Whether `body` starts with `<!doctype html` or `<html`, in any case.
-/// The check skips a byte order mark and white space before the tag.
+/// Whether `body` starts with `<!doctype html` or `<html`, in upper or
+/// lower case. The check skips a byte order mark and white space before
+/// the tag.
 fn looks_like_html(body: &str) -> bool {
-    // Compare bytes, not a cut of the text. A cut fails on a short body
-    // or in a wide character (issue 388).
+    // The check compares bytes and does not cut the text. A cut at byte 15
+    // failed on a short body or in a multi-byte character (issue #388).
     let head = body.strip_prefix('\u{feff}').unwrap_or(body).trim_start();
     ["<!doctype html", "<html"].iter().any(|prefix| {
         head.as_bytes()
@@ -328,19 +329,20 @@ mod tests {
         ));
     }
 
-    /// Regression for issue 388: a body shorter than 15 bytes.
+    /// A body shorter than 15 bytes is HTML (issue #388).
     #[test]
     fn a_short_page_is_html() {
         assert!(looks_like_html("<html>x"));
         assert!(looks_like_html("<html>"));
-        assert!(looks_like_html("<!doctype html>"));
+        assert!(looks_like_html("<!doctype html"));
     }
 
-    /// Regression for issue 388: a code point that crosses byte 15.
+    /// A multi-byte character across byte 15 does not hide the head
+    /// (issue #388).
     #[test]
-    fn a_page_with_a_wide_character_at_byte_15_is_html() {
+    fn a_page_with_a_multi_byte_character_at_byte_15_is_html() {
         assert!(looks_like_html("<html><title>日本語</title>"));
-        assert!(looks_like_html("<!doctype html>é"));
+        assert!(looks_like_html("<!doctype html日"));
         assert!(looks_like_html("<html>ééééééééé"));
     }
 
@@ -351,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_is_not_html_is_not_html() {
+    fn text_without_an_html_head_is_not_html() {
         for body in [
             "",
             " ",
@@ -371,15 +373,53 @@ mod tests {
         }
     }
 
+    /// The check before issue #388, with the cut removed.
+    fn model(body: &str) -> bool {
+        let head = body
+            .strip_prefix('\u{feff}')
+            .unwrap_or(body)
+            .trim_start()
+            .to_ascii_lowercase();
+        head.starts_with("<!doctype html") || head.starts_with("<html")
+    }
+
+    /// Pieces that make heads near the edges of the check.
+    const PIECES: &[&str] = &[
+        "<",
+        "<html",
+        "<HTML",
+        "<htm",
+        "<!doctype html",
+        "<!DocType HTML",
+        "<!doctype",
+        " html",
+        ">",
+        "\u{feff}",
+        " ",
+        "\n",
+        "\u{a0}",
+        "\u{3000}",
+        "日",
+        "é",
+        "\u{212a}",
+        "x",
+    ];
+
     proptest! {
         #[test]
-        fn any_body_is_checked_without_a_panic(body in "\\PC{0,40}") {
-            let _ = looks_like_html(&body);
+        fn the_check_matches_its_model(
+            pieces in proptest::collection::vec(0..PIECES.len(), 0..8),
+            tail in "\\PC{0,10}",
+        ) {
+            let mut body: String = pieces.into_iter().map(|n| PIECES[n]).collect();
+            body.push_str(&tail);
+            prop_assert_eq!(looks_like_html(&body), model(&body), "{:?}", body);
         }
 
         #[test]
         fn an_html_head_with_any_case_and_tail_is_html(
-            space in "[ \t\r\n]{0,4}",
+            bom in any::<bool>(),
+            space in "\\s{0,4}",
             doctype in any::<bool>(),
             upper in proptest::collection::vec(any::<bool>(), 14),
             tail in "\\PC{0,20}",
@@ -390,7 +430,8 @@ mod tests {
                 .zip(&upper)
                 .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c })
                 .collect();
-            let body = format!("{space}{head}{tail}");
+            let bom = if bom { "\u{feff}" } else { "" };
+            let body = format!("{bom}{space}{head}{tail}");
             prop_assert!(looks_like_html(&body), "{:?}", body);
         }
 

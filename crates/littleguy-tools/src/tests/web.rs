@@ -176,8 +176,8 @@ async fn text_and_json_pass_and_a_binary_body_is_refused() {
     assert!(image.to_string().contains("not text"));
 }
 
-/// Regression for issue 388: an HTML body that a server sends as plain
-/// text, with a wide character near its start, becomes text.
+/// A server sends an HTML body as plain text, with a multi-byte character
+/// near the start. The tool returns its text (issue #388).
 #[tokio::test]
 async fn an_html_body_sent_as_plain_text_becomes_text() {
     let addr = site().await;

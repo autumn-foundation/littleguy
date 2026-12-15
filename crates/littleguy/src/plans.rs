@@ -228,9 +228,9 @@ impl Default for WakeLinks {
 const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
 
 /// The check interval of `propose_goal`, in seconds. No value means no
-/// checks. A value that is not a whole number is refused, so it never
-/// reads as no checks (issue #140). The store refuses an interval out of
-/// bounds.
+/// checks. The tool refuses a value that is not a whole number, so that
+/// value never reads as no checks (issue #140). The store refuses an
+/// interval out of bounds.
 #[cfg(feature = "plans")]
 fn check_every_secs(minutes: &Value) -> Result<Option<i64>, AgentError> {
     if minutes.is_null() {
@@ -1144,7 +1144,7 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
                 "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
                 "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
                 "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
-                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, if at all."},
+                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, from one minute to one year, if at all."},
                 "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
                 "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
                 "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
@@ -1308,8 +1308,9 @@ mod tests {
         assert_eq!(stores.plans().unwrap().ideas.len(), 0);
     }
 
-    // Issue #140: an interval past the bound never reaches the store, and
-    // a value that is not a whole number is refused, not read as no checks.
+    // Issue #140: the store refuses an interval out of bounds. The tool
+    // refuses a value that is not a whole number, so that value never
+    // reads as no checks.
     #[cfg(feature = "plans")]
     #[tokio::test]
     async fn propose_goal_refuses_a_check_interval_out_of_bounds() {
@@ -1324,12 +1325,14 @@ mod tests {
             json!({"action": "propose_goal", "title": "g", "why": "w",
                    "check_every_minutes": every})
         };
-        for (n, every) in [
-            json!(200_000_000_000_000_i64),
-            json!(year + 1),
-            json!(u64::MAX),
-            json!(1.5),
-            json!("60"),
+        for (n, (every, says)) in [
+            (json!(200_000_000_000_000_i64), "at most one year"),
+            (json!(year + 1), "at most one year"),
+            (json!(0), "at least one minute"),
+            (json!(-5), "at least one minute"),
+            (json!(u64::MAX), "whole number"),
+            (json!(1.5), "whole number"),
+            (json!("60"), "whole number"),
         ]
         .into_iter()
         .enumerate()
@@ -1344,6 +1347,7 @@ mod tests {
                 autumn_harvest_agent::ErrorKind::Tool,
                 "{every}"
             );
+            assert!(error.message().contains(says), "{every}: {error}");
         }
         assert_eq!(stores.plans().unwrap().goals, []);
         let goal = plan

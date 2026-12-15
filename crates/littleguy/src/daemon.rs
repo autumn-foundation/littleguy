@@ -9839,6 +9839,51 @@ mod tests {
         assert!(!reply_text(&tried).starts_with("ok"));
     }
 
+    // Issue #140: a huge check interval is refused, and a goal at the
+    // bound accepts and lists.
+    #[cfg(feature = "plans")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_goal_check_past_one_year_is_refused_and_the_plans_still_list() {
+        use crate::protocol::PlanDecision;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon =
+            Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+        let huge = daemon
+            .handle_request(
+                UID,
+                request(
+                    "p-1",
+                    r#"use plan {"action": "propose_goal", "title": "g", "why": "w", "check_every_minutes": 200000000000000}"#,
+                ),
+            )
+            .await;
+        assert!(reply_text(&huge).contains("at most one year"), "{huge:?}");
+        let year = daemon
+            .handle_request(
+                UID,
+                request(
+                    "p-2",
+                    r#"use plan {"action": "propose_goal", "title": "g", "why": "w", "check_every_minutes": 525600}"#,
+                ),
+            )
+            .await;
+        assert_eq!(reply_text(&year), r#"log: {"goal":1,"status":"proposed"}"#);
+        let accept = Request::Decide {
+            decision: PlanDecision::Accept,
+            id: 1,
+        };
+        let Response::Plans { goals, .. } = daemon.handle_request(UID, accept).await else {
+            panic!("the accept failed");
+        };
+        assert_eq!(goals[0].status, "active");
+        assert_eq!(goals[0].check_every_minutes, Some(525_600));
+        assert!(matches!(
+            daemon.handle_request(UID, Request::Plans).await,
+            Response::Plans { .. }
+        ));
+    }
+
     #[cfg(feature = "plans")]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_idea_becomes_a_goal_only_when_the_owner_accepts() {

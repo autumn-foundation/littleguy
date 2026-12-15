@@ -280,38 +280,47 @@ fn plan_check(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), Failure>
 }
 
 /// Repairs the goals that an older build stored (issue #140), at each
-/// open:
+/// open. A goal is broken when its interval is over
+/// [`MAX_CHECK_EVERY_SECS`] or is not an integer, or when SQL overflowed
+/// its next check into a REAL. For each broken goal:
 ///
-/// - An interval over [`MAX_CHECK_EVERY_SECS`] becomes the bound.
-/// - A next check that SQL overflowed into a REAL is due one interval
-///   after `now_ms`.
+/// - The interval is held between one minute and the bound.
+/// - An active goal with an interval is due one interval after `now_ms`.
+///   Any other goal has no check.
 ///
-/// One read finds such rows. A store with none takes no write, so an open
-/// does not wait for a lock.
+/// One read finds the broken goals. A store with none takes no write, so
+/// an open does not wait for a lock.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
 pub(crate) fn repair_goals(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<()> {
-    let broken: Vec<(i64, Option<i64>)> = conn
+    let broken: Vec<(i64, String, Option<i64>)> = conn
         .prepare(
-            "SELECT id, check_every_secs FROM goals WHERE check_every_secs > ?1 \
+            "SELECT id, status, CAST(check_every_secs AS INTEGER) FROM goals \
+             WHERE typeof(check_every_secs) NOT IN ('integer', 'null') \
+             OR check_every_secs > ?1 \
              OR typeof(next_check_ms) NOT IN ('integer', 'null')",
         )?
         .query_map(params![MAX_CHECK_EVERY_SECS], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, every) in broken {
-        let every = every.map(|every| every.min(MAX_CHECK_EVERY_SECS));
-        conn.execute(
-            "UPDATE goals SET check_every_secs = ?2, \
-             next_check_ms = CASE WHEN typeof(next_check_ms) IN ('integer', 'null') \
-             THEN next_check_ms ELSE ?3 END WHERE id = ?1",
-            params![id, every, every.map(|every| next_check_ms(now_ms, every))],
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (id, status, every) in broken {
+        let every = every.map(|every| every.clamp(60, MAX_CHECK_EVERY_SECS));
+        let next = every
+            .filter(|_| status == GoalStatus::Active.as_str())
+            .map(|every| next_check_ms(now_ms, every));
+        tx.execute(
+            "UPDATE goals SET check_every_secs = ?2, next_check_ms = ?3 WHERE id = ?1",
+            params![id, every, next],
         )?;
     }
-    Ok(())
+    tx.commit()
 }
 
 impl SqliteStores {
@@ -457,7 +466,8 @@ impl SqliteStores {
     ///
     /// Returns a `Tool` error for an empty text, an interval under
     /// a minute or over [`MAX_CHECK_EVERY_SECS`], an idea that is not
-    /// open, or when [`MAX_PROPOSED_GOALS`] wait. Returns an error when the store fails.
+    /// open, or when [`MAX_PROPOSED_GOALS`] wait. Returns an error when
+    /// the store fails.
     pub fn propose_goal(
         &self,
         key: &str,
@@ -997,36 +1007,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("memory.db");
         drop(SqliteStores::open(&path).unwrap());
-        // An older build stored these rows (issue #140): an active goal
-        // whose next check overflowed into a REAL, and a proposed goal
-        // with an interval far over the bound. A done goal keeps its row.
+        // An older build stored these rows (issue #140):
+        // 1. An active goal whose next check overflowed into a REAL.
+        // 2. A proposed goal with an interval far over the bound.
+        // 3. An active goal over the bound whose sum did not overflow. Its
+        //    next check is centuries away.
+        // 4. An active goal whose interval is a REAL.
+        // 5. A goal in bounds. It keeps its values.
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "INSERT INTO goals (id, title, why, status, check_every_secs, next_check_ms, created_ms) \
-             VALUES (1, 'Broken', 'w', 'active', 12000000000000000, 1.2e19, 0), \
-                    (2, 'Huge', 'w', 'proposed', 12000000000000000, NULL, 0), \
-                    (3, 'Fine', 'w', 'active', 60, 5000, 0);",
+             VALUES (1, 'Overflowed', 'w', 'active', 12000000000000000, 1.2e19, 0), \
+                    (2, 'Proposed', 'w', 'proposed', 12000000000000000, NULL, 0), \
+                    (3, 'Far', 'w', 'active', 10000000000, 10000000000000, 0), \
+                    (4, 'Real', 'w', 'active', 1.0e30, 1.0e33, 0), \
+                    (5, 'Fine', 'w', 'active', 60, 5000, 0);",
         )
         .unwrap();
         drop(conn);
 
+        let before = crate::sql_profile::now_ms();
         let stores = SqliteStores::open(&path).unwrap();
+        let after = crate::sql_profile::now_ms();
         let goals = stores.plans().unwrap().goals;
-        let broken = goals.iter().find(|goal| goal.id == 1).unwrap();
-        assert_eq!(broken.check_every_secs, Some(YEAR_SECS));
-        let next = broken.next_check_ms.unwrap();
-        assert!(
-            next > YEAR_SECS * 1_000,
-            "due one year after the repair: {next}"
-        );
-        let huge = goals.iter().find(|goal| goal.id == 2).unwrap();
-        assert_eq!(huge.check_every_secs, Some(YEAR_SECS));
-        assert_eq!(huge.next_check_ms, None, "a proposal has no check yet");
-        let fine = goals.iter().find(|goal| goal.id == 3).unwrap();
+        let goal = |id: i64| goals.iter().find(|goal| goal.id == id).unwrap();
+        let due = before + YEAR_SECS * 1_000..=after + YEAR_SECS * 1_000;
+        for id in [1, 3, 4] {
+            assert_eq!(goal(id).check_every_secs, Some(YEAR_SECS), "goal {id}");
+            let next = goal(id).next_check_ms.unwrap();
+            assert!(due.contains(&next), "goal {id} is due in one year: {next}");
+        }
+        assert_eq!(goal(2).check_every_secs, Some(YEAR_SECS));
+        assert_eq!(goal(2).next_check_ms, None, "a proposal has no check yet");
         assert_eq!(
-            (fine.check_every_secs, fine.next_check_ms),
+            (goal(5).check_every_secs, goal(5).next_check_ms),
             (Some(60), Some(5_000))
         );
+    }
+
+    #[test]
+    fn a_repair_of_a_sound_store_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        let goal = stores
+            .propose_goal("a", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        drop(stores);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        repair_goals(&conn, 1_000).unwrap();
+        assert_eq!(conn.total_changes(), 0);
     }
 
     #[test]

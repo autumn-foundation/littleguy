@@ -58,16 +58,66 @@ pub struct Connection {
     /// the closest current node, seeds included. A high value means that
     /// nothing the assistant knows joins the topics yet.
     pub novelty: f32,
+    /// The shortest chain of facts between each pair of topics (ADR
+    /// `memory-is-an-entity-graph`). Empty without the entity graph.
+    pub paths: Vec<Link>,
+}
+
+/// What joins one pair of topics in the entity graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The first topic.
+    pub from: String,
+    /// The second topic.
+    pub to: String,
+    /// The outcome.
+    pub found: Found,
+}
+
+/// The outcome of the search for a path between two topics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The shortest chain of clean, current facts, first step first.
+    Path(Vec<Step>),
+    /// Both topics name entities, and no chain of at most
+    /// 4 facts joins them.
+    NoPath,
+    /// A topic names no entity.
+    NoEntity,
+}
+
+/// One step of a path: a fact between two entities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// The entity where the step starts.
+    pub from: String,
+    /// The relation of the fact.
+    pub relation: String,
+    /// The entity where the step ends.
+    pub to: String,
+    /// Whether `from` is the subject of the fact.
+    pub forward: bool,
+}
+
+impl std::fmt::Display for Step {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.forward {
+            write!(f, "{} -{}-> {}", self.from, self.relation, self.to)
+        } else {
+            write!(f, "{} <-{}- {}", self.from, self.relation, self.to)
+        }
+    }
 }
 
 impl Connection {
     /// The connection of topics with no seed at all.
-    fn empty(topics: usize) -> Self {
+    fn empty(topics: usize, paths: Vec<Link>) -> Self {
         Self {
             seeds: vec![None; topics],
             bridges: Vec::new(),
             coherence: 0.0,
             novelty: 1.0,
+            paths,
         }
     }
 }
@@ -117,6 +167,7 @@ impl AletheiaStores {
         let now = &connect.scopes;
         let both = RecallKind::ALL;
         let mut seeds = Vec::with_capacity(topics.len());
+        let mut seed_ids = Vec::with_capacity(topics.len());
         let mut ids = Vec::new();
         for vector in &vectors {
             let seed = self
@@ -129,15 +180,23 @@ impl AletheiaStores {
             {
                 ids.push(*id);
             }
+            seed_ids.push(seed.as_ref().map(|(id, _)| *id));
             seeds.push(seed.map(|(_, hit)| hit));
         }
+        #[cfg(feature = "entity-graph")]
+        let paths = self.paths(&topics, now.facts.as_str(), &seed_ids).await?;
+        #[cfg(not(feature = "entity-graph"))]
+        let paths = {
+            drop(seed_ids);
+            Vec::new()
+        };
         if ids.is_empty() {
-            return Ok(Connection::empty(topics.len()));
+            return Ok(Connection::empty(topics.len(), paths));
         }
         let mut want = (limit + ids.len()) * 4 + 16;
         loop {
             let Some((coherence, near)) = self.muse(&ids, want).await? else {
-                return Ok(Connection::empty(topics.len()));
+                return Ok(Connection::empty(topics.len(), paths));
             };
             let exhausted = near.len() < want;
             let nodes = self.nodes(&near).await?;
@@ -158,6 +217,7 @@ impl AletheiaStores {
                     bridges,
                     coherence,
                     novelty: 1.0 - closest.unwrap_or(0.0).max(0.0),
+                    paths,
                 });
             }
             want = (want * 2).min(MAX_SEARCH);
@@ -232,6 +292,7 @@ mod tests {
             limit: 1,
             kinds: Vec::new(),
             window: Window::Now,
+            expand: true,
         }
     }
 
@@ -240,6 +301,20 @@ mod tests {
             scopes: scopes(),
             topics: topics.iter().map(|t| (*t).to_owned()).collect(),
             limit,
+        }
+    }
+
+    /// The paths of two topics that name no entity: one outcome with the
+    /// entity graph, none without it.
+    fn no_entity(from: &str, to: &str) -> Vec<Link> {
+        if cfg!(feature = "entity-graph") {
+            vec![Link {
+                from: from.to_owned(),
+                to: to.to_owned(),
+                found: Found::NoEntity,
+            }]
+        } else {
+            Vec::new()
         }
     }
 
@@ -379,7 +454,7 @@ mod tests {
             .connect(&connect(&["zebra", "quantum"], 3))
             .await
             .unwrap();
-        assert_eq!(found, Connection::empty(2));
+        assert_eq!(found, Connection::empty(2, no_entity("zebra", "quantum")));
     }
 
     #[tokio::test]
@@ -389,7 +464,7 @@ mod tests {
             .connect(&connect(&["tea", "rivers"], 3))
             .await
             .unwrap();
-        assert_eq!(found, Connection::empty(2));
+        assert_eq!(found, Connection::empty(2, no_entity("tea", "rivers")));
     }
 
     #[tokio::test]

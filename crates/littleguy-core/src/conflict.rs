@@ -71,7 +71,7 @@ pub const fn retires(errors: u32) -> bool {
 }
 
 /// `entry` split into its text, its outside tag and its episode list.
-fn split(entry: &str) -> (&str, &str, &str) {
+pub(crate) fn split(entry: &str) -> (&str, &str, &str) {
     let (head, episodes) = match entry.rfind(EPISODES) {
         Some(at) if entry.ends_with(']') => entry.split_at(at),
         _ => (entry, ""),
@@ -81,7 +81,7 @@ fn split(entry: &str) -> (&str, &str, &str) {
 }
 
 /// The length of the date at the end of `text`, ` (YYYY-MM-DD)`, or 0.
-fn date_len(text: &str) -> usize {
+pub(crate) fn date_len(text: &str) -> usize {
     const LEN: usize = 13;
     let bytes = text.as_bytes();
     if bytes.len() < LEN {

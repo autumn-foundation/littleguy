@@ -42,11 +42,15 @@
 mod connect;
 mod edges;
 mod ends;
+#[cfg(feature = "entity-graph")]
+mod entities;
 mod fill;
 mod graph;
 pub mod health;
 mod log;
 mod mirror;
+#[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
+mod paths;
 mod recall;
 pub mod reembed;
 mod research;
@@ -73,16 +77,18 @@ use littleguy_core::embed::Embedder;
 use serde_json::Value;
 
 #[cfg(feature = "semantic-reasoning")]
-pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
+pub use self::connect::{
+    Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Step,
+};
 use self::graph::{
-    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META,
-    Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
+    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY,
+    META, Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
 pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
-pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled};
+pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
@@ -539,22 +545,22 @@ impl AletheiaStores {
         let Some(meta) = meta else {
             self.db
                 .write(move |tx| {
-                    tx.create_node(
-                        META,
-                        &props(
-                            META,
-                            "",
-                            vec![
-                                ("embedder", Value::from(name)),
-                                ("dimensions", Value::from(dims)),
-                                ("imported", Value::Bool(false)),
-                                ("embedded_ms", Value::from(0)),
-                                // A new directory holds no node to link.
-                                (EDGES, Value::from(edges::EDGES_VERSION)),
-                            ],
-                        ),
-                    )
-                    .map(drop)
+                    #[cfg_attr(
+                        not(feature = "entity-graph"),
+                        expect(unused_mut, reason = "only the entity graph adds a property")
+                    )]
+                    let mut fields = vec![
+                        ("embedder", Value::from(name)),
+                        ("dimensions", Value::from(dims)),
+                        ("imported", Value::Bool(false)),
+                        ("embedded_ms", Value::from(0)),
+                        // A new directory holds no node to link.
+                        (EDGES, Value::from(edges::EDGES_VERSION)),
+                    ];
+                    // Nor an episode to link to an entity.
+                    #[cfg(feature = "entity-graph")]
+                    fields.push((graph::ENTITIES, Value::from(entities::ENTITIES_VERSION)));
+                    tx.create_node(META, &props(META, "", fields)).map(drop)
                 })
                 .await?;
             return Ok(0);
@@ -1002,7 +1008,9 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// `live` key goes, so no later edit finds it as an entry of the block.
 ///
 /// When `undated` is true, each new fact gets `undated: true`. Its
-/// `added_ms` is then the latest possible add time (issue 129).
+/// `added_ms` is then the latest possible add time (issue 129). Such a fact
+/// comes from an import, which links no entity: the background pass links
+/// it later, so the import stays below the operation cap.
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -1066,6 +1074,10 @@ fn write_facts(
         }
         for episode in &episodes {
             edges::link(tx, fact, *episode, FROM)?;
+        }
+        #[cfg(feature = "entity-graph")]
+        if !undated {
+            entities::link_fact(tx, scope, fact, &entry.text)?;
         }
     }
     Ok(())
@@ -1161,6 +1173,25 @@ fn read_log(tx: &impl Reads, scope: &str) -> Result<StoredLog, AletheiaDbError> 
     Ok(stored)
 }
 
+/// The episode that the next new episode follows in the log of `scope`.
+fn chain_end(
+    tx: &WriteTx<'_>,
+    scope: &str,
+    old: &StoredLog,
+    cleared: bool,
+) -> Result<Option<u64>, AletheiaDbError> {
+    // A clear retracts the episodes, so the next one starts a new chain.
+    if cleared {
+        return Ok(None);
+    }
+    if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
+        return Ok(Some(last));
+    }
+    // A log from before keeps no `last`, and an older build can keep a
+    // retracted one. A new edge to a retracted node fails the write.
+    edges::last_episode(tx, scope)
+}
+
 /// Writes the change from `old` to `new` in one transaction. Returns the
 /// stored log after the write, as [`read_log`] reads it. It is `None` when
 /// an entry points at an episode node that was there before: its body may
@@ -1201,17 +1232,10 @@ fn write_log(
         });
     }
     let mut exact = true;
-    // A clear retracts the episodes, so the next one starts a new chain.
-    // A log from before keeps no `last`, so it reads the ids once.
-    let mut last = if cleared {
-        None
-    } else if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
-        Some(last)
-    } else {
-        // A log from before keeps no `last`, and an older build can keep a
-        // retracted one. A new edge to a retracted node fails the write.
-        edges::last_episode(tx, scope)?
-    };
+    let mut last = chain_end(tx, scope, old, cleared)?;
+    // The entities that a new episode can mention, read once per write.
+    #[cfg(feature = "entity-graph")]
+    let mut needles = None;
     for (n, entry) in new.entries[kept..].iter().enumerate() {
         let (episode, created) = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
         if created {
@@ -1219,6 +1243,8 @@ fn write_log(
                 edges::link(tx, last, episode, NEXT)?;
             }
             edges::link_run(tx, episode, &entry.episode.id)?;
+            #[cfg(feature = "entity-graph")]
+            entities::mention_new(tx, scope, &mut needles, episode, &entry.episode.text)?;
             last = Some(episode);
         } else {
             exact = false;
@@ -1389,10 +1415,13 @@ impl MemoryStore for AletheiaStores {
             let _writer = self.writer.lock().await;
             let scope = scope.as_str().to_owned();
             let layout = self.end_edges(FACT, &scope).await?;
+            // The names of a cleared memory go with it: the entities, their
+            // mentions and their merges.
+            self.end_edges(ENTITY, &scope).await?;
             self.db
                 .write(move |tx| {
                     let at = now()?;
-                    for label in [FACT, EDIT_KEY, SCOPE] {
+                    for label in [FACT, EDIT_KEY, SCOPE, ENTITY] {
                         retract_all(tx, &find_all(tx, label, "scope", &scope)?, at)?;
                     }
                     edges::set_layout(tx, layout)
@@ -1687,6 +1716,9 @@ impl AletheiaStores {
 mod edges_tests;
 #[cfg(test)]
 mod ends_tests;
+#[cfg(test)]
+#[cfg(feature = "entity-graph")]
+mod entities_tests;
 #[cfg(test)]
 mod health_tests;
 #[cfg(test)]

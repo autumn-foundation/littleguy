@@ -225,6 +225,14 @@ fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_entity_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/entity.rs",
+        "formal/verus/src/entity.rs",
+    )
+}
+
+#[test]
 fn the_fact_key_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/fact_key.rs",

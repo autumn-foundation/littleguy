@@ -381,3 +381,16 @@ async fn newer_entries_never_crowd_out_an_older_candidate() {
     );
     assert!(!sent.contains("home 0"), "a newer entry is none: {sent}");
 }
+
+/// ADR `memory-is-an-entity-graph`: the check compares facts by meaning
+/// only. A fact that an entity links is no candidate.
+#[cfg(feature = "aletheia")]
+#[test]
+fn the_check_does_not_follow_the_graph() {
+    let recall = query(TEA, &MemoryScope::new(SCOPE)).unwrap();
+    assert!(!recall.expand);
+    assert_eq!(
+        recall.kinds,
+        vec![littleguy_stores::aletheia::RecallKind::Fact]
+    );
+}

@@ -144,6 +144,9 @@ pub struct Recall {
     /// The time to search: every time (the ended nodes too), now, or the
     /// memory as it was at a past time.
     pub window: Window,
+    /// Whether the recall follows the entities of its best facts (ADR
+    /// `memory-is-an-entity-graph`). The conflict check turns it off.
+    pub expand: bool,
 }
 
 /// One hit of a recall.
@@ -174,6 +177,19 @@ pub struct Recalled {
     /// The quote and the support grade of a finding (ADR
     /// `a-finding-quotes-its-source`). `None` for every other kind.
     pub grounding: Option<Grounding>,
+    /// How the graph reached the hit. `None` for a hit of the vectors.
+    pub via: Option<Via>,
+}
+
+/// How the entity graph reached a hit of a recall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// The name of the entity that links the hit to its seed.
+    pub entity: String,
+    /// The text of the seed: the fact of the vectors that named the entity.
+    pub seed: String,
+    /// Whether the hit is an outside fact.
+    pub outside: bool,
 }
 
 /// How a finding is grounded in its source.
@@ -260,6 +276,10 @@ impl AletheiaStores {
             }
             let mut found = closest_versions(found);
             if found.len() >= limit || exhausted || want >= MAX_SEARCH {
+                #[cfg(feature = "entity-graph")]
+                if recall.expand {
+                    found = self.expand(found, recall, &kinds, limit).await?;
+                }
                 found.truncate(limit);
                 return Ok(found.into_iter().map(|(_, hit)| hit).collect());
             }
@@ -462,6 +482,7 @@ pub(super) fn keep(
             missing: text(node, "missing"),
             disputed: flag(node, "disputed"),
         }),
+        via: None,
     })
 }
 
@@ -506,6 +527,7 @@ mod tests {
             current,
             undated: false,
             grounding: None,
+            via: None,
         }
     }
 

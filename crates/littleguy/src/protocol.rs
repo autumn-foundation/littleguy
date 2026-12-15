@@ -379,6 +379,20 @@ pub enum Request {
         /// The end, from `memory_ended`.
         id: i64,
     },
+    /// Record that the names `a` and `b` of the memory are one thing: a
+    /// merge of two entities (ADR `memory-is-an-entity-graph`). Only the
+    /// owner may.
+    MemoryMerge {
+        /// The first name.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of the entity `name`. Only the owner may.
+    MemoryUnmerge {
+        /// The name.
+        name: String,
+    },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
     /// It holds no row value. Only the owner may.
@@ -1744,6 +1758,22 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// How the entity graph reached the hit. `None` for a hit of the
+    /// vectors (ADR `memory-is-an-entity-graph`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<RecallVia>,
+}
+
+/// How the entity graph reached a hit of a `recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallVia {
+    /// The name of the entity that links the hit to its seed.
+    pub entity: String,
+    /// The fact of the vectors that named the entity.
+    pub seed: String,
+    /// Whether the hit is outside text.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 /// What the filter of a recall dropped (ADR
@@ -2513,6 +2543,11 @@ pub enum Response {
         /// Each day, today first.
         days: Vec<littleguy_core::diary::Day>,
     },
+    /// What a merge or an unmerge of entities did.
+    MemoryMerged {
+        /// What changed, for the owner.
+        text: String,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -2667,9 +2702,11 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
+        assert!(dated.get("via").is_none(), "{dated}");
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {
@@ -3045,6 +3082,13 @@ mod tests {
             Request::MemoryDrop { id: 6 },
             Request::MemoryEnded,
             Request::MemoryRestore { id: 7 },
+            Request::MemoryMerge {
+                a: String::from("Mark"),
+                b: String::from("the owner"),
+            },
+            Request::MemoryUnmerge {
+                name: String::from("Mark"),
+            },
         ] {
             let line = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
@@ -3052,6 +3096,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::MemoryUnmerge {
+                name: String::from("Mark")
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "memory_unmerge", "name": "Mark"})
         );
     }
 

@@ -24,8 +24,8 @@ use littleguy_core::latency::{self, Histogram};
 use serde_json::{Map, Value};
 
 use super::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, GOAL, IDEA, LOG, LOG_ENTRY,
-    LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT,
 };
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::{
@@ -34,9 +34,9 @@ use crate::memory_health::{
 };
 
 /// Each label that littleguy writes, in the order that a page lists them.
-pub const LABELS: [&str; 17] = [
-    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE, SCOPE, EDIT_KEY, LOG, LOG_ENTRY,
-    LOG_KEY, DERIVED, CLEAR, META,
+pub const LABELS: [&str; 18] = [
+    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE, SCOPE, EDIT_KEY, LOG,
+    LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
 ];
 
 /// The most nodes that one browse returns.
@@ -410,6 +410,7 @@ impl AletheiaStores {
             })
             .await
             .map_err(|e| agent(&e))?;
+        let (entities, relations) = self.entity_counts().await?;
         let history = self.history_snapshots().await?.map(|snapshots| History {
             snapshots: count(snapshots),
             max_snapshots: count(self.history),
@@ -441,7 +442,26 @@ impl AletheiaStores {
             samples: Vec::new(),
             embedding: self.filler.progress(),
             held: crate::held::HeldStats::default(),
+            entities,
+            relations,
         })
+    }
+
+    /// The current entities, and the `SUBJECT` edges into them: one for
+    /// each fact that links entities (ADR `memory-is-an-entity-graph`). It
+    /// reads the edges of each entity once.
+    async fn entity_counts(&self) -> Result<(u64, u64), AgentError> {
+        self.db
+            .read(|tx| {
+                let ids = tx.find_nodes(ENTITY, "kind", &Value::from(ENTITY))?;
+                let mut relations = 0;
+                for id in &ids {
+                    relations += count(tx.incoming(*id, Some(SUBJECT))?.len());
+                }
+                Ok((count(ids.len()), relations))
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// The newest `limit` current nodes of `label`, newest first, at most

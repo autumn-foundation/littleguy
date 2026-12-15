@@ -252,7 +252,12 @@ fn render_recalled(
                 .at
                 .as_deref()
                 .map_or_else(String::new, |at| format!("{before} {at}"));
-            format!("[{}{at}{old}] {}", hit.kind, hit.text)
+            // A hit of the entity graph names the entity that reached it.
+            let through = hit
+                .via
+                .as_ref()
+                .map_or_else(String::new, |via| format!(" (through {})", via.entity));
+            format!("[{}{at}{old}] {}{through}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -267,7 +272,7 @@ fn render_recalled(
 )]
 pub fn render(response: &Response) -> (String, bool) {
     match response {
-        Response::Reply { text, .. } => (text.clone(), true),
+        Response::Reply { text, .. } | Response::MemoryMerged { text } => (text.clone(), true),
         Response::Duplicate { last_answer } => (
             format!(
                 "(already delivered) {}",
@@ -1781,6 +1786,7 @@ mod tests {
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
             undated: false,
+            via: None,
         };
         assert_eq!(
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)], None),
@@ -2429,6 +2435,31 @@ mod tests {
         );
     }
 
+    /// ADR `memory-is-an-entity-graph`: `lg recall` names the entity that
+    /// reached a hit of the graph.
+    #[test]
+    fn a_recalled_hit_of_the_graph_names_its_entity() {
+        let hit = crate::protocol::RecallHit {
+            kind: String::from("fact"),
+            text: String::from("littleguy | runs on | AletheiaDB"),
+            score_permille: 200,
+            current: true,
+            block: Some(String::from("memory")),
+            name: None,
+            at: None,
+            undated: false,
+            via: Some(crate::protocol::RecallVia {
+                entity: String::from("littleguy"),
+                seed: String::from("zerg | depends on | littleguy"),
+                outside: false,
+            }),
+        };
+        assert_eq!(
+            render_recalled(&[hit], None),
+            "[fact] littleguy | runs on | AletheiaDB (through littleguy)"
+        );
+    }
+
     /// Issue 129: `lg recall` says when a hit was added at or before its time.
     #[test]
     fn a_recalled_hit_with_no_add_time_shows_at_or_before() {
@@ -2441,6 +2472,7 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: true,
+            via: None,
         };
         let (text, ok) = render(&Response::Recalled {
             hits: vec![moved.clone()],

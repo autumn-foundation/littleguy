@@ -19,6 +19,7 @@ pub mod config;
 pub mod conflict;
 pub mod diary;
 pub mod embed;
+pub mod entity;
 pub mod fact_key;
 pub mod find;
 pub mod folder_path;

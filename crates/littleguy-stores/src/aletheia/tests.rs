@@ -83,6 +83,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         limit: 5,
         kinds,
         window: Window::Ever,
+        expand: true,
     }
 }
 

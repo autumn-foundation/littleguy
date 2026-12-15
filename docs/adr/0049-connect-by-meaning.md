@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-12-01.
+Accepted, 2026-12-01. Amended by
+[ADR: memory is an entity graph](memory-is-an-entity-graph.md): `connect` also
+finds paths of facts between the topics.
 
 ## Context
 

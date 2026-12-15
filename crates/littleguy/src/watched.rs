@@ -88,8 +88,8 @@ impl Tool for Watched {
         Box::pin(async move {
             let run = ctx.run_id.as_str();
             let (name, effect) = (self.inner.name(), self.inner.effect());
-            // A provider can use one call id again. The key of the call
-            // names it once in the session, so an editor shows two calls.
+            // A provider can use one call id again. The call key adds the
+            // run and the round, so an editor shows each call apart.
             let call = littleguy_core::call_key(ctx);
             let mut start = piece(&call, name, effect, ToolPhase::Start);
             start.input = Some(cut(&input.to_string()));

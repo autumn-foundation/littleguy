@@ -171,28 +171,25 @@ fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
 /// each call with its result.
 fn answer_turns(messages: &[ChatMessage]) -> Vec<PastTurn> {
     let pairs = crate::tool_pairs::Pairs::of(messages);
+    // The pairs hold the tool calls of the assistant messages in order.
+    let mut paired = pairs.calls().iter();
     messages
         .iter()
-        .enumerate()
-        .filter(|(_, message)| message.role == ChatRole::Assistant)
-        .filter_map(|(index, message)| {
-            let calls: Vec<PastCall> = message
+        .filter(|message| message.role == ChatRole::Assistant)
+        .filter_map(|message| {
+            let count = message
                 .content
                 .iter()
-                .enumerate()
-                .filter_map(|(slot, part)| match part {
-                    ContentPart::ToolCall {
-                        name, arguments, ..
-                    } => Some(PastCall {
-                        tool: name.clone(),
-                        arguments: serde_json::to_string_pretty(arguments)
-                            .unwrap_or_else(|_| arguments.to_string()),
-                        result: pairs
-                            .call((index, slot))
-                            .and_then(|call| call.result)
-                            .map(str::to_owned),
-                    }),
-                    _ => None,
+                .filter(|part| matches!(part, ContentPart::ToolCall { .. }))
+                .count();
+            let calls: Vec<PastCall> = paired
+                .by_ref()
+                .take(count)
+                .map(|call| PastCall {
+                    tool: call.name.to_owned(),
+                    arguments: serde_json::to_string_pretty(call.arguments)
+                        .unwrap_or_else(|_| call.arguments.to_string()),
+                    result: call.result.map(str::to_owned),
                 })
                 .collect();
             let text = super::message_text(message);
@@ -277,5 +274,48 @@ mod tests {
         let turns = answer_turns(&messages);
         assert_eq!(turns[0].calls[0].result.as_deref(), Some("a page"));
         assert_eq!(turns[1].calls[0].result.as_deref(), Some("07:11"));
+    }
+
+    #[test]
+    fn two_calls_with_one_id_in_one_message_each_show_their_result() {
+        let both = ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![
+                ContentPart::ToolCall {
+                    id: String::from("call_0"),
+                    name: String::from("web_fetch"),
+                    arguments: json!({"url": "https://a.org"}),
+                },
+                ContentPart::ToolCall {
+                    id: String::from("call_0"),
+                    name: String::from("now"),
+                    arguments: json!({}),
+                },
+            ],
+        };
+        let answered = ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![
+                ContentPart::ToolResult {
+                    tool_call_id: String::from("call_0"),
+                    content: String::from("a page"),
+                },
+                ContentPart::ToolResult {
+                    tool_call_id: String::from("call_0"),
+                    content: String::from("07:11"),
+                },
+            ],
+        };
+        let turns = answer_turns(&[both, answered, ChatMessage::text(ChatRole::Assistant, "ok")]);
+        let shown: Vec<(&str, Option<&str>)> = turns[0]
+            .calls
+            .iter()
+            .map(|call| (call.tool.as_str(), call.result.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("web_fetch", Some("a page")), ("now", Some("07:11"))]
+        );
+        assert!(turns[0].calls[0].arguments.contains("https://a.org"));
     }
 }

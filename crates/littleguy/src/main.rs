@@ -160,7 +160,8 @@ mod tool_name;
     feature = "compaction",
     feature = "history",
     feature = "masking",
-    feature = "skills"
+    feature = "skills",
+    feature = "trajectory"
 ))]
 mod tool_pairs;
 mod tools;

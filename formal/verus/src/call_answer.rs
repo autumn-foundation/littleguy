@@ -1,4 +1,5 @@
-//! The call kernel of a tool result: which call of its round it answers.
+//! The call kernel of a tool result: which call of its round it answers
+//! (ADR `a-result-answers-a-call-of-its-round`).
 //!
 //! `answered_by` mirrors `littleguy-core/src/call_answer.rs`. The body
 //! between the mirror markers must match the Rust source token for token.

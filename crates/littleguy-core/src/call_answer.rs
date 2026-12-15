@@ -1,4 +1,5 @@
-//! The call that a tool result answers.
+//! The call that a tool result answers (ADR
+//! `a-result-answers-a-call-of-its-round`).
 //!
 //! A provider can use one call id again, in a later round or a later op
 //! (issues #139, #149, #260). So a map from a call id to a call can give

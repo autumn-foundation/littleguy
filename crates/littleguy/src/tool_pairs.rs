@@ -1,9 +1,10 @@
 //! Each tool call of a window, with the result that answers it.
 //!
 //! A provider can use one call id again (issues #139, #149, #260). So a map
-//! from a call id over a window names the wrong call. Here a result answers
-//! a call of its own round: the calls of the last assistant message before
-//! it. [`littleguy_core::call_answer::answered_by`] picks the call.
+//! from a call id over a window can name the wrong call. Here a result
+//! answers a call of its own round: the calls of the last assistant message
+//! before it. [`littleguy_core::call_answer::answered_by`] picks the call
+//! (ADR `a-result-answers-a-call-of-its-round`).
 //!
 //! The call of a result depends only on the messages up to it. So a later
 //! round never changes an earlier pair, and a cached prefix stays the same.
@@ -35,8 +36,6 @@ pub struct Call<'a> {
 pub struct Pairs<'a> {
     /// Each call, in window order.
     calls: Vec<Call<'a>>,
-    /// The index in `calls` of the call at each place.
-    call_at: HashMap<Place, usize>,
     /// The index in `calls` of the call that the result at each place
     /// answers.
     answer_at: HashMap<Place, usize>,
@@ -64,7 +63,6 @@ impl<'a> Pairs<'a> {
                         arguments,
                     } if message.role == ChatRole::Assistant => {
                         round.push(pairs.calls.len());
-                        pairs.call_at.insert((index, slot), pairs.calls.len());
                         pairs.calls.push(Call {
                             id,
                             name,
@@ -97,18 +95,33 @@ impl<'a> Pairs<'a> {
     }
 
     /// The call that the result at `place` answers.
+    #[cfg_attr(
+        all(
+            not(test),
+            not(any(feature = "masking", feature = "compaction", feature = "skills"))
+        ),
+        expect(
+            dead_code,
+            reason = "only masking, the recap and the skill drop use it"
+        )
+    )]
     #[must_use]
     pub fn answered(&self, place: Place) -> Option<&Call<'a>> {
         self.answer_at.get(&place).map(|&at| &self.calls[at])
     }
 
-    /// The call at `place`.
-    #[must_use]
-    pub fn call(&self, place: Place) -> Option<&Call<'a>> {
-        self.call_at.get(&place).map(|&at| &self.calls[at])
-    }
-
-    /// Each call, in window order.
+    /// Each call, in window order: the order of the tool calls of the
+    /// assistant messages.
+    #[cfg_attr(
+        all(
+            not(test),
+            not(any(feature = "aletheia", feature = "history", feature = "trajectory"))
+        ),
+        expect(
+            dead_code,
+            reason = "only the harvest, the history and the export use it"
+        )
+    )]
     #[must_use]
     pub fn calls(&self) -> &[Call<'a>] {
         &self.calls
@@ -169,9 +182,10 @@ mod tests {
             Some(Some("one"))
         );
         assert_eq!(
-            pairs.call((3, 0)).map(|call| call.result),
-            Some(Some("two"))
+            pairs.answered((4, 0)).map(|call| call.name),
+            Some("tool_call_0")
         );
+        assert_eq!(pairs.calls()[1].arguments, &json!({}));
     }
 
     #[test]
@@ -201,36 +215,116 @@ mod tests {
         assert!(pairs.answered((3, 0)).is_none());
     }
 
-    /// A window of rounds: each round is an assistant message with calls
-    /// from a small set of ids, then one tool message with a result for
-    /// each call, in call order.
-    fn rounds() -> impl Strategy<Value = Vec<Vec<u8>>> {
-        prop::collection::vec(prop::collection::vec(0u8..3, 1..4), 0..6)
+    #[test]
+    fn a_steer_between_the_calls_and_the_results_keeps_the_round_open() {
+        let window = vec![
+            calls(&["a"]),
+            ChatMessage::text(ChatRole::User, "a steer"),
+            results(&[("a", "1")]),
+        ];
+        assert_eq!(answers(&Pairs::of(&window)), [Some("1")]);
+    }
+
+    /// One message of a generated window.
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// An assistant message with calls of these ids.
+        Calls(Vec<u8>),
+        /// A tool message with results of these ids.
+        Results(Vec<u8>),
+        /// A user message.
+        User,
+        /// An answer with no call.
+        Answer,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let ids = || prop::collection::vec(0u8..3, 0..4);
+        prop_oneof![
+            ids().prop_map(Step::Calls),
+            ids().prop_map(Step::Results),
+            Just(Step::User),
+            Just(Step::Answer),
+        ]
+    }
+
+    fn message(step: &Step, at: usize) -> ChatMessage {
+        let name = |id: &u8| format!("call_{id}");
+        match step {
+            Step::Calls(ids) => {
+                let ids: Vec<String> = ids.iter().map(name).collect();
+                calls(&ids.iter().map(String::as_str).collect::<Vec<_>>())
+            }
+            Step::Results(ids) => {
+                let parts: Vec<(String, String)> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, id)| (name(id), format!("{at}.{slot}")))
+                    .collect();
+                results(
+                    &parts
+                        .iter()
+                        .map(|(id, text)| (id.as_str(), text.as_str()))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Step::User => ChatMessage::text(ChatRole::User, "a steer"),
+            Step::Answer => ChatMessage::text(ChatRole::Assistant, "an answer"),
+        }
+    }
+
+    /// The result of each call by a plain walk: for each result, look back
+    /// to the last assistant message, and take its first call with the id
+    /// and no result.
+    fn reference(steps: &[Step]) -> Vec<Option<String>> {
+        let mut calls: Vec<(usize, u8, Option<String>)> = Vec::new();
+        for (at, step) in steps.iter().enumerate() {
+            match step {
+                Step::Calls(ids) => calls.extend(ids.iter().map(|id| (at, *id, None))),
+                Step::Results(ids) => {
+                    let last = steps[..at]
+                        .iter()
+                        .rposition(|step| matches!(step, Step::Calls(_) | Step::Answer));
+                    for (slot, id) in ids.iter().enumerate() {
+                        let open = calls.iter_mut().find(|(from, call, result)| {
+                            Some(*from) == last && call == id && result.is_none()
+                        });
+                        if let Some(open) = open {
+                            open.2 = Some(format!("{at}.{slot}"));
+                        }
+                    }
+                }
+                Step::User | Step::Answer => {}
+            }
+        }
+        calls.into_iter().map(|(_, _, result)| result).collect()
     }
 
     proptest! {
         #[test]
-        fn each_call_gets_the_result_of_its_own_place(rounds in rounds()) {
-            let mut window = Vec::new();
-            let mut want = Vec::new();
-            for (round, ids) in rounds.iter().enumerate() {
-                let ids: Vec<String> = ids.iter().map(|id| format!("call_{id}")).collect();
-                let names: Vec<&str> = ids.iter().map(String::as_str).collect();
-                window.push(calls(&names));
-                let texts: Vec<String> =
-                    (0..ids.len()).map(|slot| format!("{round}.{slot}")).collect();
-                let answered: Vec<(&str, &str)> = names
-                    .iter()
-                    .copied()
-                    .zip(texts.iter().map(String::as_str))
-                    .collect();
-                window.push(results(&answered));
-                want.extend(texts);
-            }
+        fn pairs_match_a_plain_walk(steps in prop::collection::vec(step(), 0..12)) {
+            let window: Vec<ChatMessage> =
+                steps.iter().enumerate().map(|(at, step)| message(step, at)).collect();
             let pairs = Pairs::of(&window);
-            let got: Vec<Option<&str>> = answers(&pairs);
-            let want: Vec<Option<&str>> = want.iter().map(|text| Some(text.as_str())).collect();
-            prop_assert_eq!(got, want);
+            let got: Vec<Option<String>> = answers(&pairs)
+                .into_iter()
+                .map(|result| result.map(str::to_owned))
+                .collect();
+            prop_assert_eq!(got, reference(&steps));
+            // `answered` agrees with `calls`.
+            for (at, message) in window.iter().enumerate() {
+                for slot in 0..message.content.len() {
+                    if let Some(call) = pairs.answered((at, slot)) {
+                        let ContentPart::ToolResult { content, tool_call_id } =
+                            &message.content[slot]
+                        else {
+                            panic!("only a result answers a call");
+                        };
+                        prop_assert_eq!(call.result, Some(content.as_str()));
+                        prop_assert_eq!(call.id, tool_call_id.as_str());
+                    }
+                }
+            }
         }
     }
 }

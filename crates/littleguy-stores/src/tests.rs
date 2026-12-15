@@ -464,6 +464,33 @@ mod approvals {
     }
 
     #[test]
+    fn a_wait_of_a_later_op_with_the_same_signal_claims_its_own_record() {
+        // Each op starts its rounds at 0. A provider that uses one call
+        // id again gives the wait of a later op the same signal name.
+        let stores = store();
+        let signal = "tool_approval:0:0:call_0";
+        let old = stores
+            .record_approval("call_0", "run_code", &json!({"code": "old"}), "ask")
+            .unwrap();
+        stores
+            .claim_approval(signal, "call_0", None)
+            .unwrap()
+            .unwrap();
+        stores.close_approval(old).unwrap();
+        let new = stores
+            .record_approval("call_0", "run_code", &json!({"code": "new"}), "ask")
+            .unwrap();
+        let claim = stores
+            .claim_approval(signal, "call_0", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.record.id, new);
+        assert!(claim.fresh);
+        assert_eq!(claim.record.arguments["code"], "new");
+        assert_eq!(stores.open_approvals().unwrap(), vec![claim.record]);
+    }
+
+    #[test]
     fn old_closed_records_are_dropped() {
         let stores = store();
         let first = stores

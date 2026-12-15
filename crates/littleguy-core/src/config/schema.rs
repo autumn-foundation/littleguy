@@ -36,7 +36,7 @@ pub(super) fn tool_effect(_: &mut SchemaGenerator) -> Schema {
         .iter()
         .map(|effect| effect.as_str())
         .collect();
-    json_schema!({ "type": ["string", "null"], "enum": names })
+    json_schema!({ "type": "string", "enum": names })
 }
 
 /// A default value: the key path from the root, and its value.
@@ -109,7 +109,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["flow", "recheck"], json!(FlowRecheck::default())),
         (
             &["mcp", "server", "effect"],
-            json!(ToolEffect::External.as_str()),
+            json!(super::external_effect().as_str()),
         ),
         (
             &["mcp", "server", "timeout_secs"],

@@ -3741,12 +3741,22 @@ struct RawMcpServer {
     #[serde(default)]
     labels: Vec<String>,
     /// What each tool of the server can change.
+    #[serde(default = "external_effect")]
     #[schemars(schema_with = "schema::tool_effect")]
-    effect: Option<ToolEffect>,
+    effect: ToolEffect,
     /// The tools to keep, by their MCP names. When unset, it keeps every tool.
     tools: Option<Vec<String>>,
     /// How long one call may take, in seconds.
     timeout_secs: Option<u64>,
+}
+
+/// The effect of an MCP server with no `effect` key.
+///
+/// Do not make the field an `Option`. `schema_with` hides an `Option`
+/// from schemars, so the schema then requires the key (issue 170). The
+/// serde default keeps the key optional in the schema.
+const fn external_effect() -> ToolEffect {
+    ToolEffect::External
 }
 
 /// Whether `url` may carry a bearer token: https, or http to this machine.
@@ -3844,7 +3854,7 @@ fn mcp_server(raw: RawMcpServer) -> Result<McpServer, ConfigError> {
         id: raw.id,
         transport,
         labels: raw.labels,
-        effect: raw.effect.unwrap_or(ToolEffect::External),
+        effect: raw.effect,
         tools: raw.tools,
         timeout_secs,
     })

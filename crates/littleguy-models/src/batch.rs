@@ -571,6 +571,7 @@ impl BatchModel {
         let call = self
             .live
             .call(reqwest::Method::POST, &self.live.url("batches"))
+            .map_err(|e| Refusal::passing(format!("the batch did not go out: {e}")))?
             .json(&batch);
         let response = self
             .live
@@ -630,7 +631,7 @@ impl BatchModel {
 
     /// The JSON at `url`.
     async fn get(&self, url: &str) -> Result<Value, AgentError> {
-        let call = self.live.call(reqwest::Method::GET, url);
+        let call = self.live.call(reqwest::Method::GET, url)?;
         let response = self
             .live
             .dispatch(call, true)

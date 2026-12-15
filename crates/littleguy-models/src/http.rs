@@ -12,8 +12,13 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// A client with the connect timeout.
-pub fn client() -> reqwest::Client {
-    builder().build().unwrap_or_default()
+///
+/// # Errors
+///
+/// A `Config` error when the client does not build, on the roots of the
+/// system or on the bundled roots.
+pub fn client() -> Result<reqwest::Client, AgentError> {
+    build(|builder| builder)
 }
 
 /// The builder of each model client: the connect timeout, on the
@@ -25,6 +30,27 @@ fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
 }
 
+/// Builds the client that `shape` makes of [`builder`]. A machine with no
+/// CA bundle gets the bundled roots (issue #378), never a panic.
+fn build(
+    shape: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, AgentError> {
+    littleguy_core::tls::with_roots(|tls| {
+        let builder = shape(builder());
+        match tls {
+            Some(config) => builder.tls_backend_preconfigured(config),
+            None => builder,
+        }
+        .build()
+    })
+    .map_err(|error| {
+        AgentError::new(
+            ErrorKind::Config,
+            format!("the HTTP client did not start: {error}"),
+        )
+    })
+}
+
 /// The two clients of a model: one that keeps its connections, and one
 /// that opens a fresh connection for each request.
 ///
@@ -34,13 +60,16 @@ fn builder() -> reqwest::ClientBuilder {
 /// fresh client, when the call is repeatable (ADR
 /// `a-broken-call-sends-again`). The kernel `littleguy_core::resend`
 /// decides.
+///
+/// A client that did not build keeps its error. Each request then returns
+/// it, so a model with no HTTP client fails its calls and never panics.
 #[derive(Debug, Clone)]
 pub struct Http {
     /// The client of each first send. It keeps its connections.
-    pooled: reqwest::Client,
+    pooled: Result<reqwest::Client, AgentError>,
     /// The client of a resend. It keeps no idle connection, so each request
     /// opens a new one.
-    fresh: reqwest::Client,
+    fresh: Result<reqwest::Client, AgentError>,
 }
 
 impl Default for Http {
@@ -55,20 +84,33 @@ impl Http {
     pub fn new() -> Self {
         Self {
             pooled: client(),
-            fresh: builder()
-                .pool_max_idle_per_host(0)
-                .build()
-                .unwrap_or_default(),
+            fresh: build(|builder| builder.pool_max_idle_per_host(0)),
         }
     }
 
     /// A request on the pooled client.
-    pub fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
-        self.pooled.request(method, url)
+    ///
+    /// # Errors
+    ///
+    /// The `Config` error of a client that did not build.
+    pub fn request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, AgentError> {
+        Ok(self
+            .pooled
+            .as_ref()
+            .map_err(Clone::clone)?
+            .request(method, url))
     }
 
     /// A `POST` on the pooled client.
-    pub fn post(&self, url: &str) -> reqwest::RequestBuilder {
+    ///
+    /// # Errors
+    ///
+    /// The `Config` error of a client that did not build.
+    pub fn post(&self, url: &str) -> Result<reqwest::RequestBuilder, AgentError> {
         self.request(reqwest::Method::POST, url)
     }
 
@@ -84,10 +126,12 @@ impl Http {
         request: reqwest::RequestBuilder,
         repeatable: bool,
     ) -> reqwest::Result<reqwest::Response> {
-        let request = request.build()?;
+        // The request carries the pooled client that made it.
+        let (pooled, request) = request.build_split();
+        let request = request?;
         // A streamed body cannot be copied. Every model body is JSON.
         let spare = request.try_clone();
-        let error = match self.pooled.execute(request).await {
+        let error = match pooled.execute(request).await {
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
@@ -100,7 +144,11 @@ impl Http {
                     %error,
                     "a call broke before any answer; it goes once more on a fresh connection"
                 );
-                self.fresh.execute(spare).await
+                match &self.fresh {
+                    Ok(fresh) => fresh.execute(spare).await,
+                    // The fresh client did not build: the first error stands.
+                    Err(_) => Err(error),
+                }
             }
             _ => Err(error),
         }
@@ -291,7 +339,10 @@ mod resend {
         let (url, count) = server(1).await;
         let http = Http::new();
         let response = http
-            .send(http.post(&url).json(&serde_json::json!({"a": 1})), true)
+            .send(
+                http.post(&url).unwrap().json(&serde_json::json!({"a": 1})),
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);
@@ -303,7 +354,10 @@ mod resend {
         let (url, count) = server(1).await;
         let http = Http::new();
         let error = http
-            .send(http.post(&url).json(&serde_json::json!({"a": 1})), false)
+            .send(
+                http.post(&url).unwrap().json(&serde_json::json!({"a": 1})),
+                false,
+            )
             .await
             .unwrap_err();
         assert!(error.is_request(), "{error}");
@@ -315,7 +369,7 @@ mod resend {
         let (url, count) = server(5).await;
         let http = Http::new();
         let error = http
-            .send(http.request(reqwest::Method::GET, &url), true)
+            .send(http.request(reqwest::Method::GET, &url).unwrap(), true)
             .await
             .unwrap_err();
         assert!(error.is_request(), "{error}");
@@ -327,7 +381,7 @@ mod resend {
         let (url, count) = server(0).await;
         let http = Http::default();
         let response = http
-            .send(http.request(reqwest::Method::GET, &url), true)
+            .send(http.request(reqwest::Method::GET, &url).unwrap(), true)
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);

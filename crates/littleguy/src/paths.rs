@@ -169,6 +169,19 @@ pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// `folder` as an absolute path, from the working folder. An empty folder,
+/// the parent of `lg.toml`, is the working folder. So a relative config
+/// folder never joins twice (ADR `folders-the-config-names`).
+#[must_use]
+pub fn absolute_folder(folder: &Path) -> PathBuf {
+    let absolute = if folder.as_os_str().is_empty() {
+        std::env::current_dir()
+    } else {
+        std::path::absolute(folder)
+    };
+    absolute.unwrap_or_else(|_| folder.to_path_buf())
+}
+
 /// Renames the SQLite file at `old` to `name` in the same folder, and
 /// returns the new path. When a file has the name `name`, it takes the
 /// first free name of `name.2`, `name.3` and so on. So it never replaces a
@@ -213,6 +226,14 @@ fn companion(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_folder_becomes_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(absolute_folder(Path::new("")), cwd);
+        assert_eq!(absolute_folder(Path::new("conf")), cwd.join("conf"));
+        assert_eq!(absolute_folder(Path::new("/etc/lg")), Path::new("/etc/lg"));
+    }
 
     #[test]
     fn retire_never_replaces_a_file() {

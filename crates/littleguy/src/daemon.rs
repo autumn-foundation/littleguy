@@ -1430,6 +1430,7 @@ impl Daemon {
             camel: extras.camel,
             #[cfg(feature = "patches")]
             patches: None,
+            home: None,
             #[cfg(feature = "projects")]
             projects_base: None,
             #[cfg(feature = "projects")]
@@ -1457,7 +1458,6 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
-            #[cfg(feature = "disk")]
             folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
@@ -1969,7 +1969,8 @@ impl Daemon {
             | Request::VetKept { .. }
             | Request::Metaskill
             | Request::SetMetaskill { .. }
-            | Request::DecideMetaskillEdit { .. }) => Box::pin(self.skills_request(request)).await,
+            | Request::DecideMetaskillEdit { .. }
+            | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -6801,7 +6802,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
             ),
         )
     }
@@ -6849,6 +6850,7 @@ mod tests {
                         variant_of: "",
                         proposed_name: "",
                         merge_of: "",
+                        scope: "",
                     },
                     1,
                 )
@@ -6884,7 +6886,7 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
     }
@@ -10145,7 +10147,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -10403,7 +10405,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
                 ),
             )
         };
@@ -10662,7 +10664,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -10744,7 +10746,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;
@@ -10847,7 +10849,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
                 ),
             )
             .await;

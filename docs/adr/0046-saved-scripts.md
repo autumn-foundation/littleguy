@@ -115,7 +115,7 @@ The owner settled three questions on 2026-11-23:
   `walk-repo.py`. It records the SHA-256 of those bytes in `memory.db`.
   An older file of the name moves to `<dir>/.retired/` first. Nothing is
   deleted. `dir` is `[scripts] dir`, or `scripts/` next to the config
-  file, as for skills.
+  file, as for skills (ADR `folders-the-config-names`).
 - **Retire** removes the row, so `run_script` refuses the name, and moves
   the file to `.retired/`.
 

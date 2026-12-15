@@ -818,6 +818,7 @@ impl Step<'_> {
             // Only the base trials on the train side feed the diagnosis.
             trajectory: arm == BASE && side == Side::Train,
             task_skill: false,
+            shelf: false,
         };
         let result = self.trials.run(spec).await;
         if result.stale {

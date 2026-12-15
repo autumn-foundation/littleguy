@@ -74,7 +74,7 @@ daemon. The daemon then ran the config of another process, not its own.
 - The file is private (mode 0600).
 - The config folder does not move. For `LG_CONFIG_TOML`, it is still the
   data folder: `skills/`, `scripts/`, a relative `[projects] dir` and the
-  relative paths of `[disk]` start there.
+  relative paths of `[disk]` start there, at start and at each reload.
 - Upgrade: with a custom `--db`, the old `<data home>/littleguy/lg.env.toml`
   stays, and nothing reads it. Remove it. Edit the file beside the
   database.

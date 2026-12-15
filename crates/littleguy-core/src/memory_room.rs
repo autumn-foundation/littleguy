@@ -4,7 +4,8 @@
 //! A block needs room when it holds [`FULL_PERCENT`] of its size or more,
 //! or more than [`CONTEXT_SHARE_PERCENT`] of the context of the model. An
 //! empty block never needs room. A refused fact also asks for room, and
-//! the caller checks that.
+//! the caller checks that. A block also needs room when it holds more than
+//! a smaller size that the owner set ([`owner_limit`]).
 //!
 //! `formal/verus/src/memory_room.rs` proves each function. Each body
 //! between the mirror markers matches the proof. `verus_mirror` fails when
@@ -85,6 +86,36 @@ pub const fn room_target(limit: u64, context: u64) -> u64 {
     // mirror-end room_target
 }
 
+/// The size that a clean-up works against: the owner size `configured`
+/// when it is smaller than the stored size `stored`. `configured` is 0 when
+/// the config names no size for the block.
+///
+/// A resize never makes a block smaller than its entries, so no entry is
+/// lost. So a smaller owner size waits in the config until a clean-up
+/// makes room.
+#[must_use]
+pub const fn owner_limit(stored: u64, configured: u64) -> u64 {
+    // mirror-begin owner_limit
+    if configured > 0 && configured < stored {
+        configured
+    } else {
+        stored
+    }
+    // mirror-end owner_limit
+}
+
+/// The most characters that a block holds after a clean-up.
+///
+/// The clean-up works against the owner limit of `stored` and `configured`
+/// (see [`owner_limit`]). `context` is the context of the model in
+/// characters, or 0 when it is not known.
+#[must_use]
+pub const fn owner_target(stored: u64, configured: u64, context: u64) -> u64 {
+    // mirror-begin owner_target
+    room_target(owner_limit(stored, configured), context)
+    // mirror-end owner_target
+}
+
 /// The context window of the model `name`, in tokens, when lg knows it.
 /// A vendor prefix, such as `anthropic/` of OpenRouter, does not count.
 #[must_use]
@@ -157,6 +188,17 @@ mod tests {
     }
 
     #[test]
+    fn the_owner_size_binds_when_it_is_smaller() {
+        assert_eq!(owner_limit(156, 100), 100, "the owner set a smaller size");
+        assert_eq!(owner_limit(200, 300), 200, "the store resizes on a reload");
+        assert_eq!(owner_limit(200, 0), 200, "no size known");
+        assert_eq!(owner_limit(100, 100), 100, "the same size");
+        assert_eq!(owner_target(156, 100, 0), 70);
+        assert_eq!(owner_target(156, 0, 0), 109, "no size known");
+        assert_eq!(owner_target(156, 100, 500), 35, "the context binds");
+    }
+
+    #[test]
     fn the_window_comes_from_the_model_id() {
         assert_eq!(window_tokens("claude-sonnet-4-5"), Some(200_000));
         assert_eq!(
@@ -186,6 +228,18 @@ mod tests {
         #[test]
         fn the_target_never_passes_the_size(limit: u64) {
             prop_assert!(target_chars(limit) <= limit);
+        }
+
+        #[test]
+        fn a_clean_up_never_aims_past_the_owner_size(
+            stored: u64,
+            configured in 1u64..,
+            context: u64,
+        ) {
+            let limit = owner_limit(stored, configured);
+            prop_assert!(limit <= stored && limit <= configured);
+            prop_assert!(owner_target(stored, configured, context) <= configured);
+            prop_assert_eq!(owner_limit(stored, 0), stored);
         }
 
         #[test]

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-08.
+Accepted, 2026-12-08. Amended 2026-12-15: the size of the owner binds.
 
 ## Context
 
@@ -40,12 +40,15 @@ Some facts bind the design:
   profile heartbeat sets the flag when the clean-up is on, so the engine
   keeps it. Each other arm sets the flag only with `[compaction]`, as
   before. The prompt names each block that needs room, its size, and
-  why. It tells the assistant to merge duplicates, shorten long entries
-  to one line, and move detail into a note. It asks for 70% of the size
+  why. It tells the assistant to shorten long entries to one line, merge
+  duplicates, and move detail into a note. A short entry frees room, so
+  a merge then fits. When the block refuses the merged text, the
+  assistant removes the other entries first. It asks for 70% of the size
   at most, and 70% of a tenth of a known context at most.
 - **A block needs room** when one of these is true:
   - a pass refused a fact because the block is full;
   - the block holds 90% of its size or more;
+  - the block holds more than the size that the owner set;
   - the block holds more than a tenth of the context of the model. The
     context is the request cap (`max_request_bytes`, 2 MiB by default).
     When `[model] name` names a model with a known window, the context
@@ -53,18 +56,29 @@ Some facts bind the design:
 
   An empty block never needs room. `formal/verus/src/memory_room.rs`
   proves the rule.
+- **The size of the owner binds.** A resize never removes an entry. So
+  when the owner makes a block smaller, the store keeps the block at the
+  characters that its entries use. The clean-up uses the size of the
+  owner when it is smaller than the stored size (`owner_limit`). It aims
+  for 70% of that size (`owner_target`). When a clean-up frees room, the
+  next look shrinks the block toward the size of the owner, never below
+  its entries. The look waits for the resize, also on AletheiaDB. It
+  writes the sizes only when a block can shrink. A reload writes them
+  too. A failed resize only logs, and the next look tries again. With
+  `cleanup = false`, a smaller block shrinks only at a reload.
 - **Detail moves into a note**, not into a workspace file. A read-only
   run may write a note, so the clean-up needs no attended step. A note
   keeps no flow labels, so the prompt asks for no move when an entry of
   the block has labels. Then the assistant only merges and shortens.
 - **A clean-up runs once for each state.** The daemon looks once a
   minute, as for a reflection. The key is a digest of the entries of the
-  blocks and of the passes that refused a fact. Once the tick ran,
-  `memory.db` keeps the key in `sent_reports`, so a restart never cleans
-  up twice. A restart before the tick plans the clean-up again. The
-  daemon also keeps the key of the same blocks with no refused pass. So
-  a clean-up that frees no room runs again only after the next refused
-  pass.
+  blocks, of the sizes that the owner set, and of the passes that
+  refused a fact. So a new size from the owner is a new state. A later
+  resize of the store is not. Once the tick ran, `memory.db` keeps the
+  key in `sent_reports`, so a restart never cleans up twice. A restart
+  before the tick plans the clean-up again. The daemon also keeps the
+  key of the same blocks with no refused pass. So a clean-up that frees
+  no room runs again only after the next refused pass.
 - **A clean-up waits for a planned reflection.** When a pass is new,
   the reflection and the clean-up share one tick and one prompt. A
   clean-up that waits for its tick stays in the plan of a new pass and
@@ -102,6 +116,7 @@ sequenceDiagram
   D->>A: plan one clean-up tick
   A->>S: replace and remove entries
   S->>L: record each entry that leaves
+  D->>S: resize the blocks to the sizes of the owner
   P->>S: the next pass adds the fact
 ```
 
@@ -128,3 +143,7 @@ sequenceDiagram
   pass can overlap.
 - The table grows with each edit that takes out an entry. The page
   shows the newest 200.
+- The key holds the sizes from 2026-12-15. A block that needs room, and
+  that had a clean-up before, gets one more clean-up after the upgrade.
+  Each new size from the owner also gets one, while the block needs
+  room.

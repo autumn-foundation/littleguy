@@ -261,8 +261,12 @@ impl Scripts {
             return Err(format!("`{}` is not a script name", draft.name));
         }
         let file = self.file_name(&draft.name, &draft.runtime);
+        let current = self.current(&draft.name)?;
         let fail = |error: std::io::Error| folder_failure(&dir, &error);
         std::fs::create_dir_all(&dir).map_err(fail)?;
+        if current.as_ref().is_some_and(|script| script.file == file) {
+            retire_file_copy(&dir, &file).map_err(fail)?;
+        }
         let path = dir.join(&file);
         let staged = dir.join(format!(".{file}.new"));
         std::fs::write(&staged, draft.code.as_bytes()).map_err(fail)?;
@@ -408,6 +412,9 @@ impl Scripts {
         let file = self.file_name(name, runtime);
         let fail = |error: std::io::Error| folder_failure(&dir, &error);
         std::fs::create_dir_all(&dir).map_err(fail)?;
+        if current.as_ref().is_some_and(|script| script.file == file) {
+            retire_file_copy(&dir, &file).map_err(fail)?;
+        }
         let path = dir.join(&file);
         let staged = dir.join(format!(".{file}.new"));
         std::fs::write(&staged, script.code.as_bytes()).map_err(fail)?;
@@ -678,6 +685,24 @@ fn retire_files(dir: &Path, name: &str, keep: Option<&str>) -> std::io::Result<(
         std::fs::rename(entry.path(), target)?;
     }
     Ok(())
+}
+
+/// Copies `file` in `dir` to the retired folder, with a time in its name.
+fn retire_file_copy(dir: &Path, file: &str) -> std::io::Result<()> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let retired = dir.join(RETIRED);
+    std::fs::create_dir_all(&retired)?;
+    let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%S%3f").to_string();
+    let base = format!("{stamp}-{file}");
+    let target = std::iter::once(base.clone())
+        .chain((2..=u32::MAX).map(|n| format!("{n}-{base}")))
+        .map(|name| retired.join(name))
+        .find(|target| !target.exists())
+        .unwrap_or_else(|| retired.join(base));
+    std::fs::copy(path, target).map(|_| ())
 }
 
 /// The text field `field` of `input`.

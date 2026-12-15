@@ -154,6 +154,26 @@ impl SqliteStores {
         })?
     }
 
+    /// Keeps `at_ms` as the time that a person last wrote. A chain of
+    /// wakes counts from there, also after a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn mark_person(&self, at_ms: i64) -> Result<(), AgentError> {
+        let _ = at_ms;
+        Ok(())
+    }
+
+    /// The time that a person last wrote, or `None` before the first mark.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn person_mark(&self) -> Result<Option<i64>, AgentError> {
+        Ok(None)
+    }
+
     /// Cancels the pending wake `id`. Returns whether it was pending.
     ///
     /// # Errors
@@ -305,5 +325,52 @@ mod tests {
         refused(stores.add_wake("more", 99 * MINUTE, "x", 50, 0));
         // A message from a person starts a new chain.
         stores.add_wake("more", 99 * MINUTE, "x", 50, 40).unwrap();
+    }
+    #[test]
+    fn a_cancelled_wake_is_not_in_the_chain() {
+        // #132: a cancelled wake never runs, so it uses no slot.
+        let stores = stores();
+        for n in 0..MAX_CHAIN {
+            stores
+                .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n + 1, 0)
+                .unwrap();
+        }
+        refused(stores.add_wake("more", 99 * MINUTE, "x", 50, 0));
+        assert!(stores.cancel_wake(1).unwrap());
+        stores.add_wake("more", 99 * MINUTE, "x", 50, 0).unwrap();
+    }
+
+    #[test]
+    fn the_chain_refusal_says_what_starts_a_new_chain() {
+        // #132: the model can tell the owner what to do.
+        let stores = stores();
+        for n in 0..MAX_CHAIN {
+            stores
+                .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n + 1, 0)
+                .unwrap();
+        }
+        let error = stores
+            .add_wake("more", 99 * MINUTE, "x", 50, 0)
+            .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("The next message of the owner starts a new chain"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_person_mark_survives_a_restart() {
+        // #131: the mark is in the file, not only in the daemon.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(stores.person_mark().unwrap(), None);
+        stores.mark_person(5 * MINUTE).unwrap();
+        stores.mark_person(7 * MINUTE).unwrap();
+        drop(stores);
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(stores.person_mark().unwrap(), Some(7 * MINUTE));
     }
 }

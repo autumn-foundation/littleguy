@@ -404,11 +404,19 @@ async fn a_reply_route_is_no_person() {
         before,
         "a route does not start a new chain of wakes"
     );
+    let stores = daemon.kit.stores().unwrap();
+    let stored = stores.person_mark().unwrap();
+    assert!(stored <= Some(before), "a route stores no mark");
     daemon.handle_request(UID, request("m-1", "hello")).await;
     assert_ne!(
         daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst),
         before,
         "the owner does"
+    );
+    assert_eq!(
+        stores.person_mark().unwrap(),
+        Some(daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst)),
+        "the owner mark is in the store"
     );
 }
 

@@ -3,8 +3,8 @@
 ## Status
 
 Accepted, 2026-12-04. It builds M5.12. Amended 2026-12-15: only `lg serve`
-writes the file, beside its database (issue #163). Amended 2026-12-15: an
-empty variable of a flag counts as unset (issue #164).
+writes the file, beside its database (issue #163). Amended again
+2026-12-15: an empty variable of a flag counts as unset (issue #164).
 
 ## Context
 
@@ -82,14 +82,24 @@ daemon. The daemon then ran the config of another process, not its own.
 
 ## Amendment: an empty variable of a flag counts as unset (issue #164)
 
-clap read `LG_DB=` as the value "". So a path failed with "a value is
-required", and a model name or a URL got the value "". This was not
-true to the rule "an empty variable counts as unset".
+clap read `LG_DB=` as the value "". A path failed with "a value is
+required". A choice such as `LG_MODEL` failed as an invalid value. A
+model name or a URL got "". This broke the rule of the decision: an
+empty variable counts as unset.
 
-- Before it reads the command line, `lg` removes the variable of each
-  flag when the variable is set and empty. So `LG_DB=` is the same as no
-  `LG_DB`. This is true for each flag that reads a variable, also for a
-  new flag.
-- Only "" is empty. A value of spaces stays a value.
-- `LG_MODEL=` starts the default model, `offline`.
+- Before it parses the command line, `lg` ignores the variable of a flag
+  when that variable is set and empty. So `LG_DB=` is the same as no
+  `LG_DB`. The process environment does not change.
+- This is true for each flag with a variable. A new flag gets the rule
+  with no edit.
+- For a flag, only "" is empty. A value of spaces stays a value, and
+  clap checks it. `LG_CONFIG_TOML` and the key variables also count a
+  value of only spaces as unset.
+- `LG_MODEL=` gives the default model, `offline`.
+- A key route is the exception. `LG_BASE_URL` and `LG_CLAUDE_ENDPOINT`
+  tell where a model key goes. An empty one stops the start. A default
+  host would get the key variable, and zerg puts its relay token there.
+- The start log names the database, the socket and the model. So a
+  default that a template did not want is easy to see.
+- While a variable is empty, `--help` does not name it for its flag.
 - A flag on the command line still wins over its variable.

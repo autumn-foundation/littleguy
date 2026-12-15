@@ -233,7 +233,11 @@ and symbolic links resolve. The kernel `is_tree_path` of
 `littleguy-core::patch_path` checks the path that the model gives: it is
 relative, and no segment is empty, `.`, `..` or `.git`. It is the patch
 path rule without the `.github` rule. Verus proves it, with a
-`verus_mirror` block.
+`verus_mirror` block. A path can also be a `file:` URI (RFC 8089). On a
+Windows folder, `file:///C:/p/a.rs` reads as `C:/p/a.rs`. There the
+daemon also refuses a name that Windows reads as another file: a
+drive, a stream (`a.rs:x`), a short name (`GIT~1`), a device (`CON`) or
+a last `.` or space. The kernel does not check these names.
 
 The files on a Sprite (`[projects]`) and the files of the editor are not
 the same. In an editor op, the project tools still act on the clone on

@@ -104,6 +104,136 @@ fn a_path_reads_relative_to_the_folder() {
     );
 }
 
+/// Issue 390: a Windows editor sends `file:///C:/...` URIs (RFC 8089).
+#[test]
+fn a_windows_file_uri_reads_relative_to_the_folder() {
+    let cwd = "C:\\Users\\m\\p";
+    for uri in [
+        "file:///C:/Users/m/p/src/a.rs",
+        "file://localhost/C:/Users/m/p/src/a.rs",
+        "file://LOCALHOST/C:/Users/m/p/src/a.rs",
+        "file:///c:/Users/m/p/src/a.rs",
+        "file:///c%3A/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/p/src/a.rs#L12",
+        "file:///C:/Users/m/p/src/a.rs?x=1",
+        "FILE:///C:/Users/m/p/src/a.rs",
+        "file:/C:/Users/m/p/src/a.rs",
+        "file://C:/Users/m/p/src/a.rs",
+        "file:C:/Users/m/p/src/a.rs",
+        "file:///C|/Users/m/p/src/a.rs",
+        "c:\\Users\\m\\p\\src\\a.rs",
+    ] {
+        assert_eq!(relative(cwd, uri).as_deref(), Ok("src/a.rs"), "{uri}");
+    }
+    for (cwd, uri) in [
+        ("C:/Users/m/p", "file:///C:/Users/m/p/src/a.rs"),
+        ("c:\\Users\\m\\p", "file:///C:/Users/m/p/src/a.rs"),
+        ("C:\\Users\\m\\p\\", "file:///C:/Users/m/p/src/a.rs"),
+        ("C:\\", "file:///C:/src/a.rs"),
+        ("\\\\?\\C:\\Users\\m\\p", "file:///C:/Users/m/p/src/a.rs"),
+        ("\\\\srv\\share\\p", "file://srv/share/p/src/a.rs"),
+        ("\\\\srv\\share\\p", "file:////srv/share/p/src/a.rs"),
+        ("\\\\?\\UNC\\srv\\share\\p", "file://srv/share/p/src/a.rs"),
+    ] {
+        assert_eq!(relative(cwd, uri).as_deref(), Ok("src/a.rs"), "{cwd} {uri}");
+    }
+    assert_eq!(
+        relative(cwd, "file:///C:/Users/m/p/50%off.md").as_deref(),
+        Ok("50%off.md"),
+        "a `%` with no two hex digits stays a `%`"
+    );
+    for bad in [
+        "file:///D:/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/px/a.rs",
+        "file:///C:/Windows/win.ini",
+        "file:///C:/Users/m/p/src/%2E%2E/%2E%2E/a.rs",
+        "file:///C:/Users/m/p/src/%FF.rs",
+        "file://srv/share/p/src/a.rs",
+        "file:///",
+        "file://localhost",
+        "D:\\Users\\m\\p\\src\\a.rs",
+        "D:/a.rs",
+        "src/a.rs:stream",
+        ".git./hooks/pre-commit",
+        ".git /config",
+        "GIT~1/config",
+        "src/a.",
+        "src/CON",
+        "nul.txt",
+        "src/com1.rs",
+        "LPT9",
+    ] {
+        let error = relative(cwd, bad).unwrap_err();
+        assert!(error.contains("not a file inside"), "{bad:?}: {error}");
+        assert!(error.contains(bad), "the error quotes the input: {error}");
+    }
+}
+
+/// A file URI on a Unix folder keeps the meaning that RFC 8089 gives it.
+#[test]
+fn a_file_uri_on_unix_keeps_its_meaning() {
+    for (uri, rest) in [
+        ("file://localhost/w/src/a.rs", "src/a.rs"),
+        ("file:///w/my%20file.rs", "my file.rs"),
+        ("file:///w/a.rs#L3", "a.rs"),
+        ("file:///w/50%off.md", "50%off.md"),
+        ("a:b.rs", "a:b.rs"),
+        ("GIT~1/con.", "GIT~1/con."),
+    ] {
+        assert_eq!(relative("/w", uri).as_deref(), Ok(rest), "{uri}");
+    }
+    for bad in [
+        "file:///C:/w/a.rs",
+        "file://host/w/a.rs",
+        "file://host/a.rs",
+        "file:///w/%2E%2E/a.rs",
+        "file:///w/.git%2Fconfig",
+    ] {
+        assert!(relative("/w", bad).is_err(), "{bad:?}");
+    }
+}
+
+/// True when Windows reads `name` as the file of that name.
+fn plain_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|last: char| last.is_ascii_digit()));
+    let short = (0..10).any(|digit| name.contains(&format!("~{digit}")));
+    !device && !short && !name.contains(':') && !name.ends_with(['.', ' '])
+}
+
+proptest::proptest! {
+    /// On a Windows folder, each answer is a plain Windows name: no drive,
+    /// no stream, no short name, no device and no last `.` or space.
+    #[test]
+    fn a_windows_answer_has_only_plain_names(
+        path in "([a-zA-Z0-9 .:~]{1,5}/){0,2}[a-zA-Z0-9 .:~]{1,5}",
+    ) {
+        let uri = format!("file:///C:/Users/m/p/{path}");
+        if let Ok(rest) = relative("C:\\Users\\m\\p", &uri) {
+            proptest::prop_assert!(rest.split('/').all(plain_windows_name), "{rest}");
+        }
+    }
+
+    /// A file URI with each byte escaped gives its path back.
+    #[test]
+    fn an_escaped_windows_file_uri_round_trips(
+        rest in "x[a-z0-9 #?%é_-]{0,5}[a-z0-9](/x[a-z0-9 #?%é_-]{0,5}[a-z0-9]){0,2}",
+        drive in "[a-zA-Z]",
+    ) {
+        let cwd = format!("{}:\\Users\\m\\p", drive.to_ascii_uppercase());
+        let escaped: String = rest
+            .bytes()
+            .map(|byte| if byte == b'/' { String::from("/") } else { format!("%{byte:02X}") })
+            .collect();
+        let uri = format!("file:///{drive}:/Users/m/p/{escaped}");
+        proptest::prop_assert_eq!(relative(&cwd, &uri), Ok(rest));
+    }
+}
+
 #[test]
 fn the_tools_read_and_write_with_outside_text() {
     let live = Arc::new(Live::default());

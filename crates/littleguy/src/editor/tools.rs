@@ -68,39 +68,169 @@ fn refuse(message: impl Into<String>) -> AgentError {
 
 /// The path of `path` inside the folder `cwd`, as the kernel takes it.
 ///
-/// A `file://` URL and a path under `cwd` lose their prefix, so a link that
-/// the editor put in the prompt works. On a folder with `\`, such as one on
-/// Windows, each `\` of the path reads as `/`.
+/// A path under `cwd` loses that prefix. The function also accepts a
+/// `file:` URI (RFC 8089), such as a link that the editor puts in the
+/// prompt.
+///
+/// A folder with `\` or a drive letter, such as `C:\p`, is a Windows
+/// folder. On a Windows folder:
+///
+/// - Each `\` reads as `/`, and `\\?\C:\p` reads as `C:\p`.
+/// - A drive letter matches in upper or lower case.
+/// - `file:///C:/p` reads as `C:/p`.
+/// - Each segment of the answer must be a plain Windows name
+///   ([`plain_windows_name`]).
 ///
 /// # Errors
 ///
 /// Returns why the path is not inside the folder.
 pub fn relative(cwd: &str, path: &str) -> Result<String, String> {
-    let windows = cwd.contains('\\');
+    let windows = cwd.contains('\\') || has_drive(cwd);
+    let refusal = || {
+        format!(
+            "`{path}` is not a file inside the folder of the editor ({cwd}). Give a path \
+             relative to that folder, with no `..` and no `.git`"
+        )
+    };
+    let uri = path
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .and_then(|_| path.get(5..))
+        .filter(|uri| uri.starts_with('/') || (windows && drive_path(uri).is_some()));
+    let full = match uri {
+        Some(uri) => uri_path(uri, windows).ok_or_else(refusal)?,
+        None => path.to_owned(),
+    };
     let fold = |text: &str| {
         if windows {
-            text.replace('\\', "/")
+            let mut text = text.replace('\\', "/");
+            if has_drive(&text) {
+                text[..1].make_ascii_uppercase();
+            }
+            text
         } else {
             text.to_owned()
         }
     };
-    let raw = path.strip_prefix("file://").unwrap_or(path);
-    let path = fold(raw);
-    let root = fold(cwd);
+    let full = fold(&full);
+    let root = match cwd.strip_prefix(r"\\?\") {
+        Some(verbatim) if windows => verbatim
+            .strip_prefix(r"UNC\")
+            .map_or_else(|| verbatim.to_owned(), |share| format!(r"\\{share}")),
+        _ => cwd.to_owned(),
+    };
+    let root = fold(&root);
     let root = root.trim_end_matches('/');
-    let rest = path
+    let rest = full
         .strip_prefix(root)
         .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(&path);
+        .unwrap_or(&full);
     let rest = rest.strip_prefix("./").unwrap_or(rest);
-    if littleguy_core::patch_path::is_tree_path(rest) {
+    if littleguy_core::patch_path::is_tree_path(rest)
+        && (!windows || rest.split('/').all(plain_windows_name))
+    {
         Ok(rest.to_owned())
     } else {
-        Err(format!(
-            "`{raw}` is not a file inside the folder of the editor ({cwd}). Give a path \
-             relative to that folder, with no `..` and no `.git`"
-        ))
+        Err(refusal())
     }
+}
+
+/// True when `text` starts with a drive letter, such as `C:`.
+const fn has_drive(text: &str) -> bool {
+    matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
+/// The path `path` with its drive as `C:`, when `path` starts with a drive
+/// such as `C:`, `/C:` or `/C|` (RFC 8089, appendix E.2).
+fn drive_path(path: &str) -> Option<String> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    match path.as_bytes() {
+        [drive, b':' | b'|', tail @ ..]
+            if drive.is_ascii_alphabetic() && matches!(tail.first(), None | Some(b'/')) =>
+        {
+            Some(format!("{}:{}", char::from(*drive), path.get(2..)?))
+        }
+        _ => None,
+    }
+}
+
+/// True when Windows reads `name` as the file of that name.
+///
+/// Windows reads some names as other files. It removes a last `.` or
+/// space, so `.git.` is `.git`. It reads `GIT~1` as the short name of a
+/// long name, such as `.git`. It reads `CON` or `nul.txt` as a device. It
+/// reads `a.rs:x` as a stream of `a.rs`, and `D:` as a drive. This
+/// function refuses each of these names.
+fn plain_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let device = match stem.to_ascii_uppercase().as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => digit.is_ascii_digit(),
+        _ => false,
+    };
+    let short = name
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit());
+    !device && !short && !name.contains(':') && !name.ends_with(['.', ' '])
+}
+
+/// The file path of the URI `file:{uri}`. Returns `None` when the decoded
+/// bytes are not UTF-8.
+///
+/// The URI loses its query and fragment, and each `%` escape decodes. An
+/// empty host or `localhost` names this machine. Another host names a UNC
+/// share, `//host/path`. On a Windows folder, `/C:/p` and `/C|/p` read as
+/// `C:/p`, and so does the host `C:` of `file://C:/p`.
+fn uri_path(uri: &str, windows: bool) -> Option<String> {
+    let uri = uri.find(['?', '#']).map_or(uri, |at| &uri[..at]);
+    let path = match uri.strip_prefix("//") {
+        Some(authority) => {
+            let (host, path) = authority
+                .find('/')
+                .map_or((authority, ""), |at| authority.split_at(at));
+            if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+                decode(path)?
+            } else if windows && drive_path(host).is_some() {
+                decode(authority)?
+            } else {
+                format!("//{}{}", decode(host)?, decode(path)?)
+            }
+        }
+        None => decode(uri)?,
+    };
+    if windows {
+        return Some(drive_path(&path).unwrap_or(path));
+    }
+    Some(path)
+}
+
+/// `text` with each `%` escape decoded. A `%` with no two hex digits after
+/// it stays a `%`, as in a WHATWG URL. Returns `None` when the bytes are
+/// not UTF-8.
+fn decode(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte == b'%'
+            && let Some(([high, low], tail)) = rest.split_first_chunk::<2>()
+            && let (Some(high), Some(low)) = (hex(*high), hex(*low))
+        {
+            bytes.push((high << 4) | low);
+            rest = tail;
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// The value of the hex digit `digit`.
+fn hex(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 /// Sends `op` to the editor of the op of `ctx`, and waits for its answer.

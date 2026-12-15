@@ -1082,7 +1082,8 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
         "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
          and look at something again, for example a deploy, a reply or a page. Say what to \
          look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
-         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need.",
+         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. \
+         A due wake does not cancel.",
         object(
             &json!({
                 "action": {"type": "string", "enum": ["book", "cancel"]},
@@ -1114,7 +1115,7 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
                     }
                     "cancel" => {
                         let wake = id(&input, "wake")?;
-                        let cancelled = stores.cancel_wake(wake)?;
+                        let cancelled = stores.cancel_wake(wake, now_ms())?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": wake, "cancelled": cancelled}))
                     }

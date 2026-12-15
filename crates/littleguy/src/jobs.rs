@@ -679,7 +679,7 @@ impl Waker for StoredWaker {
     }
 
     fn cancel(&self, wake: i64) {
-        match self.stores.cancel_wake(wake) {
+        match self.stores.cancel_wake(wake, now_ms()) {
             Ok(_) => self.links.changed.store(true, Ordering::SeqCst),
             Err(error) => tracing::warn!(%error, wake, "the wake of a job did not cancel"),
         }

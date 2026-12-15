@@ -673,10 +673,14 @@ const TABLES: [&str; 37] = [
 
 /// Where the stores get a connection.
 enum Source {
-    /// One connection for the life of the stores.
-    Held(Connection),
+    /// One connection for the life of the stores. The lock lets one call
+    /// use it at a time.
+    Held(Mutex<Connection>),
     /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns.
+    /// its own connection, and closes it before it returns. The calls do
+    /// not wait for each other: the locks of the file in WAL mode keep them
+    /// apart. A read runs beside a write, and a write waits for the lock of
+    /// the file ([`BUSY_TIMEOUT`]).
     Shared(PathBuf),
 }
 
@@ -685,7 +689,7 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
-    source: Mutex<Source>,
+    source: Source,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
 }
@@ -734,7 +738,7 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Mutex::new(Source::Shared(path)),
+            source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -770,7 +774,7 @@ impl SqliteStores {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
-            source: Mutex::new(Source::Held(conn)),
+            source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -864,6 +868,10 @@ impl SqliteStores {
 
     /// Runs `f` on a connection of the stores. The SQL profile records the
     /// call under the file and line of its caller (ADR sql-profiling).
+    ///
+    /// The call waits for the connection: for the lock of the held one, or
+    /// for the open of its own on the shared file. The profile counts that
+    /// time as the wait of the call.
     #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
         &self,
@@ -873,14 +881,15 @@ impl SqliteStores {
         let profiler = sql_profile::global();
         let db = sql_profile::DbName::Stores;
         let asked = std::time::Instant::now();
-        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let waited = asked.elapsed();
-        match &mut *source {
-            Source::Held(conn) => profiler.run(db, site, waited, conn, f),
+        match &self.source {
+            Source::Held(conn) => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
+            }
             Source::Shared(path) => {
                 let mut conn = connect_shared(path)?;
                 profiler.attach(&mut conn, db)?;
-                profiler.run(db, site, waited, &mut conn, f)
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
             }
         }
     }
@@ -900,10 +909,25 @@ impl SqliteStores {
         .map_err(Failure::into_agent)
     }
 
-    /// Runs `f` on the connection, for a read.
+    /// Runs `f` on the connection, for a read. Each statement of `f` reads
+    /// one snapshot, so a write that commits in the middle of `f` stays out
+    /// of it. The lock of a held connection keeps every other call out. A
+    /// call on the shared file runs beside other calls, so it reads in one
+    /// deferred transaction. In WAL mode that read takes no lock that a
+    /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        self.connected(|conn| f(conn)).map_err(Failure::into_agent)
+        let shared = matches!(self.source, Source::Shared(_));
+        self.connected(|conn| {
+            if !shared {
+                return f(conn);
+            }
+            let tx = conn.transaction()?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .map_err(Failure::into_agent)
     }
 
     /// Sets the size of each block that `limits` names, in characters: for

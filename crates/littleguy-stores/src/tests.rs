@@ -719,6 +719,119 @@ mod shared {
         drop(keeper);
     }
 
+    /// How long a test lets a call run before it calls the call stuck.
+    const STUCK: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// Regression: each call on the shared file waited for the call before
+    /// it, behind one lock of the stores. On a Sprite one BEGIN IMMEDIATE
+    /// waited 1.1 s for the lock of the file, and the calls behind it
+    /// waited 2.2 s. Each call has its own connection, and WAL lets a read
+    /// run beside a write.
+    #[test]
+    fn a_shared_call_does_not_wait_for_another_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        stores.mark_sent("before").unwrap();
+        let (started, on_start) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let (answered, on_answer) = std::sync::mpsc::channel();
+        let stores = &stores;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                stores
+                    .write(|tx| {
+                        tx.execute("INSERT INTO sent_reports (key) VALUES ('during')", [])?;
+                        started.send(()).unwrap();
+                        on_release.recv_timeout(STUCK * 2).ok();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            on_start.recv_timeout(STUCK).unwrap();
+            scope.spawn(move || {
+                let seen = (stores.was_sent("before"), stores.was_sent("during"));
+                answered.send(seen).unwrap();
+            });
+            let seen = on_answer.recv_timeout(STUCK);
+            release.send(()).unwrap();
+            let (before, during) = seen.expect("the read waited for the write");
+            assert!(before.unwrap());
+            assert!(!during.unwrap(), "the read saw a write that did not commit");
+        });
+        assert!(stores.was_sent("during").unwrap());
+        drop(keeper);
+    }
+
+    /// The calls on the shared file run side by side, so the reads of one
+    /// call take one snapshot. A write that commits in the middle of a read
+    /// stays out of it.
+    #[test]
+    fn a_shared_read_sees_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        stores.mark_sent("first").unwrap();
+        let (started, on_start) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let (wrote, on_write) = std::sync::mpsc::channel();
+        let stores = &stores;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                stores
+                    .read(|conn| {
+                        let count = |conn: &rusqlite::Connection| {
+                            conn.query_row("SELECT COUNT(*) FROM sent_reports", [], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                        };
+                        let first = count(conn)?;
+                        started.send(()).unwrap();
+                        on_release.recv_timeout(STUCK * 2).ok();
+                        Ok((first, count(conn)?))
+                    })
+                    .unwrap()
+            });
+            on_start.recv_timeout(STUCK).unwrap();
+            scope.spawn(move || wrote.send(stores.mark_sent("second")).unwrap());
+            let landed = on_write.recv_timeout(STUCK);
+            release.send(()).unwrap();
+            landed.expect("the write waited for the read").unwrap();
+            let (first, second) = reader.join().unwrap();
+            assert_eq!((first, second), (1, 1), "the read saw the write land");
+        });
+        assert!(stores.was_sent("second").unwrap());
+        drop(keeper);
+    }
+
+    /// Writes from many threads wait for the lock of the file, and each one
+    /// lands.
+    #[test]
+    fn shared_writes_from_many_threads_each_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let stores = &stores;
+                scope.spawn(move || {
+                    for n in 0..25 {
+                        stores.mark_sent(&format!("{thread}:{n}")).unwrap();
+                        assert!(stores.was_sent(&format!("{thread}:{n}")).unwrap());
+                    }
+                });
+            }
+        });
+        let rows: i64 = keeper
+            .query_row("SELECT COUNT(*) FROM sent_reports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 200);
+        drop(keeper);
+    }
+
     #[test]
     fn a_shared_connection_does_not_create_its_file_or_checkpoint() {
         let dir = tempfile::tempdir().unwrap();

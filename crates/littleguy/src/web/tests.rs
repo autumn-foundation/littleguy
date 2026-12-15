@@ -702,6 +702,30 @@ fn an_address_of_another_host_names_the_key_and_no_process() {
     assert!(error.contains("[ui] bind"), "{error}");
 }
 
+/// Review of issue 130: a connection that the server closes stays in
+/// `TIME_WAIT`. On Unix, `std` sets `SO_REUSEADDR` before a bind, as
+/// Tokio does. So the check does not fail a restart on such a connection.
+#[test]
+fn a_closed_connection_does_not_hold_the_address() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(bind).unwrap();
+    let (served, _) = listener.accept().unwrap();
+    // The server closes first, so its side goes to TIME_WAIT.
+    drop(served);
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).unwrap();
+    drop(client);
+    drop(listener);
+    let plan = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    check_port(&plan).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_hook_ticks_with_its_token_and_serves_no_pages() {
     let rig = rig(&hooked("0.0.0.0:8080")).await;

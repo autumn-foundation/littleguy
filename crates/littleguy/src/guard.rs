@@ -256,11 +256,12 @@ impl Untrusted {
 
     /// Whether a call of the tool `name` marks the conversation.
     fn marks_name(&self, name: &str) -> bool {
+        if self.code_marks(name) {
+            return true;
+        }
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
         let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
-        self.code_marks(name)
-            || names.contains(name)
-            || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
+        names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name))
     }
 
     /// Sets the mark from `transcript`, at the start of an op.
@@ -268,9 +269,10 @@ impl Untrusted {
         let names = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
         let clean = self.clean.lock().unwrap_or_else(PoisonError::into_inner);
         let marks = |name: &String| {
-            self.code_marks(name)
-                || names.contains(name)
-                || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
+            if self.code_marks(name) {
+                return true;
+            }
+            names.contains(name) || !(clean.contains(name) || ENGINE_TOOLS.contains(&name.as_str()))
         };
         let seen = transcript
             .iter()

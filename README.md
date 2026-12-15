@@ -1188,9 +1188,10 @@ echo "fix the failing test" | lg run -    # `-` reads the task from stdin
 
 It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
-`--model-name`, `--base-url`, `--reasoning` and the rest. With no config
-file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
-defaults. `lg run` parses `LG_CONFIG_TOML` in memory and writes no file.
+`--model-name`, `--base-url`, `--reasoning` and the rest. When the
+config names no owner and there is no `USER`, the owner is `lg`. With no
+`HOME`, it runs on the defaults. `lg run` parses `LG_CONFIG_TOML` in
+memory and writes no file.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
 relative `dir` of `[skills]`, `[scripts]` or `[projects]` starts there.
@@ -1344,7 +1345,7 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   a message from another channel never reaches these files. A file that
   you add to a prompt goes as a link, and the assistant reads it with
   `editor_read`.
-- **Commands.** With `[editor] run = true`, `editor_run` runs a command
+- **Terminal.** With `[editor] run = true`, `editor_run` runs a command
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each

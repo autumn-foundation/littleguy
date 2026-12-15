@@ -153,6 +153,8 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The owner when the config file names none: `$USER` at start.
+    pub(super) default_owner: Option<String>,
     /// The config folder, when it is not the folder of `file`. For the text
     /// of `LG_CONFIG_TOML`, it is the data folder (issue #163). A reload
     /// and the build sweep read it.
@@ -1138,10 +1140,12 @@ impl Daemon {
         &self.kit.config
     }
 
-    /// Sets the config file that a reload reads.
+    /// Sets the config file that a reload reads, and the owner when the
+    /// file names none.
     #[must_use]
-    pub fn with_config_file(mut self, file: PathBuf) -> Self {
+    pub fn with_config_file(mut self, file: PathBuf, default_owner: Option<String>) -> Self {
         self.kit.file = Some(file);
+        self.kit.default_owner = default_owner;
         self
     }
 
@@ -1199,8 +1203,8 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let mut next =
-            Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let mut next = Config::parse_with_owner(&text, self.kit.default_owner.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The config folder, not the folder of the file: for the text of
         // `LG_CONFIG_TOML`, the file is beside the database (issue #163).
         let folder = self.config_dir().map(crate::paths::absolute_folder);
@@ -1364,7 +1368,7 @@ pub(super) async fn reload_job(
             .kit
             .file
             .as_deref()
-            .map(Config::load)
+            .map(|file| Config::load_with_owner(file, daemon.kit.default_owner.as_deref()))
             .transpose()
             .ok()
             .flatten();

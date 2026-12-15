@@ -2876,8 +2876,11 @@
       "description": "The models of the assistant (ADR 0060)."
     },
     "owner": {
-      "description": "The owner. The assistant is `assistant/<owner>`.",
-      "type": "string"
+      "description": "The owner. The assistant is `assistant/<owner>`. The default is\n`$USER`. A config with `[durability]` must name the owner.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "patches": {
       "anyOf": [
@@ -3046,9 +3049,6 @@
       ]
     }
   },
-  "required": [
-    "owner"
-  ],
   "title": "Raw",
   "type": "object"
 }

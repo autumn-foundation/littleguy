@@ -987,6 +987,25 @@ async fn handoff_call(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_owner_hook_checks_the_token_before_it_reads_the_body() {
+    // A body that is not UTF-8 answers 401 without the token. With the
+    // token, it answers 400.
+    let rig = rig(&owner_hooked()).await;
+    for path in ["/hooks/owner", "/hooks/wake", "/hooks/handoff"] {
+        for (token, status) in [("wrong", 401), (OWNER_TOKEN, 400)] {
+            rig.client
+                .post(path)
+                .header("Content-Type", "application/json")
+                .header("X-Lg-Hook-Token", token)
+                .body(b"\xff\xfe".to_vec())
+                .send()
+                .await
+                .assert_status(status);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_handoff_marks_the_home_then_stops_the_host() {
     let rig = rig(&owner_hooked()).await;
     let body = r#"{"owner":"mark"}"#;

@@ -146,6 +146,35 @@ mod tests {
         assert!(settings.config.sweep, "the sweep is on by default");
     }
 
+    /// The config folder, not the folder of the config file, is the base
+    /// of a relative root. For `LG_CONFIG_TOML`, the file is beside the
+    /// database, and the folder is the data folder (issue #163).
+    #[cfg(feature = "disk")]
+    #[test]
+    fn a_relative_root_starts_at_the_config_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            littleguy_core::Config::parse("owner = \"mark\"\n[disk]\nroots = [\"builds\"]\n")
+                .unwrap();
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let daemon = super::super::Daemon::open(
+            &home.join("lg.db"),
+            &config,
+            std::sync::Arc::new(littleguy_models::OfflineModel::new()),
+            1000,
+            false,
+        )
+        .unwrap()
+        .with_config_file(home.join("lg.env.toml"));
+        // Without a config folder, the folder of the file is the base.
+        assert!(daemon.disk_settings().roots.contains(&home.join("builds")));
+        let daemon = daemon.with_config_dir(data.clone());
+        let roots = daemon.disk_settings().roots;
+        assert!(roots.contains(&data.join("builds")), "{roots:?}");
+        assert!(!roots.contains(&home.join("builds")), "{roots:?}");
+    }
+
     #[cfg(feature = "disk")]
     #[test]
     fn a_daemon_before_its_sweep_says_so() {

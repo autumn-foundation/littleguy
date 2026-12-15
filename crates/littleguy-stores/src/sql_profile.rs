@@ -442,7 +442,7 @@ pub fn global() -> &'static Arc<Profiler> {
 }
 
 /// The time now, in epoch milliseconds.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))

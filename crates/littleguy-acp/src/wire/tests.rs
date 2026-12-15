@@ -133,3 +133,27 @@ fn each_request_writes_its_kind_and_fields() {
         r#"{"kind":"deny","id":2,"reason":"no"}"#
     );
 }
+
+/// The messages of `error` and each source below it, as `{:#}` of an
+/// `anyhow::Error` joins them.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text = format!("{text}: {cause}");
+        next = cause.source();
+    }
+    text
+}
+
+/// Issue 130: a line that does not read prints its cause once.
+#[test]
+fn a_bad_line_prints_its_cause_once() {
+    let error = Line::parse("{").unwrap_err();
+    let text = chain(&error);
+    assert!(
+        text.starts_with("the line of the assistant is not valid: "),
+        "{text}"
+    );
+    assert_eq!(text, error.to_string());
+}

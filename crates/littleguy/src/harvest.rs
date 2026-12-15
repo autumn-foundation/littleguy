@@ -149,6 +149,7 @@ fn findings(call: &str, arguments: &Value, result: Value) -> Vec<Learned> {
             instruction: instruction.to_owned(),
             quote: littleguy_core::quote::split(&answer).quote,
             answer,
+            sweep: result.text.clone(),
         })
         .collect()
 }
@@ -261,6 +262,7 @@ mod tests {
 
     #[test]
     fn a_sweep_gives_one_finding_per_answered_row() {
+        const TEXT: &str = "cove: Noon.\n\nIt floods on spring tides.\n\nbay: Two in the afternoon.\n\npier: A guess.";
         let transcript = vec![
             call(
                 "s1",
@@ -276,10 +278,7 @@ mod tests {
             ),
             result(
                 "s1",
-                &sweep_result(
-                    "cove: Noon.\n\nIt floods on spring tides.\n\nbay: Two in the afternoon.\n\npier: A guess.",
-                    &[("cove", true), ("bay", true), ("pier", false)],
-                ),
+                &sweep_result(TEXT, &[("cove", true), ("bay", true), ("pier", false)]),
             ),
         ];
         let found = learned(&transcript);
@@ -293,6 +292,7 @@ mod tests {
                     instruction: "When is high tide?".into(),
                     answer: "Noon.\n\nIt floods on spring tides.".into(),
                     quote: None,
+                    sweep: TEXT.into(),
                 },
                 Learned::Finding {
                     call: "s1".into(),
@@ -301,6 +301,7 @@ mod tests {
                     instruction: "When is high tide?".into(),
                     answer: "Two in the afternoon.".into(),
                     quote: None,
+                    sweep: TEXT.into(),
                 },
             ]
         );

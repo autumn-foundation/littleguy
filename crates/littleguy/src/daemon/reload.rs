@@ -153,6 +153,10 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The config folder, when it is not the folder of `file`. For the text
+    /// of `LG_CONFIG_TOML`, it is the data folder (issue #163). A reload
+    /// and the build sweep read it.
+    pub(super) folder: Option<PathBuf>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -1142,6 +1146,23 @@ impl Daemon {
         self
     }
 
+    /// Sets the config folder. A relative path of the config starts there.
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.kit.folder = Some(dir);
+        self
+    }
+
+    /// The config folder: the folder that the start set, else the folder
+    /// of the config file.
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.kit
+            .folder
+            .as_deref()
+            .or_else(|| self.config_file().and_then(Path::parent))
+    }
+
     /// Sets `$HOME`. A reload expands `~` in a folder of the config to it
     /// (ADR `folders-the-config-names`).
     #[must_use]
@@ -1181,7 +1202,9 @@ impl Daemon {
             .with_context(|| format!("reading {}", file.display()))?;
         let mut next =
             Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
-        let folder = file.parent().map(crate::paths::absolute_folder);
+        // The config folder, not the folder of the file: for the text of
+        // `LG_CONFIG_TOML`, the file is beside the database (issue #163).
+        let folder = self.config_dir().map(crate::paths::absolute_folder);
         next.expand_folders(folder.as_deref(), self.kit.home.as_deref())
             .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
@@ -1217,7 +1240,9 @@ impl Daemon {
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
+        // A new assistant makes the kept list name the wrong run.
         self.quiet = None;
+        self.listed = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

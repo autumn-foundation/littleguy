@@ -1322,9 +1322,15 @@ pub struct Daemon {
     /// The wait that the last idle drive ended in, while no connection
     /// committed since.
     quiet: Option<Quiet>,
+    /// The runs that the last idle check listed. No commit means no run
+    /// started or ended, so the next check reuses them.
+    listed: Option<Listed>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
+    /// How many idle checks listed the runs. A test seam.
+    #[cfg(test)]
+    idle_lists: u64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1458,6 +1464,7 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
+            folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),
@@ -1549,8 +1556,11 @@ impl Daemon {
             finish: one_shot::Finish::Ticker,
             commits,
             quiet: None,
+            listed: None,
             #[cfg(test)]
             idle_drives: 0,
+            #[cfg(test)]
+            idle_lists: 0,
         })
     }
 
@@ -1630,13 +1640,10 @@ impl Daemon {
     /// The settings of the build sweep for the config now.
     #[cfg(feature = "disk")]
     fn disk_settings(&self) -> crate::disk::sweep::Settings {
-        let base = self
-            .config_file()
-            .and_then(std::path::Path::parent)
-            .map_or_else(
-                || std::path::PathBuf::from("."),
-                std::path::Path::to_path_buf,
-            );
+        let base = self.config_dir().map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
         #[cfg(feature = "projects")]
         let projects = self
             .kit
@@ -1908,10 +1915,8 @@ impl Daemon {
             )),
             Request::History => self.history().await,
             Request::Unread => self.unread().await,
-            Request::MarkSeen { mark } => self
-                .kit
-                .stores()
-                .and_then(|stores| mark_seen(&stores, &mark)),
+            Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
+            Request::Thread => self.thread().await,
             // The same reads as beside the loop (ADR 0038).
             request @ (Request::Approvals
             | Request::Notes
@@ -2260,6 +2265,11 @@ impl Daemon {
         // is the next segment, and its run id is known before it starts.
         sqlite::drive(&mut self.rt, &id).await?;
         let before = sqlite::state(&self.rt, &id).await?;
+        // A tick that ran first can bring news. Keep it before the op can
+        // push it out of the window or wait for a decision.
+        if let Some(state) = &before {
+            keep_news(&self.kit, &state.transcript);
+        }
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
         self.mark_input(before.as_ref(), inbound);
         // The task skills of this op come after the ticks that ran first.
@@ -2340,6 +2350,8 @@ impl Daemon {
         };
         #[cfg(feature = "aletheia")]
         self.keep_research(&state.transcript);
+        // A tick that ran after the op can bring news.
+        keep_news(&self.kit, &state.transcript);
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
@@ -2523,8 +2535,38 @@ impl Daemon {
     /// read the state.
     async fn unread(&mut self) -> Result<Response> {
         let stores = self.kit.stores()?;
+        let kept = stores.kept_news()?;
         let state = self.state().await?;
-        unread_of(state.as_ref(), &stores)
+        unread_of(state.as_ref(), &stores, &kept)
+    }
+
+    /// The chat thread with the kept news that left the window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stores do not open or fail, or the
+    /// runtime cannot read the state.
+    async fn thread(&mut self) -> Result<Response> {
+        let kept = self.kit.stores()?.kept_news()?;
+        let state = self.state().await?;
+        Ok(thread_of(state.as_ref(), &kept))
+    }
+
+    /// Keeps `mark` as the point that the owner saw last, and drops the
+    /// kept news that the page showed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stores do not open or cannot write, or
+    /// the runtime cannot read the state.
+    async fn mark_seen(
+        &mut self,
+        mark: &crate::protocol::SeenMark,
+        shown: u64,
+    ) -> Result<Response> {
+        let stores = self.kit.stores()?;
+        let state = self.state().await?;
+        mark_seen(state.as_ref(), &stores, mark, shown)
     }
 
     /// Starts a new conversation, and marks its empty thread as seen. The
@@ -2604,11 +2646,15 @@ impl Daemon {
             return Ok(Response::Busy { approval });
         }
         let id = self.assistant().clone();
+        // A due tick runs before the clear, so its news is in the state.
+        sqlite::drive(&mut self.rt, &id).await?;
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             // The research of the old conversation outlives the clear.
             #[cfg(feature = "aletheia")]
             self.keep_research(&state.transcript);
+            // So does its unread news.
+            keep_news(&self.kit, &state.transcript);
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
@@ -2766,6 +2812,10 @@ impl Daemon {
         #[cfg(feature = "aletheia")]
         if let Some(state) = &state {
             keep_research(&self.kit, &state.transcript);
+        }
+        // A tick ran. Keep its unread news outside the window.
+        if let Some(state) = &state {
+            keep_news(&self.kit, &state.transcript);
         }
         let ticks = state.as_ref().map_or(0, |state| state.ticks);
         // A tick ran: the booked wakes up to its time are done, and the
@@ -3356,10 +3406,49 @@ impl Daemon {
     /// when another run is running, or when a wake is due: a schedule
     /// slot, a timer, a retry or a deadline.
     ///
+    /// Only a commit starts or ends a run. So the check keeps its list with
+    /// the commit count, and lists again only after a commit (ADR
+    /// `a-quiet-tick-replays-nothing`). The wakes depend on the clock, so
+    /// the check reads them each time.
+    ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read its runs or its wakes.
-    fn poll_plan(&self) -> Result<Poll> {
+    fn poll_plan(&mut self) -> Result<Poll> {
+        // The count comes before the list. A commit after it moves the
+        // count, so the next check lists again.
+        let count = self.commit_count();
+        let kept = self
+            .listed
+            .filter(|listed| !littleguy_core::quiet::relists(listed.count, count));
+        let listed = if let Some(listed) = kept {
+            listed
+        } else {
+            #[cfg(test)]
+            {
+                self.idle_lists += 1;
+            }
+            let listed = self.list_runs(count)?;
+            self.listed = Some(listed);
+            listed
+        };
+        if listed.others {
+            return Ok(Poll::Needed);
+        }
+        let now = (self.clock)().as_millisecond();
+        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+            return Ok(Poll::Needed);
+        }
+        Ok(Poll::Idle(listed.run))
+    }
+
+    /// Lists the running runs for the idle check, with the commit count
+    /// `count` that the caller read before the list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its runs.
+    fn list_runs(&self, count: Option<i64>) -> Result<Listed> {
         let running = autumn_harvest_sqlite::ExecutionFilter::new()
             .state("RUNNING")
             .limit(2);
@@ -3371,19 +3460,14 @@ impl Daemon {
                     != Some(autumn_harvest_agent::AGENT_WORKFLOW_NAME)
                     || run.workflow_id.value().map(String::as_str) != Some(assistant)
             });
-        if others {
-            return Ok(Poll::Needed);
-        }
-        let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
-            return Ok(Poll::Needed);
-        }
         // Every run in the list is the assistant. The list reads the newest
         // run first, as `sqlite::current_run` does, so the first is the run
         // that a drive would find.
-        Ok(Poll::Idle(page.executions.iter().find_map(
-            autumn_harvest_sqlite::ExecutionSummary::execution_id,
-        )))
+        let run = page
+            .executions
+            .iter()
+            .find_map(autumn_harvest_sqlite::ExecutionSummary::execution_id);
+        Ok(Listed { count, others, run })
     }
 
     /// Drives the run `run` of an idle tick until it blocks, unless the
@@ -3524,6 +3608,18 @@ enum Poll {
     Needed,
     /// Only the assistant runs, if anything: its run, as the check found it.
     Idle(Option<ExecutionId>),
+}
+
+/// The runs that an idle check listed, kept with the commit count of the
+/// runtime database before the list (ADR `a-quiet-tick-replays-nothing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+    /// The commit count before the list, or `None` when the read failed.
+    count: Option<i64>,
+    /// Whether a run other than the assistant runs.
+    others: bool,
+    /// The run of the assistant, when only the assistant runs.
+    run: Option<ExecutionId>,
 }
 
 /// The wait that an idle drive ended in, kept with the commit count of the
@@ -5031,8 +5127,14 @@ mod slack;
 #[cfg(feature = "slack")]
 pub use slack::SlackInbox;
 
+/// The spine of the conversation at `state`.
+fn spine_of(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
+    state.map_or_else(Default::default, |state| spine(&state.transcript))
+}
+
 /// The unread answer for the conversation at `state`, against the seen
-/// mark in `stores`.
+/// mark and the `kept` news in `stores`. The caller reads `kept` before
+/// `state`. Then the thread is at least as new as the anchor of each row.
 ///
 /// # Errors
 ///
@@ -5040,30 +5142,80 @@ pub use slack::SlackInbox;
 fn unread_of(
     state: Option<&autumn_harvest_agent::AgentState>,
     stores: &SqliteStores,
+    kept: &[crate::protocol::KeptNews],
 ) -> Result<Response> {
-    let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
     let mark = stores.seen_mark()?;
     Ok(Response::Unread {
-        count: crate::unread::count(&turns, mark.as_ref()),
+        count: crate::unread::kept::count(&spine_of(state), mark.as_ref(), kept),
     })
 }
 
-/// Keeps `mark` as the point that the owner saw last.
+/// The chat thread at `state`: its turns, the rows of `kept` that left
+/// the window, and the newest row. The caller reads `kept` before `state`.
+fn thread_of(
+    state: Option<&autumn_harvest_agent::AgentState>,
+    kept: &[crate::protocol::KeptNews],
+) -> Response {
+    let spine = spine_of(state);
+    let earlier = crate::unread::kept::left(&spine, kept)
+        .into_iter()
+        .cloned()
+        .collect();
+    Response::Thread {
+        turns: spine.turns,
+        earlier,
+        kept: kept.iter().map(|row| row.id).max().unwrap_or(0),
+    }
+}
+
+/// Keeps `mark` as the point that the owner saw last. The kept news that
+/// the page showed goes: each row up to `shown`, and each row that `mark`
+/// covers in the conversation at `state`.
 ///
 /// # Errors
 ///
 /// Returns an error when the stores cannot write.
-fn mark_seen(stores: &SqliteStores, mark: &crate::protocol::SeenMark) -> Result<Response> {
-    stores.mark_seen(mark)?;
+fn mark_seen(
+    state: Option<&autumn_harvest_agent::AgentState>,
+    stores: &SqliteStores,
+    mark: &crate::protocol::SeenMark,
+    shown: u64,
+) -> Result<Response> {
+    let spine = spine_of(state);
+    stores.settle_news(Some(mark), |_, kept| {
+        crate::unread::kept::seen(&spine, mark, kept, shown)
+    })?;
     Ok(Response::Seen)
+}
+
+/// Keeps each unread news turn of `transcript` that no row holds yet, so
+/// the news outlives the window (ADR `news-outlives-the-window`). A
+/// failure only warns: the news still counts while it stays in the window.
+fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
+    let Some(stores) = &kit.stores else {
+        return;
+    };
+    let spine = spine(transcript);
+    if let Err(error) = stores.settle_news(None, |mark, kept| {
+        crate::unread::kept::keep(&spine, mark, kept)
+    }) {
+        tracing::warn!(%error, "the news did not keep");
+    }
 }
 
 /// The text turns of `transcript`, oldest first. A turn joins the text
 /// parts of one message. Tool calls, tool results and system text are not
 /// turns, and a message with no text is left out.
 fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
+    spine(transcript).turns
+}
+
+/// The text turns of `transcript`, and the print of each text message,
+/// tick prompts too. The kept news finds its turns with it (ADR
+/// `news-outlives-the-window`).
+fn spine(transcript: &[autumn_harvest_agent::ChatMessage]) -> crate::unread::kept::Spine {
     use autumn_harvest_agent::ChatRole;
-    let mut turns = Vec::new();
+    let mut spine = crate::unread::kept::Spine::default();
     // A tick prompt is not a person. Each answer after it, up to the next
     // person, is the assistant on its own. A tick can write text beside a
     // tool call before its news.
@@ -5076,6 +5228,7 @@ fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
         let from = match message.role {
             ChatRole::User if crate::wake::is_tick(&text) => {
                 after_tick = true;
+                spine.tick(&text);
                 continue;
             }
             ChatRole::User => {
@@ -5086,9 +5239,9 @@ fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
             ChatRole::Assistant => Speaker::Assistant,
             ChatRole::System | ChatRole::Tool => continue,
         };
-        turns.push(Turn { from, text });
+        spine.turn(Turn { from, text });
     }
-    turns
+    spine
 }
 
 #[cfg(test)]
@@ -8176,14 +8329,33 @@ mod tests {
         count
     }
 
-    /// Marks the whole thread as seen, as the chat page does.
-    async fn see_all(daemon: &mut Daemon) {
-        let Response::History { turns } = daemon.handle_request(UID, Request::History).await else {
-            panic!("no history");
+    /// The chat thread: its turns, the kept news that left the window, and
+    /// the newest row. The loop and the reads beside it must agree.
+    async fn thread(daemon: &mut Daemon) -> (Vec<Turn>, Vec<crate::protocol::KeptNews>, u64) {
+        let looped = daemon.handle_request(UID, Request::Thread).await;
+        daemon.publish();
+        let beside = daemon.reads().answer(UID, &Request::Thread).await;
+        assert_eq!(beside.as_ref(), Some(&looped), "the reads disagree");
+        let Response::Thread {
+            turns,
+            earlier,
+            kept,
+        } = looped
+        else {
+            panic!("no thread");
         };
+        (turns, earlier, kept)
+    }
+
+    /// Marks the whole thread and the kept news as seen, as the chat page
+    /// does.
+    async fn see_all(daemon: &mut Daemon) {
+        let (turns, _, shown) = thread(daemon).await;
         let mark = crate::unread::mark_of(&turns);
         assert_eq!(
-            daemon.handle_request(UID, Request::MarkSeen { mark }).await,
+            daemon
+                .handle_request(UID, Request::MarkSeen { mark, shown })
+                .await,
             Response::Seen
         );
     }
@@ -8230,6 +8402,91 @@ mod tests {
         assert_eq!(unread_count(&mut daemon).await, 0);
     }
 
+    /// A daemon with a window of 4 turns and one unread news turn in it.
+    #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+    async fn daemon_with_news(dir: &std::path::Path) -> Daemon {
+        use std::sync::atomic::Ordering;
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at("2026-11-14T12:00:00Z");
+        let hand = clock.clone();
+        let mut config = heartbeat_config();
+        config.window = 4;
+        let mut daemon = Daemon::open(
+            &dir.join("lg.db"),
+            &config,
+            Arc::clone(&model) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_clock(move || hand.now());
+        daemon.tick().await.unwrap();
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "w-0",
+                    r#"use plan {"action": "add_idea", "title": "Docs", "body": "Links rot."}"#,
+                ),
+            )
+            .await;
+        see_all(&mut daemon).await;
+        let before = model.calls.load(Ordering::SeqCst);
+        clock.set("2026-11-14T13:00:02Z");
+        tick_until(&mut daemon, || model.calls.load(Ordering::SeqCst) > before).await;
+        // The tick log row comes at the next arm. The loop keeps the news.
+        clock.set("2026-11-14T13:00:30Z");
+        daemon.tick().await.unwrap();
+        assert_eq!(unread_count(&mut daemon).await, 1);
+        daemon
+    }
+
+    /// News that leaves the window before the owner looks still counts. It
+    /// waits in the kept news until the owner looks (issue 160).
+    #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn news_that_leaves_the_window_waits_until_the_owner_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = Box::pin(daemon_with_news(dir.path())).await;
+
+        // The owner talks on another channel. The news leaves the window.
+        for n in 1..=3 {
+            daemon
+                .handle_request(UID, request(&format!("w-{n}"), &format!("note {n}")))
+                .await;
+        }
+        let (turns, earlier, _) = thread(&mut daemon).await;
+        assert!(
+            turns.iter().all(|turn| turn.from != Speaker::Unprompted),
+            "the news is still in the window"
+        );
+        assert_eq!(unread_count(&mut daemon).await, 1);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].text, "ok: check in");
+
+        // The owner looks: the count clears, and the row goes.
+        see_all(&mut daemon).await;
+        assert_eq!(unread_count(&mut daemon).await, 0);
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        assert_eq!(stores.kept_news().unwrap(), []);
+    }
+
+    /// A new conversation clears the window. The unread news stays.
+    #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_conversation_keeps_the_unread_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = Box::pin(daemon_with_news(dir.path())).await;
+        daemon.handle_request(UID, Request::NewConversation).await;
+        let (turns, earlier, _) = thread(&mut daemon).await;
+        assert_eq!(turns, []);
+        assert_eq!(unread_count(&mut daemon).await, 1);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].text, "ok: check in");
+        see_all(&mut daemon).await;
+        assert_eq!(unread_count(&mut daemon).await, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_new_conversation_resets_the_seen_mark() {
         let dir = tempfile::tempdir().unwrap();
@@ -8269,7 +8526,14 @@ mod tests {
             daemon.handle_request(UID, request("s-1", "hello")).await;
             see_all(&mut daemon).await;
             assert_eq!(unread_count(&mut daemon).await, 0);
-            for stranger in [Request::Unread, Request::MarkSeen { mark: mark.clone() }] {
+            for stranger in [
+                Request::Unread,
+                Request::Thread,
+                Request::MarkSeen {
+                    mark: mark.clone(),
+                    shown: 0,
+                },
+            ] {
                 assert!(matches!(
                     daemon.handle_request(UID + 1, stranger.clone()).await,
                     Response::Error { .. }
@@ -8278,7 +8542,13 @@ mod tests {
             }
             assert_eq!(
                 daemon
-                    .handle_request(UID, Request::MarkSeen { mark: mark.clone() })
+                    .handle_request(
+                        UID,
+                        Request::MarkSeen {
+                            mark: mark.clone(),
+                            shown: 0,
+                        }
+                    )
                     .await,
                 Response::Seen
             );
@@ -9916,6 +10186,51 @@ mod tests {
             )
             .await;
         assert!(!reply_text(&tried).starts_with("ok"));
+    }
+
+    // Issue #140: a huge check interval is refused, and a goal at the
+    // bound accepts and lists.
+    #[cfg(feature = "plans")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_goal_check_past_one_year_is_refused_and_the_plans_still_list() {
+        use crate::protocol::PlanDecision;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon =
+            Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+        let huge = daemon
+            .handle_request(
+                UID,
+                request(
+                    "p-1",
+                    r#"use plan {"action": "propose_goal", "title": "g", "why": "w", "check_every_minutes": 200000000000000}"#,
+                ),
+            )
+            .await;
+        assert!(reply_text(&huge).contains("at most one year"));
+        let year = daemon
+            .handle_request(
+                UID,
+                request(
+                    "p-2",
+                    r#"use plan {"action": "propose_goal", "title": "g", "why": "w", "check_every_minutes": 525600}"#,
+                ),
+            )
+            .await;
+        assert_eq!(reply_text(&year), r#"log: {"goal":1,"status":"proposed"}"#);
+        let accept = Request::Decide {
+            decision: PlanDecision::Accept,
+            id: 1,
+        };
+        let Response::Plans { goals, .. } = daemon.handle_request(UID, accept).await else {
+            panic!("the accept failed");
+        };
+        assert_eq!(goals[0].status, "active");
+        assert_eq!(goals[0].check_every_minutes, Some(525_600));
+        assert!(matches!(
+            daemon.handle_request(UID, Request::Plans).await,
+            Response::Plans { .. }
+        ));
     }
 
     #[cfg(feature = "plans")]

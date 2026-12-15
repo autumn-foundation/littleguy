@@ -8,8 +8,9 @@
 //!
 //! Three bounds keep a loop of wakes small: [`MAX_PENDING`] wakes at once,
 //! [`MAX_AHEAD`] into the future, and [`MAX_CHAIN`] booked since the last
-//! message of a person. The store keeps the id of the last wake before that
-//! message. Thus the chain does not start again after a restart, and a
+//! message of a person. A cancelled wake is not in the chain, and a due
+//! wake does not cancel. The store keeps the id of the last wake before
+//! that message. Thus the chain does not start again after a restart, and a
 //! change of the clock does not change the chain.
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
@@ -21,7 +22,8 @@ use super::{Failure, SqliteStores};
 pub const MAX_PENDING: i64 = 20;
 
 /// The most wakes that the assistant books since the last message of a
-/// person, as the engine caps a chain of follow-ups.
+/// person, as the engine caps a chain of follow-ups. A cancelled wake does
+/// not count.
 pub const MAX_CHAIN: i64 = 10;
 
 /// The furthest ahead that a wake may be, in milliseconds: seven days.
@@ -122,13 +124,14 @@ impl SqliteStores {
             }
             let mark = chain_start(tx)?;
             let chained: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM wakes WHERE id > ?1",
+                "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled'",
                 params![mark],
                 |row| row.get(0),
             )?;
             if chained >= MAX_CHAIN {
                 return Ok(Err(refuse(format!(
-                    "you booked {MAX_CHAIN} wakes since the owner last wrote. Wait for them"
+                    "you booked {MAX_CHAIN} wakes since the owner last wrote. That is the \
+                     limit of one chain. The next message of the owner starts a new chain"
                 ))));
             }
             tx.execute(
@@ -205,16 +208,21 @@ impl SqliteStores {
         self.read(|conn| Ok(person_mark_in(conn)?))
     }
 
-    /// Cancels the pending wake `id`. Returns whether it was pending.
+    /// Cancels the pending wake `id`, when it is not due at `now_ms`.
+    /// Returns whether it cancelled.
+    ///
+    /// A due wake ran or runs now, so it stays in the chain. Else a tick
+    /// cancels its own wake, and the chain never ends.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn cancel_wake(&self, id: i64) -> Result<bool, AgentError> {
+    pub fn cancel_wake(&self, id: i64, now_ms: i64) -> Result<bool, AgentError> {
         self.write(|tx| {
             Ok(tx.execute(
-                "UPDATE wakes SET status = 'cancelled' WHERE id = ?1 AND status = 'pending'",
-                params![id],
+                "UPDATE wakes SET status = 'cancelled' \
+                 WHERE id = ?1 AND status = 'pending' AND at_ms > ?2",
+                params![id, now_ms],
             )? == 1)
         })
     }
@@ -320,8 +328,8 @@ mod tests {
         assert_eq!(ids, [sooner, later], "the first due first");
         assert_eq!(stores.finish_wakes(10 * MINUTE).unwrap(), 1);
         assert_eq!(stores.pending_wakes().unwrap()[0].id, later);
-        assert!(stores.cancel_wake(later).unwrap());
-        assert!(!stores.cancel_wake(later).unwrap());
+        assert!(stores.cancel_wake(later, 10 * MINUTE).unwrap());
+        assert!(!stores.cancel_wake(later, 10 * MINUTE).unwrap());
         assert_eq!(stores.pending_wakes().unwrap(), []);
     }
 
@@ -457,5 +465,57 @@ mod tests {
                 .unwrap();
         }
         chain_full(stores.add_wake("more", 5 * MINUTE, "x", 0));
+    }
+    #[test]
+    fn a_cancelled_wake_is_not_in_the_chain() {
+        // #132: a cancelled wake never runs, so it uses no place.
+        let stores = stores();
+        stores.mark_person().unwrap();
+        let mut first = None;
+        for n in 0..MAX_CHAIN {
+            let id = stores
+                .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n + 1)
+                .unwrap();
+            first.get_or_insert(id);
+        }
+        chain_full(stores.add_wake("more", 99 * MINUTE, "x", 50));
+        assert!(stores.cancel_wake(first.unwrap(), 50).unwrap());
+        stores.add_wake("more", 99 * MINUTE, "x", 50).unwrap();
+    }
+
+    #[test]
+    fn a_tick_cannot_cancel_its_own_wake_to_leave_the_chain() {
+        // Review of #132: a due wake ran or runs now, so it stays in the
+        // chain. Else each tick cancels its own wake and books the next.
+        let stores = stores();
+        stores.mark_person().unwrap();
+        for n in 0..MAX_CHAIN {
+            let at = (n + 2) * MINUTE;
+            let id = stores
+                .add_wake(&format!("c{n}"), at, "x", n * MINUTE + 1)
+                .unwrap();
+            assert!(!stores.cancel_wake(id, at).unwrap(), "a due wake stays");
+            stores.finish_wakes(at).unwrap();
+        }
+        chain_full(stores.add_wake("more", 99 * MINUTE, "x", 50 * MINUTE));
+    }
+
+    #[test]
+    fn the_chain_refusal_says_what_starts_a_new_chain() {
+        // #132: the model can tell the owner what to do.
+        let stores = stores();
+        stores.mark_person().unwrap();
+        for n in 0..MAX_CHAIN {
+            stores
+                .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n + 1)
+                .unwrap();
+        }
+        let error = stores.add_wake("more", 99 * MINUTE, "x", 50).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("The next message of the owner starts a new chain"),
+            "{error}"
+        );
     }
 }

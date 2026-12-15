@@ -380,12 +380,12 @@ pub const DEFAULT_MASK_OVER: u32 = 1000;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file did not read.
-    #[error("cannot read {path}: {source}")]
+    #[error("cannot read {path}: {error}")]
     Read {
         /// The path of the file.
         path: String,
-        /// The read error.
-        source: std::io::Error,
+        /// The read error. The message prints it, so it is not the `source`.
+        error: std::io::Error,
     },
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
@@ -395,10 +395,10 @@ pub enum ConfigError {
     BatchWait(u32),
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(toml::de::Error),
     /// An id in the config is not valid.
     #[error("the config holds a bad id: {0}")]
-    Id(#[from] IdError),
+    Id(IdError),
     /// The window is zero.
     #[error("window must be at least 1")]
     Window,
@@ -674,6 +674,20 @@ pub enum ConfigError {
         /// What is wrong.
         why: String,
     },
+}
+
+// The messages of `Parse` and `Id` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
+impl From<toml::de::Error> for ConfigError {
+    fn from(error: toml::de::Error) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl From<IdError> for ConfigError {
+    fn from(error: IdError) -> Self {
+        Self::Id(error)
+    }
 }
 
 /// A San Mateo setting is not valid.
@@ -5050,9 +5064,9 @@ impl Config {
     ///
     /// Returns an error when the file does not read or does not parse.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error,
         })?;
         Self::parse(&text)
     }
@@ -5061,6 +5075,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The messages of `error` and each source below it, as `{:#}` of an
+    /// `anyhow::Error` joins them.
+    fn chain(error: &dyn std::error::Error) -> String {
+        let mut text = error.to_string();
+        let mut next = error.source();
+        while let Some(cause) = next {
+            text = format!("{text}: {cause}");
+            next = cause.source();
+        }
+        text
+    }
+
+    /// Issue 130: a config error prints its cause once.
+    #[test]
+    fn a_config_error_prints_its_cause_once() {
+        let missing = Config::load(Path::new("/no/such/dir/lg.toml")).unwrap_err();
+        let text = chain(&missing);
+        assert!(
+            text.starts_with("cannot read /no/such/dir/lg.toml: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("No such file").count(), 1, "{text}");
+        let bad = Config::parse("owner = [").unwrap_err();
+        assert!(bad.to_string().starts_with("the config is not valid: "));
+        assert_eq!(chain(&bad), bad.to_string());
+        let id = ConfigError::from(IdError::Empty { kind: "owner" });
+        assert_eq!(chain(&id), id.to_string());
+    }
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {

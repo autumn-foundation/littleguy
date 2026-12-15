@@ -364,6 +364,24 @@ mod tests {
         );
     }
 
+    /// Issue 130: a topic with no likeness to the memory seeds nothing.
+    #[tokio::test]
+    async fn a_topic_with_no_likeness_seeds_nothing() {
+        let fact = "Mark drinks green tea";
+        let hashing = HashingEmbedder::default();
+        for topic in ["zebra", "quantum"] {
+            let score =
+                littleguy_core::embed::cosine(&hashing.vector(topic), &hashing.vector(fact));
+            assert!(score <= 0.0, "the setup needs no likeness to {topic}");
+        }
+        let stores = stores(&[fact]).await;
+        let found = stores
+            .connect(&connect(&["zebra", "quantum"], 3))
+            .await
+            .unwrap();
+        assert_eq!(found, Connection::empty(2));
+    }
+
     #[tokio::test]
     async fn an_empty_memory_connects_nothing() {
         let stores = stores(&[]).await;

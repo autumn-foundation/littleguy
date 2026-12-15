@@ -54,6 +54,8 @@ pub mod conflict;
 pub mod conversations;
 #[cfg(feature = "council")]
 pub mod council;
+#[cfg(feature = "aletheia")]
+mod digest;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
@@ -100,12 +102,15 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
+
+#[cfg(feature = "aletheia")]
+pub use digest::EMPTY_MEMORY_DIGEST;
 
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
@@ -490,6 +495,12 @@ CREATE TABLE IF NOT EXISTS seen_marks (
     turns INTEGER NOT NULL,
     tail  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kept_news (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    turns INTEGER NOT NULL,
+    tail  TEXT NOT NULL,
+    text  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS camel_replies (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
@@ -615,7 +626,7 @@ CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 pub enum StoreError {
     /// SQLite failed.
     #[error("the memory store failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     /// The file holds a newer schema than this build knows.
     #[error("the memory store has schema {found}, and this build knows {SCHEMA_VERSION} only")]
     Schema {
@@ -624,10 +635,18 @@ pub enum StoreError {
     },
 }
 
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
 /// The tables of the stores, in the order an import copies them.
 ///
 /// Some rows change after a copy, such as the one row of `seen_marks` or
-/// of `wake_chain`.
+/// of `wake_chain`, and the rows of `kept_news`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -638,7 +657,7 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 38] = [
+const TABLES: [&str; 39] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -670,6 +689,7 @@ const TABLES: [&str; 38] = [
     "scripts",
     "script_runs",
     "seen_marks",
+    "kept_news",
     "camel_replies",
     "camel_runs",
     "memory_left",
@@ -681,10 +701,14 @@ const TABLES: [&str; 38] = [
 
 /// Where the stores get a connection.
 enum Source {
-    /// One connection for the life of the stores.
-    Held(Connection),
+    /// One connection for the life of the stores. The lock lets one call
+    /// use it at a time.
+    Held(Mutex<Connection>),
     /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns.
+    /// its own connection, and closes it before it returns. The calls do
+    /// not wait for each other: the locks of the file in WAL mode keep them
+    /// apart. A read runs beside a write, and a write waits for the lock of
+    /// the file ([`BUSY_TIMEOUT`]).
     Shared(PathBuf),
 }
 
@@ -693,7 +717,7 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
-    source: Mutex<Source>,
+    source: Source,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
 }
@@ -742,7 +766,7 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Mutex::new(Source::Shared(path)),
+            source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -778,7 +802,7 @@ impl SqliteStores {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
-            source: Mutex::new(Source::Held(conn)),
+            source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -870,8 +894,81 @@ impl SqliteStores {
         })
     }
 
+    /// The digest of the rows that [`memory_rows`](Self::memory_rows)
+    /// reads. A row of another table does not change it. The move to
+    /// AletheiaDB keeps it, so a later start sees an edit made after the
+    /// move (issue 130).
+    ///
+    /// Of each block, the digest reads what the owner wrote: the label, the
+    /// entries and their flow labels. It does not read the size or the
+    /// description. Each start sets the sizes in this file, also on
+    /// AletheiaDB, so a new size is no edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read, or a block does not
+    /// decode.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_digest(&self) -> Result<String, AgentError> {
+        // Each query has three columns, so each row frames the same way.
+        const QUERIES: [(&str, &str); 3] = [
+            (
+                "memory_edits",
+                "SELECT scope, key, error FROM memory_edits ORDER BY scope, key \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_logs",
+                "SELECT scope, log, NULL FROM episode_logs ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_clears",
+                "SELECT scope, key, cleared FROM episode_clears ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+        ];
+        self.read(|conn| {
+            let mut digest = digest::Digest::default();
+            let mut statement = conn.prepare(
+                "SELECT scope, blocks FROM memory_scopes ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                digest.frame(Some("memory_scopes"));
+                digest.frame(Some(&row.get::<_, String>(0)?));
+                let blocks: Vec<MemoryBlock> = decode(&row.get::<_, String>(1)?)?;
+                digest.frame(Some(&blocks.len().to_string()));
+                for block in &blocks {
+                    digest.frame(Some(&block.label));
+                    digest.frame(Some(&block.entries.len().to_string()));
+                    for entry in &block.entries {
+                        digest.frame(Some(entry));
+                    }
+                    digest.frame(Some(&encode(&block.labels)?));
+                }
+            }
+            for (table, sql) in QUERIES {
+                let mut statement = conn.prepare(sql)?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    digest.frame(Some(table));
+                    for column in 0..3 {
+                        digest.frame(row.get::<_, Option<String>>(column)?.as_deref());
+                    }
+                }
+            }
+            Ok(digest.to_string())
+        })
+    }
+
     /// Runs `f` on a connection of the stores. The SQL profile records the
     /// call under the file and line of its caller (ADR sql-profiling).
+    ///
+    /// The call waits for the connection: for the lock of the held one, or
+    /// for the open of its own on the shared file. The profile counts that
+    /// time as the wait of the call.
     #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
         &self,
@@ -881,14 +978,15 @@ impl SqliteStores {
         let profiler = sql_profile::global();
         let db = sql_profile::DbName::Stores;
         let asked = std::time::Instant::now();
-        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let waited = asked.elapsed();
-        match &mut *source {
-            Source::Held(conn) => profiler.run(db, site, waited, conn, f),
+        match &self.source {
+            Source::Held(conn) => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
+            }
             Source::Shared(path) => {
                 let mut conn = connect_shared(path)?;
                 profiler.attach(&mut conn, db)?;
-                profiler.run(db, site, waited, &mut conn, f)
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
             }
         }
     }
@@ -908,10 +1006,25 @@ impl SqliteStores {
         .map_err(Failure::into_agent)
     }
 
-    /// Runs `f` on the connection, for a read.
+    /// Runs `f` on the connection, for a read. Each statement of `f` reads
+    /// one snapshot, so a write that commits in the middle of `f` stays out
+    /// of it. The lock of a held connection keeps every other call out. A
+    /// call on the shared file runs beside other calls, so it reads in one
+    /// deferred transaction. In WAL mode that read takes no lock that a
+    /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        self.connected(|conn| f(conn)).map_err(Failure::into_agent)
+        let shared = matches!(self.source, Source::Shared(_));
+        self.connected(|conn| {
+            if !shared {
+                return f(conn);
+            }
+            let tx = conn.transaction()?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .map_err(Failure::into_agent)
     }
 
     /// Sets the size of each block that `limits` names, in characters: for
@@ -1270,6 +1383,8 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    #[cfg(feature = "plans")]
+    plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
     if found != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

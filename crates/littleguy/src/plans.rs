@@ -240,6 +240,10 @@ impl Default for WakeLinks {
     }
 }
 
+/// The longest time between two checks of a goal, in minutes.
+#[cfg(feature = "plans")]
+const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
+
 /// The longest wait that `wake` books, in minutes.
 #[cfg(feature = "followups")]
 const MAX_WAKE_MINUTES: i64 = littleguy_stores::wakes::MAX_AHEAD_MS / 60_000;
@@ -1082,7 +1086,8 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
         "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
          and look at something again, for example a deploy, a reply or a page. Say what to \
          look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
-         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need.",
+         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. \
+         A due wake does not cancel.",
         object(
             &json!({
                 "action": {"type": "string", "enum": ["book", "cancel"]},
@@ -1114,7 +1119,7 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
                     }
                     "cancel" => {
                         let wake = id(&input, "wake")?;
-                        let cancelled = stores.cancel_wake(wake)?;
+                        let cancelled = stores.cancel_wake(wake, now_ms())?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": wake, "cancelled": cancelled}))
                     }
@@ -1181,7 +1186,7 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
                 "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
                 "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
                 "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
-                "check_every_minutes": {"type": "integer", "minimum": 1, "description": "propose_goal: how often to check on it, if at all."},
+                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, from one minute to one year, if at all."},
                 "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
                 "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
                 "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
@@ -1345,6 +1350,58 @@ mod tests {
             .unwrap_err();
         assert!(error.message().contains("`body`"), "{error}");
         assert_eq!(stores.plans().unwrap().ideas.len(), 0);
+    }
+
+    // Issue #140: the store refuses an interval out of bounds. The tool
+    // refuses a value past `i64`, so that value never reads as no checks.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn propose_goal_refuses_a_check_interval_out_of_bounds() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let year = 365 * 24 * 60;
+        assert_eq!(
+            plan.input_schema()["properties"]["check_every_minutes"]["maximum"],
+            year
+        );
+        let propose = |every: Value| {
+            json!({"action": "propose_goal", "title": "g", "why": "w",
+                   "check_every_minutes": every})
+        };
+        for (n, (every, says)) in [
+            (json!(200_000_000_000_000_i64), "at most one year"),
+            (json!(year + 1), "at most one year"),
+            (json!(0), "at least one minute"),
+            (json!(-5), "at least one minute"),
+            (json!(u64::MAX), "`check_every_minutes`"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = ctx(&format!("c{n}"), 0);
+            let error = plan
+                .execute(propose(every.clone()), &call)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                autumn_harvest_agent::ErrorKind::Tool,
+                "{every}"
+            );
+            assert!(error.message().contains(says), "{every}: {error}");
+        }
+        assert_eq!(stores.plans().unwrap().goals, []);
+        let goal = plan
+            .execute(propose(json!(year)), &ctx("ok", 0))
+            .await
+            .unwrap()["goal"]
+            .as_i64()
+            .unwrap();
+        assert!(stores.accept_goal(goal, now_ms()).unwrap());
+        assert_eq!(
+            stores.plans().unwrap().goals[0].check_every_secs,
+            Some(year * 60)
+        );
     }
 
     // Issue 141: the tool refuses a number of the wrong type. It does not

@@ -54,11 +54,11 @@ plumbing, and it builds with no feature at all.
 **The config reads as for `lg serve`**, with three differences. With no
 config file and no `USER`, the owner is `lg`. With no `HOME`, there is no
 default file, so the task runs on the defaults. The text of
-`LG_CONFIG_TOML` is parsed in memory: `lg serve` writes it to its data
-folder, where a running daemon reloads it, and a task must not change it.
+`LG_CONFIG_TOML` is parsed in memory: `lg serve` writes it beside its
+database, where a running daemon reloads it, and a task must not change it.
 The folder of the config is the one that `lg serve` uses: the folder of
 the config file, of the default file even before it exists, or the data
-folder for the text of `LG_CONFIG_TOML`, where `lg serve` writes it. So a
+folder for the text of `LG_CONFIG_TOML`, as in `lg serve`. So a
 deployment that moves from `lg serve` to `lg run` keeps its skills. The
 skills folder defaults to `skills/` in that folder and the scripts folder
 to `scripts/`, unless `[skills]` or `[scripts]` names one. A relative

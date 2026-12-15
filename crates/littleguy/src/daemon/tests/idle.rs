@@ -255,3 +255,74 @@ async fn a_quiet_tick_counts_the_commits_of_a_runtime_apart_from_the_home() {
         "the runtime commit leads to a drive"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_tick_lists_the_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    // The first tick commits after its drive, so the second tick lists
+    // once more. From then on nothing commits.
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let lists = daemon.idle_lists;
+    // Nothing commits, so the runs are the runs of the last list.
+    for second in 1..=3 {
+        clock.set(&format!("2026-11-14T12:00:0{second}Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(daemon.idle_lists, lists, "a quiet tick lists nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_starts_after_a_kept_list_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    // The start of the pass commits, so the check lists again and finds it.
+    daemon
+        .rt
+        .trigger_schedule(CONSOLIDATE_ALL_WORKFLOW_NAME, false, None)
+        .unwrap();
+    let lists = daemon.idle_lists;
+    assert_eq!(daemon.poll_plan().unwrap(), Poll::Needed);
+    assert_eq!(daemon.idle_lists, lists + 1, "a commit lists again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_another_connection_lists_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let lists = daemon.idle_lists;
+    let other = rusqlite::Connection::open(dir.path().join("lg.db")).unwrap();
+    other
+        .execute_batch("CREATE TABLE elsewhere (n INTEGER); INSERT INTO elsewhere VALUES (1);")
+        .unwrap();
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    assert_eq!(daemon.idle_lists, lists + 1, "a commit lists again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_drops_the_kept_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    assert!(daemon.listed.is_some(), "an idle tick keeps its list");
+    // A reload can name another assistant, so the list may name the wrong
+    // run.
+    let mut next = config();
+    next.memory.memory_chars += 1;
+    daemon.reload(next).unwrap();
+    assert!(daemon.listed.is_none(), "a reload drops the kept list");
+    let lists = daemon.idle_lists;
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    assert_eq!(daemon.idle_lists, lists + 1, "the next check lists again");
+}

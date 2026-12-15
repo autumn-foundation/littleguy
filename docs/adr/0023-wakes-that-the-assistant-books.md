@@ -41,9 +41,12 @@ reach a running agent.
 - **Bounds:** 20 pending wakes; and, as the engine caps a chain of
   follow-ups, 10 wakes booked since the last message of a person. A
   message from a person starts a new chain. A retried call books one wake.
+  A cancelled wake is not in the chain, and a restart keeps the chain
+  ([ADR: The wake chain survives a restart](the-wake-chain-survives-a-restart.md)).
 - The tools share two things with the daemon: a flag that says the wakes
   changed, so the daemon reads the next one, and the time a person last
   wrote. The flag starts set, so the wakes of an earlier start come back.
+  `memory.db` keeps the time that a person wrote, so it comes back too.
 
 ## Consequences
 

@@ -520,7 +520,7 @@ async fn a_reload_places_the_folders_of_the_config() {
         )
         .unwrap()
         .with_home(home)
-        .with_config_file(file.clone())
+        .with_config_file(file.clone(), None)
     };
     let mut daemon = open(Some(PathBuf::from("/home/mark")));
     std::fs::write(

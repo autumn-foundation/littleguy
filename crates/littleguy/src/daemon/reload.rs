@@ -150,6 +150,8 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The owner when the config file names none: `$USER` at start.
+    pub(super) default_owner: Option<String>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -1131,10 +1133,12 @@ impl Daemon {
         &self.kit.config
     }
 
-    /// Sets the config file that a reload reads.
+    /// Sets the config file that a reload reads, and the owner when the
+    /// file names none.
     #[must_use]
-    pub fn with_config_file(mut self, file: PathBuf) -> Self {
+    pub fn with_config_file(mut self, file: PathBuf, default_owner: Option<String>) -> Self {
         self.kit.file = Some(file);
+        self.kit.default_owner = default_owner;
         self
     }
 
@@ -1167,7 +1171,8 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let next = Config::parse_with_owner(&text, self.kit.default_owner.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
         // file as it is later (ADR `a-skill-proves-its-gain`).
         #[cfg(feature = "skills")]
@@ -1324,7 +1329,7 @@ pub(super) async fn reload_job(
             .kit
             .file
             .as_deref()
-            .map(Config::load)
+            .map(|file| Config::load_with_owner(file, daemon.kit.default_owner.as_deref()))
             .transpose()
             .ok()
             .flatten();

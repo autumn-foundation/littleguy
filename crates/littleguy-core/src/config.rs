@@ -316,6 +316,7 @@ mod disk;
 mod editor;
 mod gate;
 mod jobs;
+mod owner;
 mod permissions;
 mod plan;
 mod projects;
@@ -392,6 +393,19 @@ pub enum ConfigError {
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
+    /// The config names no `owner`, and the caller gives no default owner.
+    #[error("there is no owner: add `owner = \"<name>\"` to the config, or start lg with USER set")]
+    NoOwner,
+    /// The config names no `owner`, and `$USER` is not a valid owner name.
+    #[error(
+        "USER `{user}` is not a valid owner name ({reason}). Add `owner = \"<name>\"` to the config"
+    )]
+    BadUser {
+        /// The value of `$USER`.
+        user: String,
+        /// Why it is not a valid owner name.
+        reason: IdError,
+    },
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
     Parse(#[from] toml::de::Error),
@@ -3871,8 +3885,9 @@ fn mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, ConfigError> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    /// The owner. The assistant is `assistant/<owner>`.
-    owner: String,
+    /// The owner. The assistant is `assistant/<owner>`. The default is
+    /// `$USER`. A config with `[durability]` must name the owner.
+    owner: Option<String>,
     /// The system prompt of the assistant.
     system: Option<String>,
     /// What the owner wrote about themselves, when the config has the
@@ -4902,15 +4917,35 @@ impl Config {
         }
     }
 
-    /// Parses and checks a config text.
+    /// Parses and checks a config text that must name its owner. `lg`
+    /// reads its config with [`Self::parse_with_owner`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the text is not valid TOML, names an unknown
-    /// key, holds a bad owner name or Discord user id, sets a zero window,
-    /// holds a compaction setting that cannot save before a reset, or holds
-    /// a bad camel route, memory or San Mateo setting.
+    /// Returns an error when the text:
+    ///
+    /// - is not valid TOML or names an unknown key;
+    /// - names no owner, or a bad owner name;
+    /// - holds a bad Discord user id or sets a zero window;
+    /// - holds a compaction setting that cannot save before a reset;
+    /// - holds a bad camel route, memory or San Mateo setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_with_owner(text, None)
+    }
+
+    /// Parses and checks a config text. `default_owner` is the owner when
+    /// the text names none. A config with `[durability]` must name its
+    /// owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::parse`], except that a text with no
+    /// owner uses `default_owner`. That text gets an error when:
+    ///
+    /// - `default_owner` is `None` ([`ConfigError::NoOwner`]);
+    /// - `default_owner` is not a valid owner name ([`ConfigError::BadUser`]);
+    /// - the text has `[durability]` ([`ConfigError::Durability`]).
+    pub fn parse_with_owner(text: &str, default_owner: Option<&str>) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
         let (window, max_steps) = loop_bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
@@ -4949,7 +4984,8 @@ impl Config {
         let (sandbox_section, scripts_section, jobs_section) =
             sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
         no_fleet(raw.fleet.as_ref())?;
-        let owner = durable_owner(OwnerName::new(raw.owner)?, raw.durability.is_some())?;
+        let owner = owner::owner(raw.owner, default_owner, raw.durability.is_some())?;
+        let owner = durable_owner(owner, raw.durability.is_some())?;
         let (hooks_section, chat_relay_section) =
             chat_relay::with_hooks(raw.hooks, raw.chat_relay)?;
         Ok(Self {
@@ -5012,17 +5048,30 @@ impl Config {
         })
     }
 
-    /// Reads and checks the config file at `path`.
+    /// Reads and checks the config file at `path`, which must name its
+    /// owner. `lg` reads its config with [`Self::load_with_owner`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the file does not read or does not parse.
+    /// Returns an error when the file does not read, or has an error of
+    /// [`Self::parse`].
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_with_owner(path, None)
+    }
+
+    /// Reads and checks the config file at `path`. `default_owner` is the
+    /// owner when the file names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file does not read, or has an error of
+    /// [`Self::parse_with_owner`].
+    pub fn load_with_owner(path: &Path, default_owner: Option<&str>) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.display().to_string(),
             source,
         })?;
-        Self::parse(&text)
+        Self::parse_with_owner(&text, default_owner)
     }
 }
 
@@ -7048,7 +7097,7 @@ mod tests {
             Config::parse("owner = \"m\"\nchannels = 1"),
             Err(ConfigError::Parse(_))
         ));
-        assert!(matches!(Config::parse(""), Err(ConfigError::Parse(_))));
+        assert!(matches!(Config::parse(""), Err(ConfigError::NoOwner)));
     }
 
     #[test]

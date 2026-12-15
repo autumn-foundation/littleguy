@@ -1457,6 +1457,7 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
+            default_owner: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),

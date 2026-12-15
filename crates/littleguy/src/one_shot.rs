@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
-use littleguy_core::{Config, MessageId, OwnerName};
+use littleguy_core::{Config, MessageId};
 
 use crate::paths::{CONFIG_TEXT_VAR, Env};
 use crate::protocol::{Request, Response};
@@ -107,8 +107,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     if let Some(id) = &args.message_id {
         MessageId::new(id.clone()).context("--message-id")?;
     }
-    let user = std::env::var("USER").ok();
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
+    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env)?;
     let folder = args.config_folder.clone().or(folder);
     crate::features::check(&config)?;
     if args.trial {
@@ -470,9 +469,10 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
 /// is parsed in memory: `lg serve` writes it to its data folder, where a
-/// running daemon reloads it, and a task must not change that file. With no
-/// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
-/// takes its default. With no `HOME`, there is no default file to read.
+/// running daemon reloads it, and a task must not change that file. When
+/// the config names no owner, the owner is `$USER`, else [`DEFAULT_OWNER`].
+/// With no config, each other key takes its default too. With no `HOME`,
+/// there is no default file to read.
 ///
 /// The folder of the config is the one that `lg serve` uses: the folder of
 /// the file, of the default file even before it exists, or the data folder
@@ -483,13 +483,19 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
+pub fn run_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
+    let owner = Some(
+        env.user
+            .as_deref()
+            .filter(|user| !user.trim().is_empty())
+            .unwrap_or(DEFAULT_OWNER),
+    );
     if let Some(text) = &env.config_text {
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
         }
-        let config =
-            Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
+        let config = Config::parse_with_owner(text, owner)
+            .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
         return Ok(RunConfig {
             config,
             folder: env.data().ok(),
@@ -497,7 +503,7 @@ pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> R
     }
     if let Some(path) = explicit {
         return Ok(RunConfig {
-            config: Config::load(path)?,
+            config: Config::load_with_owner(path, owner)?,
             folder: path.parent().map(Path::to_path_buf),
         });
     }
@@ -510,15 +516,12 @@ pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> R
         && path.exists()
     {
         return Ok(RunConfig {
-            config: Config::load(&path)?,
+            config: Config::load_with_owner(&path, owner)?,
             folder,
         });
     }
-    let owner = user
-        .filter(|user| !user.trim().is_empty())
-        .unwrap_or_else(|| String::from(DEFAULT_OWNER));
     Ok(RunConfig {
-        config: Config::for_owner(OwnerName::new(owner)?),
+        config: Config::parse_with_owner("", owner)?,
         folder,
     })
 }

@@ -264,7 +264,7 @@ async fn a_reload_changes_a_reply_route_in_place() {
     let config = Config::load(&file).unwrap();
     let daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false)
         .unwrap()
-        .with_config_file(file.clone());
+        .with_config_file(file.clone(), None);
     let serving = Serving::start_daemon(&db, &config, daemon).await;
     let one = call(&serving.producer, "q-1", "hi").await.unwrap();
     assert!(one.contains("One.\n\nhi"), "{one}");
@@ -310,7 +310,7 @@ async fn a_reload_fails_a_waiting_exchange_at_once() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let serving = Serving::start_daemon(&db, &config, daemon).await;
     // An owner op keeps the job loop busy. The reload and then the ask
     // wait behind it.

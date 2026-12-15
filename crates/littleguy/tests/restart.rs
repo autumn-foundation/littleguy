@@ -108,6 +108,18 @@ impl std::ops::DerefMut for Running {
     }
 }
 
+/// Waits until the daemon answers on `socket`.
+fn wait_for(socket: &Path) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        if Instant::now() > deadline {
+            return Err("lg serve did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// Starts `lg serve` and waits until its socket answers.
 fn serve(paths: &Paths) -> TestResult<Running> {
     let child = Running(
@@ -117,13 +129,7 @@ fn serve(paths: &Paths) -> TestResult<Running> {
             .stderr(Stdio::inherit())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&paths.socket).is_err() {
-        if Instant::now() > deadline {
-            return Err("lg serve did not start".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(&paths.socket)?;
     Ok(child)
 }
 
@@ -609,13 +615,7 @@ fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
             .stderr(Stdio::inherit())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&paths.socket).is_err() {
-        if Instant::now() > deadline {
-            return Err("lg serve did not start".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(&paths.socket)?;
     let written = std::fs::read_to_string(data.join("littleguy").join("lg.env.toml"))?;
     assert_eq!(written, text, "the config file holds the text");
     let (head, _) = get(paths.port, "/", None)?;
@@ -623,5 +623,73 @@ fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
         !head.is_empty(),
         "the pages serve on the bind of the config text"
     );
+    kill(child)
+}
+
+/// Issue 123: an `lg.toml` that names no owner starts with `$USER` as the
+/// owner, and reloads. With no `$USER`, the start fails and gives the fix.
+/// The start log names the owner.
+#[test]
+fn a_config_without_owner_serves_as_the_user() -> TestResult {
+    let paths = paths()?;
+    std::fs::write(
+        &paths.config,
+        format!(
+            "system = \"hi\"\n[ui]\nbind = \"127.0.0.1:{}\"\n",
+            paths.port
+        ),
+    )?;
+    let mut failed = Running(
+        serve_command(&paths, &paths.socket)
+            .env_remove("USER")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let code = loop {
+        if let Some(code) = failed.try_wait()? {
+            break code;
+        }
+        if Instant::now() > deadline {
+            return Err("lg serve started with no owner and no USER".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code.code(), Some(2));
+    let mut stderr = String::new();
+    if let Some(pipe) = failed.0.stderr.as_mut() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+    assert!(stderr.contains("there is no owner"), "{stderr}");
+    assert!(!paths.db.exists(), "the database is not opened");
+
+    let log = paths.db.with_file_name("serve.log");
+    let child = Running(
+        serve_command(&paths, &paths.socket)
+            .env("USER", "snag")
+            .env("LG_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&log)?))
+            .spawn()?,
+    );
+    wait_for(&paths.socket)?;
+    let started = std::fs::read_to_string(&log)?;
+    let line = started
+        .lines()
+        .find(|line| line.contains("lg serve starts for this owner"));
+    assert!(line.is_some_and(|line| line.contains("snag")), "{started}");
+    let hello = chat(&paths.socket, "m-1", "hello")?;
+    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+    let reload = Command::new(LG)
+        .arg("--socket")
+        .arg(&paths.socket)
+        .arg("reload")
+        .env("LG_LOG", "warn")
+        .output()?;
+    assert!(reload.status.success(), "{reload:?}");
     kill(child)
 }

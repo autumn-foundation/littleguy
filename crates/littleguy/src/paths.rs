@@ -23,6 +23,8 @@ pub struct Env {
     pub data_home: Option<PathBuf>,
     /// `$LG_CONFIG_TOML`: the whole config as text (ADR 0056).
     pub config_text: Option<String>,
+    /// `$USER`: the owner when the config names none.
+    pub user: Option<String>,
 }
 
 impl Env {
@@ -41,6 +43,9 @@ impl Env {
             config_text: std::env::var(CONFIG_TEXT_VAR)
                 .ok()
                 .filter(|text| !text.trim().is_empty()),
+            user: std::env::var("USER")
+                .ok()
+                .filter(|user| !user.trim().is_empty()),
         }
     }
 
@@ -64,7 +69,7 @@ impl Env {
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
         }
-        littleguy_core::Config::parse(text)
+        littleguy_core::Config::parse_with_owner(text, self.user.as_deref())
             .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
         let dir = self.data()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -205,6 +210,7 @@ mod tests {
             config_home: Some(PathBuf::from("/c")),
             data_home: Some(PathBuf::from("/d")),
             config_text: None,
+            user: None,
         };
         assert_eq!(env.config().unwrap(), PathBuf::from("/c/littleguy/lg.toml"));
         assert_eq!(env.db().unwrap(), PathBuf::from("/d/littleguy/lg.db"));
@@ -252,6 +258,22 @@ mod tests {
         };
         next.explicit_config(None).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "owner = \"ana\"\n");
+    }
+
+    /// Issue 123: the text of `LG_CONFIG_TOML` can also name no owner.
+    #[test]
+    fn a_config_text_without_owner_takes_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from("system = \"hi\"\n")),
+            user: Some(String::from("lg")),
+            ..Env::default()
+        };
+        assert!(env.explicit_config(None).unwrap().is_some());
+        let lost = Env { user: None, ..env };
+        let error = format!("{:#}", lost.explicit_config(None).unwrap_err());
+        assert!(error.contains("there is no owner"), "{error}");
     }
 
     #[test]

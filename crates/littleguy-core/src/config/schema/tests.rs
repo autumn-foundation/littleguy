@@ -162,7 +162,9 @@ fn the_schema_describes_the_sections_and_their_keys() {
         effect["enum"],
         json!(["read_only", "internal", "write", "external"])
     );
-    assert_eq!(schema["required"], json!(["owner"]));
+    // The owner is `$USER` by default. So the schema requires no key
+    // (issue 123).
+    assert_eq!(schema.get("required"), None);
     assert_eq!(schema["additionalProperties"], json!(false));
 }
 

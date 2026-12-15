@@ -410,6 +410,36 @@ async fn a_recall_with_no_time_finds_a_removed_fact() {
     assert!(!hits[0].current, "the remove ended it");
 }
 
+/// Issue 130: a recall does not fill its limit with hits that share no
+/// meaning with the query.
+#[tokio::test]
+async fn a_recall_keeps_out_a_hit_with_no_likeness() {
+    let unlike = "the car is blue";
+    let hashing = HashingEmbedder::new(64);
+    let score = littleguy_core::embed::cosine(&hashing.vector("tea"), &hashing.vector(unlike));
+    assert!(score.abs() < f32::EPSILON, "the setup needs no shared slot");
+    let store = store().await;
+    for (n, text) in ["Mark drinks green tea", unlike].into_iter().enumerate() {
+        store
+            .apply(&scope(), add(text), &EditKey::new(format!("k{n}")))
+            .await
+            .unwrap();
+    }
+    let hits = store
+        .recall(&recall("tea", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+    assert_eq!(texts, vec!["Mark drinks green tea"]);
+    assert!(hits.iter().all(|hit| hit.score > 0.0), "{hits:?}");
+    // A query that shares no word finds nothing.
+    let none = store
+        .recall(&recall("zebra", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    assert!(none.iter().all(|hit| hit.score > 0.0), "{none:?}");
+}
+
 /// A search for now keeps the removed fact out.
 #[tokio::test]
 async fn a_recall_of_now_keeps_out_a_removed_fact() {
@@ -770,6 +800,56 @@ async fn the_rows_of_memory_db_move_in_once() {
     assert_eq!(hits.len(), 2);
 }
 
+/// Issue 130: the digest sees each memory row, and no other row.
+#[tokio::test]
+async fn the_digest_of_memory_db_follows_its_memory_rows_only() {
+    use crate::tests::now as ready;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    let empty = sqlite.memory_digest().unwrap();
+    assert_eq!(empty, crate::EMPTY_MEMORY_DIGEST);
+    sqlite.mark_sent("brief:1").unwrap();
+    assert_eq!(
+        sqlite.memory_digest().unwrap(),
+        empty,
+        "a row of another table does not count"
+    );
+    ready(sqlite.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let tea = sqlite.memory_digest().unwrap();
+    assert_ne!(tea, empty);
+    assert_eq!(sqlite.memory_digest().unwrap(), tea, "the digest is stable");
+    ready(sqlite.append(
+        &log_scope(),
+        &EditKey::new("a1"),
+        episode("e1", "tea talk"),
+        10,
+    ))
+    .unwrap();
+    let logged = sqlite.memory_digest().unwrap();
+    assert_ne!(logged, tea);
+    ready(EpisodeStore::clear(
+        &sqlite,
+        &log_scope(),
+        &EditKey::new("c1"),
+    ))
+    .unwrap();
+    assert_ne!(sqlite.memory_digest().unwrap(), logged);
+
+    // Another file with the same rows has the same digest.
+    let other = crate::SqliteStores::open_in_memory().unwrap();
+    ready(other.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    assert_eq!(other.memory_digest().unwrap(), tea);
+}
+
+#[tokio::test]
+async fn the_store_keeps_the_digest_of_the_move() {
+    let store = store().await;
+    assert_eq!(store.moved_digest().await.unwrap(), None);
+    store.set_moved_digest("abc").await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
+    store.set_moved_digest("def").await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("def"));
+}
+
 #[tokio::test]
 async fn a_start_with_no_memory_db_records_the_move() {
     let store = store().await;
@@ -1101,4 +1181,33 @@ async fn a_long_log_never_fills_the_versions_of_a_node() {
     }
     let log = EpisodeStore::load(&store, &scope()).await.unwrap();
     assert_eq!(log.len(), 50);
+}
+
+/// The messages of `error` and each source below it, as `{:#}` of an
+/// `anyhow::Error` joins them.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text = format!("{text}: {cause}");
+        next = cause.source();
+    }
+    text
+}
+
+/// Issue 130: an open error prints its cause once in a chain.
+#[test]
+fn an_open_error_prints_its_cause_once() {
+    use autumn_harvest_agent::ErrorKind;
+    let decode = super::OpenError::from(AgentError::new(ErrorKind::Decode, "eight dimensions"));
+    assert_eq!(chain(&decode), "[Decode] eight dimensions");
+    let io = super::OpenError::from(std::io::Error::other("disk full"));
+    assert_eq!(
+        chain(&io),
+        "the lock file of the memory directory does not open: disk full"
+    );
+    let moved = super::OpenError::from(super::reembed::MoveError::from(std::io::Error::other(
+        "disk full",
+    )));
+    assert_eq!(chain(&moved), "the memory move failed on disk: disk full");
 }

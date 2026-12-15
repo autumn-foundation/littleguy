@@ -245,6 +245,18 @@ pub fn base_url(bind: SocketAddr) -> String {
     format!("http://{bind}")
 }
 
+/// Checks that the address of `plan` is free, before the start opens a
+/// file or the socket. autumn-web stops the process on a failed bind and
+/// gives no hint. This error names the config key to change (issue 130).
+///
+/// # Errors
+///
+/// Returns an error when another process holds the address.
+pub fn check_port(plan: &Plan) -> anyhow::Result<()> {
+    let _ = plan;
+    Ok(())
+}
+
 /// The autumn-web settings of the app at `plan`.
 ///
 /// Every mutating request needs the CSRF token, except a hook. A hook

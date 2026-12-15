@@ -1610,6 +1610,26 @@ impl AletheiaStores {
         Ok(true)
     }
 
+    /// The digest of the memory rows that the move read, or `None` when
+    /// the store keeps none (issue 130).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn moved_digest(&self) -> Result<Option<String>, AgentError> {
+        Ok(None)
+    }
+
+    /// Keeps `digest` as the digest of the memory rows that the move read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn set_moved_digest(&self, digest: &str) -> Result<(), AgentError> {
+        let _ = digest;
+        Ok(())
+    }
+
     /// Records that the directory needs no move, for a start that finds no
     /// `memory.db`.
     ///

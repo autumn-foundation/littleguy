@@ -107,6 +107,11 @@ pub const SCHEMA_VERSION: i64 = 28;
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
 
+/// The [`memory_digest`](SqliteStores::memory_digest) of a file with no
+/// memory row: the 64-bit FNV-1a offset basis.
+#[cfg(feature = "aletheia")]
+pub const EMPTY_MEMORY_DIGEST: &str = "cbf29ce484222325";
+
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
 /// row or by time. Each `IF NOT EXISTS` runs at each open, so an older
@@ -859,6 +864,19 @@ impl SqliteStores {
             }
             Ok(rows)
         })
+    }
+
+    /// The digest of the rows that [`memory_rows`](Self::memory_rows)
+    /// reads. A row of another table does not change it. The move to
+    /// AletheiaDB keeps it, so a later start sees an edit made after the
+    /// move (issue 130).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_digest(&self) -> Result<String, AgentError> {
+        Ok(EMPTY_MEMORY_DIGEST.to_owned())
     }
 
     /// Runs `f` on a connection of the stores. The SQL profile records the

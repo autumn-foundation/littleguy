@@ -419,6 +419,24 @@ pub async fn open_aletheia(
     Ok(Arc::new(stores))
 }
 
+/// What [`import_once`] found and did.
+#[cfg(feature = "aletheia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// The rows of the source moved in now.
+    Now,
+    /// No source: the store is marked, and nothing moved.
+    Marked,
+    /// The move ran before, and the source did not change since.
+    Same,
+    /// The move ran before, and the source changed since. The store does
+    /// not read the change.
+    Changed,
+    /// The move ran before this check existed. The store keeps the digest
+    /// of the source as it is now.
+    Baseline,
+}
+
 /// Moves the memory rows of `source` into `stores` the first time, and
 /// marks the store imported. With no `source`, it only marks it. `from` and
 /// `to` name the two places for the log.
@@ -428,18 +446,18 @@ async fn import_once(
     source: Option<&SqliteStores>,
     from: &Path,
     to: &Path,
-) -> Result<()> {
+) -> Result<Moved> {
     if stores.imported().await? {
-        return Ok(());
+        return Ok(Moved::Same);
     }
     let Some(source) = source else {
         stores.mark_imported().await?;
-        return Ok(());
+        return Ok(Moved::Marked);
     };
     if stores.import(source.memory_rows()?).await? {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
-    Ok(())
+    Ok(Moved::Now)
 }
 
 /// Opens the AletheiaDB store of the owner on the memory fleet of
@@ -768,6 +786,117 @@ mod tests {
             path_for(&db).exists(),
             "memory.db stays, so an owner can go back"
         );
+    }
+
+    /// A memory op that adds `text` to the `memory` block.
+    #[cfg(feature = "aletheia")]
+    fn add_op(text: &str) -> autumn_harvest_agent::memory::MemoryOp {
+        autumn_harvest_agent::memory::MemoryOp::Add {
+            block: "memory".into(),
+            text: text.into(),
+        }
+    }
+
+    /// The `memory.db` and the AletheiaDB store beside `db`.
+    #[cfg(feature = "aletheia")]
+    async fn both(
+        db: &Path,
+    ) -> (
+        Arc<SqliteStores>,
+        littleguy_stores::aletheia::AletheiaStores,
+    ) {
+        let sqlite = open(db, None).unwrap();
+        let dir = littleguy_stores::aletheia::path_for(db);
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::new(16));
+        let stores = littleguy_stores::aletheia::AletheiaStores::open(&dir, embedder, 0)
+            .await
+            .unwrap();
+        (sqlite, stores)
+    }
+
+    /// Issue 130: an edit on the sqlite backend after the move is named at
+    /// the next AletheiaDB start, and is not read.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_change_of_memory_db_after_the_move_is_named() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let scope = MemoryScope::new("agent:assistant/mark");
+        sqlite
+            .apply(&scope, add_op("A"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Now);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+        // The owner goes back to `backend = "sqlite"` and adds C there.
+        sqlite
+            .apply(&scope, add_op("C"), &EditKey::new("k2"))
+            .await
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Changed);
+        assert_eq!(
+            moved().await.unwrap(),
+            Moved::Changed,
+            "each start names the change"
+        );
+        let blocks = MemoryStore::load(&stores, &scope).await.unwrap();
+        let memory = blocks.into_iter().find(|b| b.label == "memory").unwrap();
+        assert_eq!(memory.entries, vec![String::from("A")]);
+    }
+
+    /// Issue 130: a store that moved before the check takes the digest of
+    /// the source as its baseline, and names no change.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_move_from_before_the_check_takes_a_baseline() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let scope = MemoryScope::new("agent:assistant/mark");
+        sqlite
+            .apply(&scope, add_op("A"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        stores.import(sqlite.memory_rows().unwrap()).await.unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), None);
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Baseline);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+    }
+
+    /// Issue 130: a store that started with no memory rows names the rows
+    /// that `memory.db` gains later.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn memory_rows_after_a_start_with_none_are_named() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        assert_eq!(
+            import_once(&stores, None, &from, &to).await.unwrap(),
+            Moved::Marked
+        );
+        // A memory.db with no memory row changes nothing.
+        sqlite.mark_sent("brief:1").unwrap();
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("C"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Changed);
     }
 
     /// Issue 129: after the move, `recall` as of a time before it finds

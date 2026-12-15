@@ -150,6 +150,11 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The config folder, when it is not the folder of `file`. For the text
+    /// of `LG_CONFIG_TOML`, it is the data folder (issue #163). The build
+    /// sweep reads it.
+    #[cfg(feature = "disk")]
+    pub(super) folder: Option<PathBuf>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -1136,6 +1141,25 @@ impl Daemon {
     pub fn with_config_file(mut self, file: PathBuf) -> Self {
         self.kit.file = Some(file);
         self
+    }
+
+    /// Sets the config folder. A relative path of the config starts there.
+    #[cfg(feature = "disk")]
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.kit.folder = Some(dir);
+        self
+    }
+
+    /// The config folder: the folder that the start set, else the folder
+    /// of the config file.
+    #[cfg(feature = "disk")]
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.kit
+            .folder
+            .as_deref()
+            .or_else(|| self.config_file().and_then(Path::parent))
     }
 
     /// Looks at the config file every `every`, for a test.

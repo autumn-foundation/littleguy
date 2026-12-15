@@ -1622,23 +1622,35 @@ fn with_config_file(
 
 /// The daemon with the folders beside a config file in `folder`: the
 /// skills and scripts folders, unless `[skills]` or `[scripts]` names one,
-/// and the base of a relative `[projects] dir`. It arms no watcher, so
-/// `lg run` uses it too.
+/// the base of a relative `[projects] dir`, and the base of the build
+/// sweep. It arms no watcher, so `lg run` uses it too.
 #[cfg_attr(
-    not(any(feature = "skills", feature = "scripts", feature = "projects")),
+    not(any(
+        feature = "skills",
+        feature = "scripts",
+        feature = "projects",
+        feature = "disk"
+    )),
     expect(
         clippy::missing_const_for_fn,
-        reason = "a build with the skills, the scripts or the projects sets a folder, which is not const"
+        reason = "a build with the skills, the scripts, the projects or the disk sets a folder, which is not const"
     )
 )]
 fn with_config_folder(daemon: daemon::Daemon, folder: &Path) -> daemon::Daemon {
+    #[cfg(feature = "disk")]
+    let daemon = daemon.with_config_dir(folder.to_path_buf());
     #[cfg(feature = "projects")]
     let daemon = daemon.with_projects_base(folder.to_path_buf());
     #[cfg(feature = "skills")]
     let daemon = daemon.with_skills_dir(folder.join("skills"));
     #[cfg(feature = "scripts")]
     let daemon = daemon.with_scripts_dir(folder.join("scripts"));
-    #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
+    #[cfg(not(any(
+        feature = "skills",
+        feature = "scripts",
+        feature = "projects",
+        feature = "disk"
+    )))]
     let _ = folder;
     daemon
 }

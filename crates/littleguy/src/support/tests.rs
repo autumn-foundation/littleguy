@@ -350,3 +350,71 @@ async fn two_passes_at_once_ask_the_judge_once() {
     assert_eq!(judge.calls(), 1);
     assert_eq!(stores.unchecked_findings(&scope).await.unwrap(), []);
 }
+
+/// Issue #149: a provider can use one call id again for a new sweep. The
+/// judge compares only the rows of one sweep, so two sweeps with one call
+/// id and other instructions take no conflict request.
+#[tokio::test]
+async fn two_sweeps_with_one_call_id_are_not_compared() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let dentist = Learned::Finding {
+        call: String::from("s1"),
+        label: String::from("dentist"),
+        source: String::from("Rua Augusta"),
+        instruction: String::from("Who is the dentist?"),
+        answer: String::from("Silva.\n> Dr Silva works on Rua Augusta."),
+        quote: Some(String::from("Dr Silva works on Rua Augusta.")),
+    };
+    stores
+        .keep_research(
+            &scope(),
+            vec![
+                finding("cove", "Noon.\n> High tide at the cove is at noon."),
+                dentist,
+            ],
+        )
+        .await
+        .unwrap();
+    let judge = Judge::new(&["{\"support\": \"full\"}", "{\"support\": \"full\"}"]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 2, "two grades and no conflict request");
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}
+
+/// Two sweeps with one call id and one instruction give each label once
+/// per sweep. A label that comes again starts the next sweep. So the judge
+/// gets one conflict request for each sweep, and no label twice.
+#[tokio::test]
+async fn a_label_that_comes_again_starts_the_next_sweep() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let rows = |at: &str| {
+        vec![
+            finding(
+                "cove",
+                &format!("Noon {at}.\n> High tide at the cove is at noon."),
+            ),
+            finding(
+                "bay",
+                &format!("Two {at}.\n> High tide at the bay is at two."),
+            ),
+        ]
+    };
+    stores.keep_research(&scope(), rows("first")).await.unwrap();
+    stores.keep_research(&scope(), rows("later")).await.unwrap();
+    let full = "{\"support\": \"full\"}";
+    let judge = Judge::new(&["{\"pairs\": []}", "{\"pairs\": []}", full, full, full, full]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 6, "two conflict requests and four grades");
+    let seen = judge.seen.lock().unwrap().clone();
+    assert!(
+        seen[..2]
+            .iter()
+            .all(|request| !(request.contains("first") && request.contains("later"))),
+        "each request holds one sweep: {seen:?}"
+    );
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}

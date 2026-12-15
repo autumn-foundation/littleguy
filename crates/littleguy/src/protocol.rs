@@ -584,6 +584,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         anyway: bool,
     },
+    /// Compare the skill modes on the kept eval cases of every skill (ADR
+    /// `a-metaskill-writes-the-skill`): the shelf of procedure skills
+    /// against task skills from the metaskill with no procedure skills.
+    /// The trials run read-only and count against the daily cap. A
+    /// comparison that is open already is not queued again. Answers with
+    /// the skills listing. Only the owner may.
+    CompareSkillModes,
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -978,6 +985,54 @@ pub struct MetaskillEntry {
     /// The newest edits that the agent proposed, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<MetaskillEditEntry>,
+    /// The newest comparison of the skill modes, if the owner asked for
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ModeComparison>,
+    /// The skills that a comparison drops from the metaskill arm: each
+    /// kept skill whose accepted draft named the scope `procedure`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedure_skills: Vec<String>,
+}
+
+/// A comparison of the skill modes (ADR `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeComparison {
+    /// Its eval run.
+    pub run: i64,
+    /// `queued`, `running`, `gain` when the metaskill beat the shelf,
+    /// `no_gain`, `unmeasured` or `off`.
+    pub state: String,
+    /// The mean of the trials with task skills, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metaskill_mean: Option<u32>,
+    /// The mean of the trials with the shelf, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_mean: Option<u32>,
+    /// The counts of the cases, or why it did not measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Each case with its means so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<ModeCase>,
+    /// When the owner asked, in Unix milliseconds.
+    pub created_ms: i64,
+    /// When it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
+
+/// One case of a comparison of the skill modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeCase {
+    /// The task.
+    pub task: String,
+    /// The mean of its trials with task skills, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metaskill_mean: Option<u32>,
+    /// The mean of its trials with the shelf, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_mean: Option<u32>,
 }
 
 /// One edit of the metaskill that the agent proposed (ADR
@@ -1514,6 +1569,27 @@ pub struct ScriptRunEntry {
     pub duration_ms: i64,
     /// When it ran, in epoch milliseconds.
     pub at_ms: i64,
+    /// How many times the call started the sandbox (issue 120). A daemon
+    /// from before the count sends none, which reads as 0.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+impl ScriptRunEntry {
+    /// A note when the call started the sandbox more times than its
+    /// outcome shows, such as `ran 2 times`. A refusal outcome shows 0
+    /// runs. Each other outcome shows 1 run.
+    #[must_use]
+    pub fn runs_note(&self) -> Option<String> {
+        let refused = self.outcome.starts_with("refused");
+        let shown = u32::from(!refused);
+        if self.runs <= shown {
+            return None;
+        }
+        let times = if self.runs == 1 { "time" } else { "times" };
+        let before = if refused { " before" } else { "" };
+        Some(format!("ran {} {times}{before}", self.runs))
+    }
 }
 
 /// What the owner decides about a goal or an idea.

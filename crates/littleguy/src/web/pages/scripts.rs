@@ -236,7 +236,11 @@ fn run_log(runs: &[ScriptRunEntry]) -> Markup {
                                         None => span.note { "none" },
                                     }
                                 }
-                                td { (run.outcome) @if run.duration_ms > 0 { " · " (run.duration_ms) " ms" } }
+                                td {
+                                    (run.outcome)
+                                    @if run.duration_ms > 0 { " · " (run.duration_ms) " ms" }
+                                    @if let Some(note) = run.runs_note() { " · " strong { (note) } }
+                                }
                             }
                         }
                     }
@@ -346,6 +350,32 @@ mod tests {
         ]
         .map(|fault| fault_tag(&fault));
         assert_eq!(tags, ["missing", "changed", "unreadable", "no folder"]);
+    }
+
+    /// Issue 120: the run log says when a call ran more than its outcome
+    /// shows.
+    #[test]
+    fn the_run_log_says_when_a_call_ran_again() {
+        let run = |outcome: &str, runs: u32| ScriptRunEntry {
+            name: String::from("count"),
+            args: Vec::new(),
+            stdin: None,
+            outcome: outcome.to_owned(),
+            duration_ms: 3,
+            at_ms: 0,
+            runs,
+        };
+        let again = run_log(&[run("exited 0", 2)]).into_string();
+        assert!(
+            again.contains("exited 0 · 3 ms · <strong>ran 2 times</strong>"),
+            "{again}"
+        );
+        let refused = run_log(&[run("refused: changed", 1)]).into_string();
+        assert!(refused.contains("ran 1 time before"), "{refused}");
+        for (outcome, runs) in [("exited 0", 1), ("exited 0", 0), ("refused: changed", 0)] {
+            let page = run_log(&[run(outcome, runs)]).into_string();
+            assert!(!page.contains("ran "), "{outcome} {runs}: {page}");
+        }
     }
 
     /// A flagged draft shows its vet, and the only accept is the tap that

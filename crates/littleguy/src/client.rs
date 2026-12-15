@@ -705,6 +705,32 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
             skill.text.trim_end()
         );
     }
+    if let Some(found) = &metaskill.comparison {
+        let _ = write!(out, "\n\nmodes compared #{} · {}", found.run, found.state);
+        if let (Some(task), Some(shelf)) = (found.metaskill_mean, found.shelf_mean) {
+            let _ = write!(out, " · {task} metaskill, {shelf} shelf, of 1000");
+        }
+        if let Some(note) = &found.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+        for case in &found.cases {
+            let _ = write!(
+                out,
+                "\n  {} metaskill, {} shelf: {}",
+                mean(case.metaskill_mean),
+                mean(case.shelf_mean),
+                case.task
+            );
+        }
+    }
+    if !metaskill.procedure_skills.is_empty() {
+        let _ = write!(
+            out,
+            "\nprocedure skills, dropped in the metaskill arm: {}",
+            metaskill.procedure_skills.join(", ")
+        );
+    }
     for edit in &metaskill.edits {
         let _ = write!(
             out,
@@ -868,6 +894,9 @@ fn render_scripts(
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
             }
             let _ = write!(line, ": {}", code_text::text(&run.outcome));
+            if let Some(note) = run.runs_note() {
+                let _ = write!(line, ", {note}");
+            }
             line
         }));
     }
@@ -1631,6 +1660,27 @@ mod tests {
             "{}",
             render(&edited).0
         );
+        let compared: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "procedure_skills": ["fix-ci"],
+                          "comparison": {"run": 9, "state": "no_gain", "metaskill_mean": 400,
+                                         "shelf_mean": 600, "note": "fixed 0, broken 1, held 0 of 1 cases",
+                                         "cases": [{"task": "Ship it.", "metaskill_mean": 400}],
+                                         "created_ms": 1}},
+        }))
+        .unwrap();
+        assert!(
+            render(&compared).0.ends_with(
+                "modes compared #9 · no_gain · 400 metaskill, 600 shelf, of 1000\n\
+                 fixed 0, broken 1, held 0 of 1 cases\n  \
+                 400 metaskill, - shelf: Ship it.\n\
+                 procedure skills, dropped in the metaskill arm: fix-ci"
+            ),
+            "{}",
+            render(&compared).0
+        );
     }
 
     #[test]
@@ -2019,6 +2069,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 4,
             at_ms: 0,
+            runs: 1,
         };
         let (text, ok) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2207,6 +2258,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 1,
         };
         let (text, _) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -2221,6 +2273,39 @@ mod tests {
         );
     }
 
+    /// Issue 120: `lg scripts` says when a call ran more than its outcome
+    /// shows, as the Scripts tab does.
+    #[test]
+    fn the_run_log_says_when_a_call_ran_again() {
+        let run = |outcome: &str, runs: u32| ScriptRunEntry {
+            name: String::from("count"),
+            args: Vec::new(),
+            stdin: None,
+            outcome: outcome.to_owned(),
+            duration_ms: 0,
+            at_ms: 0,
+            runs,
+        };
+        let text = render_scripts(
+            "/s",
+            &[],
+            &[],
+            &[
+                run("exited 0", 2),
+                run("refused: changed", 1),
+                run("exited 0", 1),
+                run("refused: changed", 0),
+            ],
+        );
+        assert!(text.contains("count []: exited 0, ran 2 times\n"), "{text}");
+        assert!(
+            text.contains("count []: refused: changed, ran 1 time before\n"),
+            "{text}"
+        );
+        assert!(text.contains("count []: exited 0\n"), "{text}");
+        assert!(text.ends_with("count []: refused: changed"), "{text}");
+    }
+
     /// Issue 342: a refused run names the pattern of the model. Its escape
     /// and carriage return show as marks, as in the draft preview.
     #[test]
@@ -2232,6 +2317,7 @@ mod tests {
             outcome: String::from("refused: `w` must match `\u{1b}]0;x\u{7}\r[a-z]+`. Usage: <w>"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 0,
         };
         let text = render_scripts("/s", &[], &[], &[run]);
         assert!(

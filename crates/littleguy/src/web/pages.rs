@@ -2293,6 +2293,7 @@ async fn decide_skill(
             accept: action != metaskill::DECLINE_EDIT,
             anyway: action == metaskill::ACCEPT_EDIT_ANYWAY,
         },
+        (metaskill::COMPARE_MODES, _) => Request::CompareSkillModes,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     skill_decided(&web, request).await
@@ -2374,9 +2375,13 @@ async fn skill_decided(web: &Owner, request: Request) -> Response {
         ) => Some(name.clone()),
         _ => None,
     };
-    // A decided edit of the metaskill keeps the metaskill open.
-    let open =
-        matches!(request, Request::DecideMetaskillEdit { .. }).then_some(metaskill::METASKILL_ID);
+    // A decided edit of the metaskill, or a comparison of the modes, keeps
+    // the metaskill open.
+    let open = matches!(
+        request,
+        Request::DecideMetaskillEdit { .. } | Request::CompareSkillModes
+    )
+    .then_some(metaskill::METASKILL_ID);
     let answer = ask(web, request).await;
     let (skills, notice) = if matches!(answer, Answer::Skills { .. }) {
         (answer, None)

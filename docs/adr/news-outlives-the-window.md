@@ -19,7 +19,7 @@ The engine owns the trim. littleguy cannot keep a turn in the window.
 
 ## Decision
 
-- **A copy outside the window.** The table `kept_news` (schema 29) holds
+- **A copy outside the window.** The table `kept_news` (schema 30) holds
   each news turn that the owner did not see. A row holds the text and an
   anchor.
 - **The anchor is a mark on the spine.** The spine holds a print of each
@@ -75,6 +75,6 @@ The engine owns the trim. littleguy cannot keep a turn in the window.
   the window holds only news with the same text, a mark can match a
   later point after a window drop, and hide new news. This is the limit
   of ADR 0052, and this change does not make it worse.
-- The schema goes to 29. An older build refuses the file.
+- The schema goes to 30. An older build refuses the file.
 - `holds` compares the rows of `kept_news` too. A row after an import
   makes it false, so the daemon keeps the old file and warns.

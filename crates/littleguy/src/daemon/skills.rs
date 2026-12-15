@@ -246,6 +246,7 @@ impl Daemon {
         self.kit
             .skills_dir
             .set_consolidate(self.kit.config.skills.consolidate);
+        self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         {
             let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
                 return;
@@ -327,6 +328,9 @@ impl Daemon {
     /// The answer to a metaskill request of the owner, or `None` for
     /// another request or a written text.
     fn metaskill_of(&self, dir: &std::path::Path, request: &Request) -> Result<Option<Response>> {
+        if matches!(request, Request::CompareSkillModes) {
+            return compare_modes(self.kit.stores.as_deref(), self.kit.config.skills.evals.on);
+        }
         metaskill_request(
             dir,
             self.kit.stores.as_deref(),
@@ -1041,6 +1045,97 @@ fn metaskill_request(
     }
 }
 
+/// Queues a comparison of the skill modes on the kept cases of every
+/// skill (ADR `a-metaskill-writes-the-skill`). Answers `None` when it
+/// waits, or the refusal.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn compare_modes(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    evals_on: bool,
+) -> Result<Option<Response>> {
+    let refused = |message: &str| {
+        Ok(Some(Response::Error {
+            message: message.to_owned(),
+        }))
+    };
+    let Some(stores) = stores else {
+        return refused("the memory store is not open");
+    };
+    if !evals_on {
+        return refused(
+            "the skill evals are off, so no trial would run: turn on [skills.evals] first",
+        );
+    }
+    let cases = crate::metaskill::edit::kept_cases(
+        stores,
+        littleguy_core::metaskill_gate::MAX_COMPARED_CASES,
+    )?;
+    if cases.is_empty() {
+        return refused("no kept skill has eval cases to compare the modes on");
+    }
+    let evals = serde_json::to_string(&cases)?;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let (run, queued) = stores.queue_mode_comparison(&evals, now)?;
+    if queued {
+        tracing::info!(
+            run,
+            cases = cases.len(),
+            "the owner asked to compare the skill modes"
+        );
+    }
+    Ok(None)
+}
+
+/// The newest comparison of the skill modes, with the means of each case.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn mode_comparison(
+    stores: &littleguy_stores::SqliteStores,
+) -> Result<Option<crate::protocol::ModeComparison>> {
+    use littleguy_stores::skill_evals::Arm;
+    let Some(run) = stores.mode_comparison()? else {
+        return Ok(None);
+    };
+    let cases: Vec<littleguy_core::skill_gate::EvalCase> =
+        serde_json::from_str(&run.evals).unwrap_or_default();
+    let trials = stores.eval_run_trials(run.id)?;
+    let mean = |case_no: u32, arm: Arm| {
+        let found: Vec<u64> = trials
+            .iter()
+            .filter(|trial| trial.case_no == case_no && trial.arm == arm)
+            .map(|trial| u64::from(trial.score))
+            .collect();
+        let n = u64::try_from(found.len()).unwrap_or(u64::MAX);
+        found
+            .iter()
+            .sum::<u64>()
+            .checked_div(n)
+            .map(|mean| u32::try_from(mean).unwrap_or(u32::MAX))
+    };
+    Ok(Some(crate::protocol::ModeComparison {
+        run: run.id,
+        cases: (0_u32..)
+            .zip(cases)
+            .map(|(case_no, case)| crate::protocol::ModeCase {
+                task: case.task,
+                metaskill_mean: mean(case_no, Arm::With),
+                shelf_mean: mean(case_no, Arm::Without),
+            })
+            .collect(),
+        state: run.state,
+        metaskill_mean: run.with_mean,
+        shelf_mean: run.without_mean,
+        note: run.note,
+        created_ms: run.created_ms,
+        finished_ms: run.finished_ms,
+    }))
+}
+
 /// Ends each waiting edit of a metaskill other than the one in `dir` as
 /// stale: the section that it edits may have changed.
 ///
@@ -1169,10 +1264,24 @@ pub(super) fn metaskill_entry(
             .collect(),
         None => Vec::new(),
     };
+    let (comparison, procedure_skills) = match stores {
+        Some(stores) => (
+            mode_comparison(stores)?,
+            stores
+                .skill_scopes()?
+                .into_iter()
+                .filter(|(_, scope)| scope == littleguy_stores::skill_drafts::PROCEDURE)
+                .map(|(name, _)| name)
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
     Ok(crate::protocol::MetaskillEntry {
         mode: mode.name().to_owned(),
         task_skills,
         edits,
+        comparison,
+        procedure_skills,
         text: found.text,
         shipped: found.shipped,
         digest: found.digest,
@@ -1635,6 +1744,62 @@ mod tests {
         assert_eq!(
             metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Patches).unwrap(),
             None
+        );
+    }
+
+    /// ADR `a-metaskill-writes-the-skill`, step 4: a comparison of the
+    /// modes needs the store, the evals and a kept case, is queued once,
+    /// and shows with the procedure skills that it drops.
+    #[test]
+    fn the_owner_compares_the_modes_on_the_kept_cases() {
+        use littleguy_stores::skill_drafts::{DraftEvals, DraftShape, PROCEDURE};
+        let refusal = |answer: Option<Response>| match answer {
+            Some(Response::Error { message }) => message,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(
+            refusal(compare_modes(None, true).unwrap()),
+            "the memory store is not open"
+        );
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        assert!(refusal(compare_modes(Some(&stores), false).unwrap()).contains("evals are off"));
+        assert!(refusal(compare_modes(Some(&stores), true).unwrap()).contains("no kept skill"));
+        let id = stores
+            .add_shaped_skill_draft(
+                "k",
+                "fix-ci",
+                "Fix a red run.",
+                "1. Read the log.",
+                DraftEvals {
+                    null_hypothesis: "I did it by hand.",
+                    evals: r#"[{"task":"Fix it.","checks":[{"contains":"green"}]}]"#,
+                },
+                DraftShape {
+                    scope: PROCEDURE,
+                    ..DraftShape::NONE
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        assert_eq!(compare_modes(Some(&stores), true).unwrap(), None);
+        assert_eq!(compare_modes(Some(&stores), true).unwrap(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Shelf).unwrap();
+        assert_eq!(found.procedure_skills, ["fix-ci"]);
+        let comparison = found.comparison.unwrap();
+        assert_eq!(comparison.state, "queued");
+        assert_eq!(comparison.cases.len(), 1);
+        assert_eq!(comparison.cases[0].task, "Fix it.");
+        assert_eq!(comparison.cases[0].metaskill_mean, None);
+        let queued = stores.eval_runs(10).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|run| run.subject == littleguy_stores::skill_evals::MODES)
+                .count(),
+            1,
+            "an open comparison is not queued again"
         );
     }
 

@@ -163,6 +163,30 @@ pub fn find_all(
         .collect()
 }
 
+/// The 64-bit FNV-1a hash. It is stable across builds, so a journal keeps
+/// its meaning after an upgrade.
+pub struct Fnv(u64);
+
+impl Fnv {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    /// Adds `part`, then a separator, so two parts never read as one.
+    pub fn add(&mut self, part: &str) {
+        for byte in part.bytes().chain(std::iter::once(0x1f)) {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    #[must_use]
+    pub const fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// The properties of a new node: `kind`, `scope`, then `more`.
 #[must_use]
 pub fn props(label: &str, scope: &str, more: Vec<(&str, Value)>) -> Map<String, Value> {

@@ -55,10 +55,11 @@ impl Standing {
     }
 }
 
-/// The standing of a skill that `loaded` ops of the window loaded, whose
-/// file changed at `changed_ms`, in a window that starts at `since_ms`.
-/// A load wins. A skill with no load is fresh when its file changed after
-/// the start, and idle otherwise.
+/// The standing of a skill in a window that starts at `since_ms`.
+///
+/// `loaded` ops of the window loaded it, and its file changed at
+/// `changed_ms`. A load wins. A skill with no load is fresh when its file
+/// changed after the start, and idle otherwise.
 #[must_use]
 pub const fn standing(loaded: u64, changed_ms: i64, since_ms: i64) -> Standing {
     // mirror-begin standing

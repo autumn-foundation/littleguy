@@ -245,6 +245,7 @@ impl Untrusted {
 
     /// Learns that the code of `run_code` has the network, so the result
     /// of each call may hold outside text.
+    #[cfg(feature = "sandbox")]
     pub fn learn_network(&self) {
         self.code_reaches_out.store(true, Ordering::SeqCst);
     }
@@ -482,15 +483,7 @@ impl Guard {
         };
         // Code with the network can print a page. Its call marks the
         // conversation once it ran.
-        let reaches_out = self
-            .sandbox
-            .as_ref()
-            .is_some_and(crate::sandbox::has_network);
-        if reaches_out {
-            self.mark.learn_network();
-        }
-        let marked = reaches_out.then(|| Arc::clone(&self.mark));
-        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref(), marked);
+        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref(), &self.mark);
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
             .with_colleague(self.colleague)
             .with_preapproved(self.preapproved);

@@ -128,39 +128,35 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
 
 /// Whether the code of `runtime` has the network.
 #[cfg(feature = "sandbox")]
-#[must_use]
-pub fn has_network(runtime: &Runtime) -> bool {
+fn has_network(runtime: &Runtime) -> bool {
     runtime.policy().network == NetworkPolicy::Allow
-}
-
-/// Whether the code of `runtime` has the network. This build has no
-/// runtime, so it never does.
-#[cfg(not(feature = "sandbox"))]
-#[must_use]
-pub const fn has_network(runtime: &Runtime) -> bool {
-    match *runtime {}
 }
 
 /// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
 /// the work folder of the `host` backend, the tool says what the host does
-/// and returns each stream whole ([`host_code::HostCode`]). With `mark`,
-/// each call marks the conversation once it ran
-/// ([`crate::guard::MarksAfter`]).
+/// and returns each stream whole ([`host_code::HostCode`]). When the code
+/// has the network, each call marks `mark` once it ran
+/// ([`crate::guard::MarksAfter`]), and `mark` learns that a call of the
+/// code brings outside text.
 #[cfg(feature = "sandbox")]
 #[must_use]
 pub fn give(
     harness: AgentHarness,
     runtime: Option<Runtime>,
     host: Option<&Path>,
-    mark: Option<Arc<crate::guard::Untrusted>>,
+    mark: &Arc<crate::guard::Untrusted>,
 ) -> AgentHarness {
     let Some(runtime) = runtime else {
         return harness;
     };
+    // Code with the network can print a page.
+    let reaches_out = has_network(&runtime);
     let tool = code_tool(runtime, host);
-    match mark {
-        Some(mark) => harness.tool(crate::guard::MarksAfter::wrap(tool, mark)),
-        None => harness.tool(tool),
+    if reaches_out {
+        mark.learn_network();
+        harness.tool(crate::guard::MarksAfter::wrap(tool, Arc::clone(mark)))
+    } else {
+        harness.tool(tool)
     }
 }
 
@@ -181,11 +177,11 @@ fn code_tool(runtime: Runtime, host: Option<&Path>) -> Arc<dyn autumn_harvest_ag
 /// runtime, so `harness` stays as it is.
 #[cfg(not(feature = "sandbox"))]
 #[must_use]
-pub fn give(
+pub const fn give(
     harness: AgentHarness,
     runtime: Option<Runtime>,
     _host: Option<&Path>,
-    _mark: Option<std::sync::Arc<crate::guard::Untrusted>>,
+    _mark: &std::sync::Arc<crate::guard::Untrusted>,
 ) -> AgentHarness {
     match runtime {
         Some(runtime) => match runtime {},

@@ -38,6 +38,9 @@ const MAX_DIFF_CHARS: usize = 60_000;
 /// The most file names that `propose_branch` returns.
 const MAX_LISTED_FILES: usize = 200;
 
+/// The most characters of a file name that a tool returns.
+const MAX_NAME_CHARS: usize = 300;
+
 /// The most pages of 100 check runs that `project_checks` reads.
 const MAX_CHECK_PAGES: usize = 10;
 
@@ -219,44 +222,63 @@ impl Projects {
     }
 }
 
-/// Whether the staged change from `fork`, or `message`, holds the value of
-/// a house key, in a file name or in a file. `all` is the full name list
-/// of [`staged_names`]. The scan reads each staged file whole, as bytes,
-/// so no cut or redaction of display output hides a key. A deleted file
-/// has no blob.
-async fn holds_secret_staged(
+/// One file that a tree changes from the fork point.
+struct Change {
+    /// The path, as git prints it.
+    path: Vec<u8>,
+    /// The id of the new blob. A deleted file has none.
+    blob: Option<String>,
+}
+
+/// The files that `tree` changes from `fork`. It reads the whole stdout of
+/// git, with no cut, so each check sees every file.
+async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, AgentError> {
+    let raw = git
+        .bytes(&["diff-tree", "-r", "-z", "--no-renames", fork, tree])
+        .await
+        .map_err(refuse)?;
+    let mut parts = raw.split(|b| *b == 0).filter(|part| !part.is_empty());
+    let mut changes = Vec::new();
+    while let Some(meta) = parts.next() {
+        let bad = || refuse("git diff-tree printed an unknown line");
+        // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+        let meta = std::str::from_utf8(meta).map_err(|_| bad())?;
+        let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [_, _, _, new_id, status] = fields.as_slice() else {
+            return Err(bad());
+        };
+        let path = parts.next().ok_or_else(bad)?.to_vec();
+        let blob = (!status.starts_with('D')).then(|| (*new_id).to_owned());
+        changes.push(Change { path, blob });
+    }
+    Ok(changes)
+}
+
+/// Whether `changes`, or `message`, hold the value of a house key, in a
+/// file name or in a file. The scan reads each blob whole, by its id, so
+/// no cut, no redaction and no odd file name hides a key.
+async fn tree_holds_secret(
     projects: &Projects,
     git: &Git,
-    fork: &str,
-    all: &[u8],
+    changes: &[Change],
     message: &str,
 ) -> Result<bool, AgentError> {
     if projects.holds_secret(&[message]) {
         return Ok(true);
     }
     // The names count too: a key in a file name is in the tree.
-    if projects.bytes_hold_secret(all) {
+    if changes
+        .iter()
+        .any(|change| projects.bytes_hold_secret(&change.path))
+    {
         return Ok(true);
     }
-    let names = git
-        .bytes(&[
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--diff-filter=d",
-            fork,
-        ])
-        .await
-        .map_err(refuse)?;
-    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let name = String::from_utf8_lossy(name);
-        let blob = git
-            .bytes(&["cat-file", "blob", &format!(":{name}")])
+    for blob in changes.iter().filter_map(|change| change.blob.as_deref()) {
+        let bytes = git
+            .bytes(&["cat-file", "blob", blob])
             .await
             .map_err(refuse)?;
-        if projects.bytes_hold_secret(&blob) {
+        if projects.bytes_hold_secret(&bytes) {
             return Ok(true);
         }
     }
@@ -465,13 +487,19 @@ async fn sync(
             &["status", "--porcelain=v1", "--untracked-files=all"],
             false,
         )
-        .await
-        .unwrap_or_default();
+        .await;
     let has_head = git
         .ok(&["rev-parse", "--verify", "-q", "HEAD"], false)
         .await
         .is_ok();
-    let moved = if status.trim().is_empty() || discard || !has_head {
+    // A status that git cannot read is not a clean checkout: the move
+    // below would delete the changes.
+    let clean = match status {
+        Ok(status) => status.trim().is_empty(),
+        Err(_) if discard || !has_head => false,
+        Err(e) => return Err(refuse(format!("{e}. The checkout stays as it is"))),
+    };
+    let moved = if clean || discard || !has_head {
         git.ok(&["checkout", "-q", "--force", "--detach", &target], false)
             .await
             .map_err(refuse)?;
@@ -655,22 +683,6 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// The names that the index changes from `fork`: the earlier commits and
-/// the new changes together. Each name ends in a NUL. It is the whole
-/// stdout of git, with no cut, so each check sees every name.
-async fn staged_names(git: &Git, fork: &str) -> Result<Vec<u8>, AgentError> {
-    git.bytes(&[
-        "diff",
-        "--cached",
-        "--no-renames",
-        "--name-only",
-        "-z",
-        fork,
-    ])
-    .await
-    .map_err(refuse)
-}
-
 /// Commits the checkout and pushes it to the branch of `topic`.
 async fn push_branch(
     projects: &Projects,
@@ -687,53 +699,41 @@ async fn push_branch(
     }
     let base_ref = format!("refs/remotes/origin/{}", project.base);
     git.ok(&["add", "-A"], false).await.map_err(refuse)?;
-    let fork = git
-        .ok(&["merge-base", "HEAD", &base_ref], false)
+    let Checked {
+        head,
+        fork,
+        tree,
+        changes,
+    } = match check_tree(projects, &git, &base_ref, message).await {
+        Ok(checked) => checked,
+        Err(e) => {
+            // The changes stay in the checkout, but not in the index.
+            git.run(&["reset", "-q"], false).await.ok();
+            return Err(e);
+        }
+    };
+    // The commit holds the checked tree, and the push sends that commit.
+    // A change to the checkout after the check reaches neither.
+    let head = head.as_str();
+    let head_tree = git
+        .ok(&["log", "-1", "--format=%T", head], false)
         .await
         .map_err(refuse)?;
-    let fork = fork.trim();
-    let all = staged_names(&git, fork).await?;
-    let names: Vec<&[u8]> = all.split(|b| *b == 0).filter(|n| !n.is_empty()).collect();
-    if names.is_empty() {
-        return Err(refuse(format!(
-            "the checkout does not differ from {}, so there is nothing to push",
-            project.base
-        )));
-    }
-    if let Some(bad) = names
-        .iter()
-        .find(|name| !littleguy_core::patch_path::is_patch_path_bytes(name))
-    {
-        git.run(&["reset", "-q"], false).await.ok();
-        let bad = shown_name(projects, bad);
-        return Err(refuse(format!(
-            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
-             with project_edit, or sync with `discard`",
-            cut(&bad, MAX_NOTE_CHARS)
-        )));
-    }
-    if holds_secret_staged(projects, &git, fork, &all, message).await? {
-        git.run(&["reset", "-q"], false).await.ok();
-        return Err(refuse(
-            "the branch holds the value of a house key. Take it out before you push",
-        ));
-    }
-    let staged = !git
-        .run(&["diff", "--cached", "--quiet"], false)
-        .await
-        .map_err(refuse)?
-        .ok;
-    if staged {
-        git.ok(&["commit", "-q", "--no-verify", "-m", message], false)
+    let commit = if head_tree.trim() == tree {
+        head.to_owned()
+    } else {
+        let commit = git
+            .ok(&["commit-tree", &tree, "-p", head, "-m", message], false)
             .await
             .map_err(refuse)?;
-    }
+        let commit = commit.trim().to_owned();
+        git.ok(&["update-ref", "HEAD", &commit, head], false)
+            .await
+            .map_err(refuse)?;
+        commit
+    };
     let branch = projects.branch(topic);
-    let head = git
-        .ok(&["rev-parse", "HEAD"], false)
-        .await
-        .map_err(refuse)?;
-    let spec = format!("+HEAD:refs/heads/{branch}");
+    let spec = format!("+{commit}:refs/heads/{branch}");
     git.ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
         .await
         .map_err(refuse)?;
@@ -741,29 +741,93 @@ async fn push_branch(
         &[
             "update-ref",
             &format!("refs/remotes/origin/{branch}"),
-            head.trim(),
+            &commit,
         ],
         false,
     )
     .await
     .map_err(refuse)?;
     let stat = git
-        .ok(&["diff", "--stat", fork, "HEAD"], false)
+        .ok(&["diff", "--stat", &fork, &commit], false)
         .await
         .unwrap_or_default();
-    let listed: Vec<_> = names
+    let listed: Vec<String> = changes
         .iter()
         .take(MAX_LISTED_FILES)
-        .map(|name| shown_name(projects, name))
+        .map(|change| shown_name(projects, &change.path))
         .collect();
     Ok(json!({
         "branch": branch,
-        "commit": head.trim(),
+        "commit": commit,
         "files": listed,
-        "files_total": names.len(),
+        "files_total": changes.len(),
+        "files_cut": changes.len() > MAX_LISTED_FILES,
         "stat": cut(&stat, MAX_DIFF_CHARS),
         "next": "open a draft PR with open_pr, or push more commits to the same topic",
     }))
+}
+
+/// A tree that may be pushed.
+struct Checked {
+    /// The commit that the checkout is on.
+    head: String,
+    /// The fork point of `head` and the base.
+    fork: String,
+    /// The tree of the index.
+    tree: String,
+    /// The files that `tree` changes from `fork`.
+    changes: Vec<Change>,
+}
+
+/// Writes the index as a tree and checks it against the fork point with
+/// `base_ref`: the earlier commits and the new changes together. It
+/// returns the checked tree, or why the tree may not be pushed.
+async fn check_tree(
+    projects: &Projects,
+    git: &Git,
+    base_ref: &str,
+    message: &str,
+) -> Result<Checked, AgentError> {
+    let head = git
+        .ok(&["rev-parse", "HEAD"], false)
+        .await
+        .map_err(refuse)?;
+    let head = head.trim().to_owned();
+    let fork = git
+        .ok(&["merge-base", &head, base_ref], false)
+        .await
+        .map_err(refuse)?;
+    let fork = fork.trim().to_owned();
+    let tree = git.ok(&["write-tree"], false).await.map_err(refuse)?;
+    let tree = tree.trim().to_owned();
+    let changes = tree_changes(git, &fork, &tree).await?;
+    let base = base_ref.trim_start_matches("refs/remotes/origin/");
+    if changes.is_empty() {
+        return Err(refuse(format!(
+            "the checkout does not differ from {base}, so there is nothing to push"
+        )));
+    }
+    if let Some(bad) = changes
+        .iter()
+        .find(|change| !littleguy_core::patch_path::is_patch_path_bytes(&change.path))
+    {
+        return Err(refuse(format!(
+            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+             with project_edit, or sync with `discard`",
+            shown_name(projects, &bad.path)
+        )));
+    }
+    if tree_holds_secret(projects, git, &changes, message).await? {
+        return Err(refuse(
+            "the branch holds the value of a house key. Take it out before you push",
+        ));
+    }
+    Ok(Checked {
+        head,
+        fork,
+        tree,
+        changes,
+    })
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.
@@ -973,18 +1037,27 @@ async fn github_get(
 
 /// `text` with the value of each house key taken out.
 fn redact(projects: &Projects, text: &str) -> String {
-    projects
+    // The longest key goes first, so no part of it stays when it holds a
+    // shorter key.
+    let mut secrets: Vec<&String> = projects
         .secrets
         .iter()
         .filter(|secret| !secret.is_empty())
-        .fold(text.to_owned(), |text, secret| {
-            text.replace(secret.as_str(), "<secret>")
-        })
+        .collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.into_iter().fold(text.to_owned(), |text, secret| {
+        text.replace(secret.as_str(), "<secret>")
+    })
 }
 
-/// The file name `name` as text for the model: no house key and no token.
+/// The file name `name` as text for the model: no house key, no token,
+/// and at most [`MAX_NAME_CHARS`] characters and a `…`.
 fn shown_name(projects: &Projects, name: &[u8]) -> String {
-    redact(projects, &String::from_utf8_lossy(name)).replace(&projects.token, "<token>")
+    let name = redact(projects, &String::from_utf8_lossy(name)).replace(&projects.token, "<token>");
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((at, _)) => format!("{}…", &name[..at]),
+        None => name,
+    }
 }
 
 /// The last `max` characters of `text`, with a note when it was cut.

@@ -9,7 +9,9 @@ use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
-use super::{MAX_LISTED_FILES, Projects, agent_of_token, cut, is_topic, tools};
+use super::{
+    MAX_LISTED_FILES, MAX_NAME_CHARS, Projects, agent_of_token, cut, is_topic, shown_name, tools,
+};
 use crate::patches::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
@@ -305,6 +307,7 @@ async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
     assert_eq!(pushed["branch"], "lg/mark/fix-b");
     assert_eq!(pushed["files"], json!(["src/lib.rs", "src/new.rs"]));
     assert_eq!(pushed["files_total"], 2);
+    assert_eq!(pushed["files_cut"], false);
     assert_eq!(
         rig.remote_branch("lg/mark/fix-b").as_deref(),
         pushed["commit"].as_str()
@@ -410,6 +413,26 @@ async fn a_sync_keeps_changes_unless_told_to_discard_them() {
 }
 
 #[tokio::test]
+async fn a_refusal_names_the_path_but_never_a_key() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    // The rig lists the token as a house key too.
+    for key in [SECRET, TOKEN] {
+        let file = rig.checkout().join(format!(".github/{key}.yml"));
+        std::fs::write(&file, "").unwrap();
+        let named = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "ci", "message": "x"}),
+            )
+            .await;
+        assert!(named.contains("`.github/<secret>.yml`"), "{named}");
+        assert!(!named.contains(key), "{named}");
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_branch_never_changes_ci_or_holds_a_secret() {
     let rig = rig(false);
     rig.ok("project_sync", json!({"project": "app"})).await;
@@ -432,21 +455,8 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
             json!({"project": "app", "topic": "ci", "message": "x"}),
         )
         .await;
-    assert!(ci.contains(".github/"), "{ci}");
+    assert!(ci.contains("`.github/workflows/ci.yml`"), "{ci}");
     assert!(rig.remote_branch("lg/mark/ci").is_none());
-    // The refusal names the path, but never the value of a house key.
-    for key in [SECRET, TOKEN] {
-        std::fs::write(rig.checkout().join(format!(".github/{key}.yml")), "").unwrap();
-        let named = rig
-            .refused(
-                "propose_branch",
-                json!({"project": "app", "topic": "ci", "message": "x"}),
-            )
-            .await;
-        assert!(named.contains(".github/"), "{named}");
-        assert!(!named.contains(key), "{named}");
-        std::fs::remove_file(rig.checkout().join(format!(".github/{key}.yml"))).unwrap();
-    }
     // A rename out of .github/ deletes the workflow, so it is refused too.
     rig.ok("project_sync", json!({"project": "app", "discard": true}))
         .await;
@@ -528,7 +538,8 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
 
 /// Writes `count` empty files under `root`, and returns the length of
 /// the shortest path. Each path is about 3,600 bytes long and starts with
-/// `-`, so it sorts before `.github`.
+/// `-`, so it sorts before `.github`. Only Linux takes paths this long.
+#[cfg(target_os = "linux")]
 fn long_names(root: &Path, count: usize) -> usize {
     let mut dir = root.to_path_buf();
     for level in 0..14 {
@@ -545,35 +556,49 @@ fn long_names(root: &Path, count: usize) -> usize {
     shortest
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_change_to_ci_past_the_output_cut_is_refused() {
     let rig = rig(false);
+    // The long names go on `main`, and the checkout deletes them. A
+    // deleted file has no blob to scan, so the test stays fast.
+    let seed = rig.dir.with_file_name("big");
+    sh_git(
+        rig.dir.parent().unwrap(),
+        &["clone", "-q", rig.remote.to_str().unwrap(), "big"],
+    );
+    let count = 5 * 1024 * 1024 / 3_000;
+    let each = long_names(&seed, count);
+    assert!(each * count > 5 * 1024 * 1024, "{each} * {count}");
+    sh_git(&seed, &["add", "-A"]);
+    sh_git(&seed, &["commit", "-q", "-m", "long names"]);
+    sh_git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
     rig.ok("project_sync", json!({"project": "app"})).await;
+    let top = std::fs::read_dir(rig.checkout())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with('-'))
+        .unwrap();
+    std::fs::remove_dir_all(top).unwrap();
     // The names sort before `.github/`, so in display output past 4 MiB
     // the workflow change is cut off.
-    let count = 5 * 1024 * 1024 / 3_000;
-    let each = long_names(&rig.checkout(), count);
-    assert!(each * count > 5 * 1024 * 1024, "{each} * {count}");
-    std::fs::write(
-        rig.checkout().join(".github/workflows/ci.yml"),
-        "on: [push, pull_request]\n",
-    )
-    .unwrap();
+    let ci = rig.checkout().join(".github/workflows/ci.yml");
+    std::fs::write(&ci, "on: [push, pull_request]\n").unwrap();
     let refusal = rig
         .refused(
             "propose_branch",
             json!({"project": "app", "topic": "big", "message": "x"}),
         )
         .await;
-    assert!(refusal.contains(".github/"), "{}", cut(&refusal, 300));
+    assert!(
+        refusal.contains("`.github/workflows/ci.yml`"),
+        "{}",
+        cut(&refusal, 300)
+    );
     assert!(rig.remote_branch("lg/mark/big").is_none());
     // Without the workflow change, the push goes on, and the result lists
-    // only the first names.
-    std::fs::write(
-        rig.checkout().join(".github/workflows/ci.yml"),
-        "on: push\n",
-    )
-    .unwrap();
+    // only the first names, each one short.
+    std::fs::write(&ci, "on: push\n").unwrap();
     let pushed = rig
         .ok(
             "propose_branch",
@@ -582,8 +607,82 @@ async fn a_change_to_ci_past_the_output_cut_is_refused() {
         .await;
     assert!(rig.remote_branch("lg/mark/big").is_some());
     assert_eq!(pushed["files_total"], count);
+    assert_eq!(pushed["files_cut"], true);
     assert_eq!(pushed["files"].as_array().unwrap().len(), MAX_LISTED_FILES);
-    assert!(pushed.to_string().len() < 1024 * 1024);
+    assert!(
+        pushed.to_string().len() < 128 * 1024,
+        "{}",
+        pushed.to_string().len()
+    );
+}
+
+#[tokio::test]
+async fn the_scan_reads_the_staged_blob_of_each_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let rig = rig(false);
+    // Git reads `:0:x` as stage 0 of `x`, and a lossy name as another
+    // file. Each pair holds a clean file and a key under the odd name.
+    let odd = std::ffi::OsStr::from_bytes(b"a\xff");
+    let pairs = [
+        (std::ffi::OsStr::new("x"), std::ffi::OsStr::new("0:x")),
+        (std::ffi::OsStr::new("a\u{fffd}"), odd),
+    ];
+    for (clean, keyed) in pairs {
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        std::fs::write(rig.checkout().join(clean), "clean\n").unwrap();
+        std::fs::write(rig.checkout().join(keyed), format!("{SECRET}\n")).unwrap();
+        let refusal = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "odd", "message": "x"}),
+            )
+            .await;
+        assert!(refusal.contains("house key"), "{keyed:?}: {refusal}");
+        assert!(rig.remote_branch("lg/mark/odd").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_sync_keeps_changes_when_git_cannot_read_the_status() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("note.txt"), "keep me\n").unwrap();
+    // A bad index makes `git status` fail.
+    std::fs::write(rig.dir.join(".git/app/index"), "not an index").unwrap();
+    let refusal = rig.refused("project_sync", json!({"project": "app"})).await;
+    assert!(refusal.contains("status"), "{refusal}");
+    assert_eq!(
+        std::fs::read_to_string(rig.checkout().join("note.txt")).unwrap(),
+        "keep me\n"
+    );
+}
+
+#[test]
+fn a_shown_name_hides_a_key_that_holds_another_key() {
+    let short = String::from("sk-live-0123456789");
+    let long = format!("{short}-tail-abcdef");
+    let config = ProjectsConfig {
+        dir: None,
+        git_url: String::from("https://zerg.example.com/git"),
+        tools: littleguy_core::ProjectTools::Typed,
+        projects: Vec::new(),
+    };
+    let projects = Projects::new(
+        config,
+        super::Dir::new(PathBuf::from("projects")),
+        String::from(TOKEN),
+        Arc::new(Remote::default()) as Arc<dyn ProviderApi>,
+        scannable([short, long.clone()]),
+    )
+    .unwrap();
+    let shown = shown_name(&projects, format!(".github/{long}").as_bytes());
+    assert_eq!(shown, ".github/<secret>");
+    // The token is not a house key here, but it is still hidden.
+    let token = shown_name(&projects, format!(".github/{TOKEN}").as_bytes());
+    assert_eq!(token, ".github/<token>");
+    let many = shown_name(&projects, "d".repeat(5_000).as_bytes());
+    assert!(many.chars().count() <= MAX_NAME_CHARS + 1, "{}", many.len());
 }
 
 #[tokio::test]

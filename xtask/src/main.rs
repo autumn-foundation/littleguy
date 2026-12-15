@@ -17,9 +17,11 @@ mod container;
 mod deps;
 mod drift;
 mod features;
+mod labels;
 mod mirror;
 mod onramp;
 mod profile;
+mod proof_table;
 mod release;
 mod reruns;
 mod roadmap;
@@ -54,7 +56,8 @@ enum Command {
     Verus,
     /// Check that each Verus mirror body matches the Rust kernel that it
     /// mirrors. `cargo xtask verus` proves the mirror; this checks that the
-    /// mirror is the kernel.
+    /// mirror is the kernel. Then check that `formal/verus/README.md` lists
+    /// each proof.
     Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
@@ -68,8 +71,9 @@ enum Command {
     /// run code. Needs docker. CI does not run it.
     Container,
     /// Run fmt, the feature docs check, the roadmap check, the docs drift
-    /// check, the mirror check, clippy and test, in that order. The
-    /// pre-push gate.
+    /// check, the README label check, the mirror and proof table checks,
+    /// the store seam check, the chain check, clippy and test, in that
+    /// order. The pre-push gate.
     Ci,
     /// Check the roadmap entries and the ADR names, then print the roadmap
     /// table from `docs/roadmap/`.
@@ -398,7 +402,10 @@ fn run(command: &Command) -> Result<()> {
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
-        Command::Mirror => mirror::check(&repo_root()),
+        Command::Mirror => {
+            mirror::check(&repo_root())?;
+            proof_table::check(&repo_root())
+        }
         Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
@@ -421,7 +428,9 @@ fn run(command: &Command) -> Result<()> {
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
             drift::check(&repo_root())?;
+            labels::check(&repo_root())?;
             mirror::check(&repo_root())?;
+            proof_table::check(&repo_root())?;
             store_seam::check(&repo_root())?;
             chains::check(&repo_root())?;
             clippy()?;

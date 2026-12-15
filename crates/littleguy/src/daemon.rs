@@ -9858,7 +9858,7 @@ mod tests {
                 ),
             )
             .await;
-        assert!(reply_text(&huge).contains("at most one year"), "{huge:?}");
+        assert!(reply_text(&huge).contains("at most one year"));
         let year = daemon
             .handle_request(
                 UID,

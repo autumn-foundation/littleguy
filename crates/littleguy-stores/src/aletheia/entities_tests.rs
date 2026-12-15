@@ -368,16 +368,48 @@ async fn the_backfill_links_the_mentions_once() {
         50,
     ))
     .unwrap();
-    store
-        .db
-        .write(|tx| super::entities::set_marker(tx, 0))
-        .await
-        .unwrap();
+    // A new store records the mention layout, and an import invalidates it.
     assert!(store.import(sqlite.memory_rows().unwrap()).await.unwrap());
     store.link_entities().await.unwrap();
     let zerg = entity(&store, "zerg").await.unwrap();
     let e1 = episode_node(&store, "e1").await;
     assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1]);
+    store.link_entities().await.unwrap();
+    assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1], "once");
+}
+
+#[tokio::test]
+async fn the_backfill_completes_an_episode_that_a_fact_linked_in_part() {
+    let store = store().await;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    for (n, fact) in [
+        "zerg | depends on | littleguy [episodes: e1]",
+        "Mark | likes | green tea",
+    ]
+    .iter()
+    .enumerate()
+    {
+        crate::tests::now(sqlite.apply(&scope(), add(fact), &EditKey::new(format!("k{n}"))))
+            .unwrap();
+    }
+    crate::tests::now(sqlite.append(
+        &log_scope(),
+        &EditKey::new("episode:e1"),
+        episode("e1", "Mark moved zerg to the new host."),
+        50,
+    ))
+    .unwrap();
+    assert!(store.import(sqlite.memory_rows().unwrap()).await.unwrap());
+    store.link_entities().await.unwrap();
+    let e1 = episode_node(&store, "e1").await;
+    let zerg = entity(&store, "zerg").await.unwrap();
+    let mark = entity(&store, "mark").await.unwrap();
+    assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1]);
+    assert_eq!(
+        into(&store, mark.id, MENTIONS).await,
+        vec![e1],
+        "the mention pass adds what the fact pass did not"
+    );
     store.link_entities().await.unwrap();
     assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1], "once");
 }
@@ -525,6 +557,49 @@ mod paths {
             panic!("{:?}", back.paths);
         };
         assert_eq!(steps[0].to_string(), "AletheiaDB <-runs on- littleguy");
+    }
+
+    #[tokio::test]
+    async fn a_shorter_path_through_merged_names_wins() {
+        let store = store().await;
+        facts(
+            &store,
+            &[
+                "Sun | feeds | Alpha",
+                "Alpha | feeds | Xray",
+                "Xray | feeds | Yoke",
+                "Yoke | feeds | Vale",
+                "Vale | feeds | Goal",
+                "Sun | warms | Beta",
+                "Coda | holds | Quill",
+                "Delta | reaches | Vale",
+            ],
+        )
+        .await;
+        store
+            .merge_entities(&scope(), "Beta", "Coda")
+            .await
+            .unwrap();
+        store
+            .merge_entities(&scope(), "Coda", "Delta")
+            .await
+            .unwrap();
+        let found = store.connect(&connect(&["Sun", "Goal"])).await.unwrap();
+        let Found::Path(steps) = &found.paths[0].found else {
+            panic!("{:?}", found.paths);
+        };
+        let shown: Vec<String> = steps.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            vec![
+                "Sun -warms-> Beta",
+                "Beta -same as-> Coda",
+                "Coda -same as-> Delta",
+                "Delta -reaches-> Vale",
+                "Vale -feeds-> Goal",
+            ],
+            "a merge costs no fact"
+        );
     }
 
     #[tokio::test]

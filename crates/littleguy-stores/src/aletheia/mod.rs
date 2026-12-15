@@ -1633,6 +1633,10 @@ impl AletheiaStores {
                 for (scope, parts) in &logs {
                     write_log(tx, scope, &StoredLog::default(), parts, &[], false)?;
                 }
+                // The import writes no entity, so its episodes mention none.
+                // The next background pass links them.
+                #[cfg(feature = "entity-graph")]
+                entities::set_marker(tx, 0)?;
                 for (scope, key, encoded) in &clears {
                     tx.create_node(
                         CLEAR,

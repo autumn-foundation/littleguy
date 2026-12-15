@@ -196,7 +196,8 @@ pub(super) fn needles(tx: &impl Reads, scope: &str) -> Result<Vec<(u64, Needle)>
 }
 
 /// Links the episode `episode` to each entity of `needles` that `body`
-/// names, at most [`MAX_MENTIONS`].
+/// names. The episode keeps at most [`MAX_MENTIONS`] mentions, and an
+/// entity that it mentions already gets no second edge.
 pub(super) fn link_mentions(
     tx: &mut WriteTx<'_>,
     needles: &[(u64, Needle)],
@@ -204,14 +205,18 @@ pub(super) fn link_mentions(
     body: &str,
 ) -> Result<(), AletheiaDbError> {
     let body = Text::new(body);
-    let mut linked = 0;
+    let mut held: Vec<u64> = tx
+        .out(episode, MENTIONS)?
+        .iter()
+        .map(|e| e.target)
+        .collect();
     for (id, needle) in needles {
-        if linked == MAX_MENTIONS {
+        if held.len() >= MAX_MENTIONS {
             break;
         }
-        if needle.in_text(&body) {
+        if !held.contains(id) && needle.in_text(&body) {
             link(tx, episode, *id, MENTIONS)?;
-            linked += 1;
+            held.push(*id);
         }
     }
     Ok(())
@@ -269,10 +274,11 @@ fn unlinked(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), Alet
     Ok(())
 }
 
-/// The episodes of `ids` that mention no entity.
+/// The episodes of `ids` that can take one more mention. A fact that
+/// lists an episode links some of its mentions before this pass.
 fn unmentioned(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), AletheiaDbError> {
     for id in ids {
-        if tx.out(*id, MENTIONS)?.is_empty() {
+        if tx.out(*id, MENTIONS)?.len() < MAX_MENTIONS {
             out.push(*id);
         }
     }
@@ -521,9 +527,6 @@ impl AletheiaStores {
                         let Some(memory) = memory_scope(&scope) else {
                             continue;
                         };
-                        if !tx.out(id, MENTIONS)?.is_empty() {
-                            continue;
-                        }
                         if !by_scope.contains_key(memory) {
                             let found = needles(tx, memory)?;
                             by_scope.insert(memory.to_owned(), found);

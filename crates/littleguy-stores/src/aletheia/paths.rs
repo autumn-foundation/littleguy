@@ -55,11 +55,39 @@ fn resolve(
     Ok(ends)
 }
 
+/// The name of the entity `id`.
+fn name_of(tx: &ReadTx<'_>, id: u64) -> Result<String, AletheiaDbError> {
+    Ok(text(&tx.node(id)?, "name").unwrap_or_default())
+}
+
+/// Records the step to `to` at `depth` when no shorter route reaches it.
+/// A step through a fact goes to the back of the queue. A `SAME_AS` step
+/// costs no fact, so it goes to the front. The queue thus stays in depth
+/// order.
+fn offer(
+    best: &mut HashMap<u64, (usize, Option<(u64, Step)>)>,
+    queue: &mut VecDeque<(u64, usize)>,
+    to: u64,
+    depth: usize,
+    step: (u64, Step),
+    free: bool,
+) {
+    if best.get(&to).is_some_and(|(known, _)| *known <= depth) {
+        return;
+    }
+    best.insert(to, (depth, Some(step)));
+    if free {
+        queue.push_front((to, depth));
+    } else {
+        queue.push_back((to, depth));
+    }
+}
+
 /// The steps from a start of the search to `end`, first step first.
-fn walk(prev: &HashMap<u64, Option<(u64, Step)>>, end: u64) -> Vec<Step> {
+fn walk(best: &HashMap<u64, (usize, Option<(u64, Step)>)>, end: u64) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut at = end;
-    while let Some(Some((from, step))) = prev.get(&at) {
+    while let Some((_, Some((from, step)))) = best.get(&at) {
         steps.push(step.clone());
         at = *from;
     }
@@ -67,78 +95,86 @@ fn walk(prev: &HashMap<u64, Option<(u64, Step)>>, end: u64) -> Vec<Step> {
     steps
 }
 
-/// The name of the entity `id`.
-fn name_of(tx: &ReadTx<'_>, id: u64) -> Result<String, AletheiaDbError> {
-    Ok(text(&tx.node(id)?, "name").unwrap_or_default())
-}
-
 /// The shortest chain of clean, current facts from an entity of `starts`
 /// to an entity of `goals`, or `None`. A chain holds at most [`MAX_PATH`]
-/// facts, and the search visits at most [`MAX_VISITS`] entities. An
-/// outside entity and a hub of more than [`MAX_HUB`] facts are never the
-/// middle of a chain. Ties go to the lowest node ids.
+/// facts, and a `SAME_AS` step adds no fact. The search visits at most
+/// [`MAX_VISITS`] entities. An outside entity and a hub of more than
+/// [`MAX_HUB`] facts are never the middle of a chain. Ties go to the
+/// lowest node ids.
 fn search(
     tx: &ReadTx<'_>,
     starts: &[u64],
     goals: &[u64],
 ) -> Result<Option<Vec<Step>>, AletheiaDbError> {
-    let mut prev: HashMap<u64, Option<(u64, Step)>> = HashMap::new();
+    let mut best: HashMap<u64, (usize, Option<(u64, Step)>)> = HashMap::new();
     let mut queue = VecDeque::new();
     for start in starts {
-        prev.insert(*start, None);
+        best.insert(*start, (0, None));
         queue.push_back((*start, 0));
     }
     let mut visits = 0;
     while let Some((at, depth)) = queue.pop_front() {
+        // A shorter route reached this entity after the push.
+        if best.get(&at).is_some_and(|(known, _)| *known < depth) {
+            continue;
+        }
         if goals.contains(&at) {
-            return Ok(Some(walk(&prev, at)));
+            return Ok(Some(walk(&best, at)));
         }
         visits += 1;
-        if visits > MAX_VISITS || depth == MAX_PATH {
-            continue;
+        if visits > MAX_VISITS {
+            break;
         }
         let node = tx.node(at)?;
         if depth > 0 && flag(&node, "outside") {
             continue;
         }
         let name = text(&node, "name").unwrap_or_default();
-        let mut naming: Vec<(EdgeView, bool)> = tx
-            .inward(at, SUBJECT)?
-            .into_iter()
-            .map(|e| (e, true))
-            .chain(tx.inward(at, OBJECT)?.into_iter().map(|e| (e, false)))
-            .filter(|(e, _)| !outside_of(e))
-            .collect();
-        if depth > 0 && naming.len() > MAX_HUB {
-            continue;
-        }
-        naming.sort_by_key(|(e, _)| e.source);
-        for (edge, subject) in naming {
-            let fact = tx.node(edge.source)?;
-            if !fact.properties.get("ended_ms").is_none_or(Value::is_null) {
+        if depth < MAX_PATH {
+            let mut naming: Vec<(EdgeView, bool)> = tx
+                .inward(at, SUBJECT)?
+                .into_iter()
+                .map(|e| (e, true))
+                .chain(tx.inward(at, OBJECT)?.into_iter().map(|e| (e, false)))
+                .filter(|(e, _)| !outside_of(e))
+                .collect();
+            if depth > 0 && naming.len() > MAX_HUB {
                 continue;
             }
-            let Some(triple) = text(&fact, "text").and_then(|t| triple(&t)) else {
-                continue;
-            };
-            let mut others = if subject {
-                tx.out(edge.source, OBJECT)?
-            } else {
-                tx.out(edge.source, SUBJECT)?
-            };
-            others.sort_by_key(|e| e.target);
-            for other in others {
-                if outside_of(&other) || prev.contains_key(&other.target) {
+            naming.sort_by_key(|(e, _)| e.source);
+            for (edge, subject) in naming {
+                let fact = tx.node(edge.source)?;
+                if !fact.properties.get("ended_ms").is_none_or(Value::is_null) {
                     continue;
                 }
-                let step = Step {
-                    from: name.clone(),
-                    relation: triple.relation.clone(),
-                    to: name_of(tx, other.target)?,
-                    forward: subject,
+                let Some(triple) = text(&fact, "text").and_then(|t| triple(&t)) else {
+                    continue;
                 };
-                prev.insert(other.target, Some((at, step)));
-                queue.push_back((other.target, depth + 1));
+                let mut others = if subject {
+                    tx.out(edge.source, OBJECT)?
+                } else {
+                    tx.out(edge.source, SUBJECT)?
+                };
+                others.sort_by_key(|e| e.target);
+                for other in others {
+                    if outside_of(&other) {
+                        continue;
+                    }
+                    let step = Step {
+                        from: name.clone(),
+                        relation: triple.relation.clone(),
+                        to: name_of(tx, other.target)?,
+                        forward: subject,
+                    };
+                    offer(
+                        &mut best,
+                        &mut queue,
+                        other.target,
+                        depth + 1,
+                        (at, step),
+                        false,
+                    );
+                }
             }
         }
         let mut same: Vec<u64> = tx
@@ -148,18 +184,16 @@ fn search(
             .chain(tx.inward(at, SAME_AS)?.iter().map(|e| e.source))
             .collect();
         same.sort_unstable();
-        for other in same {
-            if prev.contains_key(&other) {
-                continue;
-            }
+        // The front of the queue pops last pushed first, so push in reverse
+        // to keep the lowest id first.
+        for other in same.into_iter().rev() {
             let step = Step {
                 from: name.clone(),
                 relation: String::from("same as"),
                 to: name_of(tx, other)?,
                 forward: true,
             };
-            prev.insert(other, Some((at, step)));
-            queue.push_back((other, depth));
+            offer(&mut best, &mut queue, other, depth, (at, step), true);
         }
     }
     Ok(None)

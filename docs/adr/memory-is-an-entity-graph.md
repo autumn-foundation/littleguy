@@ -133,8 +133,11 @@ The research behind this ADR:
   or a build without the feature wrote gets its edges at the next open.
 - Once, the pass then links the mentions of each episode, and records
   `entities = 1` on the `Meta` node. A new directory records it at once.
-- An import from `memory.db` writes no entity. The pass links the facts
-  after it, so an import stays below the operation cap.
+  The pass also completes an episode that a fact linked in part. It adds
+  no second edge to one entity.
+- An import from `memory.db` writes no entity, and it sets
+  `entities = 0`. The pass links the facts and the mentions after it, so
+  an import stays below the operation cap.
 - Halfway through, recall still answers. The graph adds fewer hits.
 - AletheiaDB gives an edge the time of its write. So an edge that the
   pass wrote starts at the pass. A recall as of a past time reads the
@@ -180,8 +183,9 @@ The research behind this ADR:
 - Each topic resolves to the entities with its key, else to the entities
   of its seed fact.
 - For each pair of topics, a breadth-first search finds the shortest
-  chain of clean, current facts between them, at most 4 facts long. It
-  visits at most 2 000 nodes. An entity of more than 64 facts is never
+  chain of clean, current facts between them, at most 4 facts long. A
+  `SAME_AS` step adds no fact, so the search puts it at the front of its
+  queue (a 0-1 search). It visits at most 2 000 nodes. An entity of more than 64 facts is never
   the middle of a path. Ties go to the lowest node ids.
 - Each pair has an outcome: `path`, `no_path` or `no_entity`. The answer
   never hides an empty result. A step shows the fact as it states the

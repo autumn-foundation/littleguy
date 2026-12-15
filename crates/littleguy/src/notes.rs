@@ -24,6 +24,8 @@ use jiff::Timestamp;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
+use crate::tool_input::optional_text;
+
 /// Where a note change goes after it lands in `memory.db` (ADR 0050).
 pub trait NoteMirror: Send + Sync {
     /// The note `name` now holds `text`, or `None` when it is gone.
@@ -230,7 +232,8 @@ pub fn tools(
             move |input| {
                 let stores = Arc::clone(&read);
                 async move {
-                    let Some(name) = input["name"].as_str().filter(|name| !name.trim().is_empty())
+                    let Some(name) = optional_text(&input, "name")?
+                        .filter(|name| !name.trim().is_empty())
                     else {
                         return list_notes(&stores, &input);
                     };
@@ -351,6 +354,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("lists them"), "{error}");
+    }
+
+    /// Issue 141: a `name` that is not text is refused. Before, `read_note`
+    /// listed every note in its place.
+    #[tokio::test]
+    async fn read_note_refuses_a_name_that_is_not_text() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores.write_note("todo", "x", 1).unwrap();
+        let tools = tools(&stores, None);
+        let read = tools
+            .iter()
+            .find(|tool| tool.name() == "read_note")
+            .unwrap();
+        let ctx = autumn_harvest_agent::ToolContext {
+            run_id: autumn_harvest_agent::RunId::new("r"),
+            call_id: String::from("c"),
+            session_id: None,
+            step: 0,
+            workspace: None,
+        };
+        let error = read.execute(json!({"name": 7}), &ctx).await.unwrap_err();
+        assert!(error.message().contains("`name`"), "{error}");
+        let listed = read.execute(json!({"name": null}), &ctx).await.unwrap();
+        assert!(!listed.to_string().contains("must be"), "{listed}");
     }
 
     /// `read_note` and both forms of its list name when a note last

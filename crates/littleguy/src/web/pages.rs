@@ -1127,7 +1127,9 @@ fn idea_doc(idea: &crate::protocol::IdeaEntry, answered: bool) -> Markup {
 }
 
 /// The notes tab: the notes by name, and the note `name`, or the first.
-/// The owner reads them here; littleguy writes them.
+/// The owner reads them here; littleguy writes them. Each name shows its
+/// hidden characters as marks, in its own `bdi`. So a name from before
+/// issue 141 cannot change the order of the text around it.
 fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
     html! {
         div #plan-view.split {
@@ -1146,7 +1148,7 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                                     a href=(url) aria-current=[current.then_some("page")]
                                         hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                         hx-swap="outerHTML" hx-push-url="true" {
-                                        span.path { (note.name) }
+                                        span.path { bdi { (marked(&note.name)) } }
                                         span.size { (note.text.chars().count()) " chars" }
                                     }
                                 }
@@ -1156,7 +1158,7 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                     section #file {
                         @match open {
                             Some(note) => article.doc {
-                                header { h2 { (note.name) } }
+                                header { h2 { bdi { (marked(&note.name)) } } }
                                 p.meta { "changed " (when(note.updated_ms)) }
                                 (markdown(&note.text))
                             },
@@ -3157,6 +3159,30 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
 mod tests {
     use super::*;
     use crate::protocol::PastCall;
+
+    /// Issue 141: a note name shows its hidden characters as marks, in
+    /// its own `bdi`, also for a name that an older store holds.
+    #[test]
+    fn a_note_name_shows_its_marks_in_a_bdi() {
+        let notes = Answer::Notes {
+            notes: vec![crate::protocol::NoteEntry {
+                name: String::from("\u{202e}txt.live"),
+                text: String::from("x"),
+                updated_ms: 0,
+            }],
+        };
+        let html = notes_view(&notes, None).into_string();
+        assert!(!html.contains('\u{202e}'), "{html}");
+        assert_eq!(
+            html.matches("<bdi><span class=\"hidden-char\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;U+202E&gt;</span>txt.live</bdi>"),
+            "{html}"
+        );
+    }
 
     /// Issue 119: the History page marks each code point of a tool call
     /// that does not show, such as the code of `propose_script`.

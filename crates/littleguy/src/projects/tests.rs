@@ -953,3 +953,90 @@ async fn the_checks_of_a_big_matrix_are_read_page_by_page() {
         .await;
     assert_eq!(read["state"], "incomplete");
 }
+
+#[tokio::test]
+async fn a_topic_that_clashes_with_a_pushed_branch_is_refused_by_name() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let create = |path: &str| json!({"project": "app", "edits": [{"path": path, "create": "x\n"}]});
+    let push = |topic: &str| json!({"project": "app", "topic": topic, "message": topic});
+    rig.ok("project_edit", create("one.txt")).await;
+    let first = rig.ok("propose_branch", push("a")).await;
+    rig.ok("project_edit", create("two.txt")).await;
+    let deeper = rig.refused("propose_branch", push("a/b")).await;
+    assert!(deeper.contains("`a/b`"), "{deeper}");
+    assert!(deeper.contains("lg/mark/a"), "{deeper}");
+    assert!(!deeper.contains("cannot lock ref"), "{deeper}");
+    assert!(rig.remote_branch("lg/mark/a/b").is_none());
+    // The refusal comes before the commit, so the change stays in the
+    // checkout for a push with another topic.
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], first["commit"]);
+    rig.ok("propose_branch", push("c/d")).await;
+    rig.ok("project_edit", create("three.txt")).await;
+    let shallower = rig.refused("propose_branch", push("c")).await;
+    assert!(shallower.contains("`c`"), "{shallower}");
+    assert!(shallower.contains("lg/mark/c/d"), "{shallower}");
+    assert!(rig.remote_branch("lg/mark/c").is_none());
+    // The same topic again only adds a commit.
+    rig.ok("propose_branch", push("c/d")).await;
+}
+
+#[tokio::test]
+async fn a_push_after_a_branch_was_deleted_drops_its_stale_tracking_ref() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let create = |path: &str| json!({"project": "app", "edits": [{"path": path, "create": "x\n"}]});
+    rig.ok("project_edit", create("one.txt")).await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "one"}),
+    )
+    .await;
+    // GitHub deletes the branch of a merged PR. The local tracking ref of
+    // `a` stays until the next push.
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/a"]);
+    rig.ok("project_edit", create("two.txt")).await;
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "a/b", "message": "two"}),
+        )
+        .await;
+    assert_eq!(pushed["branch"], "lg/mark/a/b");
+    assert!(rig.remote_branch("lg/mark/a/b").is_some());
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["branches"], json!(["lg/mark/a/b"]));
+    rig.ok(
+        "open_pr",
+        json!({"project": "app", "topic": "a/b", "title": "t", "body": "b"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_read_may_name_github_in_any_case() {
+    assert!(super::files::readable(".GitHub/workflows/ci.yml"));
+    assert!(super::files::readable(".GITHUB"));
+    assert!(!super::files::readable(".GitHub/../x"));
+    assert!(!super::files::readable(".GitHub/.git/config"));
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::create_dir_all(rig.checkout().join(".GitHub")).unwrap();
+    std::fs::write(rig.checkout().join(".GitHub/notes.md"), "hi\n").unwrap();
+    let read = rig
+        .ok(
+            "project_read",
+            json!({"project": "app", "path": ".GitHub/notes.md"}),
+        )
+        .await;
+    assert_eq!(read["text"], "hi\n");
+    // An edit still never writes there.
+    let edit = rig
+        .refused(
+            "project_edit",
+            json!({"project": "app", "edits": [{"path": ".GitHub/notes.md", "old": "hi", "new": "ho"}]}),
+        )
+        .await;
+    assert!(edit.contains(".github/"), "{edit}");
+}

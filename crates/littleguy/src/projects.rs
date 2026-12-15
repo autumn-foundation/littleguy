@@ -22,6 +22,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_core::config::is_name;
+use littleguy_core::ref_clash::refs_clash;
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -629,7 +630,8 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "propose_branch",
         "Commit every change of a project checkout and push it through zerg to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
-         draft PR with open_pr. A branch never changes .github/, and never holds a secret.",
+         draft PR with open_pr. A branch never changes .github/, and never holds a secret. \
+         Topics `a` and `a/b` cannot both exist.",
         json!({
             "type": "object",
             "properties": {
@@ -673,6 +675,16 @@ async fn push_branch(
         return Err(refuse(format!(
             "{} is not checked out. Call project_sync first",
             project.name
+        )));
+    }
+    let branch = projects.branch(topic);
+    // Check before the commit, so that a refused topic leaves the
+    // checkout as it was.
+    if let Some(other) = clashing_branch(&git, &branch).await? {
+        return Err(refuse(format!(
+            "the topic `{topic}` clashes with the branch `{other}`. Git cannot keep both \
+             `{branch}` and `{other}`, because one name is a folder of the other. Choose \
+             another topic"
         )));
     }
     let base_ref = format!("refs/remotes/origin/{}", project.base);
@@ -731,7 +743,6 @@ async fn push_branch(
             .await
             .map_err(refuse)?;
     }
-    let branch = projects.branch(topic);
     let head = git
         .ok(&["rev-parse", "HEAD"], false)
         .await
@@ -740,6 +751,7 @@ async fn push_branch(
     git.ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
         .await
         .map_err(refuse)?;
+    drop_stale_clashes(&git, &branch).await?;
     git.ok(
         &[
             "update-ref",
@@ -761,6 +773,54 @@ async fn push_branch(
         "stat": cut(&stat, MAX_DIFF_CHARS),
         "next": "open a draft PR with open_pr, or push more commits to the same topic",
     }))
+}
+
+/// A branch of the remote that clashes with `branch`, if one exists.
+/// The patterns ask only for the names that can clash, and the kernel
+/// decides.
+async fn clashing_branch(git: &Git, branch: &str) -> Result<Option<String>, AgentError> {
+    let mut patterns: Vec<String> = branch
+        .match_indices('/')
+        .map(|(at, _)| format!("refs/heads/{}", &branch[..at]))
+        .collect();
+    patterns.push(format!("refs/heads/{branch}/*"));
+    let mut args = vec!["ls-remote", "--heads", git.url.as_str()];
+    args.extend(patterns.iter().map(String::as_str));
+    let heads = git.ok(&args, true).await.map_err(refuse)?;
+    Ok(heads
+        .lines()
+        .filter_map(|line| line.split_once('\t')?.1.strip_prefix("refs/heads/"))
+        .find(|name| refs_clash(name, branch))
+        .map(str::to_owned))
+}
+
+/// Removes each local tracking ref that clashes with `branch`. Call it
+/// after a push of `branch` that the remote accepted. The remote then
+/// holds no clashing branch, so each such ref is stale: GitHub deleted
+/// its branch, for example after a merge.
+async fn drop_stale_clashes(git: &Git, branch: &str) -> Result<(), AgentError> {
+    let refs = git
+        .ok(
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/",
+            ],
+            false,
+        )
+        .await
+        .map_err(refuse)?;
+    for name in refs.lines() {
+        if name
+            .strip_prefix("refs/remotes/origin/")
+            .is_some_and(|tracked| refs_clash(tracked, branch))
+        {
+            git.ok(&["update-ref", "-d", name], false)
+                .await
+                .map_err(refuse)?;
+        }
+    }
+    Ok(())
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.

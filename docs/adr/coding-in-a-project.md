@@ -235,7 +235,11 @@ PR is not a destructive action."
   `ci-wakes-its-agent`). A CI wake from zerg names it. `project_sync`, `project_edit` and `project_drop` write.
   `propose_branch` and `open_pr` are external. `propose_branch` pushes
   with force, since the branch belongs to the agent, and refuses a range
-  that changes `.github/` or holds a house key.
+  that changes `.github/` or holds a house key. Before it commits, it
+  refuses a topic that clashes with a branch of the remote, such as `a/b`
+  when `a` exists. After a push, it removes each local tracking ref that
+  clashes with the branch, because that ref is stale (issue #215).
+- **A read may name `.github/` in any case.** No edit writes there.
 - **The tick rule** (`ticks::ProjectTicks`) refuses each project tool on
   a tick, unless the project has `ticks = true`. Then a tick may sync,
   edit, push and drop. `open_pr` still needs its cap in

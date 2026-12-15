@@ -631,7 +631,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "Commit every change of a project checkout and push it through zerg to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
          draft PR with open_pr. A branch never changes .github/, and never holds a secret. \
-         Topics `a` and `a/b` cannot both exist.",
+         You cannot have the topic `a` and the topic `a/b` at the same time.",
         json!({
             "type": "object",
             "properties": {
@@ -680,13 +680,7 @@ async fn push_branch(
     let branch = projects.branch(topic);
     // Check before the commit, so that a refused topic leaves the
     // checkout as it was.
-    if let Some(other) = clashing_branch(&git, &branch).await? {
-        return Err(refuse(format!(
-            "the topic `{topic}` clashes with the branch `{other}`. Git cannot keep both \
-             `{branch}` and `{other}`, because one name is a folder of the other. Choose \
-             another topic"
-        )));
-    }
+    refuse_clash(projects, &git, topic, &branch).await?;
     let base_ref = format!("refs/remotes/origin/{}", project.base);
     git.ok(&["add", "-A"], false).await.map_err(refuse)?;
     let fork = git
@@ -751,7 +745,7 @@ async fn push_branch(
     git.ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
         .await
         .map_err(refuse)?;
-    drop_stale_clashes(&git, &branch).await?;
+    drop_stale_clashes(&git, &branch).await;
     git.ok(
         &[
             "update-ref",
@@ -775,9 +769,34 @@ async fn push_branch(
     }))
 }
 
+/// Refuses `topic` when a branch of the remote clashes with its branch.
+async fn refuse_clash(
+    projects: &Projects,
+    git: &Git,
+    topic: &str,
+    branch: &str,
+) -> Result<(), AgentError> {
+    let Some(other) = clashing_branch(git, branch).await? else {
+        return Ok(());
+    };
+    // Another topic cannot help when the branch is not one of the agent.
+    let next = if other.starts_with(&projects.branch("")) {
+        "Choose another topic"
+    } else {
+        "The branch is not yours, so ask the owner to delete it"
+    };
+    // The name comes from the remote, so it is outside text.
+    let other = cut(&redact(projects, &other), MAX_NOTE_CHARS);
+    Err(refuse(format!(
+        "the topic `{topic}` clashes with the branch `{other}`. Git cannot keep `{branch}` and \
+         `{other}` at the same time, because the shorter name would also be a folder of the \
+         longer name. {next}"
+    )))
+}
+
 /// A branch of the remote that clashes with `branch`, if one exists.
-/// The patterns ask only for the names that can clash, and the kernel
-/// decides.
+/// The patterns limit the output to the names that can clash. The kernel
+/// makes the decision.
 async fn clashing_branch(git: &Git, branch: &str) -> Result<Option<String>, AgentError> {
     let mut patterns: Vec<String> = branch
         .match_indices('/')
@@ -795,11 +814,13 @@ async fn clashing_branch(git: &Git, branch: &str) -> Result<Option<String>, Agen
 }
 
 /// Removes each local tracking ref that clashes with `branch`. Call it
-/// after a push of `branch` that the remote accepted. The remote then
-/// holds no clashing branch, so each such ref is stale: GitHub deleted
-/// its branch, for example after a merge.
-async fn drop_stale_clashes(git: &Git, branch: &str) -> Result<(), AgentError> {
-    let refs = git
+/// after a push of `branch` that the remote accepted. Then the remote has
+/// no branch that clashes. Thus each such ref is old. For example, GitHub
+/// deleted its branch after a merge. A failure here does not stop the
+/// tool, because the push is done. The `update-ref` after it reports a
+/// ref that stays.
+async fn drop_stale_clashes(git: &Git, branch: &str) {
+    let Ok(refs) = git
         .ok(
             &[
                 "for-each-ref",
@@ -809,18 +830,17 @@ async fn drop_stale_clashes(git: &Git, branch: &str) -> Result<(), AgentError> {
             false,
         )
         .await
-        .map_err(refuse)?;
+    else {
+        return;
+    };
     for name in refs.lines() {
         if name
             .strip_prefix("refs/remotes/origin/")
             .is_some_and(|tracked| refs_clash(tracked, branch))
         {
-            git.ok(&["update-ref", "-d", name], false)
-                .await
-                .map_err(refuse)?;
+            git.run(&["update-ref", "-d", name], false).await.ok();
         }
     }
-    Ok(())
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.

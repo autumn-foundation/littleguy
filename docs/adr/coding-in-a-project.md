@@ -236,10 +236,15 @@ PR is not a destructive action."
   `propose_branch` and `open_pr` are external. `propose_branch` pushes
   with force, since the branch belongs to the agent, and refuses a range
   that changes `.github/` or holds a house key. Before it commits, it
-  refuses a topic that clashes with a branch of the remote, such as `a/b`
-  when `a` exists. After a push, it removes each local tracking ref that
-  clashes with the branch, because that ref is stale (issue #215).
-- **A read may name `.github/` in any case.** No edit writes there.
+  refuses a topic that clashes with a branch of the remote, such as the
+  topic `a/b` when the branch of `a` exists. After a push, it removes
+  each local tracking ref that clashes with the branch. The remote
+  accepted the push, so the remote has no such branch now. The local ref
+  is old, and git cannot write the new ref while the old ref exists
+  (issue #215).
+- **A read may name `.github/` in upper or lower case**, for example
+  `.GitHub/`. The edit kernel refuses each case of `.github`, so the read
+  accepts each case. No edit writes there.
 - **The tick rule** (`ticks::ProjectTicks`) refuses each project tool on
   a tick, unless the project has `ticks = true`. Then a tick may sync,
   edit, push and drop. `open_pr` still needs its cap in

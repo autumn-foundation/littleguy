@@ -965,7 +965,7 @@ async fn a_topic_that_clashes_with_a_pushed_branch_is_refused_by_name() {
     rig.ok("project_edit", create("two.txt")).await;
     let deeper = rig.refused("propose_branch", push("a/b")).await;
     assert!(deeper.contains("`a/b`"), "{deeper}");
-    assert!(deeper.contains("lg/mark/a"), "{deeper}");
+    assert!(deeper.contains("`lg/mark/a`"), "{deeper}");
     assert!(!deeper.contains("cannot lock ref"), "{deeper}");
     assert!(rig.remote_branch("lg/mark/a/b").is_none());
     // The refusal comes before the commit, so the change stays in the
@@ -976,8 +976,15 @@ async fn a_topic_that_clashes_with_a_pushed_branch_is_refused_by_name() {
     rig.ok("project_edit", create("three.txt")).await;
     let shallower = rig.refused("propose_branch", push("c")).await;
     assert!(shallower.contains("`c`"), "{shallower}");
-    assert!(shallower.contains("lg/mark/c/d"), "{shallower}");
+    assert!(shallower.contains("`lg/mark/c/d`"), "{shallower}");
     assert!(rig.remote_branch("lg/mark/c").is_none());
+    // A clash more than one level away is found in both orders.
+    let far = rig.refused("propose_branch", push("a/x/y")).await;
+    assert!(far.contains("`lg/mark/a`"), "{far}");
+    rig.ok("propose_branch", push("e/f/g")).await;
+    rig.ok("project_edit", create("four.txt")).await;
+    let near = rig.refused("propose_branch", push("e")).await;
+    assert!(near.contains("`lg/mark/e/f/g`"), "{near}");
     // The same topic again only adds a commit.
     rig.ok("propose_branch", push("c/d")).await;
 }
@@ -1012,14 +1019,70 @@ async fn a_push_after_a_branch_was_deleted_drops_its_stale_tracking_ref() {
         json!({"project": "app", "topic": "a/b", "title": "t", "body": "b"}),
     )
     .await;
+    // The reverse: a stale `a/b` does not stop a push of `a`.
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/a/b"]);
+    rig.ok("project_edit", create("three.txt")).await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "three"}),
+    )
+    .await;
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["branches"], json!(["lg/mark/a"]));
+    // The tracking ref of the base stays.
+    assert_eq!(status["commits_past_base"], 3);
 }
 
 #[tokio::test]
-async fn a_read_may_name_github_in_any_case() {
-    assert!(super::files::readable(".GitHub/workflows/ci.yml"));
-    assert!(super::files::readable(".GITHUB"));
-    assert!(!super::files::readable(".GitHub/../x"));
-    assert!(!super::files::readable(".GitHub/.git/config"));
+async fn a_clash_check_that_cannot_reach_the_remote_leaves_the_checkout() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let moved = rig.remote.with_extension("moved");
+    std::fs::rename(&rig.remote, &moved).unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("ls-remote"), "{refusal}");
+    std::fs::rename(&moved, &rig.remote).unwrap();
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["commits_past_base"], 0);
+    assert_eq!(status["changed"], json!(["?? note.txt"]));
+}
+
+#[tokio::test]
+async fn a_branch_of_a_person_that_clashes_is_named_for_the_owner() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    sh_git(&rig.remote, &["branch", "lg/mark", "main"]);
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("`lg/mark`"), "{refusal}");
+    assert!(refusal.contains("ask the owner"), "{refusal}");
+    assert!(rig.remote_branch("lg/mark/x").is_none());
+}
+
+#[test]
+fn a_read_path_may_name_github_in_upper_or_lower_case() {
+    use super::files::readable;
+    assert!(readable(".GitHub/workflows/ci.yml"));
+    assert!(readable(".GITHUB"));
+    assert!(readable(""));
+    for path in [".GitHub/../x", ".GitHub/.git/config", ".GIT/config", "a//b"] {
+        assert!(!readable(path), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_may_open_github_in_upper_or_lower_case() {
     let rig = rig(false);
     rig.ok("project_sync", json!({"project": "app"})).await;
     std::fs::create_dir_all(rig.checkout().join(".GitHub")).unwrap();

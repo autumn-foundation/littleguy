@@ -22,8 +22,8 @@ pub const MAX_READ_BYTES: usize = 256 * 1024;
 pub const MAX_LIST: usize = 500;
 
 /// Whether a read may name `path`. A read may also name a file under
-/// `.github/` in any case, which no edit may write. The empty path is the
-/// checkout.
+/// `.github/`, in upper or lower case. No edit may write such a file. The
+/// empty path is the checkout.
 #[must_use]
 pub const fn readable(path: &str) -> bool {
     path.is_empty() || is_tree_path(path)

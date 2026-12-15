@@ -161,6 +161,14 @@ fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_ref_clash_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/ref_clash.rs",
+        "formal/verus/src/ref_clash.rs",
+    )
+}
+
+#[test]
 fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/quiet.rs",

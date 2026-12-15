@@ -3,14 +3,15 @@
 //! Each function mirrors `littleguy-core/src/ref_clash.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
 //!
-//! Git keeps a ref as a file. Two names clash when one is the other, a
-//! `/`, and more. Then one name must be a file and a folder.
+//! Git can keep a ref as a file. Two names clash when one name starts
+//! with the other name and then a `/`. Then git must keep one name as a
+//! file and as a folder at the same time.
 
 use vstd::prelude::*;
 
 verus! {
 
-/// `a` is a folder of `b`: `b` is `a`, a `/`, and more.
+/// `a` is a folder of `b`: `b` starts with `a` and then a `/`.
 pub open spec fn folder_of(a: Seq<u8>, b: Seq<u8>) -> bool {
     a.len() < b.len() && b[a.len() as int] == 47 && b.subrange(0, a.len() as int) == a
 }
@@ -20,7 +21,8 @@ pub open spec fn clash(a: Seq<u8>, b: Seq<u8>) -> bool {
     folder_of(a, b) || folder_of(b, a)
 }
 
-/// The bytes of `a` and `b` from `from` to `to` match.
+/// `a` and `b` have the same byte at each position from `from` up to, but
+/// not including, `to`.
 pub open spec fn same(a: Seq<u8>, b: Seq<u8>, from: int, to: int) -> bool {
     forall|j: int| from <= j < to ==> #[trigger] a[j] == b[j]
 }

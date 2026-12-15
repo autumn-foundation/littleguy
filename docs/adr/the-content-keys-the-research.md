@@ -59,9 +59,11 @@ no run id, no round and no op id. So the harvest cannot use that key.
 - **A keep looks again before it writes.** Two keeps can run at once, for
   example an op and a clear right after it. Each keep reads the held keys
   again under the writer lock, so it writes each item once.
-- **The support pass compares the rows of one sweep.** It groups the
-  findings by call id and instruction, not by call id alone. So it does
-  not compare two sweeps that use one call id.
+- **The support pass compares the rows of one sweep.** The rows of one
+  sweep share the call id and the instruction, and each label comes once.
+  So the pass groups the findings by call id and instruction, and a label
+  that comes again starts the next sweep. It does not compare two sweeps
+  that use one call id.
 
 ## Consequences
 

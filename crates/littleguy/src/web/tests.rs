@@ -662,6 +662,70 @@ fn the_plan_serves_pages_only_on_loopback() {
     assert!(local.pages && local.hooks);
 }
 
+/// Issue 130: a port that another process holds fails the start with
+/// the config key to change.
+#[test]
+fn a_held_port_fails_with_the_key_to_change() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap();
+    let pages = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&pages).unwrap_err());
+    assert!(error.contains(&bind.to_string()), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+    let hooks = Plan {
+        hooks: true,
+        ..pages
+    };
+    let error = format!("{:#}", check_port(&hooks).unwrap_err());
+    assert!(error.contains("[hooks] bind"), "{error}");
+    drop(held);
+    check_port(&pages).unwrap();
+}
+
+/// Issue 130: an address that does not bind for another reason does not
+/// blame another process.
+#[test]
+fn an_address_of_another_host_names_the_key_and_no_process() {
+    // 192.0.2.1 is a documentation address, so no host has it.
+    let plan = Plan {
+        bind: "192.0.2.1:3004".parse().unwrap(),
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&plan).unwrap_err());
+    assert!(!error.contains("another process"), "{error}");
+    assert!(error.contains("192.0.2.1:3004"), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+}
+
+/// Review of issue 130: a connection that the server closes stays in
+/// `TIME_WAIT`. On Unix, `std` sets `SO_REUSEADDR` before a bind, as
+/// Tokio does. So the check does not fail a restart on such a connection.
+#[test]
+fn a_closed_connection_does_not_hold_the_address() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(bind).unwrap();
+    let (served, _) = listener.accept().unwrap();
+    // The server closes first, so its side goes to TIME_WAIT.
+    drop(served);
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).unwrap();
+    drop(client);
+    drop(listener);
+    let plan = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    check_port(&plan).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_hook_ticks_with_its_token_and_serves_no_pages() {
     let rig = rig(&hooked("0.0.0.0:8080")).await;

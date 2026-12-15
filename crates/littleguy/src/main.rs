@@ -151,6 +151,8 @@ mod support;
 mod task_skill;
 mod telemetry;
 mod ticks;
+#[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
+mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
 mod tools;
@@ -2534,6 +2536,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // A second daemon on one database still fails before it binds. The check
     // runs before durability takes its home lock, so it never meets its own.
     check_free(&db)?;
+    // autumn-web stops the process on a failed bind and gives no hint.
+    // This check runs before the stores open and names the config key
+    // (issue 130).
+    let plan = web::Plan::of(&config);
+    web::check_port(&plan)?;
     // The tenant database opens before the daemon, which keeps its stores
     // there.
     // Background work holds the Sprite from here on: each store call,
@@ -2541,7 +2548,6 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     sprite_task::install();
     let durable = open_durability(&config, &db).await?;
     let fence = watch_fence(durable.as_ref());
-    let plan = web::Plan::of(&config);
     let starting = web::Starting::new(memory_dirs(&config, &db));
     // The handoff serves only beside the owner hook, which the start makes.
     let claims_handoff = handoff_of(&config, &db, true);

@@ -25,6 +25,9 @@
 //!   of embedder (ADR 0047, amended).
 //!
 //! A node that both searches find counts once, with the higher score.
+//!
+//! A hit with a score of zero or less shares no meaning with the query.
+//! A recall keeps it out, and so does a seed of `connect` ([`alike`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -239,9 +242,10 @@ impl AletheiaStores {
                 .semantic_search(&search)
                 .await
                 .map_err(|e| agent(&e))?;
-            let mut exhausted = hits.len() < want;
+            let mut exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let mut found: Vec<(u64, Recalled)> = hits
                 .into_iter()
+                .filter(|hit| alike(hit.score))
                 .filter_map(|hit| {
                     keep(&hit.node, hit.score, window, recall, &kinds)
                         .map(|kept| (hit.node.id, kept))
@@ -289,9 +293,10 @@ impl AletheiaStores {
             }
             Err(error) => return Err(agent(&error)),
         };
-        let exhausted = hits.len() < want;
+        let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
         let kept: Vec<(u64, Recalled)> = hits
             .into_iter()
+            .filter(|hit| alike(hit.score))
             .filter_map(|hit| {
                 keep(&hit.node, hit.score, Window::Then(then), recall, kinds)
                     .map(|kept| (hit.node.id, kept))
@@ -350,9 +355,10 @@ impl AletheiaStores {
                 .semantic_search(&search)
                 .await
                 .map_err(|e| agent(&e))?;
-            let exhausted = hits.len() < want;
+            let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
+                .filter(|hit| alike(hit.score))
                 .filter_map(|hit| {
                     keep(&hit.node, hit.score, Window::Now, recall, kinds).map(|r| (hit.node.id, r))
                 })
@@ -364,6 +370,15 @@ impl AletheiaStores {
             want = (want * 2).min(MAX_SEARCH);
         }
     }
+}
+
+/// Whether a hit of `score` shares meaning with the query. A score of
+/// zero or less shares none. For example, the hashing embedder gives zero
+/// to two texts with no common word. A recall keeps such a hit out, so the
+/// model does not get an unrelated fact (issue 130). The index gives the
+/// closest nodes first, so such a hit also ends the search.
+const fn alike(score: f32) -> bool {
+    score > 0.0
 }
 
 /// The most nodes that one search asks the index for.
@@ -469,6 +484,16 @@ fn excerpt(kind: RecallKind, text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue 130: only a score above zero shares meaning.
+    #[test]
+    fn only_a_score_above_zero_is_alike() {
+        assert!(alike(f32::MIN_POSITIVE));
+        assert!(alike(1.0));
+        for score in [0.0, -0.0, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            assert!(!alike(score), "{score}");
+        }
+    }
 
     fn hit(text: &str, score: f32, current: bool) -> Recalled {
         Recalled {

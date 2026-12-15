@@ -145,7 +145,14 @@ durable workflow continues as new. The temporal vector index waited for
   `memory.db` keeps no add time, so each moved fact is undated, and an
   `as_of` before the move finds it (amended 2026-12-08). The rows
   stay in `memory.db`, so `backend = "sqlite"` goes back to the memory as
-  it was before the move. A full `memory.db` is about 15 000 operations,
+  it was before the move. The `Meta` node keeps a digest of the moved
+  rows: the label, the entries and the flow labels of each block, and the
+  episode rows. It does not read the size of a block, because each start
+  sets the sizes. When a later start finds other rows, AletheiaDB does not
+  read them and logs a warning. A directory that moved before this change
+  has no digest. Its next start keeps the digest of the rows that it finds
+  as the baseline (amended 2026-12-15, issue 130). A full `memory.db` is
+  about 15 000 operations,
   well below the cap of 50 000.
 - **A reload resizes the blocks soon.** The assembly of the daemon cannot
   wait, so a reload sets the sizes of new scopes at once, and a task

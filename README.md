@@ -395,6 +395,10 @@ finds it at any earlier time
 ([ADR](docs/adr/a-moved-fact-has-no-add-time.md)). A directory that moved
 before this change has no mark, and its moved facts keep the move time.
 
+A hit with a score of zero or less shares no meaning with the query, so
+`recall` and `connect` leave it out. With the hashing embedder, a query
+that shares no word with the memory usually finds nothing.
+
 The owner reads the same search with `lg recall`. It calls no model and
 writes nothing, and it answers beside the loop, so a run in progress does
 not hold it. A page of another program, such as a game that shows what a
@@ -446,8 +450,10 @@ key_env = "OPENAI_API_KEY"          # a house key; leave out for a local server
 An edit lands even when the endpoint is down. The next start embeds what
 waited. The first start moves the memory rows of `memory.db` into the
 directory once, and leaves `memory.db` as it was, so `backend = "sqlite"`
-goes back. A change of `dimensions` moves the memory at the next start: a
-copy of the directory is embedded again with the new model, checked, and
+goes back. AletheiaDB does not read an edit to `memory.db` after the move.
+When `memory.db` changes after the move, each start logs a warning that
+names the file. Move `memory.db` away to stop the warning. A change of
+`dimensions` moves the memory at the next start: a copy of the directory is embedded again with the new model, checked, and
 switched in, and the old directory stays as `memory.aletheia.backup-*`. A
 crash resumes the move at the next start. `lg embeddings` shows how far it
 got. Set the old model back to roll back a move that has not switched yet
@@ -603,7 +609,8 @@ the design.
 littleguy can also book a **wake** with `wake`: "look at the deploy
 again in 20 minutes". At that time it wakes on its own, read-only, looks,
 and tells you only what you should know. It can book at most 10 wakes after
-your last message. The count does not start again after a restart. The
+your last message. The count does not start again after a restart, and a
+cancelled wake does not count. The
 `wakes` view of `run_log` shows each time it woke on its own (heartbeats,
 briefs, reflections and booked wakes) and how it went: the tools it called and the start of its answer;
 [ADR 0025](docs/adr/0025-the-tick-log.md) and [ADR 0028](docs/adr/0028-the-tick-log-says-what-a-tick-did.md). [ADR 0023](docs/adr/0023-wakes-that-the-assistant-books.md)
@@ -1758,6 +1765,10 @@ The binary holds every script and style. The pages serve on a loopback address o
 bind = "127.0.0.1:3004"   # the default; a loopback address is required
 ```
 
+Two daemons cannot share one address. When another process holds it,
+`lg serve` stops before it opens the stores, and the error names the key
+to change.
+
 To sign a browser in, run `lg ui` and open the link that it prints. The
 link works once, for five minutes. Each action needs the session and the
 CSRF token. [ADR 0014](docs/adr/0014-autumn-web-app.md) explains the
@@ -1826,7 +1837,8 @@ disk too. AletheiaDB is the default memory with durability, as without
 it. The first start moves a `memory.aletheia` beside the database into
 the root. The first AletheiaDB start of a durable owner imports the
 memory rows of the tenant database, which stay there, so
-`backend = "sqlite"` goes back to them.
+`backend = "sqlite"` goes back to them. AletheiaDB does not read an edit
+to these rows after the move. When they change, each start logs a warning.
 [ADR aletheiadb-memory-is-durable](docs/adr/aletheiadb-memory-is-durable.md)
 explains the design.
 

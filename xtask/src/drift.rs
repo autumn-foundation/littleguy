@@ -99,7 +99,7 @@ pub fn missing(docs: &[(String, String)], code: &BTreeSet<String>) -> Vec<String
 
 /// The files under `dir` whose extension is one of `extensions`, in order.
 /// An empty list takes every file. A missing directory gives none.
-fn files_under(dir: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
+pub fn files_under(dir: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(next) = pending.pop() {
@@ -129,7 +129,7 @@ fn files_under(dir: &Path, extensions: &[&str]) -> Result<Vec<PathBuf>> {
 }
 
 /// The text of `path` with its path from `root`.
-fn read(root: &Path, path: &Path) -> Result<(String, String)> {
+pub fn read(root: &Path, path: &Path) -> Result<(String, String)> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let shown = path
         .strip_prefix(root)

@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-11-17. It amends ADR 0020.
+Accepted, 2026-11-17. It amends ADR 0020. ADR
+`a-waiting-goal-keeps-its-idea-open` amends this ADR: `conclude_idea`
+refuses an idea while a goal from it waits.
 
 ## Context
 

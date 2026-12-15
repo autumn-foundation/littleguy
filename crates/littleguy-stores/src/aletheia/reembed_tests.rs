@@ -570,3 +570,26 @@ async fn a_move_keeps_the_mark_of_an_undated_fact() {
     assert_eq!(hits.len(), 1, "found as of a time long before the move");
     assert!(hits[0].undated);
 }
+
+/// Issue 130: a reopen and a move to new embeddings keep the digest of
+/// the move from `memory.db`.
+#[tokio::test]
+async fn a_reopen_and_a_move_keep_the_digest_of_the_move() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(DIRECTORY);
+    let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+    store
+        .apply(&scope(), add("I prefer green tea"), &EditKey::new("k1"))
+        .await
+        .unwrap();
+    store.set_moved_digest("abc").await.unwrap();
+    drop(store);
+    let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
+    drop(store);
+    let store = AletheiaStores::open(&path, Arc::new(Scripted::new()), 0)
+        .await
+        .unwrap();
+    assert_eq!(reembed::status(&path).unwrap().unwrap().phase, Phase::Done);
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
+}

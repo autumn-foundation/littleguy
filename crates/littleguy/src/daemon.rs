@@ -3109,10 +3109,6 @@ impl Daemon {
     ///
     /// Returns an error when a store cannot read or write.
     #[cfg(feature = "memory-cleanup")]
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     async fn room(
         &mut self,
         passes: &[crate::reflection::Pass],
@@ -3132,7 +3128,15 @@ impl Daemon {
         ));
         let context = crate::cleanup::context_of(config, self.kit.window);
         let notes = cfg!(feature = "notes") && config.tools.files;
-        let blocks = memory.load(&scope).await?;
+        let sizes = config.memory.block_sizes();
+        let mut blocks = memory.load(&scope).await?;
+        // A block that the owner made smaller keeps its old size until a
+        // clean-up frees room. Then it shrinks to the owner size, or to its
+        // entries when they use more.
+        if crate::cleanup::can_shrink(&blocks, &sizes) {
+            self.shrink(&sizes).await;
+            blocks = memory.load(&scope).await?;
+        }
         let mut refusals = Vec::new();
         let mut refused_by = Vec::new();
         for pass in passes.iter().filter(|pass| pass.refused > 0) {
@@ -3143,18 +3147,18 @@ impl Daemon {
                 refusals.push(String::from("memory block \"memory\" is full"));
             }
         }
-        let due = crate::cleanup::due(&blocks, &refusals, context);
+        let due = crate::cleanup::due(&blocks, &refusals, context, &sizes);
         if due.is_empty() {
             return Ok(None);
         }
-        let key = crate::cleanup::key(&due, &blocks, &refused_by);
+        let key = crate::cleanup::key(&due, &blocks, &refused_by, &sizes);
         if stores.was_sent(&key)? {
             return Ok(None);
         }
         // A later look with no refused pass sees this state again. Once
         // the clean-up ran, that look plans no second one.
-        let bare = crate::cleanup::due(&blocks, &[], context);
-        let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[]));
+        let bare = crate::cleanup::due(&blocks, &[], context, &sizes);
+        let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[], &sizes));
         let labelled = crate::cleanup::labelled(&blocks);
         let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
         tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
@@ -3164,6 +3168,37 @@ impl Daemon {
             inside: crate::cleanup::section(&due, notes, labelled, false),
             alone: crate::cleanup::section(&due, notes, labelled, true),
         }))
+    }
+
+    /// Gives each stored block the size of `sizes`, or the size of its
+    /// entries when they use more. The resize ends before the call returns.
+    /// A failed resize only logs, so the look still plans its reflection.
+    /// The next look tries again.
+    #[cfg(feature = "memory-cleanup")]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "only AletheiaDB resizes in an async call"
+        )
+    )]
+    async fn shrink(&mut self, sizes: &[(&str, usize)]) {
+        if let Some(stores) = &self.kit.stores
+            && let Err(error) = stores.set_limits(sizes)
+        {
+            tracing::warn!(%error, "a memory block did not shrink to the owner size");
+        }
+        #[cfg(feature = "aletheia")]
+        if let Some(aletheia) = &self.kit.aletheia
+            && let Err(error) = aletheia.set_limits(sizes).await
+        {
+            tracing::warn!(%error, "a memory block did not shrink to the owner size");
+        }
     }
 
     /// The store of the memory blocks, as the harness has it: AletheiaDB

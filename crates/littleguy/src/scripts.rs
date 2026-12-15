@@ -112,13 +112,20 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Whether `read`, a hash that a caller sends, is the lower-case hex
+/// `pinned`. A caller can write the hex in upper case (issue 202).
+fn same_hash(read: &str, pinned: &str) -> bool {
+    read.eq_ignore_ascii_case(pinned)
+}
+
 /// The digest of a draft: the SHA-256 of its name, runtime, description
 /// and code, and of its usage when it declares one, each with its length
-/// first. The owner accepts a draft only
-/// with the digest of what the owner read. Code in the sandbox can write
-/// `memory.db`, so a draft can change between a read and a press.
+/// first. `revised` is the hash of the accepted script that the draft
+/// revises (issue 202). The owner accepts a draft only with the digest of
+/// what the owner read. Code in the sandbox can write `memory.db`, so a
+/// draft can change between a read and a press.
 #[must_use]
-pub fn digest(draft: &ScriptDraft, _revised: Option<&str>) -> String {
+pub fn digest(draft: &ScriptDraft, revised: Option<&str>) -> String {
     let mut hash = Sha256::new();
     // An empty usage or purpose adds nothing, so the digest of an older
     // draft stays the same.
@@ -131,6 +138,12 @@ pub fn digest(draft: &ScriptDraft, _revised: Option<&str>) -> String {
     {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
+    }
+    // The revised hash comes last, after the length `u64::MAX`. No part
+    // has that length, so the mark never reads as a part.
+    if let Some(revised) = revised {
+        hash.update(u64::MAX.to_be_bytes());
+        hash.update(revised.as_bytes());
     }
     hex(&hash.finalize())
 }
@@ -314,7 +327,7 @@ impl Scripts {
             .script_draft(id)
             .map_err(|error| error.message().to_owned())?
             .ok_or_else(|| format!("{id} is not a script draft that waits"))?;
-        if self::digest(&draft, None) != digest {
+        if !same_hash(digest, &self.draft_digest(&draft)?) {
             return Err(format!(
                 "draft {id} changed since you read it. Read it again before you accept it"
             ));
@@ -382,14 +395,15 @@ impl Scripts {
     pub fn retire(&self, name: &str, sha256: Option<&str>) -> Result<(), String> {
         let _held = owner_writes();
         let dir = self.folder()?;
-        if let Some(expected) = sha256 {
-            let current = self.current(name)?;
-            if current.as_ref().map(|script| script.sha256.as_str()) != Some(expected) {
-                return Err(format!(
-                    "the script {name} changed since you read it. Read it again before you \
-                     retire it"
-                ));
-            }
+        // A missing name comes first, so a retry reads "gone", not "changed".
+        let Some(current) = self.current(name)? else {
+            return Err(format!("no accepted script is named {name}"));
+        };
+        if sha256.is_some_and(|expected| !same_hash(expected, &current.sha256)) {
+            return Err(format!(
+                "the script {name} changed since you read it. Read it again before you \
+                 retire it"
+            ));
         }
         if !self
             .stores
@@ -412,7 +426,11 @@ impl Scripts {
     ///
     /// Returns a message when the store fails.
     pub fn draft_digest(&self, draft: &ScriptDraft) -> Result<String, String> {
-        Ok(digest(draft, None))
+        let revised = self.current(&draft.name)?;
+        Ok(digest(
+            draft,
+            revised.as_ref().map(|script| script.sha256.as_str()),
+        ))
     }
 
     /// The accepted script `name`, if any.
@@ -470,7 +488,7 @@ impl Scripts {
                     "a script is named {name}. Retire it first, or replace it"
                 ));
             }
-            (Some(held), Some(expected)) if held.sha256 != expected => {
+            (Some(held), Some(expected)) if !same_hash(expected, &held.sha256) => {
                 return Err(format!(
                     "the script {name} changed since you read it. Read it again before you \
                      replace it"
@@ -644,9 +662,10 @@ impl Scripts {
             .script_drafts()?
             .into_iter()
             .map(|draft| {
+                let revised = scripts.iter().find(|script| script.name == draft.name);
                 Ok(ScriptDraftEntry {
-                    digest: digest(&draft, None),
-                    revises: scripts.iter().any(|script| script.name == draft.name),
+                    digest: digest(&draft, revised.map(|script| script.sha256.as_str())),
+                    revises: revised.is_some(),
                     usage: usage_of(&draft.usage).ok().flatten(),
                     vet: self.draft_vet_entry(&draft)?,
                     id: draft.id,

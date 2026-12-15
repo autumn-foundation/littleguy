@@ -3352,7 +3352,12 @@ impl Daemon {
     /// What a hook answer says about this daemon.
     #[must_use]
     pub fn hook_status(&self) -> HookStatus {
-        let next_wake_ms = self.next_wake_ms();
+        // A kept answer needs a wake for its next try (ADR
+        // `a-lost-answer-goes-out-again`).
+        let next_wake_ms = match (self.next_wake_ms(), self.next_answer_ms()) {
+            (Some(wake), Some(answer)) => Some(wake.min(answer)),
+            (wake, answer) => wake.or(answer),
+        };
         HookStatus {
             next_wake_kind: self.next_wake_kind(next_wake_ms),
             next_wake_ms,
@@ -3577,6 +3582,9 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // An answer that did not go out belongs to older work, so it goes
+        // before the held messages.
+        self.send_kept_answers().await;
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then
         // the council decides one that is clean.

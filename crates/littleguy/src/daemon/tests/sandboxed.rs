@@ -455,6 +455,166 @@ async fn a_cli_request_decided_in_discord_answers_the_approver() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }
 
+/// A daemon with a sandbox, a hand clock and a fake Discord, for the
+/// kept answers of issue #191.
+#[cfg(feature = "discord")]
+fn kept_rig(
+    dir: &Path,
+    fake: &FakeDiscord,
+    allowed: &[&str],
+) -> (Daemon, Arc<CountingBackend>, HandClock) {
+    let mut config = sandbox_config(Some("42"), 3600);
+    config.discord.allowed = allowed
+        .iter()
+        .map(|id| discord_sender(id).unwrap())
+        .collect();
+    let backend = Arc::new(CountingBackend::default());
+    let clock = HandClock::at("2026-12-15T12:00:00Z");
+    let hand = clock.clone();
+    let daemon =
+        open_sandboxed(&dir.join("lg.db"), &config, &backend).with_clock(move || hand.now());
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    (daemon, backend, clock)
+}
+
+/// Moves `clock` on by `millis`.
+#[cfg(feature = "discord")]
+fn advance(clock: &HandClock, millis: i64) {
+    clock.0.fetch_add(millis, Ordering::SeqCst);
+}
+
+/// The answers that wait for a send.
+#[cfg(feature = "discord")]
+fn kept_answers(daemon: &Daemon) -> Vec<littleguy_stores::kept_answers::KeptAnswer> {
+    daemon
+        .approvals
+        .as_ref()
+        .unwrap()
+        .due_answers(i64::MAX)
+        .unwrap()
+}
+
+/// Issue #191: the answer of a CLI request that a press decided does not
+/// go out. It stays in the store, the hook status asks for a wake at its
+/// try, and a later tick sends it.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_the_approver_goes_out_at_a_later_tick() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    let waiting = daemon
+        .handle_request(UID, request("c-1", "run echo hi"))
+        .await;
+    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    let before = fake.sent().len();
+    fake.fail_sends(1_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.sent().len(), before);
+    let kept = kept_answers(&daemon);
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].approval, kept[0].failed), (1, 1));
+    assert_eq!(kept[0].channel, "dm42");
+    // zerg wakes a paused Sprite at the try.
+    let now = clock.now().as_millisecond();
+    assert_eq!(daemon.hook_status().next_wake_ms, Some(now + 5_000));
+
+    // The chat works again, but the try is not due yet.
+    fake.fail_sends(0);
+    daemon.tick().await.unwrap();
+    assert_eq!(fake.sent().len(), before);
+    advance(&clock, 5_000);
+    daemon.tick().await.unwrap();
+    let sent = fake.sent();
+    assert_eq!(sent.len(), before + 1);
+    let last = sent.last().unwrap();
+    assert_eq!(
+        (last.channel_id.as_str(), last.content.as_str()),
+        ("dm42", "ran: hi")
+    );
+    assert!(kept_answers(&daemon).is_empty());
+    // A sent answer does not go again.
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(fake.sent().len(), before + 1);
+}
+
+/// Issue #191: the answer to a chat requester does not go out when its
+/// approval closes. A later tick sends it to the requester.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_a_chat_requester_goes_out_at_a_later_tick() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &["42", "43"]);
+    let message = littleguy_channels::DmMessage {
+        id: String::from("7001"),
+        channel_id: String::from("dm43"),
+        author_id: String::from("43"),
+        content: String::from("run echo hi"),
+    };
+    daemon.chat(Service::Discord, &message).await.unwrap();
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    let before = fake.sent().len();
+    fake.fail_sends(1_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(fake.sent().len(), before);
+    let kept = kept_answers(&daemon);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].channel, "dm43");
+
+    fake.fail_sends(0);
+    advance(&clock, 5_000);
+    daemon.tick().await.unwrap();
+    let last = fake.sent().pop().unwrap();
+    assert_eq!(
+        (last.channel_id.as_str(), last.content.as_str()),
+        ("dm43", "ran: hi")
+    );
+    assert!(kept_answers(&daemon).is_empty());
+}
+
+/// Issue #191: the tries of an answer stop after the last failed send.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tries_of_a_lost_answer_stop() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    daemon
+        .handle_request(UID, request("c-1", "run echo hi"))
+        .await;
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    let before = fake.sent().len();
+    fake.fail_sends(100_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    let mut ticks = 0;
+    while !kept_answers(&daemon).is_empty() {
+        advance(&clock, 600_000);
+        daemon.tick().await.unwrap();
+        ticks += 1;
+        assert!(ticks < 30, "the tries did not stop");
+    }
+    assert_eq!(ticks, littleguy_core::answer_retry::MAX_FAILED - 1);
+    fake.fail_sends(0);
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(fake.sent().len(), before);
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn the_process_backend_does_not_open_off_linux() {

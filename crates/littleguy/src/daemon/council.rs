@@ -422,7 +422,7 @@ impl Daemon {
     /// digest of the text that the council read. A draft revised since
     /// lost its mark, so the council never accepts text it did not read.
     /// The digest covers the script that the draft revises as it is now.
-    /// The tick holds the loop, so no owner write lands between the read
+    /// The tick holds the loop. So no owner write lands between the vote
     /// and the accept. A refusal leaves the draft to the owner.
     #[cfg(feature = "scripts")]
     fn accept_script(&self, stores: &SqliteStores, id: i64) -> Outcome {
@@ -440,7 +440,7 @@ impl Daemon {
         let digest = match scripts.draft_digest(&draft) {
             Ok(digest) => digest,
             Err(error) => {
-                tracing::warn!(id, %error, "the council could not read a script draft");
+                tracing::warn!(id, %error, "the council could not read the script that a draft revises");
                 return Outcome::Escalated;
             }
         };

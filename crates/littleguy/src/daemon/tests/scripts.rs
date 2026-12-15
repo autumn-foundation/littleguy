@@ -533,9 +533,9 @@ async fn the_owner_adds_and_retires_a_script_through_the_socket() {
     assert_eq!(scripts, []);
 }
 
-/// Issue 202, the repro of the snag session on the socket: a draft that
-/// the owner read before an add of its name. The press of the old page
-/// is refused, and the added script stays.
+/// Issue 202: the repro of the report, through the socket. The owner
+/// reads a draft, then an add writes a script of its name. The press of
+/// the old page is refused, and the added script stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_draft_read_before_an_add_of_its_name_is_not_accepted() {
     let dir = tempfile::tempdir().unwrap();
@@ -628,6 +628,7 @@ async fn the_council_accepts_a_draft_that_revises_a_script() {
         panic!("not a listing");
     };
     assert_eq!(drafts, [], "the council accepted the draft");
+    assert_eq!(scripts.len(), 1);
     assert_eq!(scripts[0].description, "Print each argument.");
 }
 

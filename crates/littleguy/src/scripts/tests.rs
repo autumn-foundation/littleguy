@@ -880,6 +880,42 @@ fn the_digest_covers_the_script_that_a_draft_revises() {
     );
 }
 
+/// Review of issue 202: a usage and a purpose never share a slot. Else
+/// code in the sandbox moves the usage into the purpose, and the digest
+/// that the owner read still matches a draft with no usage.
+#[test]
+fn a_usage_moved_into_the_purpose_changes_the_digest() {
+    let usage = r#"{"args":[{"name":"repo","pattern":"[a-z]+"}],"exits":[]}"#;
+    let draft = |usage: &str, purpose: &str| ScriptDraft {
+        id: 1,
+        name: String::from("a"),
+        runtime: String::from("sh"),
+        description: String::from("d"),
+        code: String::from("b"),
+        created_ms: 0,
+        usage: usage.to_owned(),
+        purpose: purpose.to_owned(),
+    };
+    assert_ne!(
+        digest(&draft(usage, ""), None),
+        digest(&draft("", usage), None)
+    );
+    let both = draft(usage, "List files.");
+    let read = digest(&both, None);
+    assert_eq!(
+        read,
+        {
+            let mut hash = Sha256::new();
+            for part in ["a", "sh", "d", "b", usage, "List files."] {
+                hash.update((part.len() as u64).to_be_bytes());
+                hash.update(part.as_bytes());
+            }
+            hex(&hash.finalize())
+        },
+        "a draft with a usage keeps its digest"
+    );
+}
+
 #[test]
 fn the_runtime_follows_the_config() {
     let plain = Config::parse("owner = \"mark\"").unwrap();
@@ -1154,6 +1190,10 @@ async fn a_hash_in_upper_case_is_the_same_hash() {
     let id = bench.propose("echo-args", ECHO, "p1").await;
     let upper = bench.digest(id).to_ascii_uppercase();
     assert_eq!(bench.scripts.accept(id, &upper).as_deref(), Ok("echo-args"));
+    // A wrong hash in upper case is still a wrong hash.
+    let wrong = sha256(b"other").to_ascii_uppercase();
+    let error = bench.scripts.retire("echo-args", Some(&wrong)).unwrap_err();
+    assert!(error.contains("changed since you read it"), "{error}");
 }
 
 /// Issue 202: a retire of a name that no script has says so, with or
@@ -1165,6 +1205,8 @@ async fn a_retire_of_a_missing_script_says_that_no_script_has_the_name() {
     let any = sha256(ECHO.as_bytes());
     let error = bench.scripts.retire("nope", Some(&any)).unwrap_err();
     assert_eq!(error, "no accepted script is named nope");
+    let plain = bench.scripts.retire("nope", None).unwrap_err();
+    assert_eq!(plain, error, "the same answer with no hash");
     bench.accepted("echo-args", ECHO).await;
     bench.scripts.retire("echo-args", Some(&any)).unwrap();
     let again = bench.scripts.retire("echo-args", Some(&any)).unwrap_err();
@@ -1200,7 +1242,7 @@ async fn an_accept_never_replaces_a_script_that_the_owner_did_not_read() {
         .add(&owner_script("fresh", "echo other\n"), Some(&pinned))
         .unwrap();
     assert!(bench.scripts.accept(id, &read).is_err());
-    // The digest of the listing now accepts it.
+    // An accept with the digest that the listing shows now goes through.
     let current = bench.listing().0[0].digest.clone();
     assert_eq!(bench.scripts.accept(id, &current).as_deref(), Ok("fresh"));
     assert_eq!(bench.listing().1[0].sha256, sha256(ECHO.as_bytes()));

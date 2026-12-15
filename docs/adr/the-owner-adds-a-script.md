@@ -39,7 +39,8 @@ over a script that the owner did not read.
 - **`retire_script` takes an optional `sha256`** with the same rule. A
   script with another hash stays. A retire of a name that no script has
   says "no accepted script is named", with or without `sha256` (issue
-  202). So a retry after a lost answer reads "gone", not "changed".
+  202). So a retry after a lost answer reads "no accepted script is
+  named", not "changed".
 - **A hash is hex, in any case** (issue 202). `replace`, `sha256` and the
   digest of an accept match without case. The daemon writes and lists
   lower-case hex only.

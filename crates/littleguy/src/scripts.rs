@@ -114,35 +114,46 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Whether `read`, a hash that a caller sends, is the lower-case hex
 /// `pinned`. A caller can write the hex in upper case (issue 202).
-fn same_hash(read: &str, pinned: &str) -> bool {
+const fn same_hash(read: &str, pinned: &str) -> bool {
     read.eq_ignore_ascii_case(pinned)
 }
 
+/// The tag before a purpose with no usage. No part has this length.
+const PURPOSE_TAG: u64 = u64::MAX - 1;
+
+/// The tag before the hash of the revised script. No part has this
+/// length.
+const REVISED_TAG: u64 = u64::MAX;
+
 /// The digest of a draft: the SHA-256 of its name, runtime, description
-/// and code, and of its usage when it declares one, each with its length
-/// first. `revised` is the hash of the accepted script that the draft
-/// revises (issue 202). The owner accepts a draft only with the digest of
-/// what the owner read. Code in the sandbox can write `memory.db`, so a
-/// draft can change between a read and a press.
+/// and code, and of its usage and purpose when it has them, each with its
+/// length first. `revised` is the hash of the accepted script that the
+/// draft revises (issue 202). The owner accepts a draft only with the
+/// digest of what the owner read. Code in the sandbox can write
+/// `memory.db`, so a draft can change between a read and a press.
 #[must_use]
 pub fn digest(draft: &ScriptDraft, revised: Option<&str>) -> String {
     let mut hash = Sha256::new();
-    // An empty usage or purpose adds nothing, so the digest of an older
-    // draft stays the same.
-    let usage = (!draft.usage.is_empty()).then_some(&draft.usage);
-    let purpose = (!draft.purpose.is_empty()).then_some(&draft.purpose);
-    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code]
-        .into_iter()
-        .chain(usage)
-        .chain(purpose)
-    {
+    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    // The revised hash comes last, after the length `u64::MAX`. No part
-    // has that length, so the mark never reads as a part.
+    // An empty usage or purpose adds nothing, so the digest of an older
+    // draft stays the same. A purpose with no usage gets a tag first.
+    // Else a usage moved into the purpose keeps the digest.
+    if !draft.usage.is_empty() {
+        hash.update((draft.usage.len() as u64).to_be_bytes());
+        hash.update(draft.usage.as_bytes());
+    } else if !draft.purpose.is_empty() {
+        hash.update(PURPOSE_TAG.to_be_bytes());
+    }
+    if !draft.purpose.is_empty() {
+        hash.update((draft.purpose.len() as u64).to_be_bytes());
+        hash.update(draft.purpose.as_bytes());
+    }
+    // The revised hash comes last, after its tag.
     if let Some(revised) = revised {
-        hash.update(u64::MAX.to_be_bytes());
+        hash.update(REVISED_TAG.to_be_bytes());
         hash.update(revised.as_bytes());
     }
     hex(&hash.finalize())
@@ -329,7 +340,8 @@ impl Scripts {
             .ok_or_else(|| format!("{id} is not a script draft that waits"))?;
         if !same_hash(digest, &self.draft_digest(&draft)?) {
             return Err(format!(
-                "draft {id} changed since you read it. Read it again before you accept it"
+                "draft {id}, or the script that it replaces, changed since you read it. Read \
+                 it again before you accept it"
             ));
         }
         // The store checked neither, and the row may have changed since.
@@ -395,7 +407,8 @@ impl Scripts {
     pub fn retire(&self, name: &str, sha256: Option<&str>) -> Result<(), String> {
         let _held = owner_writes();
         let dir = self.folder()?;
-        // A missing name comes first, so a retry reads "gone", not "changed".
+        // Check for a missing name first. A retry after a lost answer then
+        // reads "no accepted script is named", not "changed".
         let Some(current) = self.current(name)? else {
             return Err(format!("no accepted script is named {name}"));
         };

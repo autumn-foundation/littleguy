@@ -472,9 +472,9 @@ struct NumberKey {
     low: f64,
     /// The highest value that the schema allows.
     high: f64,
-    /// Whether the schema sets `minimum` below the limit of the type.
+    /// Whether the schema sets `minimum` above the lowest value of the type.
     tight_low: bool,
-    /// Whether the schema sets `maximum` below the limit of the type.
+    /// Whether the schema sets `maximum` below the highest value of the type.
     tight_high: bool,
     /// Whether the key is an integer, not a float.
     integer: bool,
@@ -483,7 +483,10 @@ struct NumberKey {
 /// The lowest and highest integer of `format` that a TOML file can hold.
 /// TOML holds no integer past `i64::MAX`.
 fn type_bounds(format: Option<&str>) -> (f64, f64) {
-    #[expect(clippy::cast_precision_loss, reason = "a bound in a test")]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "i64::MAX rounds to 2^63, and a probe needs only its size"
+    )]
     let (low, high) = (i64::MIN as f64, i64::MAX as f64);
     match format {
         Some("uint8") => (0.0, f64::from(u8::MAX)),
@@ -566,18 +569,23 @@ fn companions(path: &str) -> Vec<(&'static [&'static str], toml::Value)> {
         "compaction.notes_bytes" | "max_request_bytes" => {
             vec![(&["compaction", "enabled"], false.into())]
         }
+        // at_least is at most max.
         "gate.at_least" => vec![(&["gate", "max"], 16.into())],
+        // goal_free_percent is at least low_free_percent.
         "disk.goal_free_percent" => vec![(&["disk", "low_free_percent"], 1.into())],
         _ => Vec::new(),
     }
 }
 
-/// Parses each test config with `value` at the key, and says whether one
-/// holds the key, and whether that config parses.
+/// Writes `value` at the key in the first test config that holds it, and
+/// parses that config. `None` when no test config holds the key.
 fn parse_with(key: &NumberKey, value: f64) -> Option<Result<Config, String>> {
     let path: Vec<&str> = key.path.iter().map(String::as_str).collect();
     let value = if key.integer {
-        #[expect(clippy::cast_possible_truncation, reason = "a whole number")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "each probe is a whole number, and `as` saturates at the i64 limits"
+        )]
         toml::Value::Integer(value as i64)
     } else {
         toml::Value::Float(value)

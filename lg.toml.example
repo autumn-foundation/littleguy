@@ -20,9 +20,6 @@
 ##   ANTHROPIC_API_KEY=... lg serve --model claude
 ##   OPENROUTER_API_KEY=... lg serve --model openrouter --model-name <vendor>/<model>
 ##
-## A key that [model] sets wins over its flag. The API key of the provider
-## stays in the environment.
-##
 ## Or seal each key once, so the environment holds only LG_SAN_MATEO_KEY:
 ##
 ##   lg keys import        # see "House keys" in the README
@@ -77,14 +74,14 @@ window = 80
 
 ## ----------------------------------------------------------------- model
 
-## The model of this agent (ADR 0060). Each key is optional and wins over
-## its flag. A change applies at the next start of `lg serve`.
+## The model of this agent (ADR 0060). Each setting is optional and wins
+## over its flag. A change applies at the next start of `lg serve`.
 # [model]
 # provider = "openrouter"             # offline, claude, openai or openrouter; --model
 # name = "vendor/model"               # --model-name
-# reasoning = "low"                   # none to high; openai and openrouter only; --reasoning
-# council_name = "vendor/small-model" # the model of the council; --council-model-name
-# reviewer_name = "vendor/judge"      # the model of the reviewer; --reviewer-model-name
+# reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
+# council_name = "vendor/small-model" # the model of [council]; --council-model-name
+# reviewer_name = "vendor/judge"      # the model of approve = "auto"; --reviewer-model-name
 
 ## ------------------------------------------------------------------ user
 

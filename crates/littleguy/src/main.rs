@@ -1197,8 +1197,8 @@ fn build_bare_model(
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
         anyhow::bail!(
-            "reasoning ([model] reasoning or --reasoning) works with provider openai or \
-             openrouter only"
+            "reasoning ([model] reasoning or --reasoning) works only with provider openai or \
+             openrouter"
         );
     }
     Ok(match args.model {
@@ -1240,14 +1240,14 @@ fn build_bare_model(
         }
         #[cfg(feature = "openai")]
         ModelChoice::OpenAi | ModelChoice::OpenRouter => {
-            let (provider, flag) = if args.model == ModelChoice::OpenAi {
+            let (provider, label) = if args.model == ModelChoice::OpenAi {
                 (Provider::OpenAi, "openai")
             } else {
                 (Provider::OpenRouter, "openrouter")
             };
-            let api_key = key_of(provider.key_var(), flag)?;
+            let api_key = key_of(provider.key_var(), label)?;
             let name = args.model_name.as_deref().with_context(|| {
-                format!("provider {flag} needs a model name: set [model] name or --model-name")
+                format!("provider {label} needs a model name: set [model] name or --model-name")
             })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
@@ -1279,7 +1279,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 }
 
 /// The model `name`, when set: the provider of the assistant with another
-/// model name. `flag` names the setting in an error.
+/// model name. `setting` names the setting in an error.
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
@@ -1289,7 +1289,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
-    flag: &'static str,
+    setting: &'static str,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
@@ -1303,7 +1303,7 @@ fn build_side_model(
         reasoning: None,
         ..args.clone()
     };
-    build_model(&side, db, key).map(Some).context(flag)
+    build_model(&side, db, key).map(Some).context(setting)
 }
 
 /// The model of the reviewer, when `args` names one (ADR 0037).

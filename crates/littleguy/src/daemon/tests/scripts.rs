@@ -575,7 +575,11 @@ async fn a_draft_read_before_an_add_of_its_name_is_not_accepted() {
     let Response::Error { message } = daemon.handle_request(UID, stale).await else {
         panic!("an accept of the old page went through");
     };
-    assert!(message.contains("changed since you read it"), "{message}");
+    // The assert prints no response text: a response can hold a secret.
+    assert!(
+        message.contains("changed since you read it"),
+        "the refusal must say that the draft changed"
+    );
     let Response::Scripts { scripts, .. } = daemon.handle_request(UID, Request::Scripts).await
     else {
         panic!("not a listing");

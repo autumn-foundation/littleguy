@@ -416,8 +416,11 @@ async fn a_recall_with_no_time_finds_a_removed_fact() {
 async fn a_recall_keeps_out_a_hit_with_no_likeness() {
     let unlike = "the car is blue";
     let hashing = HashingEmbedder::new(64);
-    let score = littleguy_core::embed::cosine(&hashing.vector("tea"), &hashing.vector(unlike));
-    assert!(score.abs() < f32::EPSILON, "the setup needs no shared slot");
+    let likeness = littleguy_core::embed::cosine(&hashing.vector("tea"), &hashing.vector(unlike));
+    assert!(
+        likeness.abs() < f32::EPSILON,
+        "the setup needs no shared slot"
+    );
     let store = store().await;
     for (n, text) in ["Mark drinks green tea", unlike].into_iter().enumerate() {
         store
@@ -434,8 +437,9 @@ async fn a_recall_keeps_out_a_hit_with_no_likeness() {
     assert!(hits.iter().all(|hit| hit.score > 0.0), "{hits:?}");
     // A query that shares no slot with any fact finds nothing.
     for text in ["Mark drinks green tea", unlike] {
-        let score = littleguy_core::embed::cosine(&hashing.vector("zebra"), &hashing.vector(text));
-        assert!(score <= 0.0, "the setup needs no likeness to {text}");
+        let likeness =
+            littleguy_core::embed::cosine(&hashing.vector("zebra"), &hashing.vector(text));
+        assert!(likeness <= 0.0, "the setup needs no likeness to {text}");
     }
     let none = store
         .recall(&recall("zebra", vec![RecallKind::Fact]))

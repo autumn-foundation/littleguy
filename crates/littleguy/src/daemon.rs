@@ -2242,13 +2242,15 @@ impl Daemon {
         if let Some(approval) = self.waiting {
             return Ok(Response::Busy { approval });
         }
-        // A person wrote, so a new chain of wakes may start.
+        // A person wrote, so a new chain of wakes starts. The store keeps
+        // the mark, so a restart does not lose it (#131).
         #[cfg(feature = "followups")]
-        if from_person(inbound) {
-            self.kit.wake_links.last_person_ms.store(
-                (self.clock)().as_millisecond(),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+        if from_person(inbound)
+            && let Some(stores) = self.kit.stores.as_ref()
+            && let Err(error) = stores.mark_person()
+        {
+            // The message continues. The chain counts from the previous mark.
+            tracing::warn!(%error, "the store did not write the time of the message");
         }
         #[cfg(feature = "council")]
         let started = (self.clock)();
@@ -8693,6 +8695,45 @@ mod tests {
         );
         assert!(beat.unwrap().prompt.ends_with("look around"));
         assert_eq!(next, Some(utc("2026-11-14T13:00:00Z").as_millisecond()));
+    }
+
+    /// Regression for #131: after a restart, the chain of wakes counts
+    /// from the last message of the owner, not from the first wake.
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_keeps_the_chain_of_wakes() {
+        use littleguy_stores::wakes::MAX_CHAIN;
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let now = Timestamp::now().as_millisecond();
+        let book =
+            |stores: &SqliteStores, key: String| stores.add_wake(&key, now + 5 * MINUTE, "x", now);
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let stores = daemon.kit.stores().unwrap();
+        // Book a full chain of old wakes before the owner writes.
+        for n in 0..MAX_CHAIN {
+            book(&stores, format!("old{n}")).unwrap();
+        }
+        stores.finish_wakes(now + 5 * MINUTE).unwrap();
+        daemon.handle_request(UID, request("m-1", "hello")).await;
+        assert_eq!(stores.person_mark().unwrap(), Some(MAX_CHAIN));
+        let half = MAX_CHAIN / 2;
+        for n in 0..half {
+            book(&stores, format!("before{n}")).unwrap();
+        }
+        drop((daemon, stores));
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let stores = daemon.kit.stores().unwrap();
+        // The wakes before the restart still count, and the old ones do not.
+        for n in half..MAX_CHAIN {
+            book(&stores, format!("after{n}")).unwrap();
+        }
+        let error = book(&stores, String::from("over")).unwrap_err();
+        assert!(
+            error.message().contains("since the owner last wrote"),
+            "{error}"
+        );
     }
 
     #[cfg(any(feature = "discord", feature = "sandbox"))]

@@ -1325,6 +1325,9 @@ pub struct Daemon {
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
+    /// How many idle checks listed the runs. A test seam.
+    #[cfg(test)]
+    idle_lists: u64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1551,6 +1554,8 @@ impl Daemon {
             quiet: None,
             #[cfg(test)]
             idle_drives: 0,
+            #[cfg(test)]
+            idle_lists: 0,
         })
     }
 
@@ -3359,7 +3364,11 @@ impl Daemon {
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read its runs or its wakes.
-    fn poll_plan(&self) -> Result<Poll> {
+    fn poll_plan(&mut self) -> Result<Poll> {
+        #[cfg(test)]
+        {
+            self.idle_lists += 1;
+        }
         let running = autumn_harvest_sqlite::ExecutionFilter::new()
             .state("RUNNING")
             .limit(2);

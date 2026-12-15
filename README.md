@@ -1190,17 +1190,18 @@ It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. With no config
 file and no `USER`, the owner is `lg`; with no `HOME`, it runs on the
-defaults. `LG_CONFIG_TOML` is parsed in memory and written nowhere.
+defaults. `lg run` parses `LG_CONFIG_TOML` in memory and writes no file.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
 relative `dir` of `[skills]`, `[scripts]` or `[projects]` starts there.
 It is the folder of the config file, of the default file even before it
 exists, or the data folder (`~/.local/share/littleguy`) for
-`LG_CONFIG_TOML`, where `lg serve` writes the text. With no `HOME` and no
-`--config`, there is no such folder: no skills or scripts folder by
-default, and a relative `dir` starts at the working folder. A relative
-`--skills-dir` always starts at the working folder. Nothing watches or reloads the file. With `[refine]`, the skills
-of the folder reach the overlay once, before the op, as the first tick of
+`LG_CONFIG_TOML`, as in `lg serve`. With no `HOME` and no `--config`,
+there is no such folder: no skills or scripts folder by default, and a
+relative `dir` starts at the working folder. A relative `--skills-dir`
+always starts at the working folder. Nothing watches or reloads the file.
+With `[refine]`, the skills of the folder reach the overlay once, before
+the op, as the first tick of
 `lg serve` puts them there.
 
 - **The database.** Without `--db`, each task runs on a fresh database
@@ -2108,7 +2109,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | `--db` | `LG_DB` | `<data home>/littleguy/lg.db` |
 | `--config` | `LG_CONFIG` | `<config home>/littleguy/lg.toml` |
 | `--model` | `LG_MODEL` | `offline`. One of `offline`, `claude`, `openai`, `openrouter` |
-| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg` writes it to `<data home>/littleguy/lg.env.toml` and reads that. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
+| none | `LG_CONFIG_TOML` | unset. The whole config as text, in place of a file. `lg serve` writes it beside the database (`lg.db` gets `lg.env.toml`) after it locks the database. Then it reads that file. Other commands read the text in memory. It refuses `--config` beside it ([ADR 0056](docs/adr/0056-the-config-in-the-environment.md)) |
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |

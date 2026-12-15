@@ -1458,6 +1458,7 @@ impl Daemon {
             stores: None,
             config: config.clone(),
             file: None,
+            folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             brief_armed: Arc::default(),
@@ -1630,13 +1631,10 @@ impl Daemon {
     /// The settings of the build sweep for the config now.
     #[cfg(feature = "disk")]
     fn disk_settings(&self) -> crate::disk::sweep::Settings {
-        let base = self
-            .config_file()
-            .and_then(std::path::Path::parent)
-            .map_or_else(
-                || std::path::PathBuf::from("."),
-                std::path::Path::to_path_buf,
-            );
+        let base = self.config_dir().map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
         #[cfg(feature = "projects")]
         let projects = self
             .kit

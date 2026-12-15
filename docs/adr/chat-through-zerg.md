@@ -38,7 +38,8 @@ which wakes it. zerg also already proxies the provider calls of an agent
    `POST <url>/dm` with `service` and `user`, which answers `channel`.
    lg sends the full text. zerg splits and escapes it for its service.
 3. **The relay is one more way in.** zerg calls two hooks with the owner
-   hook token:
+   hook token. Each hook checks the token before it reads the body. The
+   two hooks are:
    - `POST /hooks/relay/message` takes `owner`, `service` and `message`
      (`id`, `channel_id`, `author_id`, `content`). It runs the message as
      a Discord or Slack message runs today, and answers once the reply

@@ -350,3 +350,35 @@ async fn two_passes_at_once_ask_the_judge_once() {
     assert_eq!(judge.calls(), 1);
     assert_eq!(stores.unchecked_findings(&scope).await.unwrap(), []);
 }
+
+/// Issue #149: a provider can use one call id again for a new sweep. The
+/// judge compares only the rows of one sweep, so two sweeps with one call
+/// id and other instructions take no conflict request.
+#[tokio::test]
+async fn two_sweeps_with_one_call_id_are_not_compared() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let dentist = Learned::Finding {
+        call: String::from("s1"),
+        label: String::from("dentist"),
+        source: String::from("Rua Augusta"),
+        instruction: String::from("Who is the dentist?"),
+        answer: String::from("Silva.\n> Dr Silva works on Rua Augusta."),
+        quote: Some(String::from("Dr Silva works on Rua Augusta.")),
+    };
+    stores
+        .keep_research(
+            &scope(),
+            vec![
+                finding("cove", "Noon.\n> High tide at the cove is at noon."),
+                dentist,
+            ],
+        )
+        .await
+        .unwrap();
+    let judge = Judge::new(&["{\"support\": \"full\"}", "{\"support\": \"full\"}"]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 2, "two grades and no conflict request");
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}

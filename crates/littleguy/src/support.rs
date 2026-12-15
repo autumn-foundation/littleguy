@@ -260,13 +260,19 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
     if waiting.is_empty() {
         return;
     }
-    let mut calls: BTreeMap<&str, Vec<&Unchecked>> = BTreeMap::new();
+    // The rows of one sweep share the call id and the instruction. A
+    // provider can use one call id again for a new sweep (issue #149), so
+    // the call id alone does not find one sweep.
+    let mut calls: BTreeMap<(&str, &str), Vec<&Unchecked>> = BTreeMap::new();
     for item in &waiting {
         if item.quote.is_some() {
-            calls.entry(item.call.as_str()).or_default().push(item);
+            calls
+                .entry((item.call.as_str(), item.instruction.as_str()))
+                .or_default()
+                .push(item);
         }
     }
-    let mut failed: BTreeSet<&str> = BTreeSet::new();
+    let mut failed: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (call, items) in calls.iter().filter(|(_, items)| items.len() >= 2) {
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         let Some(answer) = ask(
@@ -276,7 +282,7 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
         )
         .await
         else {
-            failed.insert(call);
+            failed.insert(*call);
             continue;
         };
         let ids: BTreeMap<&str, u64> = items
@@ -293,7 +299,7 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
         }
     }
     for item in &waiting {
-        if failed.contains(item.call.as_str()) {
+        if failed.contains(&(item.call.as_str(), item.instruction.as_str())) {
             continue;
         }
         let grade = grade(model, item).await;

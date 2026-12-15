@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, GOAL, IDEA, LOG, LOG_ENTRY,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG, LOG_ENTRY,
     LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
@@ -457,28 +457,6 @@ fn sorted(node: &NodeView) -> BTreeMap<&str, &Value> {
         .filter(|(key, _)| node.label != META || !META_KEYS.contains(&key.as_str()))
         .map(|(key, value)| (key.as_str(), value))
         .collect()
-}
-
-/// The 64-bit FNV-1a hash. It is stable across builds, so a journal keeps
-/// its meaning after an upgrade.
-struct Fnv(u64);
-
-impl Fnv {
-    const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    /// Adds `part`, then a separator, so two parts never read as one.
-    fn add(&mut self, part: &str) {
-        for byte in part.bytes().chain(std::iter::once(0x1f)) {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-
-    const fn finish(&self) -> u64 {
-        self.0
-    }
 }
 
 /// The current nodes that hold a vector of another length than `dims`.

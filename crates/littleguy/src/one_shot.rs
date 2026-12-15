@@ -108,9 +108,9 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         MessageId::new(id.clone()).context("--message-id")?;
     }
     let user = std::env::var("USER").ok();
-    // The flags apply after the placing, so `--skills-dir` starts at the
-    // working folder.
-    let RunConfig { mut config, folder } = placed_config(
+    // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
+    // starts at the working folder.
+    let RunConfig { mut config, folder } = run_config(
         args.serve.config.as_deref(),
         args.config_folder.as_deref(),
         env,
@@ -473,23 +473,27 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
     Ok(text.to_owned())
 }
 
-/// [`run_config`], with the folders of the config placed (ADR
-/// `folders-the-config-names`). `folder_flag` is `--config-folder`. It
-/// wins over the folder of the file, as an eval trial runs on a copy.
+/// The config of a task, read as [`read_config`] reads it, with its
+/// folders expanded (ADR `folders-the-config-names`). `folder_flag` is
+/// `--config-folder`. It replaces the folder of the file, because an eval
+/// trial runs on a copy of the config. The folder becomes absolute.
 ///
 /// # Errors
 ///
-/// Returns an error when the config does not read or a folder does not
-/// place.
-fn placed_config(
+/// Returns an error when the config is not valid or a folder path is not
+/// valid.
+pub fn run_config(
     explicit: Option<&Path>,
     folder_flag: Option<&Path>,
     env: &Env,
     user: Option<String>,
 ) -> Result<RunConfig> {
-    let RunConfig { mut config, folder } = run_config(explicit, env, user)?;
-    let folder = folder_flag.map(Path::to_path_buf).or(folder);
-    config.place_folders(folder.as_deref(), env.home.as_deref())?;
+    let RunConfig { mut config, folder } = read_config(explicit, env, user)?;
+    let folder = folder_flag
+        .map(Path::to_path_buf)
+        .or(folder)
+        .map(|folder| crate::paths::absolute_folder(&folder));
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
     Ok(RunConfig { config, folder })
 }
 
@@ -509,7 +513,7 @@ fn placed_config(
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
+fn read_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
     if let Some(text) = &env.config_text {
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");

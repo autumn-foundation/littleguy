@@ -588,13 +588,13 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
-    /// A folder that the config names does not place (ADR
+    /// A folder path in the config is not valid (ADR
     /// `folders-the-config-names`).
     #[error("{key} {reason}")]
     Folder {
         /// The key, such as `[skills] dir`.
         key: &'static str,
-        /// Why the folder does not place.
+        /// Why the path is not valid.
         reason: crate::folder_path::FolderError,
     },
     /// The jobs section is not valid.
@@ -2544,8 +2544,8 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
-    /// the config file. [`Config::place_folders`] reads `~` and a relative
-    /// path.
+    /// the config file. [`Config::expand_folders`] expands `~` and joins a
+    /// relative path to the config folder.
     pub dir: Option<std::path::PathBuf>,
     /// Whether the skills that are not core wait behind `discover_skills`
     /// (ADR `skills-behind-a-catalog`). `None` means on.
@@ -3491,7 +3491,8 @@ fn sandbox_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsConfig {
     /// The folder of the accepted scripts. `None` is `scripts/` next to the
-    /// config file. [`Config::place_folders`] reads `~` and a relative path.
+    /// config file. [`Config::expand_folders`] expands `~` and joins a relative
+    /// path to the config folder.
     pub dir: Option<PathBuf>,
     /// Whether a script may use the network of the backend.
     pub network: bool,

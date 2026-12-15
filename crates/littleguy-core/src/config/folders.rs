@@ -1,4 +1,4 @@
-//! Places the folders that the config names (ADR
+//! Expands the folders that the config names (ADR
 //! `folders-the-config-names`).
 
 use std::path::{Path, PathBuf};
@@ -6,32 +6,32 @@ use std::path::{Path, PathBuf};
 use super::{Config, ConfigError};
 
 impl Config {
-    /// Places `[skills] dir`, `[scripts] dir` and `[projects] dir` with
-    /// [`crate::folder_path::place`]. `base` is the folder of the config
+    /// Expands `[skills] dir`, `[scripts] dir` and `[projects] dir` with
+    /// [`crate::folder_path::expand`]. `base` is the folder of the config
     /// file. `home` is `$HOME`. Call it once, when the config loads.
     ///
     /// # Errors
     ///
-    /// Returns an error that names the key when a folder does not place.
-    pub fn place_folders(
+    /// Returns an error that names the key when a path is not valid.
+    pub fn expand_folders(
         &mut self,
         base: Option<&Path>,
         home: Option<&Path>,
     ) -> Result<(), ConfigError> {
-        let place = |key: &'static str, dir: &mut Option<PathBuf>| -> Result<(), ConfigError> {
+        let expand = |key: &'static str, dir: &mut Option<PathBuf>| -> Result<(), ConfigError> {
             if let Some(named) = dir.as_deref() {
-                let placed = crate::folder_path::place(named, base, home)
+                let expanded = crate::folder_path::expand(named, base, home)
                     .map_err(|reason| ConfigError::Folder { key, reason })?;
-                *dir = Some(placed);
+                *dir = Some(expanded);
             }
             Ok(())
         };
-        place("[skills] dir", &mut self.skills.dir)?;
+        expand("[skills] dir", &mut self.skills.dir)?;
         if let Some(scripts) = &mut self.scripts {
-            place("[scripts] dir", &mut scripts.dir)?;
+            expand("[scripts] dir", &mut scripts.dir)?;
         }
         if let Some(projects) = &mut self.projects {
-            place("[projects] dir", &mut projects.dir)?;
+            expand("[projects] dir", &mut projects.dir)?;
         }
         Ok(())
     }
@@ -65,16 +65,16 @@ mod tests {
 
     #[test]
     fn the_readme_folders_go_to_the_home_folder() {
-        let mut config = config("~/notes/skills", "~/notes/scripts", "~");
+        let mut config = config("~/notes/skills", "~/notes/scripts", "~/code");
         config
-            .place_folders(Some(Path::new("/etc/lg")), Some(Path::new("/home/qa")))
+            .expand_folders(Some(Path::new("/etc/lg")), Some(Path::new("/home/qa")))
             .unwrap();
         assert_eq!(
             dirs(&config),
             [
                 Some(PathBuf::from("/home/qa/notes/skills")),
                 Some(PathBuf::from("/home/qa/notes/scripts")),
-                Some(PathBuf::from("/home/qa")),
+                Some(PathBuf::from("/home/qa/code")),
             ]
         );
     }
@@ -83,33 +83,55 @@ mod tests {
     fn relative_folders_start_at_the_config_folder() {
         let mut config = config("skills", "./scripts", "/srv/projects");
         config
-            .place_folders(Some(Path::new("/etc/lg")), None)
+            .expand_folders(Some(Path::new("/etc/lg")), None)
             .unwrap();
         assert_eq!(
             dirs(&config),
             [
                 Some(PathBuf::from("/etc/lg/skills")),
-                Some(PathBuf::from("/etc/lg/./scripts")),
+                Some(PathBuf::from("/etc/lg/scripts")),
                 Some(PathBuf::from("/srv/projects")),
             ]
         );
     }
 
     #[test]
-    fn a_config_with_no_folder_places_nothing() {
-        let mut config = Config::parse("owner = \"qa\"").unwrap();
-        let before = config.clone();
-        config
-            .place_folders(Some(Path::new("/etc/lg")), None)
-            .unwrap();
-        assert_eq!(config, before);
+    fn a_config_with_no_folder_expands_nothing() {
+        for text in [
+            String::from("owner = \"qa\""),
+            format!(
+                "owner = \"qa\"\n{REMOTE}[sandbox]\nbackend = \"process\"\n\
+                 [scripts]\n[skills]\n[projects]\n"
+            ),
+        ] {
+            let mut config = Config::parse(&text).unwrap();
+            let before = config.clone();
+            config
+                .expand_folders(Some(Path::new("/etc/lg")), None)
+                .unwrap();
+            assert_eq!(config, before);
+        }
+    }
+
+    #[test]
+    fn with_no_config_folder_a_relative_folder_stays_relative() {
+        let mut config = config("skills", "scripts", "projects");
+        config.expand_folders(None, None).unwrap();
+        assert_eq!(
+            dirs(&config),
+            [
+                Some(PathBuf::from("skills")),
+                Some(PathBuf::from("scripts")),
+                Some(PathBuf::from("projects")),
+            ]
+        );
     }
 
     #[test]
     fn a_folder_that_does_not_place_names_its_key() {
         let fails = |skills: &str, scripts: &str, projects: &str| {
             config(skills, scripts, projects)
-                .place_folders(Some(Path::new("/etc/lg")), None)
+                .expand_folders(Some(Path::new("/etc/lg")), None)
                 .unwrap_err()
         };
         let error = fails("~/s", "/x", "/y");

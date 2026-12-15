@@ -88,8 +88,8 @@ struct RawProject {
 /// The checkouts that the assistant codes in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectsConfig {
-    /// The folder of the checkouts. [`super::Config::place_folders`] reads
-    /// `~` and a relative path.
+    /// The folder of the checkouts. [`super::Config::expand_folders`]
+    /// expands `~` and joins a relative path to the config folder.
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,

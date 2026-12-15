@@ -1084,21 +1084,28 @@ struct ChatArgs {
 /// is `$USER` and every other key takes its default.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     if let Some(path) = explicit {
-        return placed(Config::load(path)?, path, env);
+        return Ok(Config::load(path)?);
     }
     let path = env.config()?;
     if path.exists() {
-        return placed(Config::load(&path)?, &path, env);
+        return Ok(Config::load(&path)?);
     }
     let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
     Ok(Config::for_owner(OwnerName::new(user)?))
 }
 
-/// `config` from the file `file`, with its folders placed (ADR
-/// `folders-the-config-names`).
-fn placed(mut config: Config, file: &Path, env: &Env) -> Result<Config> {
-    config.place_folders(file.parent(), env.home.as_deref())?;
-    Ok(config)
+/// The config of `lg serve`, with its folders expanded, and the config
+/// file that a reload reads (ADR `folders-the-config-names`). A reload
+/// expands the folders from the same file and the same `HOME`.
+fn serve_config(explicit: Option<&Path>, env: &Env) -> Result<(Config, Option<PathBuf>)> {
+    let mut config = load_config(explicit, env)?;
+    let file = config_file(explicit, env);
+    let folder = file
+        .as_deref()
+        .and_then(Path::parent)
+        .map(paths::absolute_folder);
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok((config, file))
 }
 
 /// The config file that a reload reads: the explicit one, or the default
@@ -1603,7 +1610,7 @@ fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Da
     let Some(file) = file else {
         return daemon;
     };
-    let folder = file.parent().map(Path::to_path_buf);
+    let folder = file.parent().map(paths::absolute_folder);
     let daemon = daemon.with_config_file(file);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
@@ -1806,7 +1813,7 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
-    /// `$HOME`, where `~` in a folder of the config goes at a reload.
+    /// `$HOME`. A reload expands `~` in a folder of the config to it.
     home: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
@@ -2487,7 +2494,7 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let explicit = env.explicit_config(args.config.as_deref())?;
-    let config = load_config(explicit.as_deref(), env)?;
+    let (config, file) = serve_config(explicit.as_deref(), env)?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
@@ -2502,7 +2509,6 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         Some(db) => db,
         None => env.db()?,
     };
-    let file = config_file(explicit.as_deref(), env);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -3706,7 +3712,8 @@ mod tests {
             home: Some(PathBuf::from("/home/qa")),
             ..Env::default()
         };
-        let config = load_config(Some(&path), &env).unwrap();
+        let (config, file) = serve_config(Some(&path), &env).unwrap();
+        assert_eq!(file, Some(path.clone()));
         assert_eq!(
             config.skills.dir,
             Some(PathBuf::from("/home/qa/notes/skills"))
@@ -3715,8 +3722,10 @@ mod tests {
             config.scripts.unwrap().dir,
             Some(dir.path().join("scripts"))
         );
-        // With no HOME, `~` fails the start and names the key.
-        let error = load_config(Some(&path), &Env::default()).unwrap_err();
+        // With no HOME, `~` fails the start and names the key. Other
+        // commands read the config as it is.
+        assert!(load_config(Some(&path), &Env::default()).is_ok());
+        let error = serve_config(Some(&path), &Env::default()).unwrap_err();
         assert!(
             format!("{error:#}").contains("[skills] dir starts with `~`"),
             "{error:#}"

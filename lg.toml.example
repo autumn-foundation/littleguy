@@ -263,7 +263,8 @@ bind = "127.0.0.1:3004"
 # judge = "openai/gpt-5-mini"
 
 ## Where SKILL.md files live. The default is a skills folder next to this
-## file. `~` is your home folder. A relative path starts next to this file.
+## file. `~` is your home folder. A relative path starts at the folder of
+## this file.
 # [skills]
 # dir = "~/notes/skills"
 ## The system prompt lists only the core skills, and discover_skills finds
@@ -338,7 +339,7 @@ bind = "127.0.0.1:3004"
 ## the Scripts tab, and a heartbeat may then run it with run_script. They
 ## run on the [sandbox] backend. What a script changes stays changed.
 # [scripts]
-# dir = "~/notes/scripts"           ## the default is scripts/ next to this file
+# dir = "~/notes/scripts"           ## the default is scripts/ next to this file; ~ as for [skills]
 # network = true                    ## the default is the [sandbox] network
 
 ## The limits of each run_code and run_script call. A missing key keeps the

@@ -49,11 +49,11 @@ pub const fn folder_shape(p: &[u8]) -> FolderShape {
     // mirror-end folder_shape
 }
 
-/// Why a folder path does not place.
+/// Why a folder path is not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FolderError {
     /// The path is empty.
-    #[error("names no folder")]
+    #[error("is empty")]
     Empty,
     /// The path starts with `~user`.
     #[error("names the home folder of another user: only `~` and `~/` expand")]
@@ -63,14 +63,14 @@ pub enum FolderError {
     NoHome,
 }
 
-/// Places the folder `named`. `~` goes to `home`. A relative path starts
-/// at `base`, or stays relative when `base` is `None`.
+/// Returns the full path of the folder `named`. `~` becomes `home`. A
+/// relative path starts at `base`. With no `base`, it stays relative.
 ///
 /// # Errors
 ///
 /// Returns an error when `named` is empty, names the home of another user,
 /// or starts with `~` and `home` is `None`.
-pub fn place(
+pub fn expand(
     named: &Path,
     base: Option<&Path>,
     home: Option<&Path>,
@@ -125,15 +125,15 @@ mod tests {
     fn a_tilde_goes_to_the_home_folder() {
         let home = Path::new("/home/qa");
         let base = Path::new("/etc/lg");
-        let placed = |text: &str| place(Path::new(text), Some(base), Some(home));
-        assert_eq!(placed("~"), Ok(PathBuf::from("/home/qa")));
-        assert_eq!(placed("~/"), Ok(PathBuf::from("/home/qa")));
+        let expanded = |text: &str| expand(Path::new(text), Some(base), Some(home));
+        assert_eq!(expanded("~"), Ok(PathBuf::from("/home/qa")));
+        assert_eq!(expanded("~/"), Ok(PathBuf::from("/home/qa")));
         assert_eq!(
-            placed("~/notes/skills"),
+            expanded("~/notes/skills"),
             Ok(PathBuf::from("/home/qa/notes/skills"))
         );
         assert_eq!(
-            placed("~//notes"),
+            expanded("~//notes"),
             Ok(PathBuf::from("/home/qa/notes")),
             "a doubled slash adds no root"
         );
@@ -143,11 +143,11 @@ mod tests {
     fn a_relative_path_starts_at_the_config_folder() {
         let base = Path::new("/etc/lg");
         assert_eq!(
-            place(Path::new("skills"), Some(base), None),
+            expand(Path::new("skills"), Some(base), None),
             Ok(PathBuf::from("/etc/lg/skills"))
         );
         assert_eq!(
-            place(Path::new("skills"), None, None),
+            expand(Path::new("skills"), None, None),
             Ok(PathBuf::from("skills")),
             "with no config folder, it stays at the working folder"
         );
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn an_absolute_path_stays() {
         assert_eq!(
-            place(
+            expand(
                 Path::new("/srv/s"),
                 Some(Path::new("/etc/lg")),
                 Some(Path::new("/h"))
@@ -169,36 +169,49 @@ mod tests {
     fn a_path_that_cannot_place_fails() {
         let base = Some(Path::new("/etc/lg"));
         let home = Some(Path::new("/home/qa"));
-        assert_eq!(place(Path::new(""), base, home), Err(FolderError::Empty));
+        assert_eq!(expand(Path::new(""), base, home), Err(FolderError::Empty));
         assert_eq!(
-            place(Path::new("~bob/x"), base, home),
+            expand(Path::new("~bob/x"), base, home),
             Err(FolderError::OtherHome)
         );
         assert_eq!(
-            place(Path::new("~/x"), base, None),
+            expand(Path::new("~/x"), base, None),
             Err(FolderError::NoHome)
         );
-        assert_eq!(place(Path::new("~"), base, None), Err(FolderError::NoHome));
+        assert_eq!(expand(Path::new("~"), base, None), Err(FolderError::NoHome));
     }
 
     proptest! {
-        /// A placed path never keeps a leading `~`, and it is absolute
-        /// whenever the base and the home are.
+        /// Each shape gives its own result: `~` under the home, a relative
+        /// path under the base, an absolute path as it is, and an error
+        /// for an empty path or `~user`.
         #[test]
-        fn a_placed_path_is_absolute_and_has_no_tilde(text in "[~/a-z.]{0,12}") {
-            let placed = place(Path::new(&text), Some(Path::new("/b")), Some(Path::new("/h")));
-            if let Ok(path) = placed {
-                prop_assert!(path.is_absolute(), "{text} -> {}", path.display());
-                prop_assert!(!path.as_os_str().as_encoded_bytes().starts_with(b"~"));
-            } else {
-                prop_assert!(text.is_empty() || (text.starts_with('~') && !text[1..].starts_with('/') && text.len() > 1));
+        fn each_shape_expands_to_its_own_folder(text in "[~/a-z.]{0,12}") {
+            let (base, home) = (Path::new("/b"), Path::new("/h"));
+            let named = Path::new(&text);
+            let expanded = expand(named, Some(base), Some(home));
+            match folder_shape(text.as_bytes()) {
+                FolderShape::Empty => prop_assert_eq!(expanded, Err(FolderError::Empty)),
+                FolderShape::OtherHome => prop_assert_eq!(expanded, Err(FolderError::OtherHome)),
+                FolderShape::Home => {
+                    let rest = named.strip_prefix("~").map_err(|e| TestCaseError::fail(e.to_string()))?;
+                    prop_assert_eq!(expanded, Ok(home.join(rest)));
+                }
+                FolderShape::Relative => prop_assert_eq!(expanded, Ok(base.join(named))),
+                FolderShape::Absolute => prop_assert_eq!(expanded, Ok(named.to_path_buf())),
             }
         }
 
         /// The kernel gives exactly one shape, and it matches the plain
-        /// reading of the first two bytes.
+        /// reading of the first two bytes. Most bytes are `~` or `/`, so
+        /// each shape comes up often.
         #[test]
-        fn the_shape_matches_the_plain_reading(p in proptest::collection::vec(any::<u8>(), 0..6)) {
+        fn the_shape_matches_the_plain_reading(
+            p in proptest::collection::vec(
+                prop_oneof![Just(b'~'), Just(b'/'), any::<u8>()],
+                0..6,
+            )
+        ) {
             let want = match p.as_slice() {
                 [] => FolderShape::Empty,
                 [b'~'] | [b'~', b'/', ..] => FolderShape::Home,

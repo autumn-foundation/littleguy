@@ -237,28 +237,15 @@ pub fn conflict_request(instruction: &str, items: &[&Unchecked]) -> String {
     out
 }
 
-/// The sweep of a finding: its call id, its instruction, and the count of
-/// earlier findings with its label under them.
-type Sweep<'a> = (&'a str, &'a str, usize);
+/// The sweep of a finding: its call id, the digest of its sweep call and
+/// its instruction. A provider can use a call id again (issue #149), so
+/// the call id alone does not find one sweep. A finding that an older
+/// build kept has no digest, so its instruction still splits its call.
+type Sweep<'a> = (&'a str, &'a str, &'a str);
 
-/// The sweep of each finding of `waiting`, which is in id order. A
-/// provider can use a call id again (issue #149), so the call id alone
-/// does not find one sweep. One sweep has each label once. So the k-th
-/// finding with a label under one call id and instruction goes to the
-/// k-th sweep.
-fn sweeps(waiting: &[Unchecked]) -> Vec<Sweep<'_>> {
-    let mut seen: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
-    waiting
-        .iter()
-        .map(|item| {
-            let count = seen
-                .entry((&item.call, &item.instruction, &item.label))
-                .or_default();
-            let sweep = (item.call.as_str(), item.instruction.as_str(), *count);
-            *count += 1;
-            sweep
-        })
-        .collect()
+/// The sweep of `item`.
+fn sweep_of(item: &Unchecked) -> Sweep<'_> {
+    (&item.call, &item.sweep, &item.instruction)
 }
 
 /// Holds while a support pass runs. Each op that keeps research starts a
@@ -284,11 +271,10 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
     if waiting.is_empty() {
         return;
     }
-    let sweeps = sweeps(&waiting);
     let mut calls: BTreeMap<Sweep<'_>, Vec<&Unchecked>> = BTreeMap::new();
-    for (item, sweep) in waiting.iter().zip(&sweeps) {
+    for item in &waiting {
         if item.quote.is_some() {
-            calls.entry(*sweep).or_default().push(item);
+            calls.entry(sweep_of(item)).or_default().push(item);
         }
     }
     let mut failed: BTreeSet<Sweep<'_>> = BTreeSet::new();
@@ -317,8 +303,8 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             }
         }
     }
-    for (item, sweep) in waiting.iter().zip(&sweeps) {
-        if failed.contains(sweep) {
+    for item in &waiting {
+        if failed.contains(&sweep_of(item)) {
             continue;
         }
         let grade = grade(model, item).await;

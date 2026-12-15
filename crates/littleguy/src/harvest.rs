@@ -43,13 +43,16 @@ pub fn research_scope(owner: &str) -> MemoryScope {
 pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
     let mut found = Vec::new();
     for (calls, results) in rounds(transcript) {
-        for (id, name, arguments, result) in answered_calls(&calls, &results) {
-            let Ok(result) = serde_json::from_str::<Value>(result) else {
+        for (id, name, arguments, text) in answered_calls(&calls, &results) {
+            let Ok(result) = serde_json::from_str::<Value>(text) else {
                 continue;
             };
             match name {
                 FETCH_TOOL => found.extend(page(id, arguments, &result)),
-                SWEEP_TOOL => found.extend(findings(id, arguments, result)),
+                SWEEP_TOOL => {
+                    let sweep = sweep_digest(id, arguments, text);
+                    found.extend(findings(id, &sweep, arguments, result));
+                }
                 _ => {}
             }
         }
@@ -141,8 +144,19 @@ fn page(call: &str, arguments: &Value, result: &Value) -> Option<Learned> {
     })
 }
 
+/// The digest of one sweep call: its id, its arguments and its result. Two
+/// sweeps with one call id get two digests (issue #149). A second read of
+/// the same window gives the same digest.
+fn sweep_digest(call: &str, arguments: &Value, result: &str) -> String {
+    let arguments = arguments.to_string();
+    format!(
+        "{:016x}",
+        littleguy_core::fnv::fnv1a_fields(&[call, &arguments, result])
+    )
+}
+
 /// The answered rows of a `sweep` call.
-fn findings(call: &str, arguments: &Value, result: Value) -> Vec<Learned> {
+fn findings(call: &str, sweep: &str, arguments: &Value, result: Value) -> Vec<Learned> {
     let Ok(result) = serde_json::from_value::<SweepToolResult>(result) else {
         return Vec::new();
     };
@@ -170,6 +184,7 @@ fn findings(call: &str, arguments: &Value, result: Value) -> Vec<Learned> {
             instruction: instruction.to_owned(),
             quote: littleguy_core::quote::split(&answer).quote,
             answer,
+            sweep: sweep.to_owned(),
         })
         .collect()
 }
@@ -303,6 +318,13 @@ mod tests {
                 ),
             ),
         ];
+        let ContentPart::ToolCall { arguments, .. } = &transcript[0].content[0] else {
+            panic!("a call");
+        };
+        let ContentPart::ToolResult { content, .. } = &transcript[1].content[0] else {
+            panic!("a result");
+        };
+        let sweep = sweep_digest("s1", arguments, content);
         let found = learned(&transcript);
         assert_eq!(
             found,
@@ -314,6 +336,7 @@ mod tests {
                     instruction: "When is high tide?".into(),
                     answer: "Noon.\n\nIt floods on spring tides.".into(),
                     quote: None,
+                    sweep: sweep.clone(),
                 },
                 Learned::Finding {
                     call: "s1".into(),
@@ -322,6 +345,7 @@ mod tests {
                     instruction: "When is high tide?".into(),
                     answer: "Two in the afternoon.".into(),
                     quote: None,
+                    sweep,
                 },
             ]
         );
@@ -447,6 +471,30 @@ mod tests {
             rows(&learned(&transcript)),
             [row("tide", "Noon."), row("dentist", "Tuesday.")]
         );
+    }
+
+    /// Two sweeps under one call id get two sweep digests, and a second
+    /// read of the window gives the same digests.
+    #[test]
+    fn each_sweep_has_its_own_digest() {
+        let transcript: Vec<ChatMessage> = [
+            sweep("call_0", "tide", "Noon."),
+            sweep("call_0", "dentist", "Tuesday."),
+        ]
+        .concat();
+        let digests = |found: Vec<Learned>| -> Vec<String> {
+            found
+                .into_iter()
+                .filter_map(|item| match item {
+                    Learned::Finding { sweep, .. } => Some(sweep),
+                    Learned::Page { .. } => None,
+                })
+                .collect()
+        };
+        let first = digests(learned(&transcript));
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1]);
+        assert_eq!(digests(learned(&transcript)), first);
     }
 
     /// A call with no result does not take the result of a later call

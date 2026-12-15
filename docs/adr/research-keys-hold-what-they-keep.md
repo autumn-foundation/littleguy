@@ -45,19 +45,24 @@ The transcript has no run id and no round number. Compaction and
   node that an older build kept is still held, and an upgrade keeps
   nothing twice. A node still keeps its `key` property, but the store
   does not read it.
+- **A finding names its sweep.** The harvest gives each sweep call a
+  digest of its call id, its arguments and its result. Each finding
+  keeps it in the `sweep` property. A second read of the window gives
+  the same digest. The digest is not in the key, so old nodes stay held.
 - **The support pass groups by sweep.** A group is the call id, the
-  instruction, and the count of earlier findings with the label under
-  them. So two sweeps with one call id get two contradiction requests,
-  and a pair marks the findings of its own sweep.
+  sweep digest and the instruction. So two sweeps with one call id get
+  two contradiction requests, and a pair marks the findings of its own
+  sweep.
 
 ## Consequences
 
 - A reused call id loses no research, in one op or across ops.
 - Two calls that keep the same text under the same call id keep one
   node. They hold the same research, so nothing is lost.
-- Two sweeps with one call id, one instruction and no shared label
-  share a contradiction request. They ask the same question, so the
-  check stays correct.
+- A finding that an older build kept has no sweep digest. The support
+  pass groups it by call id and instruction, as before.
+- Two sweeps that keep the same finding text under one call id keep one
+  node, with the digest of the first sweep.
 - An older build that hit the bug in one op kept a finding with the
   wrong instruction. That node stays. The next read adds the correct
   findings beside it.

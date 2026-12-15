@@ -64,6 +64,9 @@ pub enum Learned {
         /// The verbatim quote of the answer, from its `> ` lines (ADR
         /// `a-finding-quotes-its-source`).
         quote: Option<String>,
+        /// The digest of the sweep call that gave the finding. It tells
+        /// two sweeps with one call id apart (issue #149).
+        sweep: String,
     },
 }
 
@@ -75,6 +78,9 @@ pub struct Unchecked {
     pub id: u64,
     /// The id of the sweep call.
     pub call: String,
+    /// The digest of the sweep call. It is empty for a finding that an
+    /// older build kept.
+    pub sweep: String,
     /// The label of the item.
     pub label: String,
     /// The instruction of the call.
@@ -100,16 +106,9 @@ pub struct Grade {
 }
 
 /// The key of an item of the call `call` in `scope`. A digest of `fields`
-/// keeps two items of one call id apart. Each field starts with its
-/// length, so no two lists of fields give one digest input.
+/// keeps two items of one call id apart.
 fn key(scope: &str, call: &str, fields: &[&str]) -> String {
-    let mut input = String::new();
-    for field in fields {
-        input.push_str(&field.len().to_string());
-        input.push(':');
-        input.push_str(field);
-    }
-    let digest = format!("{:016x}", littleguy_core::fnv::fnv1a(&input));
+    let digest = format!("{:016x}", littleguy_core::fnv::fnv1a_fields(fields));
     join(&[scope, call, &digest])
 }
 
@@ -203,9 +202,11 @@ impl Learned {
                 instruction,
                 answer,
                 quote,
+                sweep,
             } => {
                 more.extend([
                     ("call", Value::from(call.clone())),
+                    ("sweep", Value::from(sweep.clone())),
                     ("name", Value::from(label.clone())),
                     ("source", Value::from(source.clone())),
                     ("instruction", Value::from(instruction.clone())),
@@ -359,6 +360,7 @@ impl AletheiaStores {
                     out.push(Unchecked {
                         id: node.id,
                         call: text(&node, "call").unwrap_or_default(),
+                        sweep: text(&node, "sweep").unwrap_or_default(),
                         label: text(&node, "name").unwrap_or_default(),
                         instruction: text(&node, "instruction").unwrap_or_default(),
                         answer: text(&node, "text").unwrap_or_default(),
@@ -462,6 +464,7 @@ mod tests {
             instruction: "Say what each source says about tides.".to_owned(),
             answer: answer.to_owned(),
             quote: littleguy_core::quote::split(answer).quote,
+            sweep: format!("{call}-sweep"),
         }
     }
 

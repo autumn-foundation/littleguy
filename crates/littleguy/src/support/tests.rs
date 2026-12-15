@@ -71,6 +71,7 @@ fn item(answer: &str, page: Option<&str>) -> Unchecked {
         answer: answer.to_owned(),
         quote: quote::split(answer).quote,
         page: page.map(str::to_owned),
+        sweep: String::from("w1"),
     }
 }
 
@@ -236,6 +237,7 @@ fn finding(label: &str, answer: &str) -> Learned {
         instruction: String::from("When is high tide?"),
         answer: answer.to_owned(),
         quote: quote::split(answer).quote,
+        sweep: String::from("w1"),
     }
 }
 
@@ -352,20 +354,22 @@ async fn two_passes_at_once_ask_the_judge_once() {
 }
 
 /// Issue #149: a provider can use a call id again, so findings of two
-/// sweeps can wait under one call id. Each sweep gets its own
-/// contradiction request, and a pair marks the findings of its own sweep.
+/// sweeps can wait under one call id, also with one instruction and with
+/// some labels in common. Each sweep gets its own contradiction request,
+/// and a pair marks the findings of its own sweep.
 #[tokio::test]
 async fn each_sweep_under_one_call_id_gets_its_own_request() {
     let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
         .await
         .unwrap();
-    let of = |instruction: &str, label: &str, answer: &str| Learned::Finding {
+    let of = |sweep: &str, instruction: &str, label: &str, answer: &str| Learned::Finding {
         call: String::from("s1"),
         label: label.to_owned(),
         source: format!("https://tides.example/{label}"),
         instruction: instruction.to_owned(),
         answer: answer.to_owned(),
         quote: quote::split(answer).quote,
+        sweep: sweep.to_owned(),
     };
     let high = "When is high tide?";
     let low = "When is low tide?";
@@ -373,12 +377,27 @@ async fn each_sweep_under_one_call_id_gets_its_own_request() {
         .keep_research(
             &scope(),
             vec![
-                of(high, "cove", "A noon.\n> High tide at the cove is at noon."),
-                of(high, "bay", "A two.\n> High tide at the bay is at two."),
-                of(high, "cove", "B noon.\n> The cove is high at noon."),
-                of(high, "bay", "B noon.\n> The bay is high at noon."),
-                of(low, "cove", "C six.\n> Low tide at the cove is at six."),
-                of(low, "bay", "C six.\n> Low tide at the bay is at six."),
+                of(
+                    "A",
+                    high,
+                    "cove",
+                    "A noon.\n> High tide at the cove is at noon.",
+                ),
+                of(
+                    "A",
+                    high,
+                    "bay",
+                    "A two.\n> High tide at the bay is at two.",
+                ),
+                of("B", high, "cove", "B noon.\n> The cove is high at noon."),
+                of("B", high, "pier", "B noon.\n> The pier is high at noon."),
+                of(
+                    "C",
+                    low,
+                    "cove",
+                    "C six.\n> Low tide at the cove is at six.",
+                ),
+                of("C", low, "bay", "C six.\n> Low tide at the bay is at six."),
             ],
         )
         .await
@@ -394,11 +413,11 @@ async fn each_sweep_under_one_call_id_gets_its_own_request() {
     let seen = judge.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 9, "three conflict requests and six grades");
     for request in &seen[..3] {
+        assert_eq!(request.matches("label=").count(), 2, "{request}");
         assert_eq!(request.matches("label=\"cove\"").count(), 1, "{request}");
-        assert_eq!(request.matches("label=\"bay\"").count(), 1, "{request}");
     }
     assert!(seen[0].contains("A noon.") && seen[0].contains("A two."));
-    assert!(seen[1].contains("B noon."));
+    assert!(seen[1].contains("label=\"pier\"") && !seen[1].contains("A "));
     assert!(seen[2].contains(low));
     let hits = stores
         .recall(&Recall {

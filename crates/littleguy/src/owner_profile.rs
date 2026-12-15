@@ -84,6 +84,11 @@ impl WithProfile {
     }
 }
 
+// Clone class `model-wrapper-forwards`: this impl passes `model_id`,
+// `cost_usd_micros` and `chat_stream` on to the inner model, as each
+// wrapper of the daemon stack does. The engine gives each a default, so a
+// left-out one still compiles. The test `daemon::tests::stack` fails when
+// a wrapper of the stack drops one.
 impl AgentModel for WithProfile {
     fn chat<'a>(
         &'a self,

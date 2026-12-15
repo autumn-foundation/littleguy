@@ -37,6 +37,19 @@ pub struct Metaskill {
     pub problems: Vec<String>,
 }
 
+impl Metaskill {
+    /// The text that writes a task skill: the file, or the starting text
+    /// while the check refuses the file.
+    #[must_use]
+    pub fn in_use(&self) -> &str {
+        if self.problems.is_empty() {
+            &self.text
+        } else {
+            STARTING
+        }
+    }
+}
+
 /// The path of the metaskill file of the skills folder `dir`.
 #[must_use]
 pub fn path(dir: &Path) -> PathBuf {
@@ -126,6 +139,8 @@ fn normal(text: &str) -> String {
 fn digest(text: &str) -> String {
     crate::skill_evals::digest([text.as_bytes()])
 }
+
+pub mod edit;
 
 #[cfg(test)]
 mod tests;

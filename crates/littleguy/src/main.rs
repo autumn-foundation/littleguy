@@ -147,6 +147,8 @@ mod stamp;
 mod steady_window;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
+#[cfg(feature = "skills")]
+mod task_skill;
 mod telemetry;
 mod ticks;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
@@ -281,6 +283,14 @@ enum Command {
     Rhythm {
         /// The days to read, up to now, up to 90.
         #[arg(long, default_value_t = littleguy_core::rhythm::DEFAULT_DAYS)]
+        days: u32,
+    },
+    /// Show how long the morning brief waited each day before you first
+    /// wrote, and the `[brief] schedule` line that has it ready a quarter
+    /// hour before you (ADR `the-brief-meets-the-owner`).
+    BriefWait {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::brief_wait::DEFAULT_DAYS)]
         days: u32,
     },
     /// Show what the assistant spent on models, by model, from its cost
@@ -736,13 +746,24 @@ enum SkillsCommand {
         dry_run: bool,
     },
     /// Print the metaskill: the guide that a task skill is written from
-    /// (ADR `a-metaskill-writes-the-skill`). With `--write`, check the
-    /// text of a file and write it as the metaskill. The last version
-    /// goes to the retired folder.
+    /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
+    /// proposed. With `--write`, check the text of a file and write it as
+    /// the metaskill. With `--accept` or `--decline`, decide an edit. A
+    /// write or an accept moves the last version to the retired folder.
     Metaskill {
         /// The file to write as the metaskill.
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline"])]
         write: Option<PathBuf>,
+        /// Accept the edit with this number. It needs a gain, or
+        /// `--anyway`.
+        #[arg(long, value_name = "EDIT", conflicts_with = "decline")]
+        accept: Option<i64>,
+        /// Accept the edit even with no gain.
+        #[arg(long, requires = "accept")]
+        anyway: bool,
+        /// Decline the edit with this number.
+        #[arg(long, value_name = "EDIT")]
+        decline: Option<i64>,
     },
 }
 
@@ -755,12 +776,36 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
     match command {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
-        SkillsCommand::Metaskill { write: None } => ask(socket, &Request::Metaskill).await,
-        SkillsCommand::Metaskill { write: Some(file) } => {
+        SkillsCommand::Metaskill {
+            write: Some(file), ..
+        } => {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
             ask(socket, &Request::SetMetaskill { text }).await
         }
+        SkillsCommand::Metaskill {
+            accept: Some(id),
+            anyway,
+            ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: true,
+                anyway,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill {
+            decline: Some(id), ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: false,
+                anyway: false,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
 }
 
@@ -2528,6 +2573,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         })
     })
     .await;
+    // A job of the host backend runs as a process group of `lg`. The
+    // daemon has stopped, so no job outlives it (ADR
+    // `jobs-run-on-the-host`).
+    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
     if let Ok(durable) = Arc::try_unwrap(durable) {
         close_durability(durable).await;
@@ -2664,6 +2714,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
+        Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2805,6 +2856,21 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn brief_wait_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "brief-wait", "--days", "14"])
+            .unwrap()
+            .command
+        {
+            Command::BriefWait { days } => assert_eq!(days, 14),
+            _ => panic!("not the brief wait"),
+        }
+        match Cli::try_parse_from(["lg", "brief-wait"]).unwrap().command {
+            Command::BriefWait { days } => assert_eq!(days, 28),
+            _ => panic!("not the brief wait"),
+        }
+    }
+
+    #[test]
     fn the_vet_of_the_kept_library_runs_only_as_a_dry_run() {
         let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
         match parse(&["lg", "skills", "vet", "--all", "--dry-run"]).unwrap() {
@@ -2824,11 +2890,43 @@ mod tests {
         assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
         assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
         match parse(&["lg", "skills", "metaskill", "--write", "guide"]).unwrap() {
-            Command::Skills(SkillsCommand::Metaskill { write }) => {
+            Command::Skills(SkillsCommand::Metaskill { write, .. }) => {
                 assert_eq!(write, Some(PathBuf::from("guide")));
             }
             _ => panic!("not the metaskill"),
         }
+        match parse(&["lg", "skills", "metaskill", "--accept", "4", "--anyway"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { accept, anyway, .. }) => {
+                assert_eq!(accept, Some(4));
+                assert!(anyway);
+            }
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--anyway"]).is_err());
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--accept",
+                "1",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--write",
+                "g",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -3612,6 +3710,17 @@ mod tests {
             Command::Run(args) => args,
             other => panic!("not run: {other:?}"),
         }
+    }
+
+    /// A trial of the metaskill asks for a task skill in each op (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_cli_parses_a_trial_of_the_metaskill() {
+        let args = run_args(&["lg", "run", "--trial", "--task-skill", "-"]);
+        assert!(args.trial);
+        assert!(args.task_skill);
+        assert!(!run_args(&["lg", "run", "-"]).task_skill);
     }
 
     #[test]

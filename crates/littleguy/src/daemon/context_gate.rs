@@ -30,13 +30,21 @@ impl Daemon {
             .unwrap_or_default();
         let questions = gate::questions(config, &skills, &self.kit.gate_tools);
         let text = crate::clock::unstamped(&inbound.text);
-        let routed = gate::route(gate.as_ref(), config, text, questions).await;
+        // A task skill needs a writer, which `[skills] mode = "metaskill"`
+        // sets (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        let procedure = self.kit.task_writer.is_some();
+        #[cfg(not(feature = "skills"))]
+        let procedure = false;
+        let routed = gate::route(gate.as_ref(), config, text, questions, procedure).await;
         tracing::info!(
             named = ?routed.named.iter().filter_map(|&at| routed.scored.get(at)).map(|(piece, p)| (piece.name.as_str(), *p)).collect::<Vec<_>>(),
             fingerprint = %routed.fingerprint,
             "the context gate"
         );
         self.kit.gate_line.clone_from(&routed.line);
+        #[cfg(feature = "skills")]
+        self.write_task_block(inbound, &routed).await;
         routed
     }
 

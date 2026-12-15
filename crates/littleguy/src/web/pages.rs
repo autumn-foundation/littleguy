@@ -26,6 +26,8 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "brief-wait")]
+mod brief_wait;
 #[cfg(feature = "diary")]
 mod diary;
 #[cfg(feature = "history-find")]
@@ -131,6 +133,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(lately_routes())
     .chain(diary_routes())
     .chain(rhythm_routes())
+    .chain(brief_wait_routes())
     .collect()
 }
 
@@ -185,6 +188,18 @@ fn rhythm_routes() -> Vec<autumn_web::Route> {
 /// No Rhythm page in a build without the rhythm.
 #[cfg(not(feature = "rhythm"))]
 const fn rhythm_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Brief wait page (ADR `the-brief-meets-the-owner`).
+#[cfg(feature = "brief-wait")]
+fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    routes![brief_wait::brief_wait_page]
+}
+
+/// No Brief wait page in a build without the brief wait.
+#[cfg(not(feature = "brief-wait"))]
+const fn brief_wait_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -540,6 +555,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/rhythm" { "When you write" }
                         ": your turns by weekday and hour, and the quiet hours that the \
                          heartbeat could keep."
+                    }
+                }
+            }
+            @if cfg!(feature = "brief-wait") {
+                section {
+                    h2 { "Brief wait" }
+                    p {
+                        a href="/brief-wait" { "How long the brief waits" }
+                        ": each morning, the brief beside your first turn, and the time \
+                         that has it ready just before you."
                     }
                 }
             }
@@ -1463,7 +1488,7 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
 
 /// A button that sends the owner's skill `action` on `target`, and swaps
 /// the open view with the answer.
-fn skill_button(action: &str, target: &str, label: &str) -> Markup {
+pub(super) fn skill_button(action: &str, target: &str, label: &str) -> Markup {
     let mut url = format!("/skills/{action}/");
     url.extend(form_urlencoded::byte_serialize(target.as_bytes()));
     html! {
@@ -2245,6 +2270,14 @@ async fn decide_skill(
         ("retire", _) => Request::RetireSkill {
             name: target.clone(),
         },
+        (
+            metaskill::ACCEPT_EDIT | metaskill::ACCEPT_EDIT_ANYWAY | metaskill::DECLINE_EDIT,
+            Ok(id),
+        ) => Request::DecideMetaskillEdit {
+            id,
+            accept: action != metaskill::DECLINE_EDIT,
+            anyway: action == metaskill::ACCEPT_EDIT_ANYWAY,
+        },
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     skill_decided(&web, request).await
@@ -2326,13 +2359,16 @@ async fn skill_decided(web: &Owner, request: Request) -> Response {
         ) => Some(name.clone()),
         _ => None,
     };
+    // A decided edit of the metaskill keeps the metaskill open.
+    let open =
+        matches!(request, Request::DecideMetaskillEdit { .. }).then_some(metaskill::METASKILL_ID);
     let answer = ask(web, request).await;
     let (skills, notice) = if matches!(answer, Answer::Skills { .. }) {
         (answer, None)
     } else {
         (ask(web, Request::Skills).await, Some(note(&answer)))
     };
-    let view = skills_view(&skills, None, accepted.as_deref(), notice, None);
+    let view = skills_view(&skills, open, accepted.as_deref(), notice, None);
     let counts = Counts {
         skills,
         ..Counts::of(web).await

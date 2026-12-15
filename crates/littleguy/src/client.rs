@@ -452,6 +452,16 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
+        Response::BriefWait {
+            days,
+            partial,
+            brief,
+            wait,
+            ..
+        } => (
+            render_brief_wait(*days, *partial, brief.as_ref(), wait),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -665,18 +675,56 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
         "the file is refused, so the starting text counts"
     };
     let version: String = metaskill.digest.chars().take(12).collect();
-    format!("metaskill · {source} · version {version}")
+    format!(
+        "metaskill · {source} · version {version} · mode {}",
+        metaskill.mode
+    )
 }
 
 /// The metaskill, its version line first, and each problem of a refused
 /// file last.
 fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    use std::fmt::Write as _;
     let mut out = metaskill_line(metaskill);
     out.push_str("\n\n");
     out.push_str(metaskill.text.trim_end());
     for problem in &metaskill.problems {
         out.push_str("\nproblem: ");
         out.push_str(problem);
+    }
+    for skill in &metaskill.task_skills {
+        let version: String = skill.metaskill.chars().take(12).collect();
+        let _ = write!(
+            out,
+            "\n\ntask skill #{} · {} · {} · version {version} · {}\n{}",
+            skill.id,
+            skill.source,
+            skill.outcome.as_deref().unwrap_or("no outcome"),
+            skill.model,
+            skill.text.trim_end()
+        );
+    }
+    for edit in &metaskill.edits {
+        let _ = write!(
+            out,
+            "\n\nedit #{} · {} · {} · evals {}",
+            edit.id,
+            edit.section,
+            edit.status,
+            edit.verdict.as_deref().unwrap_or("not run"),
+        );
+        if let (Some(with), Some(without)) = (edit.with_mean, edit.without_mean) {
+            let _ = write!(out, " · {with} with, {without} without, of 1000");
+        }
+        if let Some(note) = &edit.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let _ = write!(
+            out,
+            "\nnull hypothesis: {}\n{}",
+            edit.null_hypothesis,
+            edit.body.trim_end()
+        );
     }
     out
 }
@@ -1044,6 +1092,61 @@ fn render_rhythm(
         ));
     }
     let advice = advice(rhythm, zone, heartbeat);
+    lines.push(advice.text());
+    if let Some(snippet) = advice.snippet() {
+        lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
+/// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
+/// morning, the newest first, then the advice on the time of the brief.
+fn render_brief_wait(
+    days: u32,
+    partial: bool,
+    brief: Option<&littleguy_core::brief_wait::Brief>,
+    wait: &littleguy_core::brief_wait::BriefWait,
+) -> String {
+    use littleguy_core::brief_wait::{advice, clock, span};
+
+    let mut lines = Vec::new();
+    if let Some(brief) = brief {
+        lines.push(format!(
+            "the brief at \"{}\" in {}, the last {days} days: {} mornings, \
+             you wrote after it on {}, before it on {}, not at all on {}",
+            brief.schedule,
+            brief.zone,
+            wait.mornings.len(),
+            wait.after,
+            wait.before,
+            wait.silent
+        ));
+        if let Some(median) = wait.median_wait {
+            lines.push(format!("median wait {}", span(median)));
+        }
+        for morning in &wait.mornings {
+            let first = morning.first.map_or_else(
+                || String::from("no turn"),
+                |first| {
+                    morning.waited().map_or_else(
+                        || format!("first turn {}, before the brief", clock(first)),
+                        |waited| format!("first turn {} (+{})", clock(first), span(waited)),
+                    )
+                },
+            );
+            lines.push(format!(
+                "{}  brief {}  {first}",
+                morning.date,
+                clock(morning.brief)
+            ));
+        }
+    }
+    if partial {
+        lines.push(String::from(
+            "the runtime purged old runs, so older turns of the window are gone",
+        ));
+    }
+    let advice = advice(wait, brief);
     lines.push(advice.text());
     if let Some(snippet) = advice.snippet() {
         lines.push(snippet);
@@ -1428,7 +1531,7 @@ mod tests {
         let (text, ok) = render(&response);
         assert!(ok);
         assert!(
-            text.ends_with("metaskill · the starting text · version 0123456789ab"),
+            text.ends_with("metaskill · the starting text · version 0123456789ab · mode shelf"),
             "{text}"
         );
         let refused: Response = serde_json::from_value(serde_json::json!({
@@ -1440,9 +1543,45 @@ mod tests {
         .unwrap();
         assert_eq!(
             render(&refused).0,
-            "metaskill · the file is refused, so the starting text counts · version d\n\n\
+            "metaskill · the file is refused, so the starting text counts · version d · mode shelf\n\n\
              ## Read\n\
              problem: the section \"Read\" is empty"
+        );
+        let written: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500, "mode": "metaskill",
+                          "task_skills": [{"id": 2, "source": "tool", "metaskill": "d",
+                                           "text": "1. Do.\n", "model": "m", "at_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&written)
+                .0
+                .ends_with("mode metaskill\n\n## Read\n\ntask skill #2 · tool · no outcome · version d · m\n1. Do."),
+            "{}",
+            render(&written).0
+        );
+        let edited: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "edits": [{"id": 3, "section": "Repair once", "body": "Retry once.\n",
+                                     "null_hypothesis": "No retry.", "status": "draft",
+                                     "verdict": "gain", "with_mean": 800, "without_mean": 500,
+                                     "note": "fixed 1, broken 0, held 0 of 1 cases",
+                                     "created_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&edited).0.ends_with(
+                "edit #3 · Repair once · draft · evals gain · 800 with, 500 without, of 1000\n\
+                 fixed 1, broken 0, held 0 of 1 cases\n\
+                 null hypothesis: No retry.\n\
+                 Retry once."
+            ),
+            "{}",
+            render(&edited).0
         );
     }
 
@@ -1515,6 +1654,56 @@ mod tests {
              Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_brief_wait_lists_each_morning_and_the_line_to_paste() {
+        use littleguy_core::brief_wait::{Brief, Day, tally};
+        let mut days: Vec<Day> = (1..=5)
+            .map(|n| Day {
+                date: format!("2026-12-0{n}"),
+                brief: 450,
+                turns: vec![550],
+            })
+            .collect();
+        days.push(Day {
+            date: String::from("2026-12-06"),
+            brief: 450,
+            turns: vec![400],
+        });
+        days.push(Day {
+            date: String::from("2026-12-07"),
+            brief: 450,
+            turns: Vec::new(),
+        });
+        let brief = Brief {
+            schedule: String::from("30 7 * * *"),
+            zone: String::from("UTC"),
+        };
+        let text = render_brief_wait(28, false, Some(&brief), &tally(&days));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "the brief at \"30 7 * * *\" in UTC, the last 28 days: 7 mornings, \
+             you wrote after it on 5, before it on 1, not at all on 1"
+        );
+        assert_eq!(lines[1], "median wait 1h 40m");
+        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[3],
+            "2026-12-06  brief 07:30  first turn 06:40, before the brief"
+        );
+        assert_eq!(
+            lines[4],
+            "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
+        );
+        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
+        assert_eq!(
+            render_brief_wait(28, true, None, &tally(&[])),
+            "the runtime purged old runs, so older turns of the window are gone\n\
+             lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
     }
 

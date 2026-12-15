@@ -55,4 +55,13 @@ fn a_hand_edit_that_the_check_refuses_shows_but_does_not_count() {
     assert_eq!(found.text, "## Read the task\n\nRead it.\n");
     assert_ne!(found.problems, Vec::<String>::new());
     assert_eq!(found.digest, digest(STARTING));
+    assert_eq!(found.in_use(), STARTING);
+}
+
+#[test]
+fn a_file_that_passes_is_the_text_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let edited = STARTING.replace("Make one repair only.", "Make one repair, no more.");
+    write(dir.path(), &edited).unwrap();
+    assert_eq!(load(dir.path()).unwrap().in_use(), edited);
 }

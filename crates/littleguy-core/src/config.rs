@@ -2550,6 +2550,32 @@ pub struct SkillsConfig {
     /// The vet of each draft for its declared use (ADR
     /// `a-skill-is-vetted-for-its-use`).
     pub vet: SkillVetConfig,
+    /// Where the procedures of a task come from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    pub mode: SkillMode,
+}
+
+/// Where the procedures of a task come from (ADR
+/// `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillMode {
+    /// The kept skills only, as before the metaskill.
+    #[default]
+    Shelf,
+    /// A task skill written for each task from the metaskill, beside the
+    /// kept skills. A routed kept skill wins.
+    Metaskill,
+}
+
+impl SkillMode {
+    /// The name of the mode in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shelf => "shelf",
+            Self::Metaskill => "metaskill",
+        }
+    }
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2673,6 +2699,21 @@ struct RawSkills {
     /// use that it declares.
     #[serde(default)]
     vet: RawSkillVet,
+    /// Where the steps of a task come from. `shelf` uses the kept skills
+    /// only. `metaskill` also writes a skill for each task from the
+    /// metaskill, and drops it after the task. Each written skill is one
+    /// more model call. It is `shelf` by default.
+    mode: Option<RawSkillMode>,
+}
+
+/// The name of a skill mode.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RawSkillMode {
+    /// The kept skills only.
+    Shelf,
+    /// A skill written for each task from the metaskill, too.
+    Metaskill,
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2725,6 +2766,10 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
                 .filter(|model| !model.is_empty()),
         },
         dir: raw.dir.map(std::path::PathBuf::from),
+        mode: match raw.mode {
+            None | Some(RawSkillMode::Shelf) => SkillMode::Shelf,
+            Some(RawSkillMode::Metaskill) => SkillMode::Metaskill,
+        },
     })
 }
 
@@ -3479,22 +3524,18 @@ fn sandbox_and_scripts(
     jobs_raw: Option<&jobs::RawJobs>,
 ) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
-    // A script runs on a tick, and a job outlives its turn. On the host
-    // backend, either would run code as the owner that no call asked for.
-    if sandbox_section
-        .as_ref()
-        .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
+    // A script runs on a tick, so on the host backend it would run code as
+    // the owner that no call asked for. A job is different: a call starts
+    // it, under the same approval as `run_code` (ADR
+    // `jobs-run-on-the-host`).
+    if scripts_raw.is_some()
+        && sandbox_section
+            .as_ref()
+            .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
     {
-        if scripts_raw.is_some() {
-            return Err(ConfigError::Scripts(String::from(
-                "the host backend runs no scripts: a tick would run code as the owner",
-            )));
-        }
-        if jobs_raw.is_some() {
-            return Err(ConfigError::Jobs(String::from(
-                "the host backend runs no jobs: a job would outlive its turn as the owner",
-            )));
-        }
+        return Err(ConfigError::Scripts(String::from(
+            "the host backend runs no scripts: a tick would run code as the owner",
+        )));
     }
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
@@ -5136,6 +5177,16 @@ mod tests {
     }
 
     #[test]
+    fn the_skill_mode_is_the_shelf_until_the_owner_switches() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.mode, SkillMode::Shelf);
+        let set = Config::parse("owner = \"mark\"\n[skills]\nmode = \"metaskill\"").unwrap();
+        assert_eq!(set.skills.mode, SkillMode::Metaskill);
+        assert_eq!(set.skills.mode.name(), "metaskill");
+        assert!(Config::parse("owner = \"mark\"\n[skills]\nmode = \"both\"").is_err());
+    }
+
+    #[test]
     fn the_skill_vet_is_on_with_the_model_of_the_assistant() {
         let none = Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(none.skills.vet, SkillVetConfig::default());
@@ -5833,16 +5884,25 @@ mod tests {
     }
 
     #[test]
-    fn the_host_backend_runs_no_scripts_and_no_jobs() {
+    fn the_host_backend_runs_no_scripts() {
         let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n";
         assert!(matches!(
             Config::parse(&format!("{host}[scripts]\n")),
             Err(ConfigError::Scripts(why)) if why.contains("host")
         ));
-        assert!(matches!(
-            Config::parse(&format!("{host}[jobs]\n")),
-            Err(ConfigError::Jobs(why)) if why.contains("host")
-        ));
+    }
+
+    #[test]
+    fn the_host_backend_runs_jobs() {
+        // A cargo test in a checkout runs longer than one `run_code` call
+        // (ADR `jobs-run-on-the-host`).
+        let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+                    work_dir = \"/home/sprite/projects\"\napprove = \"always\"\n\
+                    [jobs]\nrunning = 1\nlimits = { timeout_secs = 3600 }\n";
+        let config = Config::parse(host).unwrap();
+        let jobs = config.jobs.unwrap();
+        assert_eq!(jobs.running, 1);
+        assert_eq!(jobs.limits.timeout_secs, Some(3600));
     }
 
     #[test]

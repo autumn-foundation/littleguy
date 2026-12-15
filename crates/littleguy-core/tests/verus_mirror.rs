@@ -289,6 +289,14 @@ fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
 }
 
 #[test]
+fn the_metaskill_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/metaskill_gate.rs",
+        "formal/verus/src/metaskill_gate.rs",
+    )
+}
+
+#[test]
 fn the_skill_gate_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/skill_gate.rs",
@@ -373,5 +381,13 @@ fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/rhythm.rs",
         "formal/verus/src/rhythm.rs",
+    )
+}
+
+#[test]
+fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/brief_wait.rs",
+        "formal/verus/src/brief_wait.rs",
     )
 }

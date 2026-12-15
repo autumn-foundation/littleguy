@@ -190,10 +190,13 @@ fn stacked(
         recapped(
             masked(
                 steady(
-                    lensed(
+                    // The task skill filter reads the real tool names, so
+                    // it sits outside the lens that turns a catalog call
+                    // into `execute_tool`.
+                    task_skilled(lensed(
                         ruled(crate::owner_profile::wrap(provider, &config.user)),
                         tools,
-                    ),
+                    )),
                     config,
                 ),
                 config,
@@ -203,6 +206,21 @@ fn stacked(
         ),
         config,
     )
+}
+
+/// `provider` without the task skills of finished messages (ADR
+/// `a-metaskill-writes-the-skill`). A task skill is for its own task, so a
+/// later message never reads it. It wraps in each mode, so a switch back to
+/// `shelf` drops the skills that the history still holds.
+#[cfg(feature = "skills")]
+fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    crate::task_skill::wrap(provider)
+}
+
+/// A build without skills writes no task skill.
+#[cfg(not(feature = "skills"))]
+const fn task_skilled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
+    provider
 }
 
 /// `provider` with the rule that a note of a failed call is a dated note
@@ -1129,6 +1147,14 @@ pub struct Extras {
     /// `a-skill-is-vetted-for-its-use`).
     #[cfg(feature = "skills")]
     pub vet: Option<Arc<dyn AgentModel>>,
+    /// The model that writes task skills. `None` takes the model of the
+    /// assistant (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub writer: Option<Arc<dyn AgentModel>>,
+    /// Whether each message op gets a task skill, with no gate to ask:
+    /// `lg run --task-skill`, as an eval trial of the metaskill runs.
+    #[cfg(feature = "skills")]
+    pub task_always: bool,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1382,6 +1408,16 @@ impl Daemon {
             judge: extras.judge.unwrap_or_else(|| Arc::clone(&model)),
             #[cfg(feature = "skills")]
             vet: extras.vet.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            writer_model: extras.writer.unwrap_or_else(|| Arc::clone(&model)),
+            #[cfg(feature = "skills")]
+            task_writer: None,
+            #[cfg(feature = "skills")]
+            task_block: None,
+            #[cfg(feature = "skills")]
+            task_always: extras.task_always,
+            #[cfg(feature = "skills")]
+            task_op: None,
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
@@ -1887,6 +1923,7 @@ impl Daemon {
             | Request::Diary { .. }
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
+            | Request::BriefWait { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -1932,7 +1969,8 @@ impl Daemon {
             | Request::RetireSkill { .. }
             | Request::VetKept { .. }
             | Request::Metaskill
-            | Request::SetMetaskill { .. }) => Box::pin(self.skills_request(request)).await,
+            | Request::SetMetaskill { .. }
+            | Request::DecideMetaskillEdit { .. }) => Box::pin(self.skills_request(request)).await,
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -2085,13 +2123,23 @@ impl Daemon {
         // The gate line of `route_gate` goes under the clock line (ADR
         // `a-gate-picks-the-context`). A send takes it, so it names the
         // context of one message only.
-        #[cfg(feature = "gate")]
-        let headed = self.kit.gate_line.take().map_or_else(
+        // The block of a task skill goes under the gate line (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        let body = self.kit.task_block.take().map_or_else(
             || inbound.text.clone(),
-            |line| format!("{line}\n{}", inbound.text),
+            |block| format!("{block}\n{}", inbound.text),
         );
+        #[cfg(not(feature = "skills"))]
+        let body = inbound.text.clone();
+        #[cfg(feature = "gate")]
+        let headed = self
+            .kit
+            .gate_line
+            .take()
+            .map_or_else(|| body.clone(), |line| format!("{line}\n{body}"));
         #[cfg(not(feature = "gate"))]
-        let headed = inbound.text.clone();
+        let headed = body;
         let sent = usage::mark(&self.rt, id).and_then(|mark| {
             // The model reads the time at the head of the message (ADR 0065).
             #[cfg(feature = "clock")]
@@ -2152,11 +2200,30 @@ impl Daemon {
 
     /// Runs one message as [`Self::handle`] does. With `held`, the run of
     /// its op may only read (ADR 0054).
+    async fn handle_op(
+        &mut self,
+        inbound: &Inbound,
+        reply_to: &str,
+        held: bool,
+    ) -> Result<Response> {
+        // Each task skill that the op writes gets its outcome (ADR
+        // `a-metaskill-writes-the-skill`). The steps note the op.
+        #[cfg(feature = "skills")]
+        {
+            self.kit.task_op = None;
+        }
+        let response = self.op_steps(inbound, reply_to, held).await;
+        #[cfg(feature = "skills")]
+        self.settle_task_skills(&response);
+        response
+    }
+
+    /// The steps of [`Self::handle_op`].
     #[expect(
         clippy::too_many_lines,
         reason = "the op runs its steps in one order: route, send, drive, settle, record"
     )]
-    async fn handle_op(
+    async fn op_steps(
         &mut self,
         inbound: &Inbound,
         reply_to: &str,
@@ -2191,11 +2258,22 @@ impl Daemon {
         let before = sqlite::state(&self.rt, &id).await?;
         let failures_before = before.as_ref().map_or(0, |state| state.failures);
         self.mark_input(before.as_ref(), inbound);
+        // The task skills of this op come after the ticks that ran first.
+        // A tick keeps its own rows (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        self.mark_task_op(
+            inbound,
+            before.as_ref().map(|state| run_id(state, state.segments)),
+        );
         // The gate names the context that fits the message (ADR
         // `a-gate-picks-the-context`). It may ask a model, which takes
         // time. So the run of the op is named after it.
         #[cfg(feature = "gate")]
         let routed = self.route_gate(inbound).await;
+        // A trial of the metaskill writes a task skill for each op, with
+        // or without a gate (ADR `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
         // that the op expects, as it does for the tick rule below. Then
@@ -4860,6 +4938,8 @@ mod namespace_tests {
 
 #[cfg(feature = "ahead")]
 mod ahead;
+#[cfg(feature = "brief-wait")]
+mod brief_wait;
 mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
@@ -4878,6 +4958,8 @@ mod history;
 mod lately;
 pub mod live;
 mod one_shot;
+#[cfg(feature = "skills")]
+mod task_skills;
 pub use reads::Reads;
 mod patches;
 #[cfg(feature = "plans")]
@@ -7284,6 +7366,7 @@ mod tests {
                 "route",
                 "job",
                 "jobs",
+                "task_skill",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -9541,6 +9624,33 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "brief-wait")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_how_long_the_brief_waited_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let wait = Request::BriefWait { days: Some(3) };
+        let Response::BriefWait {
+            days,
+            partial,
+            brief,
+            wait: found,
+            ..
+        } = daemon.handle_request(UID, wait.clone()).await
+        else {
+            panic!("no brief wait");
+        };
+        assert_eq!(days, 3);
+        assert!(!partial);
+        assert_eq!(brief, None, "the config has no brief");
+        assert_eq!(found.mornings, Vec::new());
+        assert!(matches!(
+            daemon.handle_request(UID + 1, wait).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
     #[cfg(feature = "diary")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_what_today_cost_in_the_diary_and_no_one_else() {
@@ -11087,6 +11197,9 @@ mod tests {
     mod scripts;
     #[cfg(feature = "skills")]
     mod skill_evals;
+    mod stack;
+    #[cfg(feature = "skills")]
+    mod task_skills;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

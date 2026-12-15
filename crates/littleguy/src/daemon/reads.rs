@@ -308,6 +308,32 @@ impl View {
         })
     }
 
+    /// How long the brief waited for the owner in the last `days` days
+    /// (ADR `the-brief-meets-the-owner`).
+    #[cfg(feature = "brief-wait")]
+    fn brief_wait(&self, days: Option<u32>) -> Result<Response> {
+        super::brief_wait::answer(
+            &self.config,
+            &self.runtime,
+            &self.assistant,
+            days,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The brief wait is off in a build without it.
+    #[cfg(not(feature = "brief-wait"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the brief wait reads the runtime database of the view, which can fail"
+    )]
+    fn brief_wait(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the brief wait", "brief-wait"),
+        })
+    }
+
     /// The look-ahead or the look-back list, for a request of either.
     /// `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
@@ -319,7 +345,8 @@ impl View {
     }
 
     /// The past conversations (ADR 0039): the list, one conversation, a
-    /// find, or the rhythm of the turns. `None` for any other request.
+    /// find, the rhythm of the turns, or the wait of the brief. `None` for
+    /// any other request.
     fn past(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             #[cfg(feature = "history")]
@@ -344,6 +371,7 @@ impl View {
             })),
             Request::FindPast { words } => Some(self.find_past(words)),
             Request::Rhythm { days } => Some(self.rhythm(*days)),
+            Request::BriefWait { days } => Some(self.brief_wait(*days)),
             _ => None,
         }
     }
@@ -384,7 +412,8 @@ impl View {
             Request::Conversations
             | Request::Conversation { .. }
             | Request::FindPast { .. }
-            | Request::Rhythm { .. } => {
+            | Request::Rhythm { .. }
+            | Request::BriefWait { .. } => {
                 return self.past(request);
             }
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
@@ -683,7 +712,8 @@ async fn spend(
 /// The model calls of the eval trials of skills since `since_ms`, one row
 /// per model with ` (skill evals)` after its name, then those of the
 /// prompt optimizer with ` (prompt evals)`, then the vet calls with
-/// ` (skill vet)`. The trials run on the model of this agent, so their
+/// ` (skill vet)`, then the writing calls of task skills with
+/// ` (task skills)`. The trials run on the model of this agent, so their
 /// cost is its own (ADR `a-skill-proves-its-gain`).
 #[cfg(all(feature = "self-debug", feature = "skills"))]
 fn trial_spend(
@@ -735,7 +765,21 @@ fn trial_spend(
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         });
-    Ok(rows.chain(prompts).chain(vets).collect())
+    // Each task skill is one writing call, charged to the agent (ADR
+    // `a-metaskill-writes-the-skill`).
+    let written =
+        stores
+            .task_skill_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (task skills)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    Ok(rows.chain(prompts).chain(vets).chain(written).collect())
 }
 
 /// A build without skills runs no eval trials.
@@ -765,4 +809,41 @@ async fn spend(
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),
     })
+}
+
+#[cfg(all(test, feature = "self-debug", feature = "skills"))]
+mod tests {
+    use littleguy_stores::task_skills::{FROM_GATE, NewTaskSkill, WriteUsage};
+
+    use super::*;
+
+    /// Each task skill is one call of the agent, shown as `(task skills)`.
+    #[test]
+    fn the_spend_shows_the_task_skills_apart() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "vendor/model",
+                usage: Some(WriteUsage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cost_usd_micros: Some(9),
+                }),
+                at_ms: 50,
+            })
+            .unwrap();
+        let rows = trial_spend(Some(&stores), 0).unwrap();
+        let written: Vec<_> = rows
+            .iter()
+            .filter(|row| row.model == "vendor/model (task skills)")
+            .collect();
+        assert_eq!(written.len(), 1);
+        assert_eq!((written[0].calls, written[0].cost_usd_micros), (1, 9));
+        assert_eq!(trial_spend(Some(&stores), 51).unwrap().len(), 0);
+    }
 }

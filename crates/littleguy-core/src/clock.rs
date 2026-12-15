@@ -10,12 +10,14 @@ pub const CLOCK_MARK: &str = "[littleguy clock]";
 /// `text` without the clock line and the gate line at its head.
 ///
 /// The clock line comes first, then the gate line (ADR
-/// `a-gate-picks-the-context`). Only those two places hold a head line, so
-/// a person who writes one later keeps it.
+/// `a-gate-picks-the-context`), then the block of a task skill (ADR
+/// `a-metaskill-writes-the-skill`). Only those places hold a head, so a
+/// person who writes one later keeps it.
 #[must_use]
 pub fn unstamped(text: &str) -> &str {
     let text = strip_line(text, CLOCK_MARK);
-    strip_line(text, crate::gate::GATE_MARK)
+    let text = strip_line(text, crate::gate::GATE_MARK);
+    crate::task_skill::strip(text)
 }
 
 /// `text` without its first line, when that line starts with `mark`.
@@ -46,6 +48,21 @@ mod tests {
             "hi\nthere"
         );
         assert_eq!(unstamped("[littleguy clock] Monday"), "");
+    }
+
+    #[test]
+    fn a_task_skill_block_comes_off_after_the_gate_line() {
+        let block = crate::task_skill::block("1. Sort.").unwrap();
+        assert_eq!(
+            unstamped(&format!(
+                "[littleguy clock] Monday\n[littleguy context] Skills: `a`.\n{block}\nhi"
+            )),
+            "hi"
+        );
+        assert_eq!(
+            unstamped(&format!("[littleguy clock] Monday\n{block}\nhi")),
+            "hi"
+        );
     }
 
     #[test]

@@ -121,7 +121,7 @@ impl Fresh {
             &setup.serve,
             &db,
             setup.uid,
-            false,
+            one_shot::Trial::default(),
             None,
         )
         .await?;

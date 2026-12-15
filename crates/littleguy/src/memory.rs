@@ -440,6 +440,11 @@ enum Moved {
 /// Moves the memory rows of `source` into `stores` the first time, and
 /// marks the store imported. With no `source`, it only marks it. `from` and
 /// `to` name the two places for the log.
+///
+/// The store keeps a digest of the rows that it moved. A later start
+/// compares it with `source`. An edit made on `backend = "sqlite"` after
+/// the move changes the digest, and the store does not read it. So each
+/// start logs a warning, as the tenant move does (issue 130).
 #[cfg(feature = "aletheia")]
 async fn import_once(
     stores: &littleguy_stores::aletheia::AletheiaStores,
@@ -448,15 +453,40 @@ async fn import_once(
     to: &Path,
 ) -> Result<Moved> {
     if stores.imported().await? {
-        return Ok(Moved::Same);
+        let Some(source) = source else {
+            return Ok(Moved::Same);
+        };
+        let digest = source.memory_digest()?;
+        let moved = match stores.moved_digest().await? {
+            None => {
+                stores.set_moved_digest(&digest).await?;
+                Moved::Baseline
+            }
+            Some(kept) if kept == digest => Moved::Same,
+            Some(_) => {
+                tracing::warn!(
+                    file = %from.display(),
+                    to = %to.display(),
+                    "the memory rows of this file changed after the move into AletheiaDB. \
+                     AletheiaDB does not read the change"
+                );
+                Moved::Changed
+            }
+        };
+        return Ok(moved);
     }
     let Some(source) = source else {
         stores.mark_imported().await?;
+        stores
+            .set_moved_digest(littleguy_stores::EMPTY_MEMORY_DIGEST)
+            .await?;
         return Ok(Moved::Marked);
     };
+    let digest = source.memory_digest()?;
     if stores.import(source.memory_rows()?).await? {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
+    stores.set_moved_digest(&digest).await?;
     Ok(Moved::Now)
 }
 

@@ -100,6 +100,10 @@ const FULL_SNAPSHOT_EVERY: usize = 32;
 /// vector index. A reopen turns the index on again from it.
 const HISTORY_FILE: &str = "indexes/temporal_vector_indexes.dat";
 
+/// The property of the `Meta` node that keeps the digest of the memory
+/// rows that the move read (issue 130).
+const MOVED_DIGEST: &str = "moved_digest";
+
 /// How long one call to the database may take. An import of a large
 /// `memory.db` writes in one transaction.
 const CALL_TIMEOUT_MS: u64 = 120_000;
@@ -1617,7 +1621,13 @@ impl AletheiaStores {
     ///
     /// Returns an error when the store cannot read.
     pub async fn moved_digest(&self) -> Result<Option<String>, AgentError> {
-        Ok(None)
+        self.db
+            .read(|tx| {
+                let meta = find_one(tx, META, "kind", META)?;
+                Ok(meta.and_then(|meta| text(&meta, MOVED_DIGEST)))
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// Keeps `digest` as the digest of the memory rows that the move read.
@@ -1626,8 +1636,17 @@ impl AletheiaStores {
     ///
     /// Returns an error when the store cannot write.
     pub async fn set_moved_digest(&self, digest: &str) -> Result<(), AgentError> {
-        let _ = digest;
-        Ok(())
+        let _writer = self.writer.lock().await;
+        let digest = Value::from(digest);
+        self.db
+            .write(move |tx| {
+                if let Some(meta) = find_one(tx, META, "kind", META)? {
+                    tx.update_node(meta.id, &patch(vec![(MOVED_DIGEST, digest.clone())]))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// Records that the directory needs no move, for a start that finds no

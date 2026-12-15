@@ -112,6 +112,47 @@ pub const MAX_EDIT_KEYS: i64 = 4_096;
 #[cfg(feature = "aletheia")]
 pub const EMPTY_MEMORY_DIGEST: &str = "cbf29ce484222325";
 
+/// A 64-bit FNV-1a hash of framed values. It is stable across builds, so a
+/// stored digest keeps its meaning after an upgrade.
+#[cfg(feature = "aletheia")]
+struct Digest(u64);
+
+#[cfg(feature = "aletheia")]
+impl Default for Digest {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+#[cfg(feature = "aletheia")]
+impl Digest {
+    /// Adds `value`. A tag and a length come first, so `NULL` differs from
+    /// an empty text, and `ab`, `c` differs from `a`, `bc`.
+    fn frame(&mut self, value: Option<&str>) {
+        match value {
+            None => self.add(&[0]),
+            Some(text) => {
+                self.add(&[1]);
+                self.add(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes());
+                self.add(text.as_bytes());
+            }
+        }
+    }
+
+    fn add(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+#[cfg(feature = "aletheia")]
+impl std::fmt::Display for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
 /// row or by time. Each `IF NOT EXISTS` runs at each open, so an older
@@ -876,7 +917,43 @@ impl SqliteStores {
     /// Returns an error when the store cannot read.
     #[cfg(feature = "aletheia")]
     pub fn memory_digest(&self) -> Result<String, AgentError> {
-        Ok(EMPTY_MEMORY_DIGEST.to_owned())
+        // Each query has three columns, so each row frames the same way.
+        const QUERIES: [(&str, &str); 4] = [
+            (
+                "memory_scopes",
+                "SELECT scope, blocks, NULL FROM memory_scopes ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "memory_edits",
+                "SELECT scope, key, error FROM memory_edits ORDER BY scope, key \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_logs",
+                "SELECT scope, log, NULL FROM episode_logs ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_clears",
+                "SELECT scope, key, cleared FROM episode_clears ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+        ];
+        self.read(|conn| {
+            let mut digest = Digest::default();
+            for (table, sql) in QUERIES {
+                let mut statement = conn.prepare(sql)?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    digest.frame(Some(table));
+                    for column in 0..3 {
+                        digest.frame(row.get::<_, Option<String>>(column)?.as_deref());
+                    }
+                }
+            }
+            Ok(digest.to_string())
+        })
     }
 
     /// Runs `f` on a connection of the stores. The SQL profile records the

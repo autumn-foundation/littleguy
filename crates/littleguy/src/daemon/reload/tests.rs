@@ -549,6 +549,15 @@ async fn a_reload_places_the_folders_of_the_config() {
         "{error:#}"
     );
     assert_eq!(homeless.config().skills.dir, None);
+    // A daemon with its own config folder places a relative folder there,
+    // not beside the file (issue #163).
+    let data = dir.path().join("data");
+    // The first daemon holds its database. It goes first.
+    drop(daemon);
+    let mut placed = open(Some(PathBuf::from("/home/mark"))).with_config_dir(data.clone());
+    std::fs::write(&file, "owner = \"mark\"\n[skills]\ndir = \"skills\"").unwrap();
+    placed.reload_file().unwrap();
+    assert_eq!(placed.config().skills.dir, Some(data.join("skills")));
 }
 
 #[tokio::test(flavor = "multi_thread")]

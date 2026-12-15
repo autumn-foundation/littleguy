@@ -305,6 +305,11 @@ impl Daemon {
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
         let run = self.drive_op(&id).await?;
+        // A tick that ran in this drive can bring news. Keep it before an
+        // early return.
+        if let Some(state) = sqlite::state(&self.rt, &id).await? {
+            super::keep_news(&self.kit, &state.transcript);
+        }
         let requester = Requester::decode(record.requester.as_deref());
         if let Some(next) = self.settle(run.as_ref(), requester.as_ref()).await? {
             return Ok(Response::Waiting { approval: next });

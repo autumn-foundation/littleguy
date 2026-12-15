@@ -38,6 +38,8 @@ mod metaskill;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
+#[cfg(feature = "shelf")]
+mod shelf;
 mod sql;
 mod unread;
 use crate::client::render;
@@ -134,6 +136,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(diary_routes())
     .chain(rhythm_routes())
     .chain(brief_wait_routes())
+    .chain(shelf_routes())
     .collect()
 }
 
@@ -200,6 +203,19 @@ fn brief_wait_routes() -> Vec<autumn_web::Route> {
 /// No Brief wait page in a build without the brief wait.
 #[cfg(not(feature = "brief-wait"))]
 const fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Shelf page (ADR
+/// `the-owner-sees-which-skills-earn-their-place`).
+#[cfg(feature = "shelf")]
+fn shelf_routes() -> Vec<autumn_web::Route> {
+    routes![shelf::shelf_page]
+}
+
+/// No Shelf page in a build without the shelf.
+#[cfg(not(feature = "shelf"))]
+const fn shelf_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -329,6 +345,17 @@ fn turn(turn: &Turn) -> Markup {
     }
 }
 
+/// One kept news turn that left the window before the owner looked. It
+/// shows at the end of the thread, so the owner sees it.
+pub(super) fn earlier_turn(text: &str) -> Markup {
+    html! {
+        div.earlier {
+            p.unprompted { "littleguy, on its own, earlier" }
+            (answer_turn(text, true))
+        }
+    }
+}
+
 /// The style of an answer: markdown in a chat bubble.
 fn answer_markdown(markdown: Markstream) -> Markup {
     let markdown = markdown.mode(Mode::Chat).class("markstream body");
@@ -363,13 +390,14 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let history = ask(&web, Request::History).await;
+    // One read gives the thread and the kept news that left its window.
+    let thread = ask(&web, Request::Thread).await;
     // The owner sees the thread now, so its news is no longer new.
-    let mark = match &history {
-        Answer::History { turns } => crate::unread::mark_of(turns),
-        _ => crate::unread::mark_of(&[]),
+    let (mark, read) = match &thread {
+        Answer::Thread { turns, kept, .. } => (crate::unread::mark_of(turns), *kept),
+        _ => (crate::unread::mark_of(&[]), 0),
     };
-    let seen = matches!(history, Answer::History { .. }) && unread::see(&web, &mark).await;
+    let seen = matches!(thread, Answer::Thread { .. }) && unread::see(&web, &mark, read).await;
     let count = if seen { 0 } else { unread::count(&web).await };
     let pending = pending(&web).await;
     let body = html! {
@@ -377,9 +405,12 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         main.chat {
             div #scroller {
                 div #thread aria-live="polite" {
-                    @match &history {
-                        Answer::History { turns } if turns.is_empty() => p.empty { "Say hi to littleguy." },
-                        Answer::History { turns } => (thread_turns(turns, None)),
+                    @match &thread {
+                        Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
+                        Answer::Thread { turns, earlier, .. } => {
+                            (thread_turns(turns, None))
+                            @for row in earlier { (earlier_turn(&row.text)) }
+                        }
                         other => (note(other)),
                     }
                 }
@@ -388,7 +419,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                     span.dot {} span.dot {} span.dot {}
                     span.label { "littleguy is thinking…" }
                 }
-                (unread::poller(&mark, 0, false))
+                (unread::poller(&mark, read, 0, false))
             }
             div.composer-wrap {
                 // A send that fails says why here, and the text goes back
@@ -558,6 +589,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                     }
                 }
             }
+            @if cfg!(feature = "shelf") {
+                section {
+                    h2 { "Shelf" }
+                    p {
+                        a href="/shelf" { "Which skills earn their place" }
+                        ": each kept skill beside the conversations that read it, and \
+                         what the idle ones cost each prompt."
+                    }
+                }
+            }
             @if cfg!(feature = "brief-wait") {
                 section {
                     h2 { "Brief wait" }
@@ -663,7 +704,7 @@ fn note_url(name: &str) -> String {
 }
 
 /// The URL of the skills tab with the skill `name` open.
-fn skill_url(name: &str) -> String {
+pub(super) fn skill_url(name: &str) -> String {
     let mut url = String::from("/workspace?tab=skills&name=");
     url.extend(form_urlencoded::byte_serialize(name.as_bytes()));
     url
@@ -2674,12 +2715,22 @@ async fn new_conversation(State(state): State<AppState>, session: Session) -> Re
     };
     match ask(&web, Request::NewConversation).await {
         // The poller of the page names turns that are gone, so it starts
-        // over with the empty thread.
-        Answer::Cleared => html! {
-            p.empty { "Say hi to littleguy." }
-            (unread::poller(&crate::protocol::SeenMark::default(), 0, true))
+        // over with the empty thread. News that the owner did not see
+        // waits, and shows at once.
+        Answer::Cleared => {
+            let (earlier, kept) = match ask(&web, Request::Thread).await {
+                Answer::Thread { earlier, kept, .. } => (earlier, kept),
+                _ => (Vec::new(), 0),
+            };
+            html! {
+                @if earlier.is_empty() {
+                    p.empty { "Say hi to littleguy." }
+                }
+                @for row in &earlier { (earlier_turn(&row.text)) }
+                (unread::poller(&crate::protocol::SeenMark::default(), kept, 0, true))
+            }
+            .into_response()
         }
-        .into_response(),
         other => note(&other).into_response(),
     }
 }

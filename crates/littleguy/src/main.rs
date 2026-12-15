@@ -432,8 +432,11 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         Some(db) => db.clone(),
         None => env.db()?,
     };
-    // A home with no config keeps its memory beside the database.
-    let config = load_config(args.config.as_deref(), env).ok();
+    // A home with no config keeps its memory beside the database. Two
+    // sources of one config are still an error.
+    let config = env
+        .text_config(args.config.as_deref(), env.user.as_deref())?
+        .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
     Ok(true)
@@ -461,10 +464,9 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
         None => env.db()?,
     };
     let config = match &args.command {
-        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => Some(load_config(
-            env.explicit_config(args.config.as_deref())?.as_deref(),
-            env,
-        )?),
+        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => {
+            Some(load_config(args.config.as_deref(), env)?)
+        }
         _ => None,
     };
     let store = house_keys::Store::beside(&db);
@@ -733,6 +735,15 @@ enum SkillsCommand {
     /// Print the clusters of skills that do the same thing, their
     /// overlaps, and the categories over their cap. It writes nothing.
     Cluster,
+    /// Print each kept skill beside the message ops that loaded it, the
+    /// idle skills first, and what the idle ones cost each system prompt
+    /// (ADR `the-owner-sees-which-skills-earn-their-place`). It writes
+    /// nothing.
+    Shelf {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::shelf::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Vet each kept skill and script, or the one named, as a dry run
     /// (ADR `a-skill-is-vetted-for-its-use`). It prints each verdict and
     /// its ops, and changes no listing, label or accept.
@@ -782,6 +793,7 @@ enum SkillsCommand {
 async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
     match command {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
+        SkillsCommand::Shelf { days } => ask(socket, &Request::Shelf { days: Some(days) }).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
         SkillsCommand::Metaskill {
             write: Some(file), ..
@@ -1090,10 +1102,14 @@ struct ChatArgs {
     message_id: Option<String>,
 }
 
-/// Reads the config. When the config names no owner, the owner is
-/// `$USER`. With no file, each other key takes its default too.
+/// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
+/// default file. It writes no file. When the config names no owner, the
+/// owner is `$USER`. With no config, each other key takes its default too.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     let user = env.user.as_deref();
+    if let Some(config) = env.text_config(explicit, user)? {
+        return Ok(config);
+    }
     if let Some(path) = explicit {
         return Ok(Config::load_with_owner(path, user)?);
     }
@@ -1104,23 +1120,37 @@ fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
     Ok(Config::parse_with_owner("", user)?)
 }
 
-/// The config of `lg serve`, with its folders expanded, and the config
-/// file that a reload reads (ADR `folders-the-config-names`). A reload
-/// expands the folders from the same file and the same `HOME`.
-fn serve_config(explicit: Option<&Path>, env: &Env) -> Result<(Config, Option<PathBuf>)> {
-    let mut config = load_config(explicit, env)?;
-    let file = config_file(explicit, env);
-    let folder = file
-        .as_deref()
-        .and_then(Path::parent)
-        .map(paths::absolute_folder);
-    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
-    Ok((config, file))
+/// The config folder of `lg serve`, absolute. For the text of
+/// `LG_CONFIG_TOML`, it is the data folder (issue #163). Else it is the
+/// folder of the explicit file, or of the default file.
+fn config_folder(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
+    let folder = if env.config_text.is_some() {
+        env.data().ok()
+    } else {
+        explicit
+            .map(Path::to_path_buf)
+            .or_else(|| env.config().ok())
+            .and_then(|file| file.parent().map(Path::to_path_buf))
+    };
+    folder.map(|folder| paths::absolute_folder(&folder))
 }
 
-/// The config file that a reload reads: the explicit one, or the default
+/// The config of `lg serve`, with its folders expanded from `folder` (ADR
+/// `folders-the-config-names`). A reload expands the folders from the same
+/// folder and the same `HOME`.
+fn serve_config(explicit: Option<&Path>, env: &Env, folder: Option<&Path>) -> Result<Config> {
+    let mut config = load_config(explicit, env)?;
+    config.expand_folders(folder, env.home.as_deref())?;
+    Ok(config)
+}
+
+/// The config file that a reload reads. For the text of `LG_CONFIG_TOML`,
+/// it is the file beside `db`. Else it is the explicit file, or the default
 /// path, even before it exists.
-fn config_file(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
+fn config_file(explicit: Option<&Path>, env: &Env, db: &Path) -> Option<PathBuf> {
+    if env.config_text.is_some() {
+        return Some(paths::env_config_file(db));
+    }
     explicit
         .map(Path::to_path_buf)
         .or_else(|| env.config().ok())
@@ -1615,16 +1645,21 @@ struct HookTokens {
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the folders beside the file (see [`with_config_folder`]).
+/// reads, and the folders in the config folder (see
+/// [`with_config_folder`]). The config folder is `folder`, else the folder
+/// of the file. `default_owner` is the owner when the file names none.
 fn with_config_file(
     daemon: daemon::Daemon,
     file: Option<PathBuf>,
+    folder: Option<&Path>,
     default_owner: Option<String>,
 ) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
-    let folder = file.parent().map(paths::absolute_folder);
+    let folder = folder
+        .map(Path::to_path_buf)
+        .or_else(|| file.parent().map(paths::absolute_folder));
     let daemon = daemon.with_config_file(file, default_owner);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
@@ -1633,25 +1668,18 @@ fn with_config_file(
 }
 
 /// The daemon with the folders beside a config file in `folder`: the
-/// skills and scripts folders, unless `[skills]` or `[scripts]` names one,
-/// and the base of a relative `[projects] dir`. It arms no watcher, so
-/// `lg run` uses it too.
-#[cfg_attr(
-    not(any(feature = "skills", feature = "scripts", feature = "projects")),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "a build with the skills, the scripts or the projects sets a folder, which is not const"
-    )
-)]
+/// folder that a reload expands, the skills and scripts folders, unless
+/// `[skills]` or `[scripts]` names one, the base of a relative
+/// `[projects] dir`, and the base of the build sweep. It arms no watcher,
+/// so `lg run` uses it too.
 fn with_config_folder(daemon: daemon::Daemon, folder: &Path) -> daemon::Daemon {
+    let daemon = daemon.with_config_dir(folder.to_path_buf());
     #[cfg(feature = "projects")]
     let daemon = daemon.with_projects_base(folder.to_path_buf());
     #[cfg(feature = "skills")]
     let daemon = daemon.with_skills_dir(folder.join("skills"));
     #[cfg(feature = "scripts")]
     let daemon = daemon.with_scripts_dir(folder.join("scripts"));
-    #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
-    let _ = folder;
     daemon
 }
 
@@ -1829,6 +1857,12 @@ struct Owner {
     file: Option<PathBuf>,
     /// `$USER`: the owner when the config file names none.
     user: Option<String>,
+    /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
+    /// opens the database.
+    text: Option<String>,
+    /// The config folder, absolute. For the text of `LG_CONFIG_TOML`, it is
+    /// the data folder, as before issue #163.
+    folder: Option<PathBuf>,
     /// `$HOME`. A reload expands `~` in a folder of the config to it.
     home: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
@@ -2092,21 +2126,29 @@ struct Snapshot {
 }
 
 /// Copies the config file `file` beside the database `db`, for the eval
-/// trials. A trial runs in its own folder, so each path is absolute. A
+/// trials. The config folder is `folder`, else the folder of `file`. A
+/// trial runs in its own folder, so each path is absolute. A
 /// reload writes the copy again as the config that runs, so a trial never
 /// runs on a `[model]` that waits for a restart (see
 /// [`skill_evals::ConfigCopy`]).
 #[cfg(feature = "skills")]
-fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
+fn config_snapshot(
+    db: &Path,
+    file: Option<&Path>,
+    folder: Option<&Path>,
+) -> Result<Option<Snapshot>> {
     let Some(file) = file.filter(|file| file.exists()) else {
         return Ok(None);
     };
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let original = std::path::absolute(file).context("finding the config folder")?;
-    let folder = original
-        .parent()
-        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let folder = match folder {
+        Some(folder) => std::path::absolute(folder).context("finding the config folder")?,
+        None => std::path::absolute(file)
+            .context("finding the config folder")?
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+    };
     let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
@@ -2351,6 +2393,8 @@ async fn start_owner(
         config,
         file,
         user,
+        text,
+        folder,
         home,
         db,
         socket,
@@ -2403,6 +2447,11 @@ async fn start_owner(
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
+        // The daemon holds the lock of the database now. No other
+        // `lg serve` writes this file, so a reload reads only this text.
+        if let (Some(text), Some(file)) = (&text, &file) {
+            paths::write_env_config(file, text)?;
+        }
         // The runtime is open now, so it can ship beside its tenant (ADR 0053).
         #[cfg(feature = "durability")]
         if let Some(host) = durable {
@@ -2413,7 +2462,7 @@ async fn start_owner(
         // They read a copy of the config that runs: each reload writes it
         // again, with the sections that wait for a restart as they started.
         #[cfg(feature = "skills")]
-        let snapshot = config_snapshot(&db, file.as_deref())?;
+        let snapshot = config_snapshot(&db, file.as_deref(), folder.as_deref())?;
         #[cfg(feature = "skills")]
         let daemon = daemon.with_skill_evals(
             skill_evals::Link::new(
@@ -2431,7 +2480,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon.with_home(home), file, user);
+        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2510,8 +2559,8 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
 }
 
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let explicit = env.explicit_config(args.config.as_deref())?;
-    let (config, file) = serve_config(explicit.as_deref(), env)?;
+    let folder = config_folder(args.config.as_deref(), env);
+    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
@@ -2529,6 +2578,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         Some(db) => db,
         None => env.db()?,
     };
+    let file = config_file(args.config.as_deref(), env, &db);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2555,6 +2605,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         config,
         file,
         user: env.user.clone(),
+        text: env.config_text.clone(),
+        folder,
         home: env.home.clone(),
         db,
         socket: socket.clone(),
@@ -2898,6 +2950,16 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_shelf_takes_a_count_of_days() {
+        let shelf = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Skills(SkillsCommand::Shelf { days }) => days,
+            _ => panic!("not the shelf"),
+        };
+        assert_eq!(shelf(&["lg", "skills", "shelf", "--days", "7"]), 7);
+        assert_eq!(shelf(&["lg", "skills", "shelf"]), 28);
+    }
+
+    #[test]
     fn brief_wait_takes_a_count_of_days() {
         match Cli::try_parse_from(["lg", "brief-wait", "--days", "14"])
             .unwrap()
@@ -3038,7 +3100,9 @@ mod tests {
         let file = dir.path().join("lg.toml");
         std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
         let db = dir.path().join("lg.db");
-        let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        let snapshot = super::config_snapshot(&db, Some(&file), None)
+            .unwrap()
+            .unwrap();
         // Relative paths of the config keep the folder of the original.
         assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
         let copy = snapshot.file.clone();
@@ -3083,9 +3147,19 @@ mod tests {
             digest,
             "the same config, the same digest"
         );
-        assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
+        assert_eq!(super::config_snapshot(&db, None, None).unwrap(), None);
         let missing = dir.path().join("none.toml");
-        assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);
+        assert_eq!(
+            super::config_snapshot(&db, Some(&missing), None).unwrap(),
+            None
+        );
+        // The config folder of the text of `LG_CONFIG_TOML` is the data
+        // folder, not the folder of the file beside the database.
+        let data = dir.path().join("data");
+        let snapshot = super::config_snapshot(&db, Some(&file), Some(&data))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
     }
 
     #[test]
@@ -3795,8 +3869,9 @@ mod tests {
             home: Some(PathBuf::from("/home/qa")),
             ..Env::default()
         };
-        let (config, file) = serve_config(Some(&path), &env).unwrap();
-        assert_eq!(file, Some(path.clone()));
+        let folder = config_folder(Some(&path), &env);
+        assert_eq!(folder.as_deref(), Some(dir.path()));
+        let config = serve_config(Some(&path), &env, folder.as_deref()).unwrap();
         assert_eq!(
             config.skills.dir,
             Some(PathBuf::from("/home/qa/notes/skills"))
@@ -3808,10 +3883,35 @@ mod tests {
         // With no HOME, `~` fails the start and names the key. Other
         // commands read the config as it is.
         assert!(load_config(Some(&path), &Env::default()).is_ok());
-        let error = serve_config(Some(&path), &Env::default()).unwrap_err();
+        let error = serve_config(Some(&path), &Env::default(), folder.as_deref()).unwrap_err();
         assert!(
             format!("{error:#}").contains("[skills] dir starts with `~`"),
             "{error:#}"
+        );
+    }
+
+    /// For the text of `LG_CONFIG_TOML`, the config folder is the data
+    /// folder. The file is beside the database, so its folder is not the
+    /// config folder (issue #163).
+    #[test]
+    fn the_folders_of_the_config_text_start_at_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from(
+                "owner = \"qa\"\n[sandbox]\nbackend = \"process\"\n[scripts]\ndir = \"scripts\"\n",
+            )),
+            ..Env::default()
+        };
+        let data = dir.path().join("littleguy");
+        let folder = config_folder(None, &env);
+        assert_eq!(folder.as_deref(), Some(data.as_path()));
+        let config = serve_config(None, &env, folder.as_deref()).unwrap();
+        assert_eq!(config.scripts.unwrap().dir, Some(data.join("scripts")));
+        let db = dir.path().join("other").join("lg.db");
+        assert_eq!(
+            config_file(None, &env, &db),
+            Some(dir.path().join("other").join("lg.env.toml"))
         );
     }
 

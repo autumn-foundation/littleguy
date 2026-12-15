@@ -401,9 +401,25 @@ fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_goal_check_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-stores/src/plans.rs",
+        "formal/verus/src/goal_check.rs",
+    )
+}
+
+#[test]
 fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/folder_path.rs",
         "formal/verus/src/folder_path.rs",
+    )
+}
+
+#[test]
+fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/shelf.rs",
+        "formal/verus/src/shelf.rs",
     )
 }

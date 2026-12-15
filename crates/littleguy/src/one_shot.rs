@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::{Config, MessageId};
 
-use crate::paths::{CONFIG_TEXT_VAR, Env};
+use crate::paths::Env;
 use crate::protocol::{Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
@@ -504,7 +504,7 @@ pub fn run_config(
 
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
-/// is parsed in memory: `lg serve` writes it to its data folder, where a
+/// is parsed in memory: `lg serve` writes it beside its database, where a
 /// running daemon reloads it, and a task must not change that file. When
 /// the config names no owner, the owner is `$USER`, else [`DEFAULT_OWNER`].
 /// With no config, each other key takes its default too. With no `HOME`,
@@ -526,12 +526,7 @@ fn read_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
             .filter(|user| !user.trim().is_empty())
             .unwrap_or(DEFAULT_OWNER),
     );
-    if let Some(text) = &env.config_text {
-        if explicit.is_some() {
-            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
-        }
-        let config = Config::parse_with_owner(text, owner)
-            .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
+    if let Some(config) = env.text_config(explicit, owner)? {
         return Ok(RunConfig {
             config,
             folder: env.data().ok(),

@@ -15,7 +15,7 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
-pub use littleguy_stores::seen::SeenMark;
+pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
@@ -287,12 +287,20 @@ pub enum Request {
     /// How many turns that the assistant sent on its own came after the
     /// seen mark. Only the owner may.
     Unread,
-    /// Keep `mark` as the point that the owner saw last. Only the owner
-    /// may.
+    /// Keep `mark` as the point that the owner saw last, and drop the
+    /// kept news that the page showed. Only the owner may.
     MarkSeen {
         /// The mark of the turns that the page showed.
         mark: SeenMark,
+        /// The id of the newest kept news row that the page read. The mark
+        /// drops each row up to this id. With 0, it drops only the rows
+        /// that the mark covers.
+        #[serde(default)]
+        shown: u64,
     },
+    /// The chat thread: its text turns, and the kept news that left the
+    /// window. Only the owner may.
+    Thread,
     /// The past conversations, newest first: their web and CLI turns
     /// only. Only the owner may.
     Conversations,
@@ -461,6 +469,15 @@ pub enum Request {
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
+    /// Which kept skills the message ops of the last `days` days loaded,
+    /// and which ones only sat on the shelf (ADR
+    /// `the-owner-sees-which-skills-earn-their-place`). It changes
+    /// nothing. Only the owner may.
+    Shelf {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// The clusters of the skills that do the same thing, and the
     /// categories over their cap. It reads only. Only the owner may (ADR
     /// `skills-consolidate-before-accept`).
@@ -2344,6 +2361,21 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heartbeat: Option<littleguy_core::rhythm::Heartbeat>,
     },
+    /// Which kept skills the ops of a window loaded.
+    Shelf {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether the gate log lost loads of the window to its trim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// Whether the skill catalog keeps the skills that are not core
+        /// out of the system prompt.
+        catalog: bool,
+        /// The skills and their standing.
+        shelf: littleguy_core::shelf::Shelf,
+    },
     /// How long the brief waited for the owner on each morning.
     BriefWait {
         /// The time of the read, in epoch milliseconds.
@@ -2371,6 +2403,15 @@ pub enum Response {
     },
     /// The seen mark is kept.
     Seen,
+    /// The chat thread.
+    Thread {
+        /// The text turns, oldest first.
+        turns: Vec<Turn>,
+        /// The kept news that left the window, oldest first.
+        earlier: Vec<KeptNews>,
+        /// The id of the newest kept news row, or 0 with none.
+        kept: u64,
+    },
     /// The editor call took the answer.
     Answered,
     /// The answer to an [`Request::EditorStop`].
@@ -3138,7 +3179,9 @@ mod tests {
                     turns: 4,
                     tail: vec![7, 8, 9],
                 },
+                shown: 2,
             },
+            Request::Thread,
             Request::NewConversation,
             Request::Skills,
             Request::DeclineSkill { draft: 3 },
@@ -3322,6 +3365,38 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("more"), "a whole list leaves the flag out");
         assert!(!line.contains("live"), "a past conversation leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_shelf_request_and_answer_round_trip() {
+        let request = Request::Shelf { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"shelf"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Shelf { days: Some(7) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Shelf {
+            now_ms: 1_000,
+            days: 28,
+            partial: false,
+            catalog: true,
+            shelf: littleguy_core::shelf::tally(
+                &[littleguy_core::shelf::Kept {
+                    name: String::from("triage"),
+                    changed_ms: Some(0),
+                    listed: true,
+                    listing_chars: 30,
+                }],
+                &[],
+                500,
+                1_000,
+            ),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(line.contains(r#""standing":"idle""#));
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

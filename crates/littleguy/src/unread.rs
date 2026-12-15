@@ -2,10 +2,13 @@
 //!
 //! The kernel lives in `littleguy_core::unread`, and Verus proves it. This
 //! module gives each turn its print, and makes the seen mark of a thread.
+//! [`kept`] keeps the news that leaves the window.
 
 use littleguy_core::unread::{TAIL, count_from, resume_at};
 
 use crate::protocol::{SeenMark, Speaker, Turn};
+
+pub mod kept;
 
 /// The print of `turn`: the hash of its speaker and its text.
 #[must_use]

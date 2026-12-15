@@ -1506,6 +1506,27 @@ pub struct ScriptRunEntry {
     pub duration_ms: i64,
     /// When it ran, in epoch milliseconds.
     pub at_ms: i64,
+    /// How many times the call started the sandbox (issue 120). A daemon
+    /// from before the count sends none, which reads as 0.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+impl ScriptRunEntry {
+    /// A note when the call started the sandbox more times than its
+    /// outcome shows, such as `ran 2 times`. A refusal outcome shows 0
+    /// runs. Each other outcome shows 1 run.
+    #[must_use]
+    pub fn runs_note(&self) -> Option<String> {
+        let refused = self.outcome.starts_with("refused");
+        let shown = u32::from(!refused);
+        if self.runs <= shown {
+            return None;
+        }
+        let times = if self.runs == 1 { "time" } else { "times" };
+        let before = if refused { " before" } else { "" };
+        Some(format!("ran {} {times}{before}", self.runs))
+    }
 }
 
 /// What the owner decides about a goal or an idea.

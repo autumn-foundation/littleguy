@@ -9,6 +9,9 @@ Amended 2026-12-06 by [ADR: the owner adds a script](the-owner-adds-a-script.md)
 the owner can also write an accepted script with no draft, through the
 `add_script` owner request.
 
+Amended 2026-12-15 (issue 120): a retry that runs a script again shows
+in the run log. See [A retry that runs again](#a-retry-that-runs-again).
+
 ## Context
 
 A tick cannot call `run_code`, and that is correct. `run_code` is `Write`
@@ -146,16 +149,58 @@ The owner settled three questions on 2026-11-23:
   its output marks the conversation, as `web_fetch` does (ADR 0033, ADR
   0036).
 - **Each run goes in a log** in `memory.db`: the name, the arguments, the
-  stdin, the run of the assistant, the outcome and the time. A refusal of
-  an accepted name for drift goes in the log too. A retried call logs
-  once. The log keeps the newest 500 rows, as the tick log does. The
-  Scripts tab shows the newest 50 under the list.
+  stdin, the run of the assistant, the outcome and the start time. A
+  refusal of an accepted name for drift goes in the log too. A retried
+  call keeps one row, and the row counts each start of the sandbox. The
+  log keeps the newest 500 rows, as the tick log does. The Scripts tab
+  shows the newest 50 under the list.
 - **The log shows the arguments as one JSON array.** The Scripts tab and
   `lg scripts` use the same text. Each argv entry is one string, so a
   space in an entry and an empty entry show. The text escapes each
   character that does not show, such as a zero-width space (issue 117).
   The tab isolates each entry, so right-to-left text does not change the
   order of the entries. A terminal can still reorder such text.
+
+### A retry that runs again
+
+The engine can run a tool call again after a crash. It gives the call
+the same key, so the log kept one row and did not show the second run.
+A script with a side effect then did it twice, and the log showed it
+once (issue 120).
+
+- **The start goes in the log first.** `run_script` writes the row
+  before the sandbox starts, with the outcome
+  `started, no end recorded`. The end replaces that outcome. So a run
+  that stops with no end, as in a crash, still shows in the log.
+- **The row counts each start of the sandbox.** Each start adds 1 to
+  `runs` on the row of the key (schema 29). A refusal adds 0. The row
+  shows the outcome and the start time of the newest attempt. The
+  upgrade to schema 29 gives 1 to each old row that is not a refusal.
+- **The views say when a call ran again.** The Scripts tab and
+  `lg scripts` add `ran 2 times` when the count is more than the outcome
+  shows. A refusal shows no run, so a refusal after a run shows
+  `ran 1 time before`.
+- **The script gets its start count.** `HARVEST_ATTEMPT` holds the count
+  and `HARVEST_IDEMPOTENCY_KEY` holds the key of the call. The engine
+  uses `HARVEST_ATTEMPT` for the attempts of an activity. Here it counts
+  the starts of the sandbox for one call. A script with a side effect
+  uses the key to do it once. `propose_script` tells the model this.
+
+The daemon does not skip a retry. It keeps no result of a run, so it
+cannot give the result again. A crash before the end also leaves no
+outcome to give.
+
+Some limits stay:
+
+- **The count can be too high, never too low.** The sandbox can fail
+  before the code starts, for example when no slot is free. That start
+  counts too.
+- **The row keeps the newest outcome only.** An exit code of an earlier
+  attempt leaves the row. So `lg scripts` can lose a warning for an exit
+  code that the usage does not name.
+- **The trim can reset a count.** The log keeps the newest 500 rows by
+  number, and a retry keeps the number of its row. If 500 other rows come
+  between two attempts, the row goes, and the count starts again at 1.
 
 ### The amended tick rule
 
@@ -242,9 +287,10 @@ sequenceDiagram
   D->>S: script row
   D->>F: read the file
   D->>D: hash the bytes, compare
-  D->>X: the same bytes, argv, stdin
+  D->>S: run log row (started, runs + 1)
+  D->>X: the same bytes, argv, stdin, key, run number
   X-->>D: status, stdout, stderr
-  D->>S: run log row
+  D->>S: the outcome on the same row
   D-->>T: result (untrusted_input)
 ```
 

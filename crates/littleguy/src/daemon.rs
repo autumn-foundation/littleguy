@@ -8925,8 +8925,7 @@ mod tests {
                     .await;
                 assert!(
                     reply_text(&booked).starts_with(r#"log: {"at":"#),
-                    "{}",
-                    reply_text(&booked)
+                    "owner message {n} books its wake"
                 );
             }
             let marked = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);

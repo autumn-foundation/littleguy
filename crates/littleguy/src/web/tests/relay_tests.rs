@@ -53,14 +53,50 @@ async fn relay_rig() -> (Rig, FakeRelay) {
 
 /// Posts `body` to `path` with `token` as zerg does: in the hook header.
 async fn post(rig: &Rig, path: &str, token: &str, body: &Value) -> TestResponse {
-    rig.client
-        .post(path)
-        .header("Content-Type", "application/json")
-        .header("X-Lg-Hook-Token", token)
-        .body(body.to_string())
-        .send()
-        .await
+    post_raw(
+        rig,
+        path,
+        Some(hook_header(token)),
+        body.to_string().as_bytes(),
+    )
+    .await
 }
+
+/// The hook header with `token`.
+fn hook_header(token: &str) -> (&'static str, String) {
+    ("X-Lg-Hook-Token", token.to_owned())
+}
+
+/// The bearer header with `token`.
+fn bearer_header(token: &str) -> (&'static str, String) {
+    ("Authorization", format!("Bearer {token}"))
+}
+
+/// Posts the raw `body` to `path`, with the `auth` header if there is one.
+async fn post_raw(
+    rig: &Rig,
+    path: &str,
+    auth: Option<(&'static str, String)>,
+    body: &[u8],
+) -> TestResponse {
+    let mut request = rig
+        .client
+        .post(path)
+        .header("Content-Type", "application/json");
+    if let Some((name, value)) = auth {
+        request = request.header(name, &value);
+    }
+    request.body(body.to_vec()).send().await
+}
+
+/// Bodies that are not a relayed call. The last is not UTF-8.
+const BAD_BODIES: [&[u8]; 5] = [
+    b"",
+    b"{}",
+    b"invalid-json",
+    br#"{"owner":"mark"}"#,
+    b"\xff\xfe",
+];
 
 fn message(owner: &str, service: &str, id: &str, author: &str, text: &str) -> Value {
     json!({
@@ -213,6 +249,12 @@ async fn a_relayed_press_answers_what_zerg_shows() {
     )
     .await
     .assert_status(401);
+    // A press for another owner answers 404.
+    let mut stranger = press("nothing");
+    stranger["owner"] = json!("ana");
+    let answer = post(&rig, PRESS, OWNER_TOKEN, &stranger).await;
+    answer.assert_status(404);
+    assert_eq!(answer.text(), "no relayed chat for this owner\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -232,79 +274,67 @@ async fn without_a_relay_the_relay_hooks_do_not_serve() {
     )
     .await
     .assert_status(404);
-}
-
-/// Posts the raw `body` to `path`, with `token` in the hook header if
-/// there is one.
-async fn post_raw(rig: &Rig, path: &str, token: Option<&str>, body: &str) -> TestResponse {
-    let mut request = rig
-        .client
-        .post(path)
-        .header("Content-Type", "application/json");
-    if let Some(token) = token {
-        request = request.header("X-Lg-Hook-Token", token);
-    }
-    request.body(body.to_owned()).send().await
-}
-
-/// Bodies that are not a relayed call.
-const BAD_BODIES: [&str; 3] = ["{}", "invalid-json", r#"{"owner":"mark"}"#];
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_relay_hook_checks_the_token_before_it_reads_the_body() {
-    // Issue 389.
-    let (rig, fake) = relay_rig().await;
+    // The token check comes first. The relay check comes before the parse.
     for path in [MESSAGE, PRESS] {
         for body in BAD_BODIES {
-            for token in [None, Some("wrong"), Some(TOKEN)] {
-                let answer = post_raw(&rig, path, token, body).await;
-                answer.assert_status(401);
-                assert!(
-                    !answer.text().contains("not a relayed"),
-                    "{path} {body}: {}",
-                    answer.text()
-                );
-            }
-            // With the token, a bad body still answers 400.
-            post_raw(&rig, path, Some(OWNER_TOKEN), body)
-                .await
-                .assert_status(400);
-        }
-    }
-    assert_eq!(fake.sent().len(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_relay_hook_that_does_not_serve_does_not_read_the_body() {
-    // Hooks but no owner hook: 404 for each body, with or without a token.
-    let mut no_owner_hook = config(false);
-    no_owner_hook.hooks = Some(HooksConfig {
-        bind: "0.0.0.0:0".parse().unwrap(),
-        ..HooksConfig::default()
-    });
-    let bare = rig(&no_owner_hook).await;
-    for path in [MESSAGE, PRESS] {
-        for body in BAD_BODIES {
-            post_raw(&bare, path, None, body).await.assert_status(404);
-            post_raw(&bare, path, Some(OWNER_TOKEN), body)
+            post_raw(&rig, path, None, body).await.assert_status(401);
+            post_raw(&rig, path, Some(hook_header(OWNER_TOKEN)), body)
                 .await
                 .assert_status(404);
         }
     }
-    // An owner hook but no relay: 401 without the token, 404 with it.
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_an_owner_hook_the_relay_hooks_do_not_serve() {
     let mut config = config(false);
     config.hooks = Some(HooksConfig {
         bind: "0.0.0.0:0".parse().unwrap(),
-        owner_token_env: Some(String::from("O")),
         ..HooksConfig::default()
     });
-    let hooked = rig(&config).await;
+    let rig = rig(&config).await;
     for path in [MESSAGE, PRESS] {
         for body in BAD_BODIES {
-            post_raw(&hooked, path, None, body).await.assert_status(401);
-            post_raw(&hooked, path, Some(OWNER_TOKEN), body)
-                .await
-                .assert_status(404);
+            for auth in [None, Some(hook_header(OWNER_TOKEN))] {
+                post_raw(&rig, path, auth, body).await.assert_status(404);
+            }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_hook_checks_the_token_before_it_reads_the_body() {
+    // Issue #389: a caller without the token receives no information
+    // about the body.
+    let (rig, fake) = relay_rig().await;
+    for (path, name) in [(MESSAGE, "message"), (PRESS, "press")] {
+        for body in BAD_BODIES {
+            let refused = [
+                None,
+                Some(hook_header("wrong")),
+                Some(hook_header(TOKEN)),
+                Some(bearer_header("wrong")),
+                Some(bearer_header(TOKEN)),
+            ];
+            for auth in refused {
+                let answer = post_raw(&rig, path, auth, body).await;
+                answer.assert_status(401);
+                assert_eq!(
+                    answer.text(),
+                    "a hook needs its bearer token\n",
+                    "{path} {body:?}"
+                );
+            }
+            for auth in [hook_header(OWNER_TOKEN), bearer_header(OWNER_TOKEN)] {
+                let answer = post_raw(&rig, path, Some(auth), body).await;
+                answer.assert_status(400);
+                let text = answer.text();
+                assert!(
+                    text.starts_with(&format!("not a relayed {name}: ")),
+                    "{text}"
+                );
+            }
+        }
+    }
+    assert_eq!(fake.sent().len(), 0);
 }

@@ -54,6 +54,8 @@ pub mod conflict;
 pub mod conversations;
 #[cfg(feature = "council")]
 pub mod council;
+#[cfg(feature = "aletheia")]
+mod digest;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
@@ -107,51 +109,8 @@ pub const SCHEMA_VERSION: i64 = 28;
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
 
-/// The [`memory_digest`](SqliteStores::memory_digest) of a file with no
-/// memory row: the 64-bit FNV-1a offset basis.
 #[cfg(feature = "aletheia")]
-pub const EMPTY_MEMORY_DIGEST: &str = "cbf29ce484222325";
-
-/// A 64-bit FNV-1a hash of framed values. It is stable across builds, so a
-/// stored digest keeps its meaning after an upgrade.
-#[cfg(feature = "aletheia")]
-struct Digest(u64);
-
-#[cfg(feature = "aletheia")]
-impl Default for Digest {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-#[cfg(feature = "aletheia")]
-impl Digest {
-    /// Adds `value`. A tag and a length come first, so `NULL` differs from
-    /// an empty text, and `ab`, `c` differs from `a`, `bc`.
-    fn frame(&mut self, value: Option<&str>) {
-        match value {
-            None => self.add(&[0]),
-            Some(text) => {
-                self.add(&[1]);
-                self.add(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes());
-                self.add(text.as_bytes());
-            }
-        }
-    }
-
-    fn add(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
-#[cfg(feature = "aletheia")]
-impl std::fmt::Display for Digest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:016x}", self.0)
-    }
-}
+pub use digest::EMPTY_MEMORY_DIGEST;
 
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
@@ -949,7 +908,7 @@ impl SqliteStores {
             ),
         ];
         self.read(|conn| {
-            let mut digest = Digest::default();
+            let mut digest = digest::Digest::default();
             for (table, sql) in QUERIES {
                 let mut statement = conn.prepare(sql)?;
                 let mut rows = statement.query([])?;

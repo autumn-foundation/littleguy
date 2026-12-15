@@ -85,7 +85,7 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, chat("m1")).await;
     assert!(model.last_system().contains("the old prompt"));
 
@@ -135,7 +135,7 @@ async fn a_bad_file_keeps_the_running_config() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     write(&file, "window = 0");
     let answer = daemon.handle_request(UID, Request::Reload).await;
     assert!(
@@ -159,6 +159,89 @@ async fn a_bad_file_keeps_the_running_config() {
         matches!(answer, Response::Error { .. }),
         "a stranger reloaded"
     );
+}
+
+/// Issue 123: a file that names no owner reloads with the default owner of
+/// the start. So the reload reports no owner change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_without_owner_reloads_with_the_default_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "system = \"You are the old prompt.\"").unwrap();
+    let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), Some(String::from("snag")));
+    std::fs::write(&file, "system = \"You are the new prompt.\"").unwrap();
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: Vec::new(),
+            profile: vec![String::from("system")],
+        }
+    );
+    assert_eq!(daemon.config().owner.as_str(), "snag");
+    assert!(daemon.config().system.contains("the new prompt"));
+}
+
+/// A reload keeps the owner of the start. A change of the `owner` key, in
+/// either direction, waits for a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_owner_key_waits_for_a_restart() {
+    for (start, next, owner) in [
+        ("system = \"hi\"", "owner = \"mark\"", "snag"),
+        ("owner = \"mark\"", "system = \"hi\"", "mark"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, start).unwrap();
+        let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_config_file(file.clone(), Some(String::from("snag")));
+        std::fs::write(&file, next).unwrap();
+        let merge = daemon.reload_file().unwrap();
+        assert_eq!(merge.restart, ["owner"], "{start} -> {next}");
+        assert_eq!(daemon.config().owner.as_str(), owner);
+    }
+}
+
+/// A daemon that started with no USER cannot reload a file that names no
+/// owner. The error gives the fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_without_owner_or_user_keeps_the_running_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    std::fs::write(&file, "system = \"hi\"").unwrap();
+    let error = format!("{:#}", daemon.reload_file().unwrap_err());
+    assert!(error.contains("there is no owner"), "{error}");
+    assert!(error.contains("start lg with USER set"), "{error}");
+    assert_eq!(daemon.config(), &config);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,7 +320,7 @@ async fn a_new_chat_sender_is_allowed_after_a_reload() {
         true,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let sender = SenderId::new("discord:123456789012345678").unwrap();
     let channel = littleguy_core::ChannelId::new("discord").unwrap();
     assert!(!daemon.routing.allowed(&channel).any(|s| s == &sender));
@@ -266,7 +349,7 @@ async fn a_reload_turns_the_catalog_off_and_on() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let last = |model: &Recorder| model.tools.lock().unwrap().last().cloned().unwrap();
     daemon.handle_request(UID, chat("m1")).await;
     let on = last(&model);
@@ -345,7 +428,7 @@ mod camel {
             false,
         )
         .unwrap()
-        .with_config_file(file.clone())
+        .with_config_file(file.clone(), None)
         .with_watch_every(Duration::from_millis(100));
         let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
         let (handle, jobs) = jobs(UID);
@@ -382,6 +465,43 @@ mod camel {
         stop_tx.send(()).unwrap();
         served.await.unwrap().unwrap();
     }
+
+    /// Issue 123: a reload reads a file that names no owner with the
+    /// default owner. A bad route in that file changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_route_in_a_file_without_owner_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, "system = \"hi\"").unwrap();
+        let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+        let daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_config_file(file.clone(), Some(String::from("snag")));
+        let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+        let (handle, jobs) = jobs(UID);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let served = tokio::spawn(run(daemon, listener, Links::default(), None, jobs, async {
+            let _ = stop_rx.await;
+        }));
+        std::fs::write(&file, "[[camel.route]]\nid = \"bad\"\nfrom = \"nope:x\"").unwrap();
+        let answer = handle.ask(Request::Reload).await.unwrap();
+        // The config must not apply before the routes fail.
+        let Response::Error { message } = answer else {
+            panic!("a bad route applied: {answer:?}");
+        };
+        assert!(!message.contains("the config applied"), "{message}");
+        std::fs::write(&file, "system = \"new\"").unwrap();
+        let answer = handle.ask(Request::Reload).await.unwrap();
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        stop_tx.send(()).unwrap();
+        served.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -400,7 +520,7 @@ async fn a_reload_places_the_folders_of_the_config() {
         )
         .unwrap()
         .with_home(home)
-        .with_config_file(file.clone())
+        .with_config_file(file.clone(), None)
     };
     let mut daemon = open(Some(PathBuf::from("/home/mark")));
     std::fs::write(
@@ -456,7 +576,7 @@ async fn a_reload_keeps_the_durability_that_runs_until_a_restart() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     std::fs::write(
         &file,
         "owner = \"mark\"\nsystem = \"New.\"\n[durability.replica]\npath = \"/elsewhere\"",
@@ -494,7 +614,7 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, chat("m1")).await;
     let first = model.last_system();
     // The profile comes first, ahead of the system prompt (ADR 0066).

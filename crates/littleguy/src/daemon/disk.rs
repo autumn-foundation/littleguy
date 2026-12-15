@@ -166,7 +166,7 @@ mod tests {
             false,
         )
         .unwrap()
-        .with_config_file(home.join("lg.env.toml"));
+        .with_config_file(home.join("lg.env.toml"), None);
         // Without a config folder, the folder of the file is the base.
         assert!(daemon.disk_settings().roots.contains(&home.join("builds")));
         let daemon = daemon.with_config_dir(data.clone());

@@ -30,6 +30,7 @@ pq-tls = ["dep:rustls", "dep:tracing", "dep:webpki-roots"]
 [dev-dependencies]
 gungraun = { workspace = true }
 proptest = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 

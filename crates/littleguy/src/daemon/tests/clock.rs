@@ -125,7 +125,7 @@ async fn a_reload_turns_the_clock_off_and_on() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, request("t-1", "one")).await;
     assert_eq!(model.texts.lock().unwrap().last().unwrap(), "one");
 

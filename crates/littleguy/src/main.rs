@@ -178,7 +178,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use littleguy_channels::{DiscordRest, discord};
 #[cfg(feature = "slack")]
 use littleguy_channels::{SlackApi, slack};
-use littleguy_core::{Config, OwnerName};
+use littleguy_core::Config;
 #[cfg(feature = "claude")]
 use littleguy_models::ClaudeModel;
 use littleguy_models::OfflineModel;
@@ -435,7 +435,7 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
     // A home with no config keeps its memory beside the database. Two
     // sources of one config are still an error.
     let config = env
-        .text_config(args.config.as_deref())?
+        .text_config(args.config.as_deref(), env.user.as_deref())?
         .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
@@ -1103,21 +1103,21 @@ struct ChatArgs {
 }
 
 /// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
-/// default file. It writes no file. Without a config, the owner is `$USER`
-/// and every other key takes its default.
+/// default file. It writes no file. When the config names no owner, the
+/// owner is `$USER`. With no config, each other key takes its default too.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
-    if let Some(config) = env.text_config(explicit)? {
+    let user = env.user.as_deref();
+    if let Some(config) = env.text_config(explicit, user)? {
         return Ok(config);
     }
     if let Some(path) = explicit {
-        return Ok(Config::load(path)?);
+        return Ok(Config::load_with_owner(path, user)?);
     }
     let path = env.config()?;
     if path.exists() {
-        return Ok(Config::load(&path)?);
+        return Ok(Config::load_with_owner(&path, user)?);
     }
-    let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
-    Ok(Config::for_owner(OwnerName::new(user)?))
+    Ok(Config::parse_with_owner("", user)?)
 }
 
 /// The config folder of `lg serve`, absolute. For the text of
@@ -1647,11 +1647,12 @@ struct HookTokens {
 /// The daemon with its config file, which it watches and `lg reload`
 /// reads, and the folders in the config folder (see
 /// [`with_config_folder`]). The config folder is `folder`, else the folder
-/// of the file.
+/// of the file. `default_owner` is the owner when the file names none.
 fn with_config_file(
     daemon: daemon::Daemon,
     file: Option<PathBuf>,
     folder: Option<&Path>,
+    default_owner: Option<String>,
 ) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
@@ -1659,7 +1660,7 @@ fn with_config_file(
     let folder = folder
         .map(Path::to_path_buf)
         .or_else(|| file.parent().map(paths::absolute_folder));
-    let daemon = daemon.with_config_file(file);
+    let daemon = daemon.with_config_file(file, default_owner);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
         None => daemon,
@@ -1854,6 +1855,8 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// `$USER`: the owner when the config file names none.
+    user: Option<String>,
     /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
     /// opens the database.
     text: Option<String>,
@@ -2389,6 +2392,7 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        user,
         text,
         folder,
         home,
@@ -2476,7 +2480,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref());
+        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2560,6 +2564,9 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
+    // The owner can come from USER (issue 123). The log names it, so a
+    // change of USER is easy to see.
+    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -2597,6 +2604,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let owner = Owner {
         config,
         file,
+        user: env.user.clone(),
         text: env.config_text.clone(),
         folder,
         home: env.home.clone(),
@@ -3792,6 +3800,59 @@ mod tests {
         let config = load_config(None, &env).unwrap();
         assert_eq!(config.owner.as_str(), "default");
         assert_eq!(config.window, 3);
+    }
+
+    /// Issue 123: a file that names no owner takes `$USER`. A missing file
+    /// does the same.
+    #[test]
+    fn a_config_without_owner_takes_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("littleguy").join("lg.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "system = \"hi\"\n").unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            user: Some(String::from("snag")),
+            ..Env::default()
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        assert_eq!(config.system, "hi");
+        let config = load_config(Some(&file), &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        // A named owner wins over `$USER`.
+        std::fs::write(&file, "owner = \"mark\"\n").unwrap();
+        assert_eq!(load_config(None, &env).unwrap().owner.as_str(), "mark");
+    }
+
+    #[test]
+    fn a_config_without_owner_and_no_user_gives_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(&path, "system = \"hi\"\n").unwrap();
+        let error = load_config(Some(&path), &Env::default()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("there is no owner"), "{text}");
+    }
+
+    #[test]
+    fn with_no_config_file_the_owner_is_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            ..Env::default()
+        };
+        let error = format!("{:#}", load_config(None, &env).unwrap_err());
+        assert!(error.contains("there is no owner"), "{error}");
+        let env = Env {
+            user: Some(String::from("snag")),
+            ..env
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(
+            config,
+            Config::for_owner(littleguy_core::OwnerName::new("snag").unwrap())
+        );
     }
 
     #[test]

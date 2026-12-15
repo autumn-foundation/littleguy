@@ -33,7 +33,7 @@ async fn a_reload_writes_the_text_it_accepted_into_the_config_copy() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone())
+    .with_config_file(file.clone(), None)
     .with_skill_evals(link);
 
     std::fs::write(

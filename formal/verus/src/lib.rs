@@ -36,6 +36,7 @@ pub mod patch_path;
 pub mod permissions;
 pub mod quiet;
 pub mod recall_window;
+pub mod recount;
 pub mod reembed;
 pub mod resend;
 pub mod rhythm;

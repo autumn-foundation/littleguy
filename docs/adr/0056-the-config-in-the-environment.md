@@ -25,8 +25,9 @@ each `lg` command that reads a config uses it in place of a file.
 - `lg serve` writes the text to a file beside its database, then reads
   that file as if `--config` named it. A rename replaces the file whole.
   So a reload, the camel route check and the tenant paths of `[fleet]`
-  work as with a file. See the amendment on issue #163 for the path and
-  the time of the write.
+  work as with a file. A relative tenant path is relative to the data
+  folder. See the amendment on issue #163 for the path and the time of
+  the write.
 - `--config` (or `LG_CONFIG`) beside `LG_CONFIG_TOML` fails the start.
   Two sources of one config are a mistake, not a precedence rule.
 - An empty variable counts as unset.
@@ -60,17 +61,20 @@ the model, as it picks the config.
 Each `lg` call with `LG_CONFIG_TOML` wrote `lg.env.toml` first. The
 running daemon watches that file. So a failed start, `lg keys import`
 and an agent on another database changed the config of the running
-daemon. So the daemon ran the config of another process, not its own.
+daemon. The daemon then ran the config of another process, not its own.
 
 - Each call parses the text in memory. Only `lg serve` writes the file.
 - `lg serve` writes the file after it opens the database. At that point
   it holds the lock of the database, so no other `lg serve` writes the
   file. A start that fails before that point writes nothing.
-- The file is beside the database: `lg.db` gets `lg.env.toml`. For the
-  default database, the file keeps its old path,
+- The file is beside the database. Its name is the name of the database
+  without `.db`, and then `.env.toml`: `lg.db` gets `lg.env.toml`. For
+  the default database, the file keeps its old path,
   `<data home>/littleguy/lg.env.toml`. Each database has its own file.
-- The folder of the database is the folder of the config. `skills/`,
-  `scripts/` and a relative `[projects] dir` start there. The default
-  root of `[durability]` is in that folder too, as before.
-- `lg run --db X` uses the folder of `X`. `lg run` does not read
-  `LG_DB`, so give it `--db` to use the folder of `lg serve`.
+- The file is private (mode 0600).
+- The config folder does not move. For `LG_CONFIG_TOML`, it is still the
+  data folder: `skills/`, `scripts/` and a relative `[projects] dir`
+  start there.
+- Upgrade: with a custom `--db`, the old `<data home>/littleguy/lg.env.toml`
+  stays, and nothing reads it. Remove it. Edit the file beside the
+  database.

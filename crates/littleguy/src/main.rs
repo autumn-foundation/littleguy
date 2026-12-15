@@ -430,8 +430,11 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         Some(db) => db.clone(),
         None => env.db()?,
     };
-    // A home with no config keeps its memory beside the database.
-    let config = load_config(args.config.as_deref(), env).ok();
+    // A home with no config keeps its memory beside the database. Two
+    // sources of one config are still an error.
+    let config = env
+        .text_config(args.config.as_deref())?
+        .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
     Ok(true)
@@ -1598,12 +1601,18 @@ struct HookTokens {
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the folders beside the file (see [`with_config_folder`]).
-fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Daemon {
+/// reads, and the folders in the config folder (see
+/// [`with_config_folder`]). The config folder is `folder`, else the folder
+/// of the file.
+fn with_config_file(
+    daemon: daemon::Daemon,
+    file: Option<PathBuf>,
+    folder: Option<&Path>,
+) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
-    let folder = file.parent().map(Path::to_path_buf);
+    let folder = folder.or_else(|| file.parent()).map(Path::to_path_buf);
     let daemon = daemon.with_config_file(file);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
@@ -1809,6 +1818,9 @@ struct Owner {
     /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
     /// opens the database.
     text: Option<String>,
+    /// The config folder, when it is not the folder of `file`. For the text
+    /// of `LG_CONFIG_TOML`, it is the data folder, as before issue #163.
+    folder: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
     /// The socket of the owner.
@@ -2070,21 +2082,29 @@ struct Snapshot {
 }
 
 /// Copies the config file `file` beside the database `db`, for the eval
-/// trials. A trial runs in its own folder, so each path is absolute. A
+/// trials. The config folder is `folder`, else the folder of `file`. A
+/// trial runs in its own folder, so each path is absolute. A
 /// reload writes the copy again as the config that runs, so a trial never
 /// runs on a `[model]` that waits for a restart (see
 /// [`skill_evals::ConfigCopy`]).
 #[cfg(feature = "skills")]
-fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
+fn config_snapshot(
+    db: &Path,
+    file: Option<&Path>,
+    folder: Option<&Path>,
+) -> Result<Option<Snapshot>> {
     let Some(file) = file.filter(|file| file.exists()) else {
         return Ok(None);
     };
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let original = std::path::absolute(file).context("finding the config folder")?;
-    let folder = original
-        .parent()
-        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let folder = match folder {
+        Some(folder) => std::path::absolute(folder).context("finding the config folder")?,
+        None => std::path::absolute(file)
+            .context("finding the config folder")?
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+    };
     let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
@@ -2329,6 +2349,7 @@ async fn start_owner(
         config,
         file,
         text,
+        folder,
         db,
         socket,
     } = owner;
@@ -2395,7 +2416,7 @@ async fn start_owner(
         // They read a copy of the config that runs: each reload writes it
         // again, with the sections that wait for a restart as they started.
         #[cfg(feature = "skills")]
-        let snapshot = config_snapshot(&db, file.as_deref())?;
+        let snapshot = config_snapshot(&db, file.as_deref(), folder.as_deref())?;
         #[cfg(feature = "skills")]
         let daemon = daemon.with_skill_evals(
             skill_evals::Link::new(
@@ -2413,7 +2434,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon, file);
+        let daemon = with_config_file(daemon, file, folder.as_deref());
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2530,6 +2551,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         config,
         file,
         text: env.config_text.clone(),
+        folder: env.config_text.as_ref().and_then(|_| env.data().ok()),
         db,
         socket: socket.clone(),
     };
@@ -3007,7 +3029,9 @@ mod tests {
         let file = dir.path().join("lg.toml");
         std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
         let db = dir.path().join("lg.db");
-        let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        let snapshot = super::config_snapshot(&db, Some(&file), None)
+            .unwrap()
+            .unwrap();
         // Relative paths of the config keep the folder of the original.
         assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
         let copy = snapshot.file.clone();
@@ -3052,9 +3076,19 @@ mod tests {
             digest,
             "the same config, the same digest"
         );
-        assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
+        assert_eq!(super::config_snapshot(&db, None, None).unwrap(), None);
         let missing = dir.path().join("none.toml");
-        assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);
+        assert_eq!(
+            super::config_snapshot(&db, Some(&missing), None).unwrap(),
+            None
+        );
+        // The config folder of the text of `LG_CONFIG_TOML` is the data
+        // folder, not the folder of the file beside the database.
+        let data = dir.path().join("data");
+        let snapshot = super::config_snapshot(&db, Some(&file), Some(&data))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
     }
 
     #[test]

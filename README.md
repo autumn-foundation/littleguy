@@ -1176,13 +1176,12 @@ defaults. `lg run` parses `LG_CONFIG_TOML` in memory and writes no file.
 The folder of the config works as in `lg serve`: `skills/` and
 `scripts/` in it unless `[skills]` or `[scripts]` names one, and a
 relative `[projects] dir` starts there. It is the folder of the config
-file, or of the default file even before it exists. For
-`LG_CONFIG_TOML`, it is the folder of `--db`, else the data folder
-(`~/.local/share/littleguy`). `lg serve` writes the text there. `lg run`
-does not read `LG_DB`: give it `--db` to use the folder of `lg serve`.
+file, of the default file even before it exists, or the data folder
+(`~/.local/share/littleguy`) for `LG_CONFIG_TOML`, as in `lg serve`.
 With no `HOME`, there is no such folder: no skills or scripts folder by
-default, and a relative `[projects] dir` starts at the working folder. Nothing watches or reloads the file. With `[refine]`, the skills
-of the folder reach the overlay once, before the op, as the first tick of
+default, and a relative `[projects] dir` starts at the working folder.
+Nothing watches or reloads the file. With `[refine]`, the skills of the
+folder reach the overlay once, before the op, as the first tick of
 `lg serve` puts them there.
 
 - **The database.** Without `--db`, each task runs on a fresh database

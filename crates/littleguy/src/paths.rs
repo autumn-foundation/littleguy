@@ -9,9 +9,9 @@ use anyhow::{Context, Result, bail};
 /// The variable that holds the whole config as text (ADR 0056).
 pub const CONFIG_TEXT_VAR: &str = "LG_CONFIG_TOML";
 
-/// The extension of the file beside the database that holds the text of
+/// The suffix of the file beside the database that holds the text of
 /// [`CONFIG_TEXT_VAR`]. `lg.db` gets `lg.env.toml`.
-const ENV_CONFIG_EXTENSION: &str = "env.toml";
+const ENV_CONFIG_SUFFIX: &str = ".env.toml";
 
 /// The environment that the defaults read.
 #[derive(Debug, Clone, Default)]
@@ -120,23 +120,51 @@ impl Env {
 
 /// The file that holds the text of [`CONFIG_TEXT_VAR`] for the database
 /// `db`. It is beside `db`, so each database has its own file.
+///
+/// The name is the name of `db` without `.db`, and then `.env.toml`. Only
+/// `.db` goes, so `a.db` and `a.sqlite` get two files. A database `a` with
+/// no extension shares the file of `a.db`: do not put both in one folder.
 #[must_use]
 pub fn env_config_file(db: &Path) -> PathBuf {
-    db.with_extension(ENV_CONFIG_EXTENSION)
+    let base = if db.extension().is_some_and(|ext| ext == "db") {
+        db.with_extension("")
+    } else {
+        db.to_path_buf()
+    };
+    companion(&base, ENV_CONFIG_SUFFIX)
 }
 
 /// Writes `text` to `file`. A rename replaces the file whole, so a reader
 /// never sees half. Only the daemon that holds the database calls this.
 ///
+/// The file is private (mode 0600), because the config can hold the
+/// system prompt. The temporary file is new: a link at its name does not
+/// send the text to another file.
+///
 /// # Errors
 ///
 /// Returns an error when the folder or the file cannot be written.
 pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let next = companion(file, ".next");
-    std::fs::write(&next, text).with_context(|| format!("writing {}", next.display()))?;
+    // A stop between the create and the rename leaves the old file here.
+    match std::fs::remove_file(&next) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("removing {}", next.display()));
+        }
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&next)
+        .and_then(|mut out| out.write_all(text.as_bytes()))
+        .with_context(|| format!("writing {}", next.display()))?;
     std::fs::rename(&next, file).with_context(|| format!("writing {}", file.display()))?;
     Ok(())
 }
@@ -276,6 +304,16 @@ mod tests {
             env_config_file(Path::new("/a/two.db")),
             PathBuf::from("/a/two.env.toml")
         );
+        // Only `.db` goes, so `one.sqlite` does not share the file of
+        // `one.db`.
+        assert_eq!(
+            env_config_file(Path::new("/a/one.sqlite")),
+            PathBuf::from("/a/one.sqlite.env.toml")
+        );
+        assert_eq!(
+            env_config_file(Path::new("/a/one.data.db")),
+            PathBuf::from("/a/one.data.env.toml")
+        );
     }
 
     #[test]
@@ -294,6 +332,25 @@ mod tests {
             std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[test]
+    fn a_write_is_private_and_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.env.toml");
+        // A link at the temporary name must not send the text elsewhere.
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("lg.env.toml.next")).unwrap();
+        write_env_config(&file, "owner = \"mark\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "owner = \"mark\"\n"
+        );
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

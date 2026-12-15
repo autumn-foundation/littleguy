@@ -253,8 +253,7 @@ impl SqliteStores {
             if count(tx, "ideas", "open")? >= MAX_OPEN_IDEAS {
                 return Ok(Err(refuse(format!(
                     "{MAX_OPEN_IDEAS} ideas are open. Conclude the ones that you answered, \
-                     propose a goal from one, or ask the owner to drop some, before you file \
-                     another"
+                     or ask the owner to drop some, before you file another"
                 ))));
             }
             tx.execute(

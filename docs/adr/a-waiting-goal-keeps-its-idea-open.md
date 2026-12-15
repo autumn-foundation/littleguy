@@ -39,6 +39,9 @@ assistant could propose a second goal from the idea.
 - The Ideas tab never shows the idea of an accepted goal under Answered.
 - An idea with a waiting goal stays open. A heartbeat with research on
   reads it until the owner decides on the goal.
-- No schema change. An older store can still hold an accepted goal whose
-  idea is answered or dropped. The start does not repair it, so the owner
-  drops such an idea by hand.
+- The Drop of an idea on the Ideas tab also declines its waiting goals.
+  The owner cannot undo a decline.
+- No schema change, and the start repairs no row. An older store can
+  hold an accepted goal whose idea is answered or dropped. It can also
+  hold a waiting goal whose idea the owner dropped. An accept of that
+  goal, by the owner or the council, still starts it.

@@ -314,6 +314,7 @@ use crate::ids::{IdError, OwnerName, SenderId};
 mod chat_relay;
 mod disk;
 mod editor;
+mod folders;
 mod gate;
 mod jobs;
 mod permissions;
@@ -587,6 +588,15 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
+    /// A folder path in the config is not valid (ADR
+    /// `folders-the-config-names`).
+    #[error("{key} {reason}")]
+    Folder {
+        /// The key, such as `[skills] dir`.
+        key: &'static str,
+        /// Why the path is not valid.
+        reason: crate::folder_path::FolderError,
+    },
     /// The jobs section is not valid.
     #[error("the jobs section is not valid: {0}")]
     Jobs(String),
@@ -2534,7 +2544,8 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
-    /// the config file.
+    /// the config file. [`Config::expand_folders`] expands `~` and joins a
+    /// relative path to the config folder.
     pub dir: Option<std::path::PathBuf>,
     /// Whether the skills that are not core wait behind `discover_skills`
     /// (ADR `skills-behind-a-catalog`). `None` means on.
@@ -2678,7 +2689,8 @@ impl SkillsConfig {
 #[serde(deny_unknown_fields)]
 struct RawSkills {
     /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
-    /// the config file.
+    /// the config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether the skills that are not core wait behind `discover_skills`,
     /// so a new skill leaves the system prompt as it was. It is on by
@@ -3479,7 +3491,8 @@ fn sandbox_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsConfig {
     /// The folder of the accepted scripts. `None` is `scripts/` next to the
-    /// config file.
+    /// config file. [`Config::expand_folders`] expands `~` and joins a relative
+    /// path to the config folder.
     pub dir: Option<PathBuf>,
     /// Whether a script may use the network of the backend.
     pub network: bool,
@@ -3503,7 +3516,8 @@ impl ScriptsConfig {
 #[serde(deny_unknown_fields)]
 struct RawScripts {
     /// The folder of the accepted scripts. When unset, it is `scripts/` next to the
-    /// config file.
+    /// config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether a script may use the network of the backend.
     network: Option<bool>,

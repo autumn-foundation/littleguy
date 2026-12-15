@@ -660,6 +660,49 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// `[skills] dir = "~/notes/skills"` from the README reaches the first
+    /// request, and the task makes no folder `~` (issue #121).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_skills_folder_in_the_home_folder_reaches_the_first_request() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Text("Done.")])?;
+        let keep = if cfg!(feature = "skill-catalog") {
+            "catalog_keep = [\"triage-inbox\"]\n"
+        } else {
+            ""
+        };
+        let config = place.config(&format!(
+            "owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n\
+             [skills]\ndir = \"~/notes/skills\"\n{keep}"
+        ))?;
+        let skill = place.path("home/notes/skills/triage-inbox/SKILL.md");
+        std::fs::create_dir_all(skill.parent().ok_or("no folder")?)?;
+        std::fs::write(
+            &skill,
+            "---\nname: triage-inbox\ndescription: \"How the owner sorts mail.\"\n---\n\n1. Subjects first.\n",
+        )?;
+        let work = place.path("work");
+        let output = on_provider(&place, &provider.base, &config)
+            .current_dir(&work)
+            .arg("sort the mail")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let requests = provider.requests()?;
+        let system = requests
+            .first()
+            .and_then(|request| request["messages"].as_array())
+            .and_then(|messages| messages.first())
+            .ok_or("no first message")?;
+        assert!(
+            system["content"].to_string().contains("triage-inbox"),
+            "the first request lists no skill"
+        );
+        assert!(!work.join("~").exists(), "the task made a folder `~`");
+        assert!(!place.path("~").exists(), "the task made a folder `~`");
+        Ok(())
+    }
+
     /// With `LG_CONFIG_TOML`, the skills folder is in the data folder, as
     /// under `lg serve`, which writes the text there. The task writes no
     /// file there.

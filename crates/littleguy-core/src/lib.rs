@@ -5,12 +5,15 @@
 
 pub mod addr;
 pub mod ahead;
+pub mod answer_retry;
 pub mod argv;
 pub mod as_of;
 pub mod batch_wait;
+pub mod branch_topic;
 pub mod brief_wait;
 pub mod build_sweep;
 pub mod busy_drive;
+pub mod byte_cut;
 pub mod catalog;
 pub mod clock;
 pub mod code_text;
@@ -42,6 +45,7 @@ pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;
 pub mod recall_window;
+pub mod recount;
 pub mod reembed;
 pub mod reload;
 pub mod resend;

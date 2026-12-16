@@ -219,22 +219,34 @@ fn an_mcp_token_names_its_agent() {
     assert_eq!(agent_of_token("mark"), None);
 }
 
-#[test]
-fn a_topic_is_a_short_branch_name() {
-    for good in ["fix", "fix-login", "a/b", "v1.2"] {
-        assert!(is_topic(good), "{good}");
-    }
-    for bad in [
-        "",
-        "a//b",
-        "../x",
-        "a..b",
-        "x.lock",
-        "a b",
-        "/a",
-        &"a".repeat(65),
-    ] {
-        assert!(!is_topic(bad), "{bad}");
+/// Whether git takes `refname` as the name of a ref.
+fn git_takes(refname: &str) -> bool {
+    std::process::Command::new("git")
+        .args(["check-ref-format", refname])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap()
+        .success()
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// Each topic that `is_topic` takes makes a branch that git takes
+    /// (issue 214). The kernel tests in `littleguy-core` hold the table.
+    #[test]
+    fn git_takes_the_branch_of_each_topic(
+        parts in proptest::collection::vec(
+            proptest::sample::select(vec!["a", "Z9", ".", "/", "-", "_", "lock", ".lock"]),
+            1..8,
+        )
+    ) {
+        let topic = parts.concat();
+        if is_topic(&topic) {
+            let refname = format!("refs/heads/lg/mark/{topic}");
+            proptest::prop_assert!(git_takes(&refname), "{refname}");
+        }
     }
 }
 
@@ -373,6 +385,124 @@ async fn a_second_push_adds_a_commit_and_a_sync_goes_on_with_the_topic() {
         )
         .await;
     assert!(none.contains("nothing to push"), "{none}");
+}
+
+#[tokio::test]
+async fn a_bad_topic_is_refused_before_a_commit_and_the_retry_keeps_its_message() {
+    // Issue 214.
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let head = rig.ok("project_status", json!({"project": "app"})).await["head"].clone();
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    for topic in [".x", "x.", "a/.b"] {
+        let refused = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": topic, "message": "first"}),
+            )
+            .await;
+        assert!(refused.contains("is not a topic"), "{refused}");
+    }
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], head);
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "ok", "message": "second"}),
+    )
+    .await;
+    let log = sh_git(&rig.remote, &["log", "--format=%s", "main..lg/mark/ok"]);
+    assert_eq!(log, "second\n");
+}
+
+#[tokio::test]
+async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
+    // Issue 214: a push can fail after the topic check. Here `a/b`
+    // clashes with the branch `a`.
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
+    let first = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "a", "message": "one"}),
+        )
+        .await;
+    std::fs::write(rig.checkout().join("two.txt"), "2\n").unwrap();
+    let refused = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "a/b", "message": "two"}),
+        )
+        .await;
+    assert!(refused.contains("HEAD did not move"), "{refused}");
+    assert!(rig.remote_branch("lg/mark/a/b").is_none());
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], first["commit"]);
+    assert_eq!(status["changed"], json!(["?? two.txt"]), "{status}");
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "c", "message": "three"}),
+        )
+        .await;
+    let log = sh_git(&rig.remote, &["log", "--format=%s", "main..lg/mark/c"]);
+    assert_eq!(log, "three\none\n");
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], pushed["commit"]);
+    assert_eq!(status["changed"], json!([]), "{status}");
+}
+
+#[tokio::test]
+async fn a_push_with_no_new_change_says_that_it_did_not_use_the_message() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
+    let first = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "a", "message": "one"}),
+        )
+        .await;
+    assert_eq!(first["note"], Value::Null, "{first}");
+    let again = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "b", "message": "unused"}),
+        )
+        .await;
+    assert_eq!(again["commit"], first["commit"]);
+    assert!(
+        again["note"].as_str().unwrap().contains("did not use"),
+        "{again}"
+    );
+    assert_eq!(
+        rig.remote_branch("lg/mark/b"),
+        rig.remote_branch("lg/mark/a")
+    );
+    // A failed push with no new change leaves HEAD where it was.
+    let refused = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "a/c", "message": "x"}),
+        )
+        .await;
+    assert!(refused.contains("HEAD did not move"), "{refused}");
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], first["commit"]);
+}
+
+#[tokio::test]
+async fn a_commit_message_is_clean_text() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "subject  \r\n\n\n\nbody\t\r\nend"}),
+    )
+    .await;
+    let message = sh_git(&rig.remote, &["log", "--format=%B", "-1", "lg/mark/a"]);
+    assert_eq!(message, "subject\n\nbody\nend\n\n");
 }
 
 #[tokio::test]

@@ -739,16 +739,22 @@ fn collect_outputs(work_dir: &Path, plan: &ExecPlan) -> (Vec<OutputFile>, Vec<Sk
                     content,
                 });
             }
-            Err(mut reason) => {
-                reason.truncate(MAX_SKIP_REASON_BYTES);
+            Err(reason) => {
                 skipped.push(SkippedOutput {
                     path: path.clone(),
-                    reason,
+                    reason: cut_reason(reason),
                 });
             }
         }
     }
     (outputs, skipped)
+}
+
+/// `reason`, cut to the byte limit of the engine. The cut never splits a
+/// character (issue #391).
+fn cut_reason(mut reason: String) -> String {
+    littleguy_core::byte_cut::cut(&mut reason, MAX_SKIP_REASON_BYTES);
+    reason
 }
 
 /// Reads one output file of at most `max` bytes, or says why not. A

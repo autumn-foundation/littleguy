@@ -36,6 +36,7 @@ pub(super) struct RawTelemetry {
     service_name: Option<String>,
     /// The percent of new traces to keep, from 0 to 100. A span with a
     /// parent follows the choice of its parent. The default is 100.
+    #[schemars(range(max = 100))]
     sample_percent: Option<u8>,
     /// Whether spans go out. The default is true.
     traces: Option<bool>,
@@ -45,6 +46,7 @@ pub(super) struct RawTelemetry {
     logs: Option<bool>,
     /// The seconds between two metric exports, at least 5. The default
     /// is 60.
+    #[schemars(range(min = MIN_METRICS_SECS))]
     metrics_secs: Option<u64>,
 }
 

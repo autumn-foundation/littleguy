@@ -2119,6 +2119,10 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
 
+An empty variable counts as unset: `LG_DB=` is the same as no `LG_DB`.
+An empty `LG_BASE_URL` or `LG_CLAUDE_ENDPOINT` stops the start, because
+it tells where a model key goes.
+
 `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share`. `<config home>` is
 `$XDG_CONFIG_HOME`, or `~/.config`.
 

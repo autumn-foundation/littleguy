@@ -69,6 +69,7 @@ mod disk;
 mod durability;
 #[cfg(feature = "acp")]
 mod editor;
+mod empty_vars;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -1064,7 +1065,7 @@ struct ServeArgs {
     council_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
-    #[arg(long, env = "LG_BASE_URL")]
+    #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
     base_url: Option<String>,
     /// How hard a reasoning model thinks before it answers, for
     /// `--model openai` and `openrouter`. Hidden reasoning is output, so
@@ -1077,7 +1078,7 @@ struct ServeArgs {
     #[arg(long, env = "LG_PREFIX_CACHE_TTL", value_enum)]
     prefix_cache_ttl: Option<CacheTtlChoice>,
     /// The Messages API endpoint. For tests.
-    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true)]
+    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true, value_parser = empty_vars::key_route)]
     claude_endpoint: Option<String>,
     /// The Discord REST base URL. For tests.
     #[arg(long, env = "LG_DISCORD_API", hide = true)]
@@ -2558,15 +2559,33 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
     .await
 }
 
+/// Logs the owner, the database, the socket and the model of `lg serve`.
+/// The owner can come from USER (issue 123), and an empty variable gives
+/// a default (issue #164). So the log names each value, and a change that
+/// nobody wanted is easy to see.
+fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
+    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
+    let model = with_model(args, &config.model);
+    let provider = model
+        .model
+        .to_possible_value()
+        .map(|value| value.get_name().to_owned())
+        .unwrap_or_default();
+    tracing::info!(
+        db = %db.display(),
+        socket = %socket.display(),
+        model = provider,
+        model_name = model.model_name.as_deref().unwrap_or("default"),
+        "lg serve uses this database, socket and model"
+    );
+}
+
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
-    // The owner can come from USER (issue 123). The log names it, so a
-    // change of USER is easy to see.
-    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -2579,6 +2598,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         None => env.db()?,
     };
     let file = config_file(args.config.as_deref(), env, &db);
+    log_start(&args, &config, &db, &socket);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2923,7 +2943,7 @@ async fn main() -> ExitCode {
     if let Some(late) = late {
         let _ = LATE.set(late);
     }
-    match Box::pin(run(Cli::parse())).await {
+    match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {

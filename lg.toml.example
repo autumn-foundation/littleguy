@@ -357,7 +357,8 @@ bind = "127.0.0.1:3004"
 
 ## The limits of each run_code and run_script call. A missing key keeps the
 ## engine value: 30 s, 30 s of CPU, 512 MiB, 64 MiB a file (ADR background-jobs).
-## A key above its engine bound, such as a timeout above one year, fails lg serve.
+## A key above its engine bound fails lg serve at start, such as a
+## timeout_secs above 31536000 (365 days).
 # [sandbox.limits]
 # default = { timeout_secs = 60, cpu_secs = 120, file_mib = 512 }
 # max = { timeout_secs = 600, cpu_secs = 2400 }

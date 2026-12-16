@@ -998,10 +998,13 @@ max = { timeout_secs = 600, cpu_secs = 2400 }                    # the most it c
 
 The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
 `processes`, `open_files` and `output_kib`. A missing key keeps the
-engine value. A key above its engine bound fails `lg serve` at start and
-names the key. The bounds are one year for `timeout_secs`, 4294967295
-for `cpu_secs`, 1 PiB for `memory_mib` and `file_mib`, and 1048576 for
-`open_files`.
+engine value. A key above its engine bound fails `lg serve` at start. The
+error names the key. Each bound is in the unit of its key:
+
+- `timeout_secs`: 31536000 (365 days).
+- `cpu_secs`: 4294967295.
+- `memory_mib` and `file_mib`: 1073741824 (1 PiB).
+- `open_files`: 1048576.
 
 A build still blocks the turn while it runs. With `[jobs]`, littleguy runs
 it in the background instead:
@@ -1023,10 +1026,11 @@ wake, so littleguy looks at the outcome on its own. `start_job` waits for
 your approval where `run_code` does.
 
 A job gets one hour, four hours of CPU, 4 GiB of memory and 4 GiB for
-one file, unless `limits` says otherwise. On the `process` backend, a
-limit that you leave out stays under the hard limits of the daemon. A
-running job holds the Sprite awake. A job does not outlive the daemon,
-and it writes no workspace file back.
+one file, unless `limits` says otherwise. `limits` has the same bounds as
+`[sandbox.limits]`. On the `process` backend, a limit that you leave out
+stays under the hard limits of the daemon. A running job holds the Sprite
+awake. A job does not outlive the daemon, and it writes no workspace file
+back.
 [ADR: Background jobs](docs/adr/background-jobs.md) explains the design.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.

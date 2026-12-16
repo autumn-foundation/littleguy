@@ -26,7 +26,8 @@ pub const MAX_LIMIT_MIB: u64 = 1 << 30;
 pub const MAX_LIMIT_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// The largest CPU limit, in seconds: `u32::MAX`. The engine refuses a
-/// larger one, because it could reach the value that removes the limit.
+/// larger one. The hard CPU rlimit is one second more, so it could reach
+/// `RLIM_INFINITY`.
 pub const MAX_LIMIT_CPU_SECS: u64 = 0xFFFF_FFFF;
 
 /// The most open files of one process: the Linux default of
@@ -63,8 +64,8 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    /// Each key as a name, a value and the most that the engine takes, in
-    /// one order. `u64::MAX` is no bound.
+    /// Each key as a name, a value and the most that the engine accepts, in
+    /// one order. `u64::MAX` means no bound.
     fn keys(&self) -> [(&'static str, Option<u64>, u64); 7] {
         [
             ("timeout_secs", self.timeout_secs, MAX_LIMIT_TIMEOUT_SECS),
@@ -81,7 +82,7 @@ impl RunLimits {
         ]
     }
 
-    /// Checks that each key is from 1 to the most that the engine takes.
+    /// Checks that each key is from 1 to the most that the engine accepts.
     fn check(&self, what: &str) -> Result<(), String> {
         for (key, value, max) in self.keys() {
             match value {

@@ -8,10 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The largest `editor_answer` line, in bytes, with its newline. The
-/// daemon has the same limit (`littleguy_core::request_size`). The test
-/// `the_bridge_and_the_daemon_have_one_answer_limit` of the `littleguy`
-/// crate checks that the two are equal.
+/// The largest `editor_answer` line, in bytes, with its newline.
+///
+/// The daemon has the same limit (`littleguy_core::request_size`). The
+/// test `the_bridge_and_the_daemon_have_one_answer_limit` of the
+/// `littleguy` crate checks that the two are equal.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request of the bridge to the assistant.

@@ -1,0 +1,94 @@
+//! The integer rules of the `explore` views (ADR `explore-the-memory`): the
+//! range of an asked value, the split of `typical`, and the pairs of
+//! `duplicates`.
+//!
+//! Each function mirrors `littleguy-core/src/explore.rs`. The bodies
+//! between the mirror markers must match the Rust source token for token.
+
+use vstd::prelude::*;
+
+verus! {
+
+// mirror: crates/littleguy-core/src/explore.rs bound
+pub fn bound(value: u64, low: u64, high: u64) -> (r: u64)
+    requires
+        low <= high,
+    ensures
+        // The value is in its range.
+        low <= r <= high,
+        // A value in the range stays as it is.
+        low <= value <= high ==> r == value,
+        // A value below the range is the low end, and above it the high end.
+        value < low ==> r == low,
+        value > high ==> r == high,
+{
+    // mirror-begin bound
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+    // mirror-end bound
+}
+
+// mirror: crates/littleguy-core/src/explore.rs split
+pub fn split(len: usize, limit: usize) -> (r: (usize, usize))
+    ensures
+        // No row is both core and outlier, and the outliers stay in the pool.
+        r.0 <= r.1,
+        r.1 <= len,
+        // Each side holds at most its limit.
+        r.0 <= limit,
+        len - r.1 <= limit,
+        // A pool of twice the limit or more fills both sides.
+        len >= 2 * limit ==> r.0 == limit && len - r.1 == limit,
+        // A smaller pool puts each row on one side: the core takes its first
+        // half, rounded up, and the outliers the rest.
+        len < 2 * limit ==> r.0 == r.1 && r.0 == len - len / 2,
+{
+    // mirror-begin split
+    let half = len / 2;
+    let core = if limit < len - half { limit } else { len - half };
+    let outliers = if limit < half { limit } else { half };
+    (core, len - outliers)
+    // mirror-end split
+}
+
+// mirror: crates/littleguy-core/src/explore.rs pair_key
+pub fn pair_key(a: u64, b: u64) -> (r: (u64, u64))
+    ensures
+        // The smaller id comes first.
+        r.0 <= r.1,
+        // The key holds exactly the two ids.
+        (r.0 == a && r.1 == b) || (r.0 == b && r.1 == a),
+{
+    // mirror-begin pair_key
+    if a <= b { (a, b) } else { (b, a) }
+    // mirror-end pair_key
+}
+
+/// The pair of `a` and `b` and the pair of `b` and `a` have one key, so a
+/// pair shows once.
+pub proof fn lemma_pair_key_is_symmetric(a: u64, b: u64)
+    ensures
+        (if a <= b { (a, b) } else { (b, a) }) == (if b <= a { (b, a) } else { (a, b) }),
+{
+}
+
+// mirror: crates/littleguy-core/src/explore.rs kept
+pub fn kept(a: u64, b: u64, score: u16, threshold: u16) -> (r: bool)
+    ensures
+        // A pair holds two nodes, at or above the threshold, and every such
+        // pair is kept.
+        r <==> (a != b && score >= threshold),
+        // A node is never its own pair.
+        a == b ==> !r,
+{
+    // mirror-begin kept
+    a != b && score >= threshold
+    // mirror-end kept
+}
+
+} // verus!

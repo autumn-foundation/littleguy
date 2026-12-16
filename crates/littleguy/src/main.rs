@@ -70,6 +70,8 @@ mod durability;
 #[cfg(feature = "acp")]
 mod editor;
 mod empty_vars;
+#[cfg(feature = "explore")]
+mod explore;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -154,6 +156,7 @@ mod support;
 mod task_skill;
 mod telemetry;
 mod ticks;
+mod tidy;
 #[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
 mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]

@@ -127,6 +127,28 @@ async fn duplicates_never_pairs_another_scope_or_an_ended_version() {
 }
 
 #[tokio::test]
+async fn duplicates_finds_a_pair_behind_closer_facts_of_other_owners() {
+    let store = store().await;
+    let ours = [
+        "Mark drinks green tea every morning",
+        "every morning Mark drinks green tea",
+    ];
+    // Six other owners hold the same words. Each is at least as close to
+    // a candidate as its duplicate, more than the neighbours of a search.
+    for n in 0..6 {
+        let theirs = MemoryScope::new(format!("agent:assistant/owner{n}"));
+        facts_in(&store, &theirs, &ours).await;
+    }
+    facts_in(&store, &scope(), &ours).await;
+    for topic in [None, Some("green tea")] {
+        let (pairs, more) = store.duplicates(&duplicates(topic)).await.unwrap();
+        assert_eq!((pairs.len(), more), (1, 0), "{topic:?}: {pairs:?}");
+        assert_eq!(pairs[0].older.text, ours[0]);
+        assert_eq!(pairs[0].newer.text, ours[1]);
+    }
+}
+
+#[tokio::test]
 async fn duplicates_of_an_empty_memory_is_empty_and_a_blank_topic_is_refused() {
     let store = store().await;
     assert_eq!(
@@ -406,6 +428,58 @@ async fn a_walk_from_a_seed_that_ended_or_went_is_none() {
 }
 
 #[tokio::test]
+async fn thread_never_shows_the_episodes_of_another_owner() {
+    let store = store().await;
+    let theirs = MemoryScope::new("agent:assistant/ruth:episodes");
+    for (n, text) in [
+        "we booked the flights for the trip to Lisbon",
+        "we booked a hotel in Lisbon for the trip",
+    ]
+    .iter()
+    .enumerate()
+    {
+        store
+            .append(
+                &theirs,
+                &EditKey::new(format!("ruth:{n}")),
+                episode(&format!("r{n}"), text),
+                50,
+            )
+            .await
+            .unwrap();
+    }
+    // The owner has no episode of the topic yet.
+    assert_eq!(
+        store.thread(&thread("flights to Lisbon")).await.unwrap(),
+        Threaded::default()
+    );
+    episodes(
+        &store,
+        &[
+            "we planned the trip to Lisbon in May",
+            "we booked the flights for the trip to Lisbon",
+        ],
+    )
+    .await;
+    let found = store.thread(&thread("flights to Lisbon")).await.unwrap();
+    assert_eq!(
+        found.seed.as_ref().map(|seed| seed.text.as_str()),
+        Some("we booked the flights for the trip to Lisbon")
+    );
+    assert!(
+        !texts(&found.inside)
+            .iter()
+            .chain(&texts(&found.edge))
+            .any(|text| *text == "we booked a hotel in Lisbon for the trip"),
+        "{found:?}"
+    );
+    assert_eq!(
+        texts(&found.inside),
+        vec!["we planned the trip to Lisbon in May"]
+    );
+}
+
+#[tokio::test]
 async fn thread_counts_the_rows_past_the_limit() {
     let store = store().await;
     episodes(
@@ -617,4 +691,55 @@ mod about {
             "{found:?}"
         );
     }
+
+    #[tokio::test]
+    async fn about_with_no_topic_lists_the_newest_first_and_says_when_more_wait() {
+        let store = store().await;
+        facts_in(
+            &store,
+            &scope(),
+            &[
+                "zerg | runs on | AletheiaDB",
+                "zerg | speaks | English",
+                "zerg | lives in | Lisbon",
+            ],
+        )
+        .await;
+        let mut one = about("zerg", None);
+        one.limit = 1;
+        let known = store.about(&one).await.unwrap();
+        let Known::Entity {
+            rows: found, more, ..
+        } = &known
+        else {
+            panic!("{known:?}");
+        };
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].hit.text, "zerg | lives in | Lisbon");
+        assert!(more);
+        let known = store.about(&about("zerg", None)).await.unwrap();
+        let Known::Entity {
+            rows: found, more, ..
+        } = &known
+        else {
+            panic!("{known:?}");
+        };
+        assert_eq!(found.len(), 3);
+        assert!(!more);
+        assert!(
+            found
+                .iter()
+                .all(|row| row.hit.score == 0.0 && row.hit.current)
+        );
+    }
+}
+
+/// The walk of the hybrid query starts again at each member of a group, so
+/// a node can come twice. Each id comes once, with its best score.
+#[cfg(feature = "entity-graph")]
+#[test]
+fn unique_keeps_each_id_once_with_its_best_score_closest_first() {
+    let found = super::about::unique(vec![(7, 0.2), (3, 0.9), (7, 0.8), (5, 0.5), (3, 0.1)]);
+    assert_eq!(found, vec![(3, 0.9), (7, 0.8), (5, 0.5)]);
+    assert_eq!(super::about::unique(Vec::new()), Vec::new());
 }

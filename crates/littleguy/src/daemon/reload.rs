@@ -509,8 +509,8 @@ impl Kit {
         Ok(tools)
     }
 
-    /// Adds `recall`, and `connect` where the build has it, when memory is
-    /// on and the AletheiaDB store is open.
+    /// Adds `recall`, and `connect` and `explore` where the build has them,
+    /// when memory is on and the AletheiaDB store is open.
     ///
     /// # Errors
     ///

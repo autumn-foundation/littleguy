@@ -64,8 +64,10 @@ outside text. So they are one family with one effect and one label.
 - `explore` is `ReadOnly` with the `untrusted_input` label, as `recall`
   is. A tick may call it. It waits behind the catalog.
 - Each call names one `view`. Each view searches what is current: an
-  ended version is never an answer. Each answer row is a `recall` row,
-  so the model reads one shape.
+  ended version is never an answer. Each answer row starts from a
+  `recall` row, so the model reads one shape. Its score takes the name of
+  what it measures, such as `closeness` or `purity`, and a view adds the
+  fields of its own question, such as `role` or `survival`.
 - Each call runs the refresh of the mirrors first, as `recall` does
   (ADR 0050). So notes, plans and skills are level with `memory.db`.
 
@@ -94,11 +96,15 @@ outside text. So they are one family with one effect and one label.
   1. The name finds its entity and its `SAME_AS` group in the facts
      scope (ADR `memory-is-an-entity-graph`). A name with no entity
      answers `no_entity`.
-  2. One hybrid query per role reads the facts that name the group as
-     subject (`SUBJECT`) or object (`OBJECT`), and one reads the
-     episodes that mention it (`MENTIONS`). Each query filters by scope
-     inside the engine. With a topic, each ranks by meaning inside the
-     engine. With no topic, the answer is newest first.
+  2. Each role reads the facts that name the group as subject
+     (`SUBJECT`) or object (`OBJECT`), or the episodes that mention it
+     (`MENTIONS`). With a topic, one hybrid query per role filters by
+     scope and ranks by meaning inside the engine. A node that waits for
+     its vector has nothing to rank by, so it shows only with no topic.
+     With no topic, each role lists the edges of the group and reads
+     their nodes newest first, at most 5 000 of them. The engine row
+     guard fails a query past its cap, and never cuts it short, so the
+     listing does not use it.
   3. Each row names its `role`: `subject`, `object` or `mentions`. A
      fact that is outside text says `"outside": true`.
 - **`duplicates`** takes an optional `topic`, a `threshold` of 0.8 to
@@ -107,7 +113,8 @@ outside text. So they are one family with one effect and one label.
   1. The candidates are the 50 current facts nearest to the topic, or
      the 50 newest current facts with no topic.
   2. Each candidate asks `find_similar_with_predicate` for its 5 nearest
-     current facts. The predicate keeps a `Fact` of the facts scope with
+     current facts, or fewer when the scope holds fewer other facts. A
+     search for more than there are would read the whole shared index. The predicate keeps a `Fact` of the facts scope with
      no `ended_ms` and leaves out the candidate. The filter runs inside
      the index, so another scope never takes a place.
   3. A pair is kept when its score reaches the threshold. Each pair
@@ -158,8 +165,8 @@ outside text. So they are one family with one effect and one label.
   default.
 - `split`: the core and the outliers of `typical` never share a row, and
   each holds at most `limit`.
-- `is_pair`: a pair of `duplicates` shows once, never a node with
-  itself, and only at or above the threshold.
+- `pair_key` and `kept`: a pair of `duplicates` shows once, never a node
+  with itself, and only at or above the threshold.
 
 The scores reach the kernel in thousandths, so the proof needs no float.
 
@@ -207,13 +214,13 @@ for, for 60 lines. Idea 6 writes, and the owner did not ask for a write.
 | Risk | Counter |
 |---|---|
 | An engine returns a node of another scope. | Each node passes `keep`. A test writes two scopes and asks each view. |
-| An ended version shows. | `keep` with `Window::Now`. A test replaces a fact and asks each view. |
+| An ended version shows. | `keep` with `Window::Now`. A test replaces a fact and asks each view. An edit can end a node while a view runs, so each view checks its rows again after the engine read. |
 | `duplicates` pairs a fact with its own older version. | The predicate keeps only current facts. A test checks it. |
-| A pair shows twice, as (a, b) and (b, a). | `is_pair`, proved. |
+| A pair shows twice, as (a, b) and (b, a). | `pair_key` and `kept`, proved. |
 | A row is both core and outlier. | `split`, proved. |
-| Horizon walks the whole store. | `depth` at most 6, the threshold at least 0.3, and the engine cap. |
+| Horizon walks the whole store. | `depth` at most 6, the threshold at least 0.3, and the engine cap. Past the cap Horizon fails, so the answer asks for a smaller depth or a higher threshold. |
 | A `NaN` in a vector panics Archetype. | Only finite vectors reach it. The plugin turns a panic into an error. |
-| A re-embed leaves two sizes of vector, and Horizon fails. | The error says the store is moving. The view answers again after the move. |
-| A hub entity has thousands of facts. | The hybrid query caps its rows at 5 000 and its time. |
+| A re-embed leaves two sizes of vector, and Horizon fails. | The move runs at open, before the store serves, and strips each vector of the old size. So a view never meets two sizes. |
+| A hub entity has thousands of facts. | With no topic, the listing reads at most 5 000 nodes per role, newest first, and says that more may wait. With a topic, the rank keeps at most 4 096 rows and the query has a time limit. |
 | Outside text bridges a thread. | The walk passes only nodes close to the seed, on edges the store writes. |
 | The half-life of a young memory is noise. | Below 20 observations the answer says `insufficient_data`. |

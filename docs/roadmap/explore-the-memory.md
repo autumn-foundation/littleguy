@@ -1,5 +1,6 @@
 ---
-status: next
+status: done
+pr: 466
 ---
 
 `explore`: read-only views of the memory through more engines of

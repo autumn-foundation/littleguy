@@ -97,46 +97,22 @@ impl AletheiaStores {
             }
             None => self.newest_facts(scopes.facts.as_str()).await?,
         };
-        if candidates.is_empty() {
+        // With no topic, a short list of candidates holds each current
+        // fact of the scope. Then a fact has no more neighbours than the
+        // others, and a search for more would read the whole shared index
+        // to find none. A topic leaves out the facts far from it, so its
+        // list says nothing of the scope.
+        let neighbours = if duplicates.topic.is_none() && candidates.len() < CANDIDATES {
+            NEIGHBOURS.min(candidates.len().saturating_sub(1))
+        } else {
+            NEIGHBOURS
+        };
+        if neighbours == 0 {
             return Ok((Vec::new(), 0));
         }
-        let scope = scopes.facts.as_str().to_owned();
         let found = self
-            .db
-            .with_engine("explore_duplicates", move |engine| {
-                let mut found = Vec::new();
-                for candidate in candidates {
-                    let id = NodeId::new(candidate).map_err(aletheiadb::Error::from)?;
-                    let vector = engine.with_node(id, |node| {
-                        node.get_property(EMBEDDING)
-                            .and_then(|value| value.as_vector())
-                            .map(<[f32]>::to_vec)
-                    });
-                    // A fact that went since the search, or waits for its
-                    // vector, has no neighbours yet.
-                    let Ok(Some(vector)) = vector else { continue };
-                    if !finite(&vector) {
-                        continue;
-                    }
-                    let near = engine.find_similar_with_predicate(
-                        EMBEDDING,
-                        &vector,
-                        NEIGHBOURS,
-                        |other| {
-                            *other != id
-                                && engine
-                                    .with_node(*other, |node| current_fact(node, &scope))
-                                    .unwrap_or(false)
-                        },
-                    )?;
-                    for (other, score) in near {
-                        found.push((candidate, other.as_u64(), score));
-                    }
-                }
-                Ok::<_, aletheiadb::Error>(found)
-            })
-            .await
-            .map_err(|e| agent(&e))?;
+            .neighbours(candidates, scopes.facts.as_str(), neighbours)
+            .await?;
         let threshold = permille(duplicates.threshold);
         let mut pairs: BTreeMap<(u64, u64), f32> = BTreeMap::new();
         for (a, b, score) in found {
@@ -181,6 +157,52 @@ impl AletheiaStores {
         let more = shown.len().saturating_sub(duplicates.limit);
         shown.truncate(duplicates.limit);
         Ok((shown, more))
+    }
+
+    /// Each candidate with its `neighbours` nearest current facts of
+    /// `scope`, and the score of each.
+    async fn neighbours(
+        &self,
+        candidates: Vec<u64>,
+        scope: &str,
+        neighbours: usize,
+    ) -> Result<Vec<(u64, u64, f32)>, AgentError> {
+        let scope = scope.to_owned();
+        self.db
+            .with_engine("explore_duplicates", move |engine| {
+                let mut found = Vec::new();
+                for candidate in candidates {
+                    let id = NodeId::new(candidate).map_err(aletheiadb::Error::from)?;
+                    let vector = engine.with_node(id, |node| {
+                        node.get_property(EMBEDDING)
+                            .and_then(|value| value.as_vector())
+                            .map(<[f32]>::to_vec)
+                    });
+                    // A fact that went since the search, or waits for its
+                    // vector, has no neighbours yet.
+                    let Ok(Some(vector)) = vector else { continue };
+                    if !finite(&vector) {
+                        continue;
+                    }
+                    let near = engine.find_similar_with_predicate(
+                        EMBEDDING,
+                        &vector,
+                        neighbours,
+                        |other| {
+                            *other != id
+                                && engine
+                                    .with_node(*other, |node| current_fact(node, &scope))
+                                    .unwrap_or(false)
+                        },
+                    )?;
+                    for (other, score) in near {
+                        found.push((candidate, other.as_u64(), score));
+                    }
+                }
+                Ok::<_, aletheiadb::Error>(found)
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// The ids of the newest current facts of `scope`, at most

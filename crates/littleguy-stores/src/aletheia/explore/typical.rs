@@ -103,7 +103,23 @@ impl AletheiaStores {
                 if ready.is_empty() {
                     return Ok(Vec::new());
                 }
-                let shape = Archetype::new(engine).analyze(&ready, EMBEDDING)?;
+                let shape = match Archetype::new(engine).analyze(&ready, EMBEDDING) {
+                    Ok(shape) => shape,
+                    Err(error) => {
+                        // Archetype reads the nodes again. A clear that
+                        // retracted each one since the check above leaves
+                        // no pool, which is no error.
+                        let left = ready.iter().any(|node| {
+                            engine
+                                .with_node(*node, |node| node.get_property(EMBEDDING).is_some())
+                                .unwrap_or(false)
+                        });
+                        if left {
+                            return Err(error);
+                        }
+                        return Ok(Vec::new());
+                    }
+                };
                 Ok::<_, aletheiadb::Error>(
                     shape
                         .nodes

@@ -2,33 +2,36 @@
 //! of AletheiaDB.
 //!
 //! The name finds its entity and its `SAME_AS` group in the facts scope
-//! (ADR `memory-is-an-entity-graph`). One hybrid query for each role reads
-//! the nodes that point at the group: the facts that name it as subject
-//! (`SUBJECT`) or as object (`OBJECT`), and the episodes that mention it
-//! (`MENTIONS`). Each query filters by scope inside the engine. With a
-//! topic, each query ranks by meaning inside the engine too, and asks for
-//! more when ended facts take places. With no topic, the newest come
-//! first.
+//! (ADR `memory-is-an-entity-graph`). Each role reads the nodes that point
+//! at the group: the facts that name it as subject (`SUBJECT`) or as
+//! object (`OBJECT`), and the episodes that mention it (`MENTIONS`). With a
+//! topic, one hybrid query for each role filters by scope and ranks by
+//! meaning inside the engine, and asks for more when ended facts take
+//! places. With no topic, each role lists the edges of the group and reads
+//! their nodes newest first, up to a cap.
 //!
 //! A fact of outside text names its entity through an edge marked
 //! `outside`. Its row says so.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb;
 use autumn_plugin_aletheiadb::aletheiadb::core::id::NodeId;
 use autumn_plugin_aletheiadb::aletheiadb::query::Predicate;
-use autumn_plugin_aletheiadb::{AletheiaDbError, ReadTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, ErrorKind as DbErrorKind, ReadTx};
+use littleguy_core::recall_window::Window;
 
 use super::super::entities::{lookup, outside_of};
 use super::super::graph::{MENTIONS, OBJECT, SUBJECT, text};
-use super::super::recall::MAX_SEARCH;
+use super::super::recall::{MAX_SEARCH, keep};
 use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, words};
 
-/// The most rows that one query of the engine may read, so a hub entity
-/// stays cheap.
+/// The most nodes that a listing with no topic reads for one role, so a
+/// hub entity stays cheap. Past it, the answer says that there may be
+/// more.
 pub const MAX_QUERY_ROWS: usize = 5_000;
 
 /// How long one query of the engine may run.
@@ -116,7 +119,10 @@ impl AletheiaStores {
     /// # Errors
     ///
     /// Returns a `Tool` error for a name or a topic with no words. Returns
-    /// an error when the embedder fails or the store cannot read.
+    /// an error when the embedder fails or the store cannot read. With a
+    /// topic, returns an error when a node of the entity holds a vector of
+    /// another size, as during a move to new embeddings. A node that waits
+    /// for its vector shows only with no topic.
     pub async fn about(&self, about: &About) -> Result<Known, AgentError> {
         let entity = words(&about.entity, "entity")?;
         let topic = about
@@ -166,7 +172,7 @@ impl AletheiaStores {
                     .then_with(|| b.1.hit.at_ms.cmp(&a.1.hit.at_ms))
             });
         } else {
-            rows.sort_by_key(|row| std::cmp::Reverse(row.1.hit.at_ms));
+            rows.sort_by_key(|row| Reverse(row.1.hit.at_ms));
         }
         more |= rows.len() > limit;
         rows.truncate(limit);
@@ -177,8 +183,9 @@ impl AletheiaStores {
         })
     }
 
-    /// The current rows of `role` for the group `members`, at most `limit`
-    /// when `vector` ranks them, and whether the engine held more.
+    /// The current rows of `role` for the group `members`, and whether the
+    /// store may hold more. With `vector`, the closest come first. With no
+    /// vector, the newest come first.
     async fn role(
         &self,
         scopes: &Recall,
@@ -187,33 +194,48 @@ impl AletheiaStores {
         vector: Option<&[f32]>,
         limit: usize,
     ) -> Result<(Vec<(u64, AboutRow)>, bool), AgentError> {
+        match vector {
+            Some(vector) => self.ranked(scopes, members, role, vector, limit).await,
+            None => self.newest(scopes, members, role, limit).await,
+        }
+    }
+
+    /// The current rows of `role` closest to `vector`, through the hybrid
+    /// query. It asks for more when ended versions take places, up to
+    /// [`MAX_SEARCH`]. A node that waits for its vector is no row here,
+    /// since the engine has nothing to rank it by.
+    async fn ranked(
+        &self,
+        scopes: &Recall,
+        members: &[u64],
+        role: Role,
+        vector: &[f32],
+        limit: usize,
+    ) -> Result<(Vec<(u64, AboutRow)>, bool), AgentError> {
         let kind = role.kind();
         let scope = match kind {
             RecallKind::Episode => scopes.episodes.as_str(),
             _ => scopes.facts.as_str(),
-        }
-        .to_owned();
-        let mut want = limit * 4 + 16;
+        };
+        let mut want = (limit * 4 + 16).min(MAX_SEARCH);
         loop {
             let found = self
-                .query(members, role, &scope, vector.map(<[f32]>::to_vec), want)
+                .query(members, role, scope, vector.to_vec(), want)
                 .await?;
-            // With no rank, the query reads every row at once.
-            let exhausted = vector.is_none() || found.len() < want;
+            let exhausted = found.len() < want;
+            // The walk starts again at each member of the group, so a node
+            // that names two members comes once for each.
+            let found = unique(found);
             let kept = self.current(&found, scopes, &[kind]).await?;
-            if kept.len() >= limit || exhausted || want >= MAX_SEARCH {
+            if kept.len() > limit || exhausted || want >= MAX_SEARCH {
+                // Past the last search, more current rows can wait.
                 let more = kept.len() > limit || !exhausted;
                 let ids: Vec<u64> = kept.iter().map(|(id, _, _)| *id).collect();
                 let outside = self.outside(&ids, members, role).await?;
                 let rows = kept
                     .into_iter()
                     .zip(outside)
-                    .map(|((id, _, mut hit), outside)| {
-                        if vector.is_none() {
-                            hit.score = 0.0;
-                        }
-                        (id, AboutRow { hit, role, outside })
-                    })
+                    .map(|((id, _, hit), outside)| (id, AboutRow { hit, role, outside }))
                     .collect();
                 return Ok((rows, more));
             }
@@ -221,15 +243,67 @@ impl AletheiaStores {
         }
     }
 
+    /// The newest current rows of `role`, at most one past `limit`. The
+    /// edges of the group are cheap to list, so this reads them all. It
+    /// reads at most [`MAX_QUERY_ROWS`] of their nodes, so a hub entity
+    /// stays cheap.
+    async fn newest(
+        &self,
+        scopes: &Recall,
+        members: &[u64],
+        role: Role,
+        limit: usize,
+    ) -> Result<(Vec<(u64, AboutRow)>, bool), AgentError> {
+        let kinds = [role.kind()];
+        let (scopes, members) = (scopes.clone(), members.to_vec());
+        self.db
+            .read(move |tx: &ReadTx<'_>| {
+                let mut edges = Vec::new();
+                for member in &members {
+                    match tx.incoming(*member, Some(role.edge())) {
+                        Ok(found) => edges.extend(found),
+                        // A clear can retract a member after the lookup.
+                        Err(error) if error.kind() == DbErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Each write takes a larger id, so the largest source is the
+                // newest node.
+                edges.sort_by_key(|edge| Reverse(edge.source));
+                let mut rows = Vec::new();
+                let mut more = false;
+                for (read, group) in edges.chunk_by(|a, b| a.source == b.source).enumerate() {
+                    if rows.len() > limit || read == MAX_QUERY_ROWS {
+                        more = true;
+                        break;
+                    }
+                    let source = group[0].source;
+                    let node = match tx.get_node(source) {
+                        Ok(node) => node,
+                        Err(error) if error.kind() == DbErrorKind::NotFound => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(hit) = keep(&node, 0.0, Window::Now, &scopes, &kinds) {
+                        // An episode mentions only clean entities.
+                        let outside = role != Role::Mentions && group.iter().all(outside_of);
+                        rows.push((source, AboutRow { hit, role, outside }));
+                    }
+                }
+                more |= rows.len() > limit;
+                Ok::<_, AletheiaDbError>((rows, more))
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
     /// The nodes of `scope` with an edge of `role` to a member of the
-    /// group, with their scores: the closest `want` to `vector`, or each
-    /// one with a score of 0 when there is no vector.
+    /// group, with their scores: the closest `want` to `vector`.
     async fn query(
         &self,
         members: &[u64],
         role: Role,
         scope: &str,
-        vector: Option<Vec<f32>>,
+        vector: Vec<f32>,
         want: usize,
     ) -> Result<Vec<(u64, f32)>, AgentError> {
         let members = members.to_vec();
@@ -240,35 +314,24 @@ impl AletheiaStores {
                     .into_iter()
                     .map(|id| NodeId::new(id).map_err(aletheiadb::Error::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                let near = engine
+                // The rank keeps at most `want` rows, so the query answers
+                // no more. The timeout bounds the nodes that it reads.
+                let query = engine
                     .query()
                     .start_from(start)
                     .traverse_in(role.edge())
-                    .filter(Predicate::eq("scope", scope.as_str()));
-                let found = match vector {
-                    Some(vector) => engine
-                        .execute_query(
-                            near.rank_by_similarity(&vector, want.max(1))
-                                .with_max_rows(MAX_QUERY_ROWS)
-                                .with_timeout(QUERY_TIME)
-                                .build(),
-                        )?
+                    .filter(Predicate::eq("scope", scope.as_str()))
+                    .rank_by_similarity(&vector, want.max(1))
+                    .with_timeout(QUERY_TIME)
+                    .build();
+                Ok::<_, aletheiadb::Error>(
+                    engine
+                        .execute_query(query)?
                         .collect_nodes_with_scores()?
                         .into_iter()
                         .map(|(node, score)| (node.id.as_u64(), score))
                         .collect(),
-                    None => engine
-                        .execute_query(
-                            near.with_max_rows(MAX_QUERY_ROWS)
-                                .with_timeout(QUERY_TIME)
-                                .build(),
-                        )?
-                        .collect_nodes()?
-                        .into_iter()
-                        .map(|node| (node.id.as_u64(), 0.0))
-                        .collect(),
-                };
-                Ok::<_, aletheiadb::Error>(found)
+                )
             })
             .await
             .map_err(|e| agent(&e))
@@ -303,4 +366,17 @@ impl AletheiaStores {
             .await
             .map_err(|e| agent(&e))
     }
+}
+
+/// Each id of `found` once, with its best score, in the order of the best
+/// score.
+pub(super) fn unique(found: Vec<(u64, f32)>) -> Vec<(u64, f32)> {
+    let mut best: BTreeMap<u64, f32> = BTreeMap::new();
+    for (id, score) in found {
+        let at = best.entry(id).or_insert(score);
+        *at = at.max(score);
+    }
+    let mut found: Vec<(u64, f32)> = best.into_iter().collect();
+    found.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found
 }

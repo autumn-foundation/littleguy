@@ -20,13 +20,13 @@ use autumn_plugin_aletheiadb::aletheiadb::core::vector::ops::cosine_similarity;
 use autumn_plugin_aletheiadb::aletheiadb::semantic_search::horizon::HorizonEngine;
 
 use super::super::graph::EMBEDDING;
-use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, finite, words};
+use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, finite, refuse, words};
 
 /// The fewest hops of a walk.
 pub const MIN_DEPTH: u64 = 1;
 
-/// The most hops of a walk. Horizon also stops at its own cap of visited
-/// nodes.
+/// The most hops of a walk. Horizon also refuses a walk that visits more
+/// than its own cap of nodes, and the call then asks for a narrower one.
 pub const MAX_DEPTH: u64 = 6;
 
 /// The hops of a walk when the call names none.
@@ -80,6 +80,17 @@ pub struct Threaded {
     pub more_edge: usize,
 }
 
+/// What one walk of Horizon gives.
+enum Walk {
+    /// The nodes that the walk reached: each id, its closeness to the seed,
+    /// and whether it is inside the threshold.
+    Reached(Vec<(u64, f32, bool)>),
+    /// A clear retracted the seed before the walk.
+    Gone,
+    /// The walk visited more nodes than Horizon allows.
+    TooFar,
+}
+
 impl AletheiaStores {
     /// The thread of the topic of `thread`: its seed, the current nodes
     /// that the walk reached inside the threshold, and the ones at its
@@ -87,7 +98,8 @@ impl AletheiaStores {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an empty topic. Returns an error when the
+    /// Returns a `Tool` error for an empty topic, and for a walk that
+    /// visits more nodes than Horizon allows. Returns an error when the
     /// embedder fails, the store cannot read, or two nodes on the walk have
     /// vectors of two sizes, as during a move to new embeddings.
     pub async fn thread(&self, thread: &Thread) -> Result<Threaded, AgentError> {
@@ -122,55 +134,17 @@ impl AletheiaStores {
     ) -> Result<Option<Threaded>, AgentError> {
         let scopes = &thread.scopes;
         let (depth, threshold) = (thread.depth, thread.threshold);
-        let reached = self
-            .db
-            .with_engine("explore_thread", move |engine| {
-                let seed = NodeId::new(seed_id).map_err(aletheiadb::Error::from)?;
-                let origin = match engine.with_node(seed, |node| {
-                    node.get_property(EMBEDDING)
-                        .and_then(|value| value.as_vector())
-                        .map(<[f32]>::to_vec)
-                }) {
-                    Ok(Some(origin)) => origin,
-                    // The seed waits for its vector, so the walk has no
-                    // closeness to measure.
-                    Ok(None) => return Ok(Some(Vec::new())),
-                    // A clear retracted the seed after `nearest` found it.
-                    Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                let found =
-                    HorizonEngine::new(engine).map_horizon(seed, EMBEDDING, threshold, depth)?;
-                let mut reached = Vec::new();
-                let sides = [(found.interior, true), (found.horizon, false)];
-                for (ids, inside) in sides {
-                    for id in ids {
-                        if id == seed {
-                            continue;
-                        }
-                        let vector = engine.with_node(id, |node| {
-                            node.get_property(EMBEDDING)
-                                .and_then(|value| value.as_vector())
-                                .map(<[f32]>::to_vec)
-                        });
-                        // A node that went since the walk, or has no
-                        // finite vector, is no row.
-                        let Ok(Some(vector)) = vector else { continue };
-                        if !finite(&vector) {
-                            continue;
-                        }
-                        let score = cosine_similarity(&origin, &vector)?;
-                        reached.push((id.as_u64(), score, inside));
-                    }
-                }
-                Ok::<_, aletheiadb::Error>(Some(reached))
-            })
-            .await
-            .map_err(|e| agent(&e))?;
-        let Some(reached) = reached else {
-            return Ok(None);
+        let reached = self.horizon(seed_id, depth, threshold).await?;
+        let reached = match reached {
+            Walk::Reached(reached) => reached,
+            Walk::Gone => return Ok(None),
+            Walk::TooFar => {
+                return Err(refuse(format!(
+                    "the thread of this topic reaches too much of the memory at depth \
+                     {depth} and threshold {threshold:.2}: ask again with a smaller \
+                     depth or a higher threshold"
+                )));
+            }
         };
         // An edit ends a fact but keeps its node and its vector, so the
         // seed passes `keep` again with the nodes that the walk reached.
@@ -213,5 +187,73 @@ impl AletheiaStores {
             more_inside,
             more_edge,
         }))
+    }
+
+    /// The walk of Horizon from `seed_id`, with the closeness of each node
+    /// that it reached to the seed.
+    async fn horizon(
+        &self,
+        seed_id: u64,
+        depth: usize,
+        threshold: f32,
+    ) -> Result<Walk, AgentError> {
+        self.db
+            .with_engine("explore_thread", move |engine| {
+                let seed = NodeId::new(seed_id).map_err(aletheiadb::Error::from)?;
+                let origin = match engine.with_node(seed, |node| {
+                    node.get_property(EMBEDDING)
+                        .and_then(|value| value.as_vector())
+                        .map(<[f32]>::to_vec)
+                }) {
+                    Ok(Some(origin)) => origin,
+                    // The seed waits for its vector, so the walk has no
+                    // closeness to measure.
+                    Ok(None) => return Ok(Walk::Reached(Vec::new())),
+                    // A clear retracted the seed after `nearest` found it.
+                    Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => {
+                        return Ok(Walk::Gone);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let found = match HorizonEngine::new(engine)
+                    .map_horizon(seed, EMBEDDING, threshold, depth)
+                {
+                    Ok(found) => found,
+                    Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => {
+                        return Ok(Walk::Gone);
+                    }
+                    // Horizon fails past its cap of visited nodes. It
+                    // never cuts the walk short.
+                    Err(aletheiadb::Error::Storage(StorageError::CapacityExceeded { .. })) => {
+                        return Ok(Walk::TooFar);
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut reached = Vec::new();
+                let sides = [(found.interior, true), (found.horizon, false)];
+                for (ids, inside) in sides {
+                    for id in ids {
+                        if id == seed {
+                            continue;
+                        }
+                        let vector = engine.with_node(id, |node| {
+                            node.get_property(EMBEDDING)
+                                .and_then(|value| value.as_vector())
+                                .map(<[f32]>::to_vec)
+                        });
+                        // A node that went since the walk, or has no
+                        // finite vector, is no row.
+                        let Ok(Some(vector)) = vector else { continue };
+                        if !finite(&vector) {
+                            continue;
+                        }
+                        let score = cosine_similarity(&origin, &vector)?;
+                        reached.push((id.as_u64(), score, inside));
+                    }
+                }
+                Ok::<_, aletheiadb::Error>(Walk::Reached(reached))
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 }

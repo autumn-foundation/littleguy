@@ -825,3 +825,136 @@ mod paths {
         assert_eq!(found.paths[0].found, Found::NoPath);
     }
 }
+
+/// A clear can retract an entity between the read of the mentions and the
+/// write of their edges. The write skips that entity and does not fail.
+#[tokio::test]
+async fn the_mention_pass_skips_an_entity_that_a_clear_retracted() {
+    let store = store().await;
+    facts(&store, &["zerg | depends on | littleguy"]).await;
+    append(&store, "e1", "We upgraded littleguy on the fleet.").await;
+    let episode = episode_node(&store, "e1").await;
+    // The pass reads the matches with no lock.
+    let (found, _) = store
+        .db
+        .read(move |tx| {
+            super::entities::mentions_of(tx, &[episode], super::entities::ByScope::new())
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    // A clear of the memory runs before the pass takes the write lock.
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert!(entity(&store, "littleguy").await.is_none());
+    store
+        .db
+        .write(move |tx| super::entities::link_found(tx, found))
+        .await
+        .unwrap();
+    assert_eq!(out(&store, episode, MENTIONS).await, Vec::new());
+}
+
+/// A hit of the recall with `text`, `score` and the graph seed `seed`.
+fn hit(text: &str, score: f32, seed: Option<&str>) -> (u64, Recalled) {
+    let via = seed.map(|seed| Via {
+        entity: String::from("littleguy"),
+        seed: seed.to_owned(),
+        outside: false,
+    });
+    let recalled = Recalled {
+        kind: RecallKind::Fact,
+        text: text.to_owned(),
+        block: None,
+        name: None,
+        score,
+        at_ms: 0,
+        current: true,
+        undated: false,
+        grounding: None,
+        via,
+    };
+    (0, recalled)
+}
+
+/// The texts of `hits` with the seed of each graph hit.
+fn placed(hits: &[(u64, Recalled)]) -> Vec<(String, Option<String>)> {
+    hits.iter()
+        .map(|(_, hit)| {
+            (
+                hit.text.clone(),
+                hit.via.as_ref().map(|via| via.seed.clone()),
+            )
+        })
+        .collect()
+}
+
+/// A hit of the graph cites its seed, so the seed stays in the reply. The
+/// recall floor drops a graph hit whose seed is not there.
+#[test]
+fn a_graph_hit_never_pushes_out_its_own_seed() {
+    let shown = || {
+        vec![
+            hit("A", 0.9, None),
+            hit("B", 0.8, None),
+            hit("C", 0.7, None),
+        ]
+    };
+    // The only graph hit comes from the last seed: the seed keeps its place.
+    let alone = super::entities::place(shown(), vec![hit("D", 0.5, Some("C"))], 3);
+    assert_eq!(
+        placed(&alone),
+        vec![
+            (String::from("A"), None),
+            (String::from("B"), None),
+            (String::from("C"), None)
+        ]
+    );
+    // A weaker graph hit whose seed stays takes the place.
+    let graph = vec![hit("D", 0.5, Some("C")), hit("E", 0.4, Some("A"))];
+    let mixed = super::entities::place(shown(), graph, 3);
+    assert_eq!(
+        placed(&mixed),
+        vec![
+            (String::from("A"), None),
+            (String::from("B"), None),
+            (String::from("E"), Some(String::from("A")))
+        ]
+    );
+}
+
+proptest::proptest! {
+    /// For any hits, the reply keeps the best vector hit and the seed of each
+    /// graph hit, and the graph takes at most a third of the places.
+    #[test]
+    fn the_places_keep_each_seed(
+        vectors in 0_u8..10,
+        seeds in proptest::collection::vec(0_u8..12, 0..10),
+        limit in 0_usize..12,
+    ) {
+        let shown: Vec<(u64, Recalled)> = (0..vectors)
+            .map(|n| hit(&format!("v{n}"), 1.0 / (1.0 + f32::from(n)), None))
+            .collect();
+        let graph: Vec<(u64, Recalled)> = seeds
+            .iter()
+            .zip(0_u8..)
+            .map(|(seed, n)| hit(&format!("g{n}"), 0.4 / (1.0 + f32::from(n)), Some(&format!("v{seed}"))))
+            .collect();
+        let placed = super::entities::place(shown, graph, limit);
+        proptest::prop_assert!(placed.len() <= limit);
+        let texts: Vec<&str> = placed
+            .iter()
+            .filter(|(_, hit)| hit.via.is_none())
+            .map(|(_, hit)| hit.text.as_str())
+            .collect();
+        if vectors > 0 && limit > 0 {
+            proptest::prop_assert!(texts.contains(&"v0"));
+        }
+        let graph_hits = placed.iter().filter(|(_, hit)| hit.via.is_some()).count();
+        proptest::prop_assert!(graph_hits <= limit.div_ceil(3));
+        for (_, hit) in &placed {
+            if let Some(via) = &hit.via {
+                proptest::prop_assert!(texts.contains(&via.seed.as_str()));
+            }
+        }
+    }
+}

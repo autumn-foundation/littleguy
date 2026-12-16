@@ -513,6 +513,7 @@ impl AletheiaStores {
         let embedded_ms = store.check_meta().await?;
         #[cfg(feature = "entity-graph")]
         entities::index(&store.db).await?;
+        store.mark_mentions(cfg!(feature = "entity-graph")).await?;
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
@@ -524,6 +525,17 @@ impl AletheiaStores {
             );
         }
         Ok(store)
+    }
+
+    /// Records whether this build links the mentions of new episodes. A
+    /// build without the entity graph writes episodes with no mention. So it
+    /// sets the mention marker to 0, and the next build with the graph links
+    /// those episodes.
+    async fn mark_mentions(&self, links: bool) -> Result<(), AletheiaDbError> {
+        if !links {
+            self.db.write(|tx| set_marker(tx, 0)).await?;
+        }
+        Ok(())
     }
 
     /// The earliest time that a recall reads the temporal vector index for,
@@ -927,6 +939,25 @@ impl AletheiaStores {
 /// The blocks that `scope` stores, as JSON, or `None` for a new scope.
 fn stored_blocks(tx: &impl Reads, scope: &str) -> Result<Option<String>, AletheiaDbError> {
     Ok(find_one(tx, SCOPE, "scope", scope)?.and_then(|node| text(&node, "blocks")))
+}
+
+/// Records the mention layout `version` in the `Meta` node (ADR
+/// `memory-is-an-entity-graph`). It writes nothing when the node records
+/// `version` already, or when there is no node.
+fn set_marker(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
+    if let Some(meta) = find_one(tx, META, "kind", META)?
+        && int(&meta, graph::ENTITIES) != version
+    {
+        put_version(
+            tx,
+            META,
+            "",
+            Some(&meta),
+            vec![(graph::ENTITIES, Value::from(version))],
+            now()?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Writes a new version of a node that changes often: the fields of `old`
@@ -1669,7 +1700,7 @@ impl AletheiaStores {
                 // The import writes no entity, so its episodes mention none.
                 // The next background pass links them.
                 #[cfg(feature = "entity-graph")]
-                entities::set_marker(tx, 0)?;
+                set_marker(tx, 0)?;
                 for (scope, key, encoded) in &clears {
                     tx.create_node(
                         CLEAR,

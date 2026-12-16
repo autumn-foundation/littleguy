@@ -87,7 +87,6 @@ pub const EDGES: &str = "edges";
 
 /// The property of the `Meta` node that records that the episodes of the
 /// directory link their mentions.
-#[cfg(feature = "entity-graph")]
 pub const ENTITIES: &str = "entities";
 
 /// The property that carries the embedding of a fact, an episode or a

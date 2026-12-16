@@ -154,11 +154,17 @@ The research behind this ADR:
   It reads each fact at each open: the engine gives no sure order of node
   ids, so a mark of the last fact read could skip one.
 - The mention step of the pass reads the texts with no lock. Only the
-  writes of its edges, 256 episodes at a time, hold the write lock.
+  writes of its edges, 256 episodes at a time, hold the write lock. A
+  clear can retract an episode or an entity between the read and the
+  write. The write skips it. When it skips an entity, the next chunk
+  reads the entities again.
 - Once, the pass then links the mentions of each episode, and records
   `entities = 1` on the `Meta` node. A new directory records it at once.
   The pass also completes an episode that a fact linked in part. It adds
   no second edge to one entity.
+- A build without the feature writes episodes with no mention. So its
+  open sets `entities = 0`, and the next build with the feature links
+  them.
 - An import from `memory.db` writes no entity, and it sets
   `entities = 0`. The pass links the facts and the mentions after it, so
   an import stays below the operation cap.
@@ -200,7 +206,8 @@ The research behind this ADR:
    recall.
 5. Graph hits take at most a third of the limit, rounded up, and never
    the place of the best vector hit. The vector hits keep the rest. A
-   node that the vector search found keeps its vector score.
+   graph hit cites its seed, so it takes a place only when its seed keeps
+   one. A node that the vector search found keeps its vector score.
 6. The `recall_floor` keeps a graph hit when its seed passes the floor:
    its score measures a link, not likeness. A seed under the floor gives
    no hit. The gate still asks if a hit fits.

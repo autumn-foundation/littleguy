@@ -35,7 +35,7 @@ use super::graph::{
     find_one, flag, int, join, props, text,
 };
 use super::recall::{Recall, RecallKind, Recalled, Via, keep};
-use super::{AletheiaStores, agent, now, now_ms, put_version};
+use super::{AletheiaStores, agent, now, now_ms};
 
 /// The mention layout that this build writes. A directory that records an
 /// older one gets the mentions of its episodes at the next pass.
@@ -340,24 +340,6 @@ pub(super) fn mention_new(
     add_mentions(tx, episode, found, &mut state.made)
 }
 
-/// Records the mention layout `version` in the `Meta` node. It writes
-/// nothing when the node records `version` already.
-pub fn set_marker(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
-    if let Some(meta) = find_one(tx, META, "kind", META)?
-        && int(&meta, ENTITIES) != version
-    {
-        put_version(
-            tx,
-            META,
-            "",
-            Some(&meta),
-            vec![(ENTITIES, Value::from(version))],
-            now()?,
-        )?;
-    }
-    Ok(())
-}
-
 /// The facts of `ids` that name entities and have no `SUBJECT` edge.
 pub(super) fn unlinked(
     tx: &ReadTx<'_>,
@@ -616,17 +598,41 @@ fn reach(
     Ok(hits)
 }
 
+/// Links each episode of `found` to the entities that it names. The read
+/// of `found` holds no lock, so a clear can retract an episode or an entity
+/// before this write. The write skips each of them. Returns whether it
+/// skipped an entity.
+pub(super) fn link_found(tx: &mut WriteTx<'_>, found: Named) -> Result<bool, AletheiaDbError> {
+    let mut made = Made::default();
+    let mut skipped = false;
+    for (id, names) in found {
+        if still_there(tx, id)?.is_none() {
+            continue;
+        }
+        let mut live = Vec::with_capacity(names.len());
+        for (entity, specific) in names {
+            if still_there(tx, entity)?.is_some() {
+                live.push((entity, specific));
+            } else {
+                skipped = true;
+            }
+        }
+        add_mentions(tx, id, live, &mut made)?;
+    }
+    Ok(skipped)
+}
+
 /// The entities of each memory, by its scope.
-type ByScope = HashMap<String, Arc<Vec<(u64, Needle)>>>;
+pub(super) type ByScope = HashMap<String, Arc<Vec<(u64, Needle)>>>;
 
 /// The entities that each episode names: the episode id, then each entity
 /// id with `true` when its name is specific.
-type Named = Vec<(u64, Vec<(u64, bool)>)>;
+pub(super) type Named = Vec<(u64, Vec<(u64, bool)>)>;
 
 /// The entities that each episode of `ids` names. `known` holds the
 /// entities of each memory that an earlier chunk read; the answer gives it
 /// back with the scopes of this chunk.
-fn mentions_of(
+pub(super) fn mentions_of(
     tx: &ReadTx<'_>,
     ids: &[u64],
     mut known: ByScope,
@@ -732,22 +738,20 @@ impl AletheiaStores {
                 .map_err(|e| agent(&e))?;
             by_scope = known;
             let _writer = self.writer.lock().await;
-            self.db
-                .write(move |tx| {
-                    let mut made = Made::default();
-                    for (id, names) in found {
-                        if still_there(tx, id)?.is_some() {
-                            add_mentions(tx, id, names, &mut made)?;
-                        }
-                    }
-                    Ok(())
-                })
+            let skipped = self
+                .db
+                .write(move |tx| link_found(tx, found))
                 .await
                 .map_err(|e| agent(&e))?;
+            // A clear retracted an entity. The next chunk reads the entities
+            // again.
+            if skipped {
+                by_scope.clear();
+            }
         }
         let _writer = self.writer.lock().await;
         self.db
-            .write(|tx| set_marker(tx, ENTITIES_VERSION))
+            .write(|tx| super::set_marker(tx, ENTITIES_VERSION))
             .await
             .map_err(|e| agent(&e))?;
         Ok(linked)
@@ -868,7 +872,7 @@ impl AletheiaStores {
         kinds: &[RecallKind],
         limit: usize,
     ) -> Result<Vec<(u64, Recalled)>, AgentError> {
-        let mut shown: Vec<(u64, Recalled)> = hits.into_iter().take(limit).collect();
+        let shown: Vec<(u64, Recalled)> = hits.into_iter().take(limit).collect();
         let seeds: Vec<Seed> = shown
             .iter()
             .filter(|(_, hit)| hit.kind == RecallKind::Fact)
@@ -880,17 +884,53 @@ impl AletheiaStores {
         }
         let known: HashSet<u64> = shown.iter().map(|(id, _)| *id).collect();
         let (recall, kinds) = (recall.clone(), kinds.to_vec());
-        let mut graph = self
+        let graph = self
             .db
             .read(move |tx| reach(tx, &seeds, &known, &recall, &kinds))
             .await
             .map_err(|e| agent(&e))?;
-        // The graph takes at most a third of the places, and never the
-        // place of the best vector hit.
-        graph.truncate(limit.div_ceil(3).min(limit.saturating_sub(1)));
-        shown.truncate(limit.saturating_sub(graph.len()));
-        shown.extend(graph);
-        shown.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
-        Ok(shown)
+        Ok(place(shown, graph, limit))
     }
+}
+
+/// The hits of a recall: the vector hits `shown`, best first, with hits of
+/// the entity graph `graph`, best first, in place of the last ones. The
+/// graph takes at most a third of the `limit` places, and never the place
+/// of the best vector hit. A graph hit cites its seed, so it takes a place
+/// only when its seed keeps one. The most graph hits that fit take the
+/// places.
+pub(super) fn place(
+    mut shown: Vec<(u64, Recalled)>,
+    graph: Vec<(u64, Recalled)>,
+    limit: usize,
+) -> Vec<(u64, Recalled)> {
+    shown.truncate(limit);
+    let mut room = limit.div_ceil(3).min(limit.saturating_sub(1));
+    let fits = loop {
+        let kept: HashSet<&str> = shown
+            .iter()
+            .take(limit.saturating_sub(room))
+            .map(|(_, hit)| hit.text.as_str())
+            .collect();
+        let fits: Vec<usize> = graph
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, hit))| {
+                hit.via
+                    .as_ref()
+                    .is_some_and(|via| kept.contains(via.seed.as_str()))
+            })
+            .map(|(at, _)| at)
+            .take(room)
+            .collect();
+        if fits.len() == room {
+            break fits;
+        }
+        room -= 1;
+    };
+    shown.truncate(limit.saturating_sub(fits.len()));
+    let mut graph: Vec<Option<(u64, Recalled)>> = graph.into_iter().map(Some).collect();
+    shown.extend(fits.iter().filter_map(|&at| graph[at].take()));
+    shown.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
+    shown
 }

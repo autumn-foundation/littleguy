@@ -1753,6 +1753,20 @@ impl Daemon {
         async move { Ok(query.await?) }
     }
 
+    /// The committed state of the assistant run `id`, which an op reads
+    /// before it is sent and after its drive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    async fn op_state(&mut self, id: &AgentId) -> Result<Option<autumn_harvest_agent::AgentState>> {
+        Ok(sqlite::state(&self.rt, id).await?)
+    }
+
     /// Drives the op of a message or a decision on the assistant run `id`.
     ///
     /// The owner can stop the op in an editor while it runs. Its later
@@ -2270,7 +2284,7 @@ impl Daemon {
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
-        let before = sqlite::state(&self.rt, &id).await?;
+        let before = self.op_state(&id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
         if let Some(state) = &before {
@@ -2343,7 +2357,7 @@ impl Daemon {
             }
             return Ok(Response::Waiting { approval });
         }
-        let state = sqlite::state(&self.rt, &id).await?;
+        let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
         self.record_loads(&routed, state.as_ref(), &inbound.text);
         // The proposals of this op get their marks before any answer.

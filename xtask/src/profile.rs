@@ -399,11 +399,13 @@ const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
 /// The function of one op, which is one message, in a callgrind summary.
 const OP_FN: &str = "<lg::daemon::Daemon>::handle::{closure#0} ";
 
-/// The memory work of one op, each with its label. The read of the stored
+/// The work of one op, each with its label: the two reads of the
+/// committed state, and the memory work. The read of the stored
 /// log runs on a blocking thread, so it is not inside the append. The
 /// append is async, and callgrind counts each poll as a call, so the
 /// summary divides its cost by the ops.
-const PER_OP: [(&str, &str); 2] = [
+const PER_OP: [(&str, &str); 3] = [
+    ("state read", "<lg::daemon::Daemon>::op_state::{closure#0} "),
     (
         "episode append",
         "<littleguy_stores::aletheia::AletheiaStores as autumn_harvest_agent::episode::EpisodeStore>::append::{closure#0} ",

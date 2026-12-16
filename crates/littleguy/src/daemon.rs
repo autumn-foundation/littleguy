@@ -1345,6 +1345,18 @@ impl std::fmt::Debug for Daemon {
     }
 }
 
+/// The readers of the runtime database close before the runtime. A
+/// connection that cannot write cannot checkpoint the WAL, so the runtime
+/// must be the last connection to close. Then the stop removes the WAL,
+/// and a later move of the file finds none (ADR 0048). `drop` runs before
+/// the fields drop, so the runtime field closes after this.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.state_reader.close();
+        self.commits.close();
+    }
+}
+
 impl Daemon {
     /// Opens the database at `db` and registers the assistant. With
     /// `discord`, the Discord channel takes messages. Slack stays off. It starts no MCP
@@ -1756,6 +1768,13 @@ impl Daemon {
     /// The committed state of the assistant run `id`, which an op reads
     /// before it is sent and after its drive.
     ///
+    /// The engine records the state as a snapshot at the start of each run
+    /// and after each op, and the runtime query gives that same state by a
+    /// replay of the run. The snapshot reader walks only the events after
+    /// its last read, so it goes first. The query answers when the
+    /// snapshot cannot: no running run, a run with no snapshot yet, a
+    /// snapshot that the engine left out, or a failed read.
+    ///
     /// # Errors
     ///
     /// Returns an error when the query fails.
@@ -1764,6 +1783,13 @@ impl Daemon {
         reason = "the job loop future must be Send, and the daemon is not Sync"
     )]
     async fn op_state(&mut self, id: &AgentId) -> Result<Option<autumn_harvest_agent::AgentState>> {
+        match reads::committed_state(&self.state_reader, &self.kit.runtime, id) {
+            Ok(reads::Committed::State(state)) => return Ok(Some(*state)),
+            Ok(reads::Committed::NoRun | reads::Committed::Unknown) => {}
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the snapshot read failed, so the query reads the state");
+            }
+        }
         Ok(sqlite::state(&self.rt, id).await?)
     }
 
@@ -5399,6 +5425,69 @@ mod tests {
         );
         assert_eq!(model.calls(), 1);
         assert_eq!(daemon.assistant().as_str(), "assistant/mark");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_an_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("m-1", "hello")).await;
+        // The op read its state over the reader, so the reader holds a
+        // connection now.
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
+        drop(daemon);
+        assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// Checks that the state an op reads is the state of the runtime query.
+    async fn same_state(daemon: &mut Daemon) {
+        let id = daemon.assistant().clone();
+        let read = daemon.op_state(&id).await.unwrap();
+        let engine = sqlite::state(&daemon.rt, &id).await.unwrap();
+        assert!(read.is_some(), "the run has a state");
+        assert!(
+            matches!(
+                reads::committed_state(&daemon.state_reader, &daemon.kit.runtime, &id),
+                Ok(reads::Committed::State(_))
+            ),
+            "the snapshot gives the state, so the op replays no run"
+        );
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&engine).unwrap(),
+            "the op reads the state that the query gives"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_op_reads_the_state_that_the_runtime_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let id = daemon.assistant().clone();
+        assert!(
+            daemon.op_state(&id).await.unwrap().is_none(),
+            "no run, no state"
+        );
+        for n in 0..3 {
+            daemon
+                .handle_request(UID, request(&format!("m-{n}"), &format!("hello {n}")))
+                .await;
+            same_state(&mut daemon).await;
+        }
+        // A tick drives the run between two ops.
+        daemon.tick().await.unwrap();
+        same_state(&mut daemon).await;
+        // A clear ends the conversation, and the next op starts a new one.
+        daemon.handle_request(UID, Request::NewConversation).await;
+        same_state(&mut daemon).await;
+        daemon
+            .handle_request(UID, request("m-9", "hello again"))
+            .await;
+        same_state(&mut daemon).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -8,8 +8,8 @@
 //! bridge does it through the editor and sends an `editor_answer`. The
 //! tool waits for that answer up to [`ANSWER_WAIT`], and an edit up to
 //! [`WRITE_WAIT`], because the owner may take a while to allow it. When
-//! the editor goes, the reader closes and the call ends at once with
-//! [`GONE`].
+//! the editor closes, the reader closes. The call then fails at once with
+//! [`GONE`], and the op stops.
 //!
 //! Outside the op of an editor message, no reader lends a folder. So a
 //! tick, a reflection or a colleague message never reaches the files of
@@ -60,8 +60,10 @@ pub const MAX_DIFF_CHARS: usize = 20_000;
 pub const NO_EDITOR: &str = "no editor is attached: the editor tools work only in the op of a \
                              message from an editor";
 
-/// The error of a call whose editor closed.
-pub const GONE: &str = "the editor went away";
+/// The error of a call whose editor closed. The model reads it, so it says
+/// what to do next.
+pub const GONE: &str = "the editor went away, so this op stops. Call no more tools. End the \
+                        turn with one short line.";
 
 /// The prefix that each path of the edit kernel gets. The kernel refuses a
 /// first segment `.github`, which a file of the editor may have.
@@ -262,21 +264,30 @@ async fn ask_within(
     });
     if reader.send(piece).await.is_err() {
         live.drop_call(&call);
-        return Err(refuse(GONE));
+        return Err(gone(live));
     }
-    // The reader closes when the editor goes. Then no answer comes, so the
-    // call ends at once (issue 317). An answer that came first wins.
+    // The reader closes when the editor closes. Then no answer comes, so
+    // the call fails at once (issue 317). An answer that came first wins.
+    let mut answer = answer;
     let answer = tokio::select! {
         biased;
-        answer = tokio::time::timeout(wait, answer) => answer.map(Result::ok),
-        () = reader.closed() => Ok(None),
+        answer = tokio::time::timeout(wait, &mut answer) => answer.map(Result::ok),
+        // An answer can come between the two polls of one select.
+        () = reader.closed() => Ok(answer.try_recv().ok()),
     };
     live.drop_call(&call);
     match answer {
         Ok(Some(answer)) => Ok(answer),
-        Ok(None) => Err(refuse(GONE)),
+        Ok(None) => Err(gone(live)),
         Err(_) => Err(refuse("the editor did not answer")),
     }
+}
+
+/// The error of a call whose editor closed. The op stops as at a cancel,
+/// so no later tool runs and the loop is free soon (issue 317).
+fn gone(live: &Live) -> AgentError {
+    live.stop_current();
+    refuse(GONE)
 }
 
 /// The folder of the editor of the op of `ctx`.

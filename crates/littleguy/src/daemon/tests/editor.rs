@@ -694,8 +694,9 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
 }
 
 /// Issue 317: the bridge dies while an editor call waits, as when the
-/// owner closes the editor. Each editor call of the op ends at once, and
-/// the next message of any channel does not wait for the op.
+/// owner closes the editor. The op stops as at a cancel: the call fails
+/// at once, and no later tool runs. The next message of any channel does
+/// not wait for the op.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -742,6 +743,7 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
         }
         // The bridge dies with the call open.
         drop(lines);
+        let started = std::time::Instant::now();
         let ping = Request::Chat {
             message_id: String::from("probe-1"),
             text: String::from("ping"),
@@ -749,22 +751,96 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
         let answer =
             tokio::time::timeout(Duration::from_secs(20), crate::client::send(&socket, &ping))
                 .await;
+        let waited = started.elapsed();
         stop_tx.send(()).unwrap();
-        answer
+        (answer, waited)
     });
     run(daemon, listener, Links::default(), None, jobs(uid).1, stop)
         .await
         .unwrap();
-    let answer = client
-        .await
-        .unwrap()
+    let (answer, waited) = client.await.unwrap();
+    let answer = answer
         .expect("the next message waits for no editor")
         .unwrap();
+    assert!(
+        waited < Duration::from_secs(5),
+        "the next message waited {waited:?}"
+    );
     assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
     let seen = model.seen.lock().unwrap().clone();
     let results = model.results.lock().unwrap().clone();
     assert_eq!(results.len(), 2, "{results:?} {seen:?}");
     for result in &results {
-        assert!(result.contains(crate::editor::tools::GONE), "{result}");
+        assert!(result.contains("Call no more tools"), "{result}");
+    }
+}
+
+/// Issue 317, over zerg: the hook streams the pieces of a handle. When the
+/// HTTP client disconnects, the hook drops the receiver. The op then stops
+/// as at a cancel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(piece, live::Piece::EditorCall(_)) {
+                break;
+            }
+        }
+        // The HTTP client disconnects with the call open.
+        drop(pieces);
+        let started = std::time::Instant::now();
+        let ping = Request::Chat {
+            message_id: String::from("probe-1"),
+            text: String::from("ping"),
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(20), handle.ask(ping)).await;
+        let waited = started.elapsed();
+        stop_tx.send(()).unwrap();
+        (answer, waited)
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (answer, waited) = client.await.unwrap();
+    let answer = answer
+        .expect("the next message waits for no editor")
+        .unwrap();
+    assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "the next message waited {waited:?}"
+    );
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?}");
+    for result in &results {
+        assert!(result.contains("Call no more tools"), "{result}");
     }
 }

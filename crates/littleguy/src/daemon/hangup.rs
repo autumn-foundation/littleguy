@@ -1,27 +1,27 @@
 //! The hang-up of a caller of the socket (issue 317).
 //!
-//! A caller closes its write side after its request, and then reads the
-//! stream. So the end of the read side does not show that the caller went.
-//! A hang-up does: the caller closed its whole socket, or its process
-//! ended.
+//! A caller closes its write half after its request, and then reads the
+//! stream. So the end of the read half does not show that the caller
+//! stopped. A hang-up shows it: the caller closed its full socket, or its
+//! process stopped.
 
 use std::os::fd::{AsFd, OwnedFd};
 
 use tokio::io::Interest;
 use tokio::net::UnixStream;
 
-/// Waits until the caller of `stream` hangs up. A caller that closes only
-/// its write side still reads, so the wait continues.
+/// Waits until the caller of `stream` closes its full socket. A caller
+/// that closes only its write half still reads, so the wait continues.
 ///
 /// The wait uses a copy of the socket, so it holds no borrow of `stream`.
 /// The copy has its own readiness, so the wait takes no event from a write
 /// on `stream`. When the watch cannot start, the wait never ends: the
-/// stream then acts as before this watch.
+/// stream then works with no hang-up check.
 pub fn hung_up(stream: &UnixStream) -> impl Future<Output = ()> + Send + 'static {
     let copy = stream.as_fd().try_clone_to_owned();
     async move {
         if let Err(error) = watch(copy).await {
-            tracing::warn!(%error, "the socket cannot watch for a hang-up");
+            tracing::warn!(%error, "cannot watch the socket for a hang-up");
             std::future::pending::<()>().await;
         }
     }
@@ -31,9 +31,8 @@ pub fn hung_up(stream: &UnixStream) -> impl Future<Output = ()> + Send + 'static
 async fn watch(copy: std::io::Result<OwnedFd>) -> std::io::Result<()> {
     let copy = UnixStream::from_std(std::os::unix::net::UnixStream::from(copy?))?;
     loop {
-        // A hang-up closes the write side. A plain change of the room to
-        // write is no hang-up, so the watch clears it and waits for the
-        // next event.
+        // A hang-up closes the write half. Other write readiness is not a
+        // hang-up. The watch clears it and waits for the next event.
         if copy.ready(Interest::WRITABLE).await?.is_write_closed() {
             return Ok(());
         }
@@ -83,6 +82,43 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), watch)
             .await
             .expect("a closed caller hangs up");
+    }
+
+    /// A caller that stops its read half keeps its socket open. That is no
+    /// hang-up, but a write to it fails. The relay then drops its receiver,
+    /// so each editor call of the op fails at once. Only Linux gives the
+    /// write error at once, and CI runs on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_write_closes_the_reader() {
+        let (daemon, caller) = UnixStream::pair().unwrap();
+        let caller = caller.into_std().unwrap();
+        caller.shutdown(std::net::Shutdown::Read).unwrap();
+        let (_from_caller, mut to_caller) = daemon.into_split();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), hung_up(to_caller.as_ref()))
+                .await
+                .is_err(),
+            "a caller with an open socket hung up"
+        );
+        let (pieces, taken) = tokio::sync::mpsc::channel(8);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let (went, gone) = tokio::sync::oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let went = move || went.send(()).unwrap();
+            super::super::relay(answer, taken, &mut to_caller, went).await
+        });
+        pieces
+            .send(super::super::live::Piece::Text(String::from("one")))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+            .await
+            .expect("a failed write closes the reader");
+        gone.await.expect("a failed write calls `gone` once");
+        reply.send(crate::protocol::Response::Answered).unwrap();
+        assert!(relay.await.unwrap().is_err(), "the write error stays");
+        drop(caller);
     }
 
     /// A caller that is gone before the watch starts has hung up.

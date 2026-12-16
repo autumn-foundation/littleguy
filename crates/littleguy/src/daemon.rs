@@ -4162,12 +4162,24 @@ impl Handle {
         let handle = self.clone();
         crate::sprite_task::spawn(
             async move {
-                let answer = handle
-                    .ask(request)
-                    .await
-                    .unwrap_or_else(|error| Response::Error {
-                        message: format!("{error:#}"),
-                    });
+                let ask = handle.ask(request);
+                let mut ask = std::pin::pin!(ask);
+                // An editor that goes stops its op, as a cancel does (issue
+                // 317). The op still ends, so its answer still comes.
+                let answer = tokio::select! {
+                    biased;
+                    answer = &mut ask => answer,
+                    () = pieces.closed(), if watched.is_some() => {
+                        if let (Some(live), Some((message_id, _))) = (&handle.live, &watched) {
+                            let stopped = live.stop(message_id);
+                            tracing::debug!(stopped, "the editor of an op went");
+                        }
+                        ask.await
+                    }
+                };
+                let answer = answer.unwrap_or_else(|error| Response::Error {
+                    message: format!("{error:#}"),
+                });
                 if let (Some(live), Some((message_id, _))) = (&handle.live, &watched) {
                     live.forget(message_id);
                 }
@@ -4867,6 +4879,8 @@ async fn stream_chat(
     write: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    #[cfg(feature = "acp")]
+    let stops = matches!(watch, Watch::Tools(..));
     let message_id = match watch {
         Watch::Text(message_id) => {
             taps.watch(message_id, pieces);
@@ -4884,8 +4898,17 @@ async fn stream_chat(
         request,
         reply,
     };
+    // An editor that goes stops its op, as a cancel does (issue 317). A
+    // text reader that goes keeps the op running.
+    let gone = || {
+        #[cfg(feature = "acp")]
+        if stops {
+            let stopped = taps.stop(message_id);
+            tracing::debug!(stopped, "the editor of an op went");
+        }
+    };
     let result = if tx.send(Sent::from(job)).await.is_ok() {
-        relay(answer, taken, write).await
+        relay(answer, taken, write, gone).await
     } else {
         Err(anyhow::anyhow!("the daemon is stopping"))
     };
@@ -4898,18 +4921,21 @@ async fn stream_chat(
 /// that still wait then are written first. A reader that goes keeps the op
 /// running to its end.
 ///
-/// When the caller hangs up, or a write fails, the pieces stop. The
-/// receiver closes, so each editor call of the op ends at once (issue
-/// 317). The reader stays in the taps until the answer, so a later editor
-/// call reads that the editor went away.
+/// When the caller closes its socket, or a write fails, the relay calls
+/// `gone` once and drops the receiver. Each editor call of the op then
+/// fails at once (issue 317). The sender stays in the taps until the
+/// answer. So a later editor call also fails.
 async fn relay(
     answer: oneshot::Receiver<Response>,
     taken: mpsc::Receiver<live::Piece>,
     write: &mut tokio::net::unix::OwnedWriteHalf,
+    gone: impl FnOnce(),
 ) -> Result<Response> {
+    let mut on_gone = Some(gone);
     let mut answer = std::pin::pin!(answer);
     let mut taken = Some(taken);
-    let mut gone = std::pin::pin!(hangup::hung_up(write.as_ref()));
+    // The watch holds a copy of the socket. It goes with the receiver.
+    let mut gone = Some(Box::pin(hangup::hung_up(write.as_ref())));
     let mut written = Ok(());
     let response = loop {
         tokio::select! {
@@ -4918,11 +4944,19 @@ async fn relay(
                 if let Some(line) = wire_piece(piece) {
                     written = write_line(write, &line).await;
                     if written.is_err() {
-                        taken = None;
+                        if let Some(on_gone) = on_gone.take() {
+                            on_gone();
+                        }
+                        (taken, gone) = (None, None);
                     }
                 }
             }
-            () = &mut gone, if taken.is_some() => taken = None,
+            () = until_gone(&mut gone) => {
+                if let Some(on_gone) = on_gone.take() {
+                    on_gone();
+                }
+                (taken, gone) = (None, None);
+            }
             response = &mut answer => break response,
         }
     };
@@ -4937,7 +4971,15 @@ async fn relay(
     written.and_then(|()| response.context("the daemon dropped the request"))
 }
 
-/// The next piece of `taken`. With no receiver, it never comes.
+/// Waits for the end of `gone`. With no watch, it waits forever.
+async fn until_gone<F: Future<Output = ()> + Unpin>(gone: &mut Option<F>) {
+    match gone {
+        Some(gone) => gone.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Gets the next piece of `taken`. With no receiver, it waits forever.
 async fn next_piece(taken: &mut Option<mpsc::Receiver<live::Piece>>) -> Option<live::Piece> {
     match taken {
         Some(taken) => taken.recv().await,

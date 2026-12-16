@@ -645,9 +645,9 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
     live.forget("m-1");
 }
 
-/// An editor that answers each call with the next of `answers`. At the
-/// next call it closes, as an editor that its owner closes while a call
-/// waits.
+/// An editor that answers each call with the next of `answers`. When its
+/// answers end, it closes at the next call, like an editor that its owner
+/// closes while a call waits.
 fn closing(
     live: &Arc<Live>,
     mut rx: mpsc::Receiver<Piece>,
@@ -667,8 +667,10 @@ fn closing(
     })
 }
 
-/// Issue 317: the editor closes while a call waits. The call ends at
+/// Issue 317: the editor closes while a call waits. The call fails at
 /// once, and so does each later call. No call waits for its full wait.
+/// The edit reads its file, then the editor closes while the write waits
+/// for the permission of the owner (scenario C).
 #[tokio::test(start_paused = true)]
 async fn each_call_ends_at_once_when_the_editor_closes() {
     let unsaved = || EditorAnswer::Text {
@@ -692,6 +694,7 @@ async fn each_call_ends_at_once_when_the_editor_closes() {
             .await
             .unwrap_err();
         assert!(error.to_string().contains(GONE), "{name}: {error}");
+        assert!(live.stopped("r"), "{name}: the op stops as at a cancel");
         let error = tool(&live, name).execute(input, &ctx()).await.unwrap_err();
         assert!(error.to_string().contains(GONE), "{name}, later: {error}");
         assert!(
@@ -705,26 +708,29 @@ async fn each_call_ends_at_once_when_the_editor_closes() {
 }
 
 /// An answer that is ready wins over a reader that closes at once after
-/// it.
+/// it. With no bias, the select takes either one. So the test runs many
+/// times, and a lost bias fails it almost each time.
 #[tokio::test(start_paused = true)]
 async fn an_answer_that_came_wins_over_a_reader_that_closed() {
-    let (live, mut rx) = attached(Some(folder(true)));
-    let editor = {
-        let live = Arc::clone(&live);
-        tokio::spawn(async move {
-            while let Some(piece) = rx.recv().await {
-                if let Piece::EditorCall(call) = piece {
-                    assert!(live.answer(&call.call, EditorAnswer::Missing));
-                    return;
+    for _ in 0..32 {
+        let (live, mut rx) = attached(Some(folder(true)));
+        let editor = {
+            let live = Arc::clone(&live);
+            tokio::spawn(async move {
+                while let Some(piece) = rx.recv().await {
+                    if let Piece::EditorCall(call) = piece {
+                        assert!(live.answer(&call.call, EditorAnswer::Missing));
+                        return;
+                    }
                 }
-            }
-        })
-    };
-    let error = tool(&live, "editor_read")
-        .execute(json!({"path": "a.rs"}), &ctx())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("no file `a.rs`"), "{error}");
-    editor.await.unwrap();
-    live.forget("m-1");
+            })
+        };
+        let error = tool(&live, "editor_read")
+            .execute(json!({"path": "a.rs"}), &ctx())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no file `a.rs`"), "{error}");
+        editor.await.unwrap();
+        live.forget("m-1");
+    }
 }

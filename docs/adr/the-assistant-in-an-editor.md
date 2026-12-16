@@ -219,11 +219,12 @@ stream. The bridge does it and sends the result back with a new
 seconds, then fails with "the editor did not answer". Each tool result is
 a durable step of the engine, so a replay never calls the editor again.
 
-When the bridge hangs up the stream, the daemon closes the reader of the
-op. Each editor call that waits then fails at once with "the editor went
-away", and so does each later editor call. The op continues and ends. A
-bridge closes its write side after its request, so only a closed socket
-is a hang-up (issue 317).
+When the bridge closes its socket, the daemon closes the reader of the
+op and stops the op, as a cancel does (see "Stop"). Each editor call that
+waits fails at once with "the editor went away", and no later tool runs.
+So the loop is free soon. A bridge closes its write half after its
+request, so only a closed socket is a hang-up. Over zerg, the hook does
+the same when its HTTP client disconnects (issue 317).
 
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the

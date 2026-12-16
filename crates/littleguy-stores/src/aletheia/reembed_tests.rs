@@ -209,6 +209,7 @@ async fn a_new_length_moves_every_fact_and_keeps_a_backup() {
     // counts too: its node stays, with its valid time ended.
     assert_eq!(journal.total, 12);
     assert_eq!(journal.done, 12);
+    assert_eq!(journal.waiting, Some(12));
     assert!(!reembed::next_path(&path).exists());
 
     // Twelve nodes in batches of four.
@@ -541,9 +542,43 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
     assert_eq!(entries(&store).await, facts);
     let journal = reembed::status(&path).unwrap().unwrap();
     assert_eq!(journal.total, 13);
-    // The node with no text has nothing to embed, so the fill skips it.
+    // The node with no text has nothing to embed, so the fill skips it,
+    // and it does not wait.
+    assert_eq!(journal.waiting, Some(12));
     assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
     assert_eq!(embedder.calls(), 3);
+}
+
+/// Issue #241: a node with no vector waits for the fill too, so the
+/// journal counts it. An embedder that answered vectors of another length
+/// leaves such nodes.
+#[tokio::test]
+async fn a_node_with_no_vector_counts_as_waiting() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, facts) = seeded(root.path()).await;
+    {
+        let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+        store
+            .db
+            .write(|tx| {
+                for node in find_all(tx, FACT, "kind", FACT)?.iter().take(4) {
+                    tx.update_node(node.id, &patch(vec![(EMBEDDING, Value::Null)]))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let embedder = Arc::new(Scripted::new());
+    let store = AletheiaStores::open(&path, embedder.clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(entries(&store).await, facts);
+    let journal = reembed::status(&path).unwrap().unwrap();
+    // Eight nodes held an old vector. Twelve wait, as the fill finds.
+    assert_eq!((journal.total, journal.done), (8, 8));
+    assert_eq!(journal.waiting, Some(12));
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
 }
 
 /// Issue 129: a fact that the move from `memory.db` wrote keeps its

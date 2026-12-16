@@ -233,21 +233,7 @@ pub fn harness(
     held: Option<HeldParts>,
     zone: &str,
 ) -> AgentHarness {
-    let (memory, episodes): (
-        Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
-        Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
-    ) = match stores {
-        Stores::Sqlite(stores) => (
-            superseding(recorded(stores.clone(), &stores), &stores, zone),
-            stores,
-        ),
-        #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => (
-            superseding(recorded(stores.clone(), &log), &log, zone),
-            stores,
-        ),
-    };
-    let (memory, episodes) = holding(memory, episodes, held);
+    let (memory, episodes) = stack(stores, held, zone);
     harness
         .memory(memory)
         .episodes(episodes)
@@ -259,6 +245,32 @@ pub fn harness(
 #[cfg(feature = "held-memory")]
 #[must_use]
 pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    crate::tidy::wrap(below_hold(stores, zone))
+}
+
+/// The memory and the episode stores of the harness. The hold wraps the
+/// memory store, and [`crate::tidy`] wraps the hold, so the hold sees the
+/// tidy edit.
+fn stack(
+    stores: Stores,
+    held: Option<HeldParts>,
+    zone: &str,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    let memory = below_hold(&stores, zone);
+    let episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore> = match stores {
+        Stores::Sqlite(stores) => stores,
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, _) => stores,
+    };
+    let (memory, episodes) = holding(memory, episodes, held);
+    (crate::tidy::wrap(memory), episodes)
+}
+
+/// The memory store below the hold: the record and the newer fact.
+fn below_hold(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
     match stores {
         Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
         #[cfg(feature = "aletheia")]
@@ -738,7 +750,7 @@ pub fn move_status(dir: &Path, json: bool) -> Result<String> {
         Phase::Done => format!(
             "done: {} nodes wait for new vectors, which fill in the background \
              (`lg memory` shows the fill); the old memory is at {}",
-            journal.done,
+            journal.waiting.unwrap_or(journal.done),
             backup.display()
         ),
     });
@@ -796,6 +808,50 @@ pub fn schedule(rt: &mut SqliteRuntime, config: &MemoryConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #241: the stack of the harness and the store below the hold
+    /// keep a list item with no dash, and find the entry of a padded `old`.
+    #[tokio::test]
+    async fn the_memory_stack_tidies_each_edit() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
+        let scope = MemoryScope::new("agent:assistant/mark");
+        let sqlite = Stores::Sqlite(Arc::new(SqliteStores::open_in_memory().unwrap()));
+        #[cfg_attr(not(feature = "held-memory"), expect(unused_mut, reason = "one store"))]
+        let mut stores = vec![stack(sqlite.clone(), None, "UTC").0];
+        // The store that an owner keep writes to.
+        #[cfg(feature = "held-memory")]
+        stores.push(written(&sqlite, "UTC"));
+        for (n, store) in (1..).zip(stores) {
+            let entry = format!("fact {n} a");
+            for (key, text) in [("a", format!("- {entry}")), ("b", format!("fact {n}0 b"))] {
+                let op = MemoryOp::Add {
+                    block: "memory".into(),
+                    text,
+                };
+                store
+                    .apply(&scope, op, &EditKey::new(format!("{n}{key}")))
+                    .await
+                    .unwrap();
+            }
+            let op = MemoryOp::Remove {
+                block: "memory".into(),
+                old: format!("fact {n} "),
+            };
+            store
+                .apply(&scope, op, &EditKey::new(format!("{n}r")))
+                .await
+                .unwrap();
+            let block = store
+                .load(&scope)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|block| block.label == "memory")
+                .unwrap();
+            assert!(!block.entries.contains(&entry), "{:?}", block.entries);
+            assert!(block.entries.iter().all(|e| !e.starts_with('-')));
+        }
+    }
 
     /// A tenant file in WAL mode that another connection keeps open, as
     /// the replicator does.
@@ -1192,6 +1248,7 @@ mod tests {
             updated_ms: 2,
             total: 9,
             done: 3,
+            waiting: None,
             backup: String::from("memory.aletheia.backup-256-1"),
             source: Vec::new(),
             rolled_back: false,
@@ -1227,6 +1284,13 @@ mod tests {
         write(&journal);
         let text = move_status(&dir, false).unwrap();
         assert!(text.contains("memory.aletheia.backup-256-1"), "{text}");
+        // A journal from before the count shows the vectors that came off.
+        assert!(text.contains("done: 3 nodes wait"), "{text}");
+        // Issue #241: the count of the nodes that wait, with no vector too.
+        journal.waiting = Some(7);
+        write(&journal);
+        let text = move_status(&dir, false).unwrap();
+        assert!(text.contains("done: 7 nodes wait"), "{text}");
         journal.rolled_back = true;
         write(&journal);
         assert!(move_status(&dir, false).unwrap().contains("rolled back"));

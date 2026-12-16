@@ -1,0 +1,61 @@
+# ADR: The memory tool keeps what the model means
+
+## Status
+
+Accepted. It fixes the three rough edges of issue #241.
+
+## Context
+
+The Snag session of 2026-12-09 found three rough edges in the memory:
+
+1. **A list entry gets a second dash.** The engine shows each entry after
+   `- `. A model writes list items, so `- prefers tea` shows as
+   `- - prefers tea`.
+2. **`old` loses its trailing space.** The engine trims `old`. So
+   `old: "fact 1 "` reads as `fact 1`, which more entries hold, and the
+   edit fails. A model also copies the shown line `- x` into `old`. No
+   entry holds `- x`, so that edit fails too.
+3. **A move undercounts the nodes that wait.** `lg embeddings` counted
+   only the nodes that held a vector of the old length. A node with no
+   vector waits for the fill too.
+
+The engine owns the memory tool, its description and the render. The
+rule of this repository is to work around a missing engine piece here.
+
+## Decision
+
+- **A wrapper tidies each edit.** `crate::tidy::Tidy` wraps the memory
+  store outside the hold. So the hold, the newer fact and the record see
+  the tidy edit. An owner keep writes through it too.
+  - A new entry loses the list markers at its start: `-`, `*`, `+` or
+    `•`, each with a blank after it. A dash with no blank after it, as
+    in `-5 °C`, stays.
+  - When the engine cannot find one entry for `old`, the wrapper tries
+    `old` as given, then `old` with no marker, then that text trimmed.
+    The first text that one entry alone holds names that entry. The
+    wrapper sends the full text of that entry as `old`.
+  - The wrapper reads the block only when `old` has white space at an
+    end or a marker at its start.
+- **The full text of an entry is a safe `old`.** An entry that holds the
+  full text of entry E also holds each part of E. So the engine edits E
+  and no other entry. A property test checks this.
+- **The edit key does not change.** A retried call finds the key in the
+  store, and the store changes nothing.
+- **The move records the nodes that wait.** After the strip, the journal
+  records `waiting`: each node with a text and no vector of the new
+  length. The fill finds the same nodes with the same query. A journal
+  from before the field shows the old count.
+- **Stored entries stay as they are.** An entry with a dash from before
+  this fix loses it at its next replace. A migration could change the
+  flow labels of an entry, which use its text as their key.
+
+`formal/verus/src/list_marker.rs` proves the marker cut: it stays in the
+text, falls after a blank, removes only blanks and markers, and leaves no
+marker after blanks alone.
+
+## Consequences
+
+- Fewer memory edits fail, and the prompt shows one dash for each entry.
+- An entry cannot start with a list marker and a blank.
+- `lg embeddings` shows the count that the fill embeds.
+- When the engine adopts these rules, remove the wrapper.

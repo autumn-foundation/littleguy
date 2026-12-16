@@ -80,6 +80,8 @@ impl AgentModel for LockingModel {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drive_that_meets_a_busy_file_runs_again_and_answers() {
+    // The web test of the SQL page resets the profile that this test reads.
+    let _profile = crate::SQL_PROFILE_TESTS.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lg.db");
     let model = Arc::new(LockingModel {

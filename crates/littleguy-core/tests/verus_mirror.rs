@@ -105,6 +105,14 @@ fn the_compaction_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_scope_rebuild_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/scope_rebuild.rs",
+        "formal/verus/src/scope_rebuild.rs",
+    )
+}
+
+#[test]
 fn the_script_name_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/script_name.rs",
@@ -174,6 +182,25 @@ fn the_ref_clash_proof_covers_the_shipped_kernel() -> TestResult {
         "crates/littleguy-core/src/ref_clash.rs",
         "formal/verus/src/ref_clash.rs",
     )
+}
+
+#[test]
+fn the_plan_spend_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/op_plan.rs",
+        "formal/verus/src/op_plan.rs",
+    )
+}
+
+#[test]
+fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
+    let proof = std::fs::read_to_string(root().join("formal/verus/src/op_plan.rs"))?;
+    let line = format!(
+        "pub const SAVE_HINT_ROOM: u64 = {};",
+        littleguy_core::op_plan::SAVE_HINT_ROOM
+    );
+    assert!(proof.contains(&line), "update SAVE_HINT_ROOM in the proof");
+    Ok(())
 }
 
 #[test]

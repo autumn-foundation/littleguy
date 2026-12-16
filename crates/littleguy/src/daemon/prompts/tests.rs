@@ -5,7 +5,9 @@ use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason,
     TokenUsage,
 };
-use littleguy_core::{Config, OwnerName};
+use littleguy_core::{Config, MessageId, OwnerName};
+use littleguy_stores::prompt_evals::{CHECK, RunEnd};
+use littleguy_stores::waiting::CouncilKinds;
 
 use super::*;
 
@@ -108,13 +110,8 @@ async fn a_case_with_no_check_or_of_a_skill_is_refused() {
     assert!(error(&refused).contains("belongs to a skill"));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_run_starts_with_enough_cases_and_only_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut daemon = open(dir.path(), true);
-    let early = daemon.handle_request(UID, Request::PromptOptimize).await;
-    assert!(error(&early).contains("It has 0 train and 0 held out"));
-    let stores = daemon.kit.stores().unwrap();
+/// Puts 12 owner cases, enough for a run.
+fn put_cases(stores: &SqliteStores) {
     for n in 0..12 {
         let id = format!("c{n}");
         stores
@@ -128,11 +125,26 @@ async fn a_run_starts_with_enough_cases_and_only_once() {
             })
             .unwrap();
     }
-    let started = daemon.handle_request(UID, Request::PromptOptimize).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_starts_with_enough_cases_and_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let early = daemon
+        .handle_request(UID, Request::PromptOptimize { key: None })
+        .await;
+    assert!(error(&early).contains("It has 0 train and 0 held out"));
+    put_cases(&daemon.kit.stores().unwrap());
+    let started = daemon
+        .handle_request(UID, Request::PromptOptimize { key: None })
+        .await;
     let Response::PromptRunQueued { id } = started else {
         panic!("expected a queued run");
     };
-    let twice = daemon.handle_request(UID, Request::PromptOptimize).await;
+    let twice = daemon
+        .handle_request(UID, Request::PromptOptimize { key: None })
+        .await;
     assert!(error(&twice).contains("open already"));
     let shown = daemon.handle_request(UID, Request::PromptRun { id }).await;
     let Response::PromptRun { run, trials, .. } = shown else {
@@ -145,6 +157,68 @@ async fn a_run_starts_with_enough_cases_and_only_once() {
         .handle_request(UID, Request::PromptRun { id: id + 1 })
         .await;
     assert_eq!(error(&missing), format!("no prompt run {}", id + 1));
+}
+
+/// Issue 313: a retry of a keyed request gets the first run while the run
+/// is open and after the run ends. The retry skips the gate. It does not
+/// clear the alert.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_queues_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let stores = daemon.kit.stores().unwrap();
+    put_cases(&stores);
+    let wake = |key: &str| Request::PromptOptimize {
+        key: Some(MessageId::new(key).unwrap()),
+    };
+    let Response::PromptRunQueued { id } = daemon.handle_request(UID, wake("w-1")).await else {
+        panic!("expected a queued run");
+    };
+    let again = daemon.handle_request(UID, wake("w-1")).await;
+    assert_eq!(again, Response::PromptRunQueued { id });
+    let other = daemon.handle_request(UID, wake("w-2")).await;
+    assert!(error(&other).contains("open already"));
+    let tap = daemon
+        .handle_request(UID, Request::PromptOptimize { key: None })
+        .await;
+    assert!(error(&tap).contains("open already"));
+    let end = RunEnd {
+        state: "no_gain",
+        note: None,
+        version: None,
+    };
+    assert!(stores.finish_prompt_run(id, end, 2).unwrap());
+    // A check that finds no gain raises the alert.
+    let config = OptimizeConfig::default();
+    let check = prompt_evals::queue(&stores, &config, CHECK, "model", None, 3);
+    let check = check.unwrap().unwrap();
+    assert!(stores.finish_prompt_run(check, end, 4).unwrap());
+    let alerts = || stores.waiting(CouncilKinds::default()).unwrap().prompts;
+    assert_eq!(alerts(), 1);
+    for case in stores.prompt_cases().unwrap() {
+        stores.delete_prompt_case(&case.id).unwrap();
+    }
+    let late = daemon.handle_request(UID, wake("w-1")).await;
+    assert_eq!(
+        late,
+        Response::PromptRunQueued { id },
+        "a retry skips the gate"
+    );
+    assert_eq!(alerts(), 1, "a retry keeps the alert");
+    let fresh = daemon.handle_request(UID, wake("w-2")).await;
+    assert!(
+        error(&fresh).contains("It has 0 train"),
+        "a new key passes the gate"
+    );
+    assert_eq!(stores.prompt_runs(10).unwrap().len(), 2);
+    drop(stores);
+    drop(daemon);
+    // A retry skips the refine switch too.
+    let mut daemon = open(dir.path(), false);
+    let off = daemon.handle_request(UID, wake("w-1")).await;
+    assert_eq!(off, Response::PromptRunQueued { id });
+    let fresh = daemon.handle_request(UID, wake("w-3")).await;
+    assert!(error(&fresh).contains("[refine]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -175,7 +249,9 @@ async fn a_wrong_reply_drafts_a_case_that_is_not_saved() {
 async fn without_refine_the_optimizer_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let mut daemon = open(dir.path(), false);
-    let refused = daemon.handle_request(UID, Request::PromptOptimize).await;
+    let refused = daemon
+        .handle_request(UID, Request::PromptOptimize { key: None })
+        .await;
     assert!(error(&refused).contains("[refine]"));
     let draft = Request::PromptCaseDraft {
         task: String::from("t"),

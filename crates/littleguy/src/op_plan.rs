@@ -159,15 +159,19 @@ impl Op {
     }
 }
 
-/// The bytes that the blocks of one request spend.
+/// The bytes that the blocks and the save hint of one request spend.
 ///
-/// The engine does not count the blocks against its cap. So the blocks of
-/// one request stop at `budget`, and the daemon gives the engine a cap
-/// smaller by that budget. A plan that a block showed in full shows again
-/// in one short line until it changes.
+/// The engine does not count them against its cap. So they stop at
+/// `budget`, and the daemon gives the engine a cap smaller by that budget.
+/// The blocks leave [`op_plan::SAVE_HINT_ROOM`] free. So the hint fits
+/// after the blocks of a long op when the budget holds that room (issue
+/// 326). Each block takes from
+/// the same room in each request, so the earlier blocks stay the same. A
+/// plan that a block showed in full shows again in one short line until it
+/// changes.
 #[derive(Debug)]
 struct Spend {
-    /// The bytes that the blocks of one request may take.
+    /// The bytes that the blocks and the hint of one request may take.
     budget: u64,
     /// The bytes that the blocks took so far.
     spent: u64,
@@ -176,7 +180,7 @@ struct Spend {
 }
 
 impl Spend {
-    /// A request with `budget` bytes for its blocks.
+    /// A request with `budget` bytes for its blocks and its save hint.
     const fn new(budget: u64) -> Self {
         Self {
             budget,
@@ -185,14 +189,17 @@ impl Spend {
         }
     }
 
-    /// Takes `text` when it fits in the budget.
-    fn take(&mut self, text: String) -> Option<String> {
+    /// Takes `text` when it fits: a save hint (`hint`) in the budget, a
+    /// block in the block room of the budget.
+    fn take(&mut self, text: String, hint: bool) -> Option<String> {
         let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
-        let spent = self.spent.saturating_add(len);
-        (spent <= self.budget).then(|| {
-            self.spent = spent;
-            text
-        })
+        self.spent = op_plan::take(self.spent, len, self.budget, hint)?;
+        Some(text)
+    }
+
+    /// Takes the save hint of `plan`.
+    fn hint(&mut self, plan: &Plan) -> Option<String> {
+        self.take(op_plan::save_hint(plan), true)
     }
 
     /// The block that goes before the next answer of `op`, or `None` when
@@ -206,7 +213,7 @@ impl Spend {
             Some(plan) if !full => op_plan::unchanged(plan),
             plan => op_plan::block(plan.as_ref()),
         };
-        let text = self.take(text)?;
+        let text = self.take(text, false)?;
         if full {
             self.shown.clone_from(&op.plan);
         }
@@ -269,7 +276,8 @@ fn is_restored(message: &ChatMessage) -> bool {
 /// ended with, built from the messages before it. Each save turn notice
 /// gets the hint to keep the plan in the notes. The request then ends with
 /// the block of the next answer, unless it ends with a notice. The blocks
-/// and hints of one request take at most `budget` bytes.
+/// and hints of one request take at most `budget` bytes, and the blocks
+/// leave [`op_plan::SAVE_HINT_ROOM`] of it to the hint.
 #[must_use]
 pub fn planned(request: &ChatRequest, ops: PlanOps, budget: u64) -> Option<ChatRequest> {
     if !request
@@ -295,10 +303,7 @@ pub fn planned(request: &ChatRequest, ops: PlanOps, budget: u64) -> Option<ChatR
             changed = true;
         }
         if is_notice(&message)
-            && let Some(hint) = op
-                .plan
-                .as_ref()
-                .and_then(|plan| spend.take(op_plan::save_hint(plan)))
+            && let Some(hint) = op.plan.as_ref().and_then(|plan| spend.hint(plan))
         {
             message.content.push(ContentPart::Text(hint));
             changed = true;

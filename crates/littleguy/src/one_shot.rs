@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
-use littleguy_core::{Config, MessageId};
+use littleguy_core::Config;
 
 use crate::paths::Env;
 use crate::protocol::{Request, Response};
@@ -42,6 +42,7 @@ pub struct RunArgs {
     pub task: String,
     /// The message id of the task. It names the session of the trajectory.
     /// On the same `--db`, a second run with the same id runs nothing.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     pub message_id: Option<String>,
     /// Write the trajectory of the task to this file, in ATIF, also when
@@ -110,9 +111,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let inherited = stop::Inherited::take();
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
-    if let Some(id) = &args.message_id {
-        MessageId::new(id.clone()).context("--message-id")?;
-    }
+    let key = client::message_key(args.message_id.clone())?;
     // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
     // starts at the working folder.
     let RunConfig { mut config, folder } = run_config(
@@ -156,7 +155,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         }
     };
     let agent = daemon.assistant().as_str().to_owned();
-    let message_id = args.message_id.unwrap_or_else(client::fresh_message_id);
+    let message_id = key;
     let request = Request::Chat {
         message_id: message_id.clone(),
         text: task,
@@ -186,7 +185,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
                     clap::ValueEnum::to_possible_value(&effort)
                         .map(|value| value.get_name().to_owned())
                 }),
-                session_id: Some(message_id.clone()),
+                // The session takes the id that the owner names, not the key.
+                session_id: Some(args.message_id.unwrap_or_else(|| message_id.clone())),
                 extra: Some(serde_json::json!({"command": "lg run"})),
                 ..crate::atif::Info::littleguy()
             };

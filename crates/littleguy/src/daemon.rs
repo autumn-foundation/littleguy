@@ -240,8 +240,9 @@ const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
 /// `model` with the plan of each op at the tail of its requests, when the
 /// build has the `op-plan` feature and the plan is on (ADR
 /// `the-harness-fits-the-model`). It wraps the provider itself, so each
-/// other wrapper sees the history without the block. The blocks of one
-/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+/// other wrapper sees the history without the block. The blocks and the
+/// save hint of one request take at most `budget` bytes, the room that
+/// [`plan_room`] keeps.
 #[cfg(feature = "op-plan")]
 fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
     match config.plan_settings() {
@@ -256,13 +257,14 @@ fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dy
     model
 }
 
-/// The cap for the engine and the room for the plan blocks, from the cap
-/// `cap` of the model.
+/// The cap for the engine and the room for the plan blocks and the save
+/// hint, from the cap `cap` of the model.
 ///
 /// The blocks never enter the history, so the engine does not count them.
-/// With the plan on, the engine gets a cap smaller by the share of
-/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
-/// a request with its blocks stays under the cap of the model.
+/// With the plan on, the engine gets a cap smaller by
+/// [`littleguy_core::op_plan::budget`]: the block share and the room of the
+/// save hint. So a request with its blocks and hint stays under the cap of
+/// the model.
 #[cfg(feature = "op-plan")]
 fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
     if config.plan_settings().is_none() {
@@ -1107,6 +1109,9 @@ pub struct Cursor {
 pub struct Extras {
     /// The runtime of the `run_code` tool.
     pub sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains that the sandbox runtimes got at start. A
+    /// reload compares them with the host (issue #268).
+    pub toolchains: crate::sandbox::ToolchainWatch,
     /// The sandbox of the saved scripts (ADR 0046).
     #[cfg(feature = "scripts")]
     pub scripts: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -1345,6 +1350,18 @@ impl std::fmt::Debug for Daemon {
     }
 }
 
+/// The readers of the runtime database close before the runtime. A
+/// connection that cannot write cannot checkpoint the WAL, so the runtime
+/// must be the last connection to close. Then the stop removes the WAL,
+/// and a later move of the file finds none (ADR 0048). `drop` runs before
+/// the fields drop, so the runtime field closes after this.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.state_reader.close();
+        self.commits.close();
+    }
+}
+
 impl Daemon {
     /// Opens the database at `db` and registers the assistant. With
     /// `discord`, the Discord channel takes messages. Slack stays off. It starts no MCP
@@ -1363,17 +1380,19 @@ impl Daemon {
         owner_uid: u32,
         discord: bool,
     ) -> Result<Self> {
+        let toolchains = crate::sandbox::ToolchainWatch::start(config.sandbox.as_ref());
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars(), &toolchains))
             .transpose()?;
         let extras = Extras {
             sandbox,
             #[cfg(feature = "scripts")]
-            scripts: crate::scripts::runtime(config)?,
+            scripts: crate::scripts::runtime(config, &toolchains)?,
             #[cfg(feature = "jobs")]
-            jobs: crate::jobs::runtime(config)?,
+            jobs: crate::jobs::runtime(config, &toolchains)?,
+            toolchains,
             ..Extras::default()
         };
         Self::open_with(db, config, model, owner_uid, discord, extras)
@@ -1427,6 +1446,7 @@ impl Daemon {
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
+            toolchains: extras.toolchains,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
             google: extras.google,
@@ -1757,6 +1777,34 @@ impl Daemon {
         async move { Ok(query.await?) }
     }
 
+    /// The committed state of the assistant run `id`, which an op reads
+    /// before it is sent and after its drive.
+    ///
+    /// The engine records the state as a snapshot at the start of each run
+    /// and after each op, and the runtime query gives that same state by a
+    /// replay of the run. The snapshot reader walks only the events after
+    /// its last read, so it goes first. The query answers when the
+    /// snapshot cannot: no running run, a run with no snapshot yet, a
+    /// snapshot that the engine left out, or a failed read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    async fn op_state(&mut self, id: &AgentId) -> Result<Option<autumn_harvest_agent::AgentState>> {
+        match reads::committed_state(&self.state_reader, &self.kit.runtime, id) {
+            Ok(reads::Committed::State(state)) => return Ok(Some(*state)),
+            Ok(reads::Committed::NoRun | reads::Committed::Unknown) => {}
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the snapshot read failed, so the query reads the state");
+            }
+        }
+        Ok(sqlite::state(&self.rt, id).await?)
+    }
+
     /// Drives the op of a message or a decision on the assistant run `id`.
     ///
     /// The owner can stop the op in an editor while it runs. Its later
@@ -2038,7 +2086,7 @@ impl Daemon {
             | Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
             #[cfg(not(feature = "prompt-optimizer"))]
             Request::PromptCases => Ok(Response::Off {
@@ -2048,7 +2096,7 @@ impl Daemon {
             Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. } => Ok(Response::Error {
                 message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
             }),
@@ -2281,7 +2329,7 @@ impl Daemon {
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
-        let before = sqlite::state(&self.rt, &id).await?;
+        let before = self.op_state(&id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
         if let Some(state) = &before {
@@ -2354,7 +2402,7 @@ impl Daemon {
             }
             return Ok(Response::Waiting { approval });
         }
-        let state = sqlite::state(&self.rt, &id).await?;
+        let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
         self.record_loads(&routed, state.as_ref(), &inbound.text);
         // The proposals of this op get their marks before any answer.
@@ -5542,6 +5590,69 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_an_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("m-1", "hello")).await;
+        // The op read its state over the reader, so the reader holds a
+        // connection now.
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
+        drop(daemon);
+        assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// Checks that the state an op reads is the state of the runtime query.
+    async fn same_state(daemon: &mut Daemon) {
+        let id = daemon.assistant().clone();
+        let read = daemon.op_state(&id).await.unwrap();
+        let engine = sqlite::state(&daemon.rt, &id).await.unwrap();
+        assert!(read.is_some(), "the run has a state");
+        assert!(
+            matches!(
+                reads::committed_state(&daemon.state_reader, &daemon.kit.runtime, &id),
+                Ok(reads::Committed::State(_))
+            ),
+            "the snapshot gives the state, so the op replays no run"
+        );
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&engine).unwrap(),
+            "the op reads the state that the query gives"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_op_reads_the_state_that_the_runtime_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let id = daemon.assistant().clone();
+        assert!(
+            daemon.op_state(&id).await.unwrap().is_none(),
+            "no run, no state"
+        );
+        for n in 0..3 {
+            daemon
+                .handle_request(UID, request(&format!("m-{n}"), &format!("hello {n}")))
+                .await;
+            same_state(&mut daemon).await;
+        }
+        // A tick drives the run between two ops.
+        daemon.tick().await.unwrap();
+        same_state(&mut daemon).await;
+        // A clear ends the conversation, and the next op starts a new one.
+        daemon.handle_request(UID, Request::NewConversation).await;
+        same_state(&mut daemon).await;
+        daemon
+            .handle_request(UID, request("m-9", "hello again"))
+            .await;
+        same_state(&mut daemon).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_state_on_file_is_the_state_that_the_runtime_gives() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("lg.db");
@@ -5710,6 +5821,46 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "history-find")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_find_folds_the_letters_of_each_script_through_the_sift() {
+        // Issue #287. SQLite `lower` folds only ASCII, so the sift must not
+        // drop these rows.
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon
+            .handle_request(UID, request("cli-1-1", "ÉCOLE de musique"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "un cafe\u{301} au \u{212A}iosk"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-3-1", "日本語"))
+            .await;
+        let cases: [(&str, &[&str]); 5] = [
+            ("école", &["ÉCOLE"]),
+            ("caf\u{e9}", &["caf\u{e9}"]),
+            ("cafe", &[]),
+            ("kiosk", &["Kiosk"]),
+            ("日本", &["日本"]),
+        ];
+        for (words, want) in cases {
+            let Response::FoundPast { hits, .. } = daemon
+                .handle_request(
+                    UID,
+                    Request::FindPast {
+                        words: words.to_owned(),
+                    },
+                )
+                .await
+            else {
+                panic!("a find");
+            };
+            let got: Vec<&str> = hits.iter().map(|hit| hit.snippet.hit.as_str()).collect();
+            assert_eq!(got, want, "{words}");
+        }
     }
 
     #[cfg(feature = "history-find")]

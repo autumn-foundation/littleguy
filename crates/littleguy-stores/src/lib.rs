@@ -351,7 +351,8 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     report      TEXT NOT NULL DEFAULT '{}',
     version     INTEGER,
     created_ms  INTEGER NOT NULL,
-    finished_ms INTEGER
+    finished_ms INTEGER,
+    key         TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -645,6 +646,7 @@ CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
 CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
 CREATE INDEX IF NOT EXISTS metaskill_edits_key ON metaskill_edits (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_runs_key ON prompt_runs (key);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
@@ -1504,6 +1506,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // relations of the memory.
     ("memory_samples", "entities", "INTEGER NOT NULL DEFAULT 0"),
     ("memory_samples", "relations", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 32 (issue 313): the key of the request that queued a prompt
+    // run.
+    ("prompt_runs", "key", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

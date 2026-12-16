@@ -160,6 +160,13 @@ impl StateReader {
         drop(held);
         state
     }
+
+    /// Closes the connection of the reader. A connection that cannot write
+    /// cannot checkpoint the WAL. So the runtime must close last, or its
+    /// WAL stays after a stop. The next read opens a new connection.
+    pub fn close(&self) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 /// Counts the commits of the other connections to the runtime database.
@@ -183,6 +190,12 @@ impl Commits {
             db: db.to_path_buf(),
             conn: None,
         }
+    }
+
+    /// Closes the connection of the counter, so that the runtime closes
+    /// last and removes its WAL. The next count opens a new connection.
+    pub fn close(&mut self) {
+        self.conn = None;
     }
 
     /// The commit count now. Two counts are equal when no other

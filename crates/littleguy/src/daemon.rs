@@ -2830,6 +2830,10 @@ impl Daemon {
         if let Some((due, kind)) = wake.ran(now, ticks)
             && let Some(stores) = self.kit.stores.as_ref()
         {
+            // The booked wakes need `[tools] plans`. With plans off, a
+            // tick ends none, and none is armed.
+            #[cfg(feature = "followups")]
+            let plans = self.kit.config.tools.plans;
             // The reflection ran, so its pass waits no more. The precheck
             // took it already when the tick asked.
             #[cfg(feature = "reflection")]
@@ -2837,10 +2841,12 @@ impl Daemon {
                 self.kit.pending_pass.take();
             }
             #[cfg(feature = "followups")]
-            let finished = {
+            let finished = if plans {
                 let finished = stores.finish_wakes(due.as_millisecond())?;
                 wake.set_followup(next_wake(stores)?, now);
                 finished
+            } else {
+                0
             };
             // With no booked wakes, a tick ends none.
             #[cfg(not(feature = "followups"))]
@@ -2943,6 +2949,8 @@ impl Daemon {
 
     /// Reads the next booked wake into the plan, when a wake tool changed
     /// the wakes, a reload made a new plan, or the daemon just started.
+    /// With `[tools] plans` off, the plan holds no booked wake. The wakes
+    /// stay in the store until plans come back on.
     ///
     /// # Errors
     ///
@@ -2956,15 +2964,15 @@ impl Daemon {
         {
             return Ok(());
         }
-        let Some(stores) = self
+        let next = match self
             .kit
             .stores
             .as_ref()
             .filter(|_| self.kit.config.tools.plans)
-        else {
-            return Ok(());
+        {
+            Some(stores) => next_wake(stores)?,
+            None => None,
         };
-        let next = next_wake(stores)?;
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }

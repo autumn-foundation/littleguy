@@ -473,6 +473,11 @@ pub struct Wake {
     #[cfg(feature = "followups")]
     followup: Option<Timestamp>,
     armed: Option<Armed>,
+    /// Whether a change to the booked wakes replaced the armed wake. The
+    /// next [`arm`](Self::arm) arms again, or stops the timer when nothing
+    /// else is planned.
+    #[cfg(feature = "followups")]
+    replaced: bool,
     /// Whether a brief is armed now. The brief delivery reads it, so a
     /// heartbeat answer never goes out as a brief.
     brief_armed: Arc<AtomicBool>,
@@ -567,6 +572,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
+            #[cfg(feature = "followups")]
+            replaced: false,
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
@@ -596,6 +603,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
+            #[cfg(feature = "followups")]
+            replaced: false,
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
@@ -683,9 +692,18 @@ impl Wake {
         let replace = self.armed.is_some_and(|armed| {
             armed.at > now && (armed.kind == Kind::Followup || next.is_some_and(|at| at < armed.at))
         });
-        if replace {
-            self.armed = None;
+        // The arm stays until the next `arm`, so that call can stop the
+        // timer when nothing else is planned.
+        self.replaced |= replace;
+    }
+
+    /// The armed wake, unless a change to the booked wakes replaced it.
+    const fn waiting(&self) -> Option<Armed> {
+        #[cfg(feature = "followups")]
+        if self.replaced {
+            return None;
         }
+        self.armed
     }
 
     /// The time of the armed wake, when its tick ran: it passed, and the
@@ -757,7 +775,7 @@ impl Wake {
     ///
     /// A brief slot wins a tie with a heartbeat.
     pub fn arm(&mut self, now: Timestamp, ticks: u64) -> Option<Arm> {
-        if let Some(armed) = self.armed {
+        if let Some(armed) = self.waiting() {
             let ran = ticks > armed.ticks;
             if now < armed.at || (!ran && now < armed.at + GRACE) {
                 return self.rezoned(armed, now);
@@ -792,8 +810,13 @@ impl Wake {
             .into_iter()
             .flatten()
             .reduce(|first, other| if other.0 < first.0 { other } else { first });
+        #[cfg(feature = "followups")]
+        {
+            self.replaced = false;
+        }
         let Some((at, kind)) = next else {
-            // A wake ran, and nothing else is planned: stop the timer once.
+            // A wake ran or went away, and nothing else is planned: stop
+            // the timer once.
             return self.armed.take().map(|_| off(now));
         };
         self.armed = Some(Armed { at, kind, ticks });
@@ -1538,6 +1561,23 @@ pub mod tests {
         wake.set_followup(None, after);
         let arm = wake.arm(after, 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-14T13:20:30+00:00");
+    }
+
+    /// Issue 237: a booked wake that goes away with nothing else planned
+    /// stops the timer. Before, the timer still fired at its time.
+    #[cfg(feature = "followups")]
+    #[test]
+    fn a_dropped_wake_with_nothing_else_planned_stops_the_timer() {
+        let now = at("2026-11-14T12:00:00Z");
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.set_followup(Some(at("2026-11-14T12:20:00Z")), now);
+        assert!(wake.arm(now, 0).unwrap().key.starts_with(FOLLOWUP_KEY));
+        let later = at("2026-11-14T12:05:00Z");
+        wake.set_followup(None, later);
+        let arm = wake.arm(later, 0).unwrap();
+        assert!(arm.key.starts_with(OFF_KEY), "{}", arm.key);
+        assert_eq!(wake.armed_at(), None);
+        assert_eq!(wake.arm(later, 0), None, "the timer stops once");
     }
 
     #[cfg(feature = "followups")]

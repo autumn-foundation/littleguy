@@ -3,6 +3,8 @@
 ## Status
 
 Proposed, 2026-12-12, by the Nova persona run. It waits for Mark.
+Amended 2026-12-16 (issue 237): the memory pass is an event too, and a
+hidden character of a title shows as a `<U+XXXX>` mark.
 
 ## Context
 
@@ -26,9 +28,9 @@ plain text, so it needs no new crate.
   lasts no time (RFC 5545, 3.6.1). It is `TRANSP:TRANSPARENT`, so it never
   marks the owner busy. `CATEGORIES` holds the reason.
 - **Stable ids.** A booked wake is `booked-<id>@littleguy` and a goal is
-  `goal-<id>@littleguy`. A brief slot and a heartbeat take their time. A
-  calendar that imports the file again updates each event in place, and a
-  goal that comes due again moves its one event.
+  `goal-<id>@littleguy`. A brief slot, a memory pass and a heartbeat
+  take their time. A calendar that imports the file again updates each
+  event in place, and a goal that comes due again moves its one event.
 - **Two doors.** `lg ahead --ics [--hours N]` prints the file, and a
   refusal of the daemon goes to the error stream. `GET /ahead.ics?hours=N`
   serves it as an attachment, behind the session of the owner, on the

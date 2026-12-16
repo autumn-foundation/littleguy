@@ -2,21 +2,25 @@
 //!
 //! `lg ahead --ics` and `/ahead.ics` turn the look-ahead list into an
 //! iCalendar file (RFC 5545). Each entry becomes one event at its time,
-//! so the owner sees the booked wakes, the goal checks, the brief and the
-//! heartbeat beside the meetings of the day.
+//! so the owner sees the booked wakes, the goal checks, the brief, the
+//! memory pass and the heartbeat beside the meetings of the day.
 //!
 //! - **One moment each.** An event has a start and no end, so it lasts
 //!   no time. It is transparent, so it never marks the owner busy.
 //! - **Stable ids.** A booked wake and a goal keep their number as the
-//!   `UID` of their event. A brief slot and a heartbeat take their time.
-//!   So a calendar that imports the file again updates each event in place.
+//!   `UID` of their event. A brief slot, a memory pass and a heartbeat
+//!   take their time. So a calendar that imports the file again updates
+//!   each event in place.
 //! - **No private notes.** The file holds what the Ahead page shows and
 //!   nothing more: the text of a wake, the title of a goal, the forecast.
+//!   A hidden character of a text shows as a `<U+XXXX>` mark, as on the
+//!   page.
 //!
 //! The kernel [`littleguy_core::ics`] escapes each text and folds each line.
 
 use jiff::Timestamp;
 use littleguy_core::ahead::{Entry, Reason};
+use littleguy_core::code_text;
 use littleguy_core::ics::{CRLF, fold, text};
 
 /// The name of the file that the owner saves.
@@ -72,12 +76,17 @@ fn uid(entry: &Entry) -> String {
     }
 }
 
-/// The title of the event: the reason, then what it is about.
+/// The title of the event: the reason, then what it is about. The model
+/// writes the text of a wake, so a hidden character shows as a mark.
 fn summary(entry: &Entry) -> String {
     if entry.about.is_empty() {
         format!("littleguy: {}", entry.reason.label())
     } else {
-        format!("littleguy: {}: {}", entry.reason.label(), entry.about)
+        format!(
+            "littleguy: {}: {}",
+            entry.reason.label(),
+            code_text::text(&entry.about)
+        )
     }
 }
 
@@ -196,6 +205,31 @@ mod tests {
         // Unfolding gives back the escaped text whole.
         let unfolded = calendar.replace("\r\n ", "");
         assert!(unfolded.contains(&text(&about)));
+    }
+
+    /// Issue 237: a bidi override in the text of a wake shows as a mark in
+    /// the calendar too, so it cannot reverse the title of the event.
+    #[test]
+    fn a_hidden_character_of_a_wake_shows_as_a_mark() {
+        let about = "check \u{202e}ih";
+        let calendar = calendar(NOW, &[entry(Reason::Booked, NOW, Some(1), about)]);
+        assert_eq!(
+            values(&calendar, "SUMMARY"),
+            ["littleguy: booked wake: check <U+202E>ih"]
+        );
+        assert!(!calendar.contains('\u{202e}'), "{calendar}");
+    }
+
+    /// The nightly memory pass is an event of its own.
+    #[test]
+    fn the_memory_pass_is_an_event_at_its_time() {
+        let calendar = calendar(NOW, &[entry(Reason::Memory, NOW, None, "")]);
+        assert_eq!(values(&calendar, "CATEGORIES"), ["memory"]);
+        assert_eq!(values(&calendar, "SUMMARY"), ["littleguy: memory pass"]);
+        assert_eq!(
+            values(&calendar, "UID"),
+            [format!("memory-{NOW}@littleguy")]
+        );
     }
 
     #[test]

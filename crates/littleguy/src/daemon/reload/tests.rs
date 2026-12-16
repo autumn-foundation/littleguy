@@ -814,3 +814,76 @@ async fn a_server_tool_leaves_the_tool_list_as_it_is() {
     let after = sent_names(&example(), vec![Arc::new(tool)]).await;
     assert_eq!(before, after);
 }
+
+/// Issue 237: the daemon arms a booked wake only with `[tools] plans`. A
+/// reload that turns plans off takes the wake off the timer, and a
+/// heartbeat does not mark it done. The wake stays pending, and a reload
+/// that turns plans on arms it again.
+#[cfg(all(feature = "followups", feature = "heartbeat"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::wake::Kind;
+
+    const MINUTE: i64 = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let beat = "[memory]\nenabled = false\n[heartbeat]\nevery_minutes = 60\n";
+    write(&file, beat);
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let start = Timestamp::now().as_millisecond();
+    let clock = Arc::new(AtomicI64::new(start));
+    let hand = Arc::clone(&clock);
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_clock(move || Timestamp::from_millisecond(hand.load(Ordering::SeqCst)).unwrap())
+    .with_config_file(file.clone(), None);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let at_ms = start + 10 * MINUTE;
+    stores
+        .add_wake("w-1", at_ms, "check the deploy", start)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    let armed = |daemon: &Daemon| daemon.wake.as_ref().and_then(Wake::armed_at);
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+
+    // Plans off: the heartbeat takes the timer.
+    write(&file, &format!("{beat}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Heartbeat));
+
+    // The heartbeat runs after the time of the wake. The wake stays.
+    let (beat_at, _) = armed(&daemon).unwrap();
+    clock.store(beat_at.as_millisecond() + 1_000, Ordering::SeqCst);
+    let before = model.systems.lock().unwrap().len();
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if model.systems.lock().unwrap().len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        model.systems.lock().unwrap().len() > before,
+        "no heartbeat ran"
+    );
+    daemon.tick().await.unwrap();
+    let pending = stores.pending_wakes().unwrap();
+    assert_eq!(pending.len(), 1, "a heartbeat with plans off ends no wake");
+
+    // Plans on again: the wake that waits arms the timer.
+    write(&file, beat);
+    daemon.handle_request(UID, Request::Reload).await;
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+}

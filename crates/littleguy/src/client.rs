@@ -1289,8 +1289,10 @@ fn render_ahead(
         if let Some(id) = entry.id {
             let _ = write!(line, " {id}");
         }
+        // The model writes the text of a wake, so a hidden character
+        // shows as a mark.
         if !entry.about.is_empty() {
-            let _ = write!(line, ": {}", entry.about);
+            let _ = write!(line, ": {}", code_text::text(&entry.about));
         }
         if let Some(forecast) = entry.forecast() {
             let _ = write!(line, " ({forecast})");
@@ -2041,6 +2043,27 @@ mod tests {
              2026-11-09 07:00 UTC  in 1 h         heartbeat (skips, with no model call)\n\
              2026-11-09 09:00 UTC  in 3 h         booked wake 4: the deploy"
         );
+    }
+
+    /// Issue 237: the model writes the text of a booked wake. A bidi
+    /// override in it shows as a mark, so it cannot reverse the line.
+    #[test]
+    fn the_look_ahead_list_marks_each_hidden_character_of_a_wake() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("check \u{202e}ih\u{200b}"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert!(
+            text.ends_with("booked wake 1: check <U+202E>ih<U+200B>"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text}");
     }
 
     #[test]

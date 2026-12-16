@@ -3,14 +3,19 @@
 ## Status
 
 Proposed, 2026-12-08, by the Nova persona run. It waits for Mark.
+Amended 2026-12-16 (issue 237): the nightly memory pass is on the list. A
+hidden character of a text shows as a mark. With `[tools] plans` off, the
+daemon arms no booked wake and ends none.
 
 ## Context
 
-The assistant wakes on its own for four reasons:
+The assistant wakes on its own for five reasons:
 
 - a wake that it booked with `wake_me` (ADR 0023), in the `wakes` table;
 - the check of an active goal (ADR 0020), in the `goals` table;
 - a slot of the morning brief, in `[brief]`;
+- the nightly memory pass, in `[memory] consolidate`, as an engine
+  schedule;
 - the heartbeat, in `[heartbeat]` and the wake plan of the daemon.
 
 Each lives in its own place. The owner sees the goals on the Goals tab and
@@ -36,6 +41,18 @@ cost?" had no answer short of the logs.
   heartbeat, where nothing runs it.
 - **A booked wake shows only with goals and ideas on.** The daemon arms a
   booked wake only with `[tools] plans`, so the list follows that rule.
+  A reload that turns plans off takes the armed wake off the timer. A
+  tick then ends no booked wake. The wakes stay pending, and a reload
+  that turns plans on arms them again.
+- **The memory pass shows.** It is an engine schedule, so it sets the
+  engine timer too. The list shows each run of `[memory] consolidate` in
+  its zone, with `memory.enabled`. So each time of the engine timer has an
+  entry. It has no forecast: the pass asks the model only when new
+  episodes wait.
+- **A hidden character shows as a mark.** The model writes the text of a
+  booked wake. The CLI, the page and the calendar file show each hidden
+  character of it as a `<U+XXXX>` mark (`littleguy_core::code_text`). So a
+  bidi override cannot reverse the line.
 - **The heartbeat shows when it is armed.** The wake plan aims the one
   engine timer at the earliest wake, and each other wake that runs arms
   the heartbeat again. So only the armed beat has a fixed time. The list
@@ -53,6 +70,7 @@ cost?" had no answer short of the logs.
 - **Two surfaces.** `lg ahead [--hours N]` prints the list. The Ahead page,
   `/ahead`, linked from Manage, shows it with windows of 6, 24, 48 and 168
   hours. It is a maud page on autumn-web, on loopback only, as each page.
+  An empty `hours` value is the default window.
 - **A cargo feature.** `ahead`, on by default, needs `plans` and
   `followups` for their stores (ADR 0026). A build without it answers the
   read with `off` and serves no page.
@@ -63,6 +81,9 @@ cost?" had no answer short of the logs.
   reads. That is one field, and it reads only.
 - A reflection after a consolidation pass is not on the list: it comes as
   soon as the engine allows, so it has no time to show ahead.
+- The list reads the timers that the daemon published last. Right after a
+  wake tool call, the daemon arms again in about one second. A list read
+  in that second shows the timer before the change.
 - The times show in UTC, as the SQL page does. The clock zone of the
   owner (ADR 0065) could show them in local time later.
 - A later step can sum the forecast over a day: "the heartbeat spends 6

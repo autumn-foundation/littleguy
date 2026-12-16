@@ -1283,6 +1283,22 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     page.assert_status(200);
     // Six hours may hold the brief of 08:00 or not, but never two.
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+    // Issue 237: an empty window is the default window.
+    let page = rig.client.get("/ahead?hours=").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
+    let page = rig.client.get("/ahead?hours=0").send().await;
+    page.assert_status(200);
+    assert!(
+        page.text().contains("in the next 1 hour,"),
+        "{}",
+        page.text()
+    );
+    rig.client
+        .get("/ahead?hours=abc")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 #[cfg(feature = "ahead-ics")]

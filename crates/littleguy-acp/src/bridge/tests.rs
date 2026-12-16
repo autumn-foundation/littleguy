@@ -1279,12 +1279,12 @@ async fn a_stalled_stop_does_not_hold_the_cancel() {
     assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }
 
-/// Issue 318: an allow that comes late leaves too little of the wait of
-/// the tool. The check after the allow ends with the write window, and no
-/// file changes.
+/// Issue 318: the owner allows the edit late, so little of the wait of the
+/// tool stays. The check after the permission stops at `WRITE_LIMIT`, and
+/// no file changes.
 #[tokio::test(start_paused = true)]
 async fn an_edit_writes_nothing_after_its_window() {
-    use crate::files::WRITE_LIMIT;
+    use crate::files::{PERMISSION_LIMIT, WRITE_LIMIT};
     use crate::wire::{EditorAnswer, EditorOp, FileWrite};
     let dir = tempfile::tempdir().unwrap();
     let write = editor_call(EditorOp::Write {
@@ -1301,15 +1301,22 @@ async fn an_edit_writes_nothing_after_its_window() {
     let session = editor.session_in(dir.path()).await;
     let id = editor.prompt(&session, "edit a.rs").await;
     let ask = editor.asked("session/request_permission").await;
+    // The owner allows just before the permission prompt ends.
+    let late = PERMISSION_LIMIT
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    tokio::time::sleep(late).await;
     editor
         .answer(
             &ask,
             json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
         )
         .await;
-    // The editor does not answer the check, and the window ends.
+    // The editor does not answer the check. The window ends `WRITE_LIMIT`
+    // after the call, not after the permission. A window that starts at
+    // the permission ends minutes later, and `next` fails first.
     editor.asked("fs/read_text_file").await;
-    tokio::time::sleep(WRITE_LIMIT).await;
+    tokio::time::sleep(WRITE_LIMIT.checked_sub(late).unwrap()).await;
     let (_, before) = editor.until(id).await;
     assert!(
         before.iter().all(|m| m["method"] != "fs/write_text_file"),
@@ -1317,7 +1324,10 @@ async fn an_edit_writes_nothing_after_its_window() {
     );
     match answers(&script).as_slice() {
         [EditorAnswer::Failed { message }] => {
-            assert!(message.contains("no file changed"), "{message}");
+            assert!(
+                message.contains("did not start its write in time"),
+                "{message}"
+            );
         }
         other => panic!("not a failure: {other:?}"),
     }
@@ -1340,4 +1350,96 @@ async fn an_empty_prompt_starts_no_op() {
         assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
     }
     assert_eq!(script.seen(), Vec::new());
+}
+
+/// Review of issue 318: a command gets the time that its permission left.
+/// The owner allows at once, and the command runs past `PERMISSION_LIMIT`
+/// and still ends well.
+#[tokio::test(start_paused = true)]
+async fn a_command_gets_the_time_that_its_permission_left() {
+    use crate::files::PERMISSION_LIMIT;
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    let run = editor_call(EditorOp::Run {
+        command: String::from("cargo"),
+        args: vec![String::from("test")],
+    });
+    let script = Script::default()
+        .stream(vec![run, Line::Response(reply("Ran."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    let id = editor.prompt(&session, "test it").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .answer(&create, json!({"terminalId": "term-1"}))
+        .await;
+    let wait = editor.asked("terminal/wait_for_exit").await;
+    tokio::time::sleep(PERMISSION_LIMIT + Duration::from_mins(1)).await;
+    editor
+        .answer(&wait, json!({"exitCode": 0, "signal": null}))
+        .await;
+    let output = editor.asked("terminal/output").await;
+    editor
+        .answer(
+            &output,
+            json!({"output": "ok", "truncated": false, "exitStatus": {"exitCode": 0}}),
+        )
+        .await;
+    let release = editor.asked("terminal/release").await;
+    editor.answer(&release, Value::Null).await;
+    editor.until(id).await;
+    match answers(&script).as_slice() {
+        [EditorAnswer::Ran { timed_out, .. }] => assert!(!timed_out, "the bridge killed it"),
+        other => panic!("not a run: {other:?}"),
+    }
+}
+
+/// Review of issue 318: the time of a command counts from its call. An
+/// owner who allows late leaves the command less time.
+#[tokio::test(start_paused = true)]
+async fn a_late_permission_leaves_a_command_less_time() {
+    use crate::files::{PERMISSION_LIMIT, RUN_LIMIT};
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let run = editor_call(EditorOp::Run {
+        command: String::from("sleep"),
+        args: vec![String::from("999")],
+    });
+    let script = Script::default()
+        .stream(vec![run, Line::Response(reply("Killed."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let caps = json!({"terminal": true});
+    let session = editor.session_with(dir.path(), caps).await;
+    editor.prompt(&session, "wait").await;
+    let ask = editor.asked("session/request_permission").await;
+    let late = PERMISSION_LIMIT
+        .checked_sub(Duration::from_secs(1))
+        .unwrap();
+    tokio::time::sleep(late).await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .answer(&create, json!({"terminalId": "term-1"}))
+        .await;
+    editor.asked("terminal/wait_for_exit").await;
+    // The command never exits. The bridge kills it `RUN_LIMIT` after the
+    // call, not `RUN_LIMIT` after the permission.
+    tokio::time::sleep(RUN_LIMIT.checked_sub(late).unwrap()).await;
+    let kill = editor.asked("terminal/kill").await;
+    assert_eq!(kill["params"]["terminalId"], "term-1");
 }

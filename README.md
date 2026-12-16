@@ -1291,7 +1291,7 @@ network = true
 approve = "dangerous"
 
 [sandbox.limits]
-default = { timeout_secs = 540 }   # the engine caps a tool call at 10 minutes
+default = { timeout_secs = 540 }   # the engine caps a tool call at 9 minutes
 
 [memory]
 enabled = false
@@ -1363,7 +1363,8 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
-  mode. The bridge stops a command after 4 minutes. It is off by
+  mode. No answer in 4 minutes counts as a refusal. The bridge stops a
+  command 8 minutes after the assistant asks for it. It is off by
   default, and an editor that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts

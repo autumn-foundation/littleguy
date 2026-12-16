@@ -606,18 +606,20 @@ async fn a_command_outside_an_editor_op_fails() {
 fn an_edit_waits_longer_than_its_permission_prompt() {
     use littleguy_acp::files::{PERMISSION_LIMIT, WRITE_LIMIT};
     assert!(PERMISSION_LIMIT < WRITE_LIMIT);
-    // The writes and the link take what is left.
+    // The writes and the socket get the rest: 1 minute or more.
     assert!(WRITE_LIMIT + std::time::Duration::from_mins(1) <= WRITE_WAIT);
     assert!(ANSWER_WAIT < WRITE_WAIT);
 }
 
 /// The bridge bounds the permission prompt and the run of a command by
-/// less than the wait of the tool together, so an allowed command never
-/// runs after the tool gave up on it.
+/// one limit from the call. That limit is less than the wait of the tool,
+/// so an allowed command never runs after the tool gave up on it.
 #[test]
 fn a_command_waits_longer_than_its_prompt_and_its_run() {
-    let bridge = littleguy_acp::files::PERMISSION_LIMIT + littleguy_acp::files::RUN_LIMIT;
-    assert!(bridge < RUN_WAIT);
+    use littleguy_acp::files::{PERMISSION_LIMIT, RUN_LIMIT};
+    assert!(PERMISSION_LIMIT < RUN_LIMIT);
+    // The kill, the output and the release get the rest: 30 s or more.
+    assert!(RUN_LIMIT + std::time::Duration::from_secs(30) <= RUN_WAIT);
 }
 
 /// An editor that lends only its terminals reaches no files.
@@ -711,21 +713,24 @@ async fn a_call_ends_at_once_when_the_editor_goes() {
 #[test]
 fn each_editor_tool_gives_up_before_the_engine() {
     let engine = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT;
-    // An edit reads each file within one `ANSWER_WAIT`, then writes.
-    assert!(ANSWER_WAIT + WRITE_WAIT < engine);
+    // An edit reads each file within one `EDIT_READS_WAIT`, then writes.
+    assert!(EDIT_READS_WAIT + WRITE_WAIT < engine);
+    assert!(ANSWER_WAIT <= EDIT_READS_WAIT);
     assert!(RUN_WAIT < engine);
 }
 
-/// Issue 318: the reads of one edit share one `ANSWER_WAIT`, so the edit
+/// Issue 318: the reads of one edit share one `EDIT_READS_WAIT`, so the edit
 /// keeps its whole `WRITE_WAIT` within the cap of the engine.
 #[tokio::test(start_paused = true)]
 async fn the_reads_of_an_edit_share_one_wait() {
     let (live, mut rx) = attached(Some(folder(true)));
     let slow = Arc::clone(&live);
-    tokio::spawn(async move {
+    let calls = tokio::spawn(async move {
+        let mut calls = 0;
         while let Some(piece) = rx.recv().await {
             if let Piece::EditorCall(call) = piece {
-                tokio::time::sleep(ANSWER_WAIT * 2 / 3).await;
+                calls += 1;
+                tokio::time::sleep(EDIT_READS_WAIT * 2 / 3).await;
                 slow.answer(
                     &call.call,
                     EditorAnswer::Text {
@@ -734,16 +739,50 @@ async fn the_reads_of_an_edit_share_one_wait() {
                 );
             }
         }
+        calls
     });
     let edits = json!({"edits": [
         {"path": "a.rs", "old": "x", "new": "y"},
         {"path": "b.rs", "old": "x", "new": "y"},
     ]});
+    let start = tokio::time::Instant::now();
     let error = tool(&live, "editor_edit")
         .execute(edits, &ctx())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("did not answer"), "{error}");
+    // The second read ends with the shared wait, not with a wait of its own.
+    let took = start.elapsed();
+    assert!(
+        (EDIT_READS_WAIT..EDIT_READS_WAIT + std::time::Duration::from_secs(1)).contains(&took),
+        "{took:?}"
+    );
+    live.forget("m-1");
+    assert_eq!(calls.await.unwrap(), 2, "both files were read");
+}
+
+/// The answer counts first. An edit that landed does not read as a call
+/// whose editor went, also when the reader goes right after the answer.
+#[tokio::test]
+async fn an_answer_counts_over_a_reader_that_went_after_it() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let answers = Arc::clone(&live);
+    tokio::spawn(async move {
+        if let Some(Piece::EditorCall(call)) = rx.recv().await {
+            assert!(answers.answer(
+                &call.call,
+                EditorAnswer::Text {
+                    text: String::from("x"),
+                }
+            ));
+        }
+        // The reader goes here, after the answer.
+    });
+    let out = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out["text"], "x");
     live.forget("m-1");
 }
 

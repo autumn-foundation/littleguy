@@ -163,7 +163,7 @@ a new agent.
 | `initialize` | No `embeddedContext`, no images, no `loadSession`, no MCP capability and no auth method. |
 | `session/new` | The session attaches to the one conversation. It does not start it over. The session id is random. `cwd` becomes the root of the editor tools. |
 | forwarded MCP servers | Ignored, with one line on stderr. Tools come from the config of the assistant and the zerg gateway (ADR 0012 of zerg). A server on this machine is out of reach of a Sprite. |
-| `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. An empty prompt ends its turn and starts no op. |
+| `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. A prompt of only white space ends its turn at once and starts no op. |
 | text block | The text of the owner. |
 | resource link | The path, in the text. |
 | embedded resource | Not offered, so the editor sends a link. The assistant reads the file with `editor_read`, which brings outside text (`untrusted_input`), so the Rule of Two holds. A text in the prompt could not carry that label. |
@@ -194,9 +194,9 @@ An op that an editor message starts gets the files of the editor:
   `allow_always`, and `[editor] run` is off by default: without it the
   tool does not exist. The bridge uses the ACP `terminal/*` methods only
   when the editor offers `terminal`, shows the terminal on the tool call,
-  kills the command after 4 minutes, and releases the terminal. The tool
-  gives the model the exit code and the end of the output, as untrusted
-  input. No shell reads `command` and `args`.
+  kills the command 8 minutes after its call, and releases the terminal.
+  The tool gives the model the exit code and the end of the output, as
+  untrusted input. No shell reads `command` and `args`.
 
 A decision from the editor streams too, as an `editor_decide` request.
 After an approval the op goes on in another drive. Without a stream, it
@@ -320,27 +320,31 @@ op before that turn. That is an engine ask (autumn-harvest#3102). lg adopts it a
 
 The engine gives up on a tool call after 9 minutes
 (`DEFAULT_TOOL_TIMEOUT`). The model then reads that the call failed. So
-each editor tool gives up first, and the bridge stops first (issue 318):
+each editor tool stops before the engine, and the bridge stops before the
+tool (issue 318):
 
 | Limit | Where | Value |
 |---|---|---|
-| `ANSWER_WAIT`: one read, or all reads of one edit | tool | 1 min |
+| `ANSWER_WAIT`: one read | tool | 1 min |
+| `EDIT_READS_WAIT`: all reads of one edit | tool | 1 min 30 s |
 | `WRITE_WAIT`: the write of an edit | tool | 7 min |
 | `RUN_WAIT`: a command | tool | 8 min 30 s |
 | `PERMISSION_LIMIT`: the owner allows an edit or a command | bridge | 4 min |
 | `WRITE_LIMIT`: from the call of a write to its first write | bridge | 5 min |
-| `RUN_LIMIT`: a command runs | bridge | 4 min |
+| `RUN_LIMIT`: from the call of a command to its kill | bridge | 8 min |
 
-An edit takes at most 1 + 7 = 8 minutes. The bridge writes nothing after
-`WRITE_LIMIT`, which leaves 2 minutes for the writes. A command takes at
-most 4 + 4 = 8 minutes in the bridge. Tests hold each of these sums.
+An edit takes at most 1.5 + 7 = 8.5 minutes. The bridge starts no write
+after `WRITE_LIMIT`. This leaves 2 minutes for the writes and the socket.
+A command takes at most 8 minutes in the bridge. This leaves 30 seconds
+to kill it and read its output. A command that the owner allows at once
+gets more time to run. Tests hold each of these sums.
 
 The editor may close while an op runs. The daemon then closes the pieces
 of the op. Each editor call that waits, and each later one, fails at once
 with "the editor went away" (issue 317). The op goes on, and its text
-lands in the conversation. The bridge closes its write side once it sent
-its request, so the daemon counts only a closed stream, not a closed
-write side.
+lands in the conversation. The bridge closes its write side after it
+sends its request. So the daemon counts only a closed stream as a
+hang-up, not a closed write side.
 
 ## A fresh assistant
 

@@ -177,8 +177,9 @@ impl Live {
         })
     }
 
-    /// Whether an editor sent the message of the op of `run_id`, also an
-    /// editor that lends no folder.
+    /// Whether an editor sent the message of the op of `run_id`. This is
+    /// also true for an editor that lends no folder. Only an editor reader
+    /// takes tool pieces.
     #[cfg(feature = "acp")]
     pub fn sent_by_editor(&self, run_id: &str) -> bool {
         self.with_reader(run_id, |reader| reader.tools.then_some(()))

@@ -4893,16 +4893,16 @@ async fn stream_chat(
     result
 }
 
-/// How often a relay checks that its reader is still there.
+/// How often a relay checks that its client is still connected.
 const HANG_UP_CHECK: Duration = Duration::from_secs(1);
 
 /// Writes each piece as it comes, until the answer comes.
 ///
 /// The sink sends each piece during the drive, before the owner answers,
-/// so the pieces that still wait then are written first. A reader that
-/// goes keeps the op running to its end. Its pieces then close, so each
-/// editor call of the op ends at once and does not wait out its limit
-/// (issue 317).
+/// so the pieces that still wait then are written first. When the reader
+/// goes, the op runs to its end. The relay then closes the pieces of the
+/// op. So each editor call of the op ends at once, and does not wait for
+/// its limit (issue 317).
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
@@ -4938,11 +4938,10 @@ async fn relay(
     written.and_then(|()| response.context("the daemon dropped the request"))
 }
 
-/// Ends when the peer of `write` hangs up.
+/// Ends when the peer of `write` closes the whole stream.
 ///
-/// The bridge closes its write side once it sent its request, so the end
-/// of a read says nothing. Only a peer that closes the whole stream hangs
-/// up.
+/// The bridge closes its write side after it sends its request. So an end
+/// of file on the read side is not a hang-up.
 async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
     loop {
         match write.ready(tokio::io::Interest::WRITABLE).await {

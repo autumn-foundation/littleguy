@@ -129,8 +129,10 @@ pub enum EditError {
     NoChange,
 }
 
+// Only the editor tools give the kernel paths with a prefix.
+#[cfg(feature = "acp")]
 impl EditError {
-    /// The error with `f` of each path that it names.
+    /// This error, with `f` applied to each path that it names.
     #[must_use]
     pub fn map_path(self, f: impl FnOnce(&str) -> String) -> Self {
         match self {
@@ -581,6 +583,48 @@ mod tests {
             let refused = apply(&files, &[replace("f", &old, "n")]).unwrap_err();
             let is_matches = matches!(refused, EditError::Matches { found: 2, .. });
             prop_assert!(is_matches);
+        }
+    }
+
+    /// Each path of an error maps, and an error with no path stays.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn map_path_maps_the_path_of_each_error() {
+        let path = || String::from("f/a.rs");
+        let unprefix = |p: &str| p.trim_start_matches("f/").to_owned();
+        for error in [
+            EditError::Path {
+                index: 1,
+                path: path(),
+            },
+            EditError::Missing {
+                index: 1,
+                path: path(),
+            },
+            EditError::Exists {
+                index: 1,
+                path: path(),
+            },
+            EditError::Binary {
+                index: 1,
+                path: path(),
+            },
+            EditError::Matches {
+                index: 1,
+                path: path(),
+                found: 2,
+            },
+        ] {
+            let text = error.map_path(unprefix).to_string();
+            assert!(text.contains("`a.rs`") && !text.contains("f/"), "{text}");
+        }
+        for same in [
+            EditError::Empty,
+            EditError::NoChange,
+            EditError::Delete { index: 1 },
+            EditError::EmptyOld { index: 1 },
+        ] {
+            assert_eq!(same.clone().map_path(unprefix), same);
         }
     }
 }

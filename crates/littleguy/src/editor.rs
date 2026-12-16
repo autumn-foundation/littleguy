@@ -196,7 +196,7 @@ pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
     .await
 }
 
-/// The text of an editor message for the conversation. With a folder, a
+/// The text of an editor message for the conversation. With a folder, the
 /// last line says which files the editor tools reach. The files of a
 /// project on this machine are not the same files. The words of the owner
 /// come first, so a title or a find snippet shows them.

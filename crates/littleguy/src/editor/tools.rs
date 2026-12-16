@@ -9,7 +9,7 @@
 //! tool waits for that answer up to [`ANSWER_WAIT`], and an edit up to
 //! [`WRITE_WAIT`], because the owner may take a while to allow it. Each
 //! wait ends before the engine gives up on the tool call. A call also
-//! ends at once when the reader goes, such as when the editor closes.
+//! ends at once when the reader goes, for example when the editor closes.
 //!
 //! Outside the op of an editor message, no reader lends a folder. So a
 //! tick, a reflection or a colleague message never reaches the files of
@@ -35,12 +35,15 @@ use crate::protocol::{EditorAnswer, EditorCall, EditorFolder, EditorOp, FileWrit
 /// How long a tool waits for the editor.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
+/// How long all reads of one edit wait for the editor together.
+pub const EDIT_READS_WAIT: Duration = Duration::from_secs(90);
+
 /// How long `editor_run` waits for the editor.
 ///
 /// The owner decides, then the command runs up to the limit of the
 /// bridge. The bridge bounds both parts by less, so a command never runs
-/// after the tool gave up on it. It is less than the 9 minutes that the
-/// engine gives a tool call.
+/// after the tool gave up on it. It is less than the
+/// `DEFAULT_TOOL_TIMEOUT` of the engine (9 minutes).
 pub const RUN_WAIT: Duration = Duration::from_secs(8 * 60 + 30);
 
 /// The most characters of the output of a command that the model gets.
@@ -53,9 +56,9 @@ pub const MAX_COMMAND_CHARS: usize = 4_000;
 ///
 /// It covers the permission prompt, which the bridge bounds by a shorter
 /// limit, so a write that the owner allows never lands after the tool
-/// gave up on it. The reads of the edit take one [`ANSWER_WAIT`] before
-/// it. Both together are less than the 9 minutes that the engine gives a
-/// tool call.
+/// gave up on it. The reads of the edit take one [`EDIT_READS_WAIT`]
+/// before it. Both together are less than the `DEFAULT_TOOL_TIMEOUT` of the
+/// engine (9 minutes).
 pub const WRITE_WAIT: Duration = Duration::from_mins(7);
 
 /// The most characters of a read that the model gets.
@@ -69,7 +72,8 @@ pub const NO_EDITOR: &str = "no editor is attached: the editor tools work only i
                              message from an editor";
 
 /// The error of a call in the op of an editor that lends nothing.
-pub const LENDS_NOTHING: &str = "this editor lends the assistant no files and no terminal";
+pub const LENDS_NOTHING: &str =
+    "this editor lends the assistant no folder, so no files and no terminal";
 
 /// The prefix that each path of the edit kernel gets. The kernel refuses a
 /// first segment `.github`, which a file of the editor may have.
@@ -79,9 +83,9 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
-/// The refusal of `error` of the edit kernel, with each path as the model
-/// gave it. A path with the key would name another file.
-fn unkeyed(error: edit::EditError) -> AgentError {
+/// The refusal for `error` of the edit kernel, with each path as the model
+/// gave it. The model cannot use a path with the `KERNEL_ROOT` prefix.
+fn unprefixed(error: edit::EditError) -> AgentError {
     let error = error.map_path(|path| path.strip_prefix(KERNEL_ROOT).unwrap_or(path).to_owned());
     refuse(error.to_string())
 }
@@ -273,6 +277,11 @@ async fn ask_until(
     deadline: Instant,
 ) -> Result<EditorAnswer, AgentError> {
     let (_, reader) = lent(live, ctx)?;
+    // A call past its deadline goes nowhere, so the editor does no work
+    // that no one reads.
+    if Instant::now() >= deadline {
+        return Err(refuse(LATE));
+    }
     let (call, answer) = live.ask();
     let piece = Piece::EditorCall(EditorCall {
         call: call.clone(),
@@ -283,13 +292,14 @@ async fn ask_until(
         live.drop_call(&call);
         return Err(refuse(GONE));
     }
-    // An answer that came wins over a reader that went after it.
+    // Check the answer first. An answer that came counts, also when the
+    // reader went after it.
     let ended = tokio::select! {
         biased;
         answer = tokio::time::timeout_at(deadline, answer) => match answer {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(_)) => Err(GONE),
-            Err(_) => Err("the editor did not answer"),
+            Err(_) => Err(LATE),
         },
         () = reader.closed() => Err(GONE),
     };
@@ -299,6 +309,9 @@ async fn ask_until(
 
 /// The error of a call whose editor went before it answered.
 const GONE: &str = "the editor went away";
+
+/// The error of a call that got no answer before its deadline.
+const LATE: &str = "the editor did not answer";
 
 /// The folder and the reader of the editor of the op of `ctx`.
 fn lent(
@@ -440,10 +453,10 @@ impl EditorTool {
                 }
             });
         }
-        edit::check(&keyed).map_err(unkeyed)?;
+        edit::check(&keyed).map_err(unprefixed)?;
         // The reads share one wait, so the write keeps its whole wait
         // within the limit of the engine.
-        let reads = Instant::now() + ANSWER_WAIT;
+        let reads = Instant::now() + EDIT_READS_WAIT;
         let mut base: BTreeMap<String, BaseFile> = BTreeMap::new();
         for edit in &keyed {
             let key = edit.path();
@@ -468,7 +481,7 @@ impl EditorTool {
             };
             base.insert(key.to_owned(), file);
         }
-        let changes = edit::apply(&base, &keyed).map_err(unkeyed)?;
+        let changes = edit::apply(&base, &keyed).map_err(unprefixed)?;
         let unkeyed: Vec<edit::Change> = changes
             .into_iter()
             .map(|change| edit::Change {

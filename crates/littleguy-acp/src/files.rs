@@ -33,12 +33,12 @@ pub const ALLOW: &str = "allow";
 /// The option id that refuses the edits.
 pub const REJECT: &str = "reject";
 
-/// How long a command may run. Then the bridge kills it.
+/// How long a command may take from its call. Then the bridge kills it.
 ///
-/// The daemon waits longer, so the owner has time to decide first. The
-/// permission and the run together end before the engine gives up on the
-/// tool call.
-pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(4);
+/// It covers the permission and the run, so a command that the owner
+/// allows at once gets more time to run. `editor_run` waits longer
+/// (`RUN_WAIT`), so a command never runs after the tool stops.
+pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(8);
 
 /// The most bytes of output that the editor keeps for the assistant.
 pub const OUTPUT_LIMIT: u64 = 256 * 1024;
@@ -122,9 +122,9 @@ pub const PERMISSION_LIMIT: Duration = Duration::from_mins(4);
 /// tool gave up.
 pub const WRITE_LIMIT: Duration = Duration::from_mins(5);
 
-/// Why an edit that got to its window end wrote nothing.
-const LATE: &str = "the edit took too long before its write, so no file changed. Read the files \
-                    again and redo the edit";
+/// Why an edit wrote nothing when its `WRITE_LIMIT` ended.
+const LATE: &str = "the edit did not start its write in time, so no file changed. Read the \
+                    files again, then do the edit again";
 
 /// The update that shows `diffs` on the tool call `tool_call`.
 fn diffs(session: &str, tool_call: &str, files: &[(PathBuf, &FileWrite)]) -> serde_json::Value {
@@ -208,7 +208,7 @@ pub fn title(command: &str, args: &[String]) -> String {
 }
 
 /// Runs `line` in a terminal of the editor once the owner allows it, and
-/// kills it after `limit`.
+/// kills it `limit` after the call.
 pub async fn execute(
     peer: &Peer,
     session: &str,
@@ -216,6 +216,7 @@ pub async fn execute(
     line: &Command<'_>,
     limit: std::time::Duration,
 ) -> EditorAnswer {
+    let deadline = tokio::time::Instant::now() + limit;
     let mut call = ToolCallUpdate::new(tool_call);
     call.title = Some(title(&line.command, &line.args));
     call.kind = Some(ToolKind::Execute);
@@ -249,10 +250,16 @@ pub async fn execute(
             peer.request_and_forget("terminal/release", &this);
         }
     });
-    let terminal = match peer
-        .request_or_else("terminal/create", create, orphan)
-        .await
-    {
+    // A terminal that comes after the deadline is an orphan too.
+    let made = tokio::time::timeout_at(
+        deadline,
+        peer.request_or_else("terminal/create", create, orphan),
+    )
+    .await;
+    let Ok(made) = made else {
+        return failed("the editor made no terminal in time");
+    };
+    let terminal = match made {
         Ok(value) => match serde_json::from_value::<CreateTerminalResponse>(value) {
             Ok(made) => made.terminal_id,
             Err(error) => return failed(format!("the terminal does not parse: {error}")),
@@ -276,7 +283,7 @@ pub async fn execute(
         this: &this,
         done: false,
     };
-    let answer = finish(peer, &this, limit).await;
+    let answer = finish(peer, &this, deadline).await;
     held.done = true;
     // The terminal must be released, also after a failure.
     let _ = peer.request("terminal/release", &this).await;
@@ -301,10 +308,15 @@ impl Drop for Held<'_> {
     }
 }
 
-/// Waits for the command of `this` up to `limit`, kills it then, and reads
-/// its output.
-async fn finish(peer: &Peer, this: &TerminalRequest, limit: std::time::Duration) -> EditorAnswer {
-    let waited = tokio::time::timeout(limit, peer.request("terminal/wait_for_exit", this)).await;
+/// Waits for the command of `this` up to `deadline`, kills it then, and
+/// reads its output.
+async fn finish(
+    peer: &Peer,
+    this: &TerminalRequest,
+    deadline: tokio::time::Instant,
+) -> EditorAnswer {
+    let waited =
+        tokio::time::timeout_at(deadline, peer.request("terminal/wait_for_exit", this)).await;
     let timed_out = match waited {
         Ok(Ok(_)) => false,
         Ok(Err(error)) => return failed(format!("waiting for the command: {}", error.message)),

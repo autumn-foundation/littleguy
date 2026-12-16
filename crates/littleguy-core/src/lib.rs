@@ -14,6 +14,7 @@ pub mod brief_wait;
 pub mod build_sweep;
 pub mod busy_drive;
 pub mod byte_cut;
+pub mod call_answer;
 pub mod catalog;
 pub mod clock;
 pub mod code_text;
@@ -37,6 +38,8 @@ pub mod latency;
 pub mod memory_room;
 pub mod metaskill;
 pub mod metaskill_gate;
+pub mod mutant_gate;
+pub mod mutant_plan;
 pub mod note_name;
 pub mod op_plan;
 pub mod pairing;
@@ -50,6 +53,7 @@ pub mod recount;
 pub mod reembed;
 pub mod ref_clash;
 pub mod reload;
+pub mod request_size;
 pub mod resend;
 pub mod rhythm;
 pub mod route;
@@ -81,13 +85,13 @@ pub use config::{
     EmbeddingsConfig, FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig,
     HeartbeatDelivery, HooksConfig, Integration, JobsConfig, McpServer, McpTransport,
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
-    ModelReasoning, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig, PlanOps, Project,
-    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
-    Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig,
-    SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits,
-    ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig,
-    UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal, san_mateo_integration,
-    slack_sender,
+    ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
+    PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
+    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
+    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
+    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
+    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
+    san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

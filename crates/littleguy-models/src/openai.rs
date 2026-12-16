@@ -658,7 +658,14 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
         content.push(ContentPart::Text(text.to_owned()));
     }
     for call in message["tool_calls"].as_array().into_iter().flatten() {
-        content.push(tool_call(call)?);
+        match tool_call(call) {
+            Ok(part) => content.push(part),
+            // A turn cut at the cap can end inside a call. The engine runs
+            // no call of a capped turn, so the cut call goes, as in the
+            // engine adapter.
+            Err(_) if stop_reason == StopReason::MaxTokens => {}
+            Err(e) => return Err(e),
+        }
     }
     let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let usage = &body["usage"];
@@ -686,16 +693,25 @@ fn tool_call(call: &Value) -> Result<ContentPart, AgentError> {
     let name = call["function"]["name"]
         .as_str()
         .ok_or_else(|| missing("name"))?;
-    let raw = call["function"]["arguments"].as_str().unwrap_or("");
-    let arguments = if raw.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(raw).map_err(|e| {
+    // The API sends the arguments as JSON text. Some providers send an
+    // object. Each other form is an error: a call never runs with `{}` in
+    // place of arguments that it could not read.
+    let arguments = match &call["function"]["arguments"] {
+        Value::Null => json!({}),
+        Value::String(raw) if raw.trim().is_empty() => json!({}),
+        Value::String(raw) => serde_json::from_str(raw).map_err(|e| {
             AgentError::new(
                 ErrorKind::Decode,
                 format!("the arguments of {name} are not JSON: {e}"),
             )
-        })?
+        })?,
+        object @ Value::Object(_) => object.clone(),
+        _ => {
+            return Err(AgentError::new(
+                ErrorKind::Decode,
+                format!("the arguments of {name} are not a JSON object"),
+            ));
+        }
     };
     Ok(ContentPart::ToolCall {
         id: id.to_owned(),
@@ -809,8 +825,12 @@ impl StreamAssembler {
         if let Some(name) = function["name"].as_str() {
             parts.name.push_str(name);
         }
-        if let Some(arguments) = function["arguments"].as_str() {
-            parts.arguments.push_str(arguments);
+        // A piece is JSON text. A provider that sends an object sends it
+        // whole, so its text joins the call as one piece.
+        match &function["arguments"] {
+            Value::String(arguments) => parts.arguments.push_str(arguments),
+            object @ Value::Object(_) => parts.arguments.push_str(&object.to_string()),
+            _ => {}
         }
         Ok(())
     }
@@ -1301,6 +1321,84 @@ mod tests {
         );
         let filtered = parse_response(&with("content_filter")).unwrap_err();
         assert_eq!(filtered.kind(), ErrorKind::Provider);
+    }
+
+    // Regression: a provider that sends the arguments as an object, not as
+    // JSON text, got its call run with `{}`. The engine adapter keeps the
+    // object, and so does this one.
+    #[test]
+    fn arguments_as_an_object_are_kept() {
+        let body = json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "a", "function": {"name": "run_code",
+                                     "arguments": {"runtime": "python3", "code": "print(1)"}}},
+            {"id": "b", "function": {"name": "now", "arguments": null}},
+        ]}}]});
+        let response = parse_response(&body).unwrap();
+        assert_eq!(
+            response.content,
+            vec![
+                ContentPart::ToolCall {
+                    id: "a".into(),
+                    name: "run_code".into(),
+                    arguments: json!({"runtime": "python3", "code": "print(1)"}),
+                },
+                ContentPart::ToolCall {
+                    id: "b".into(),
+                    name: "now".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
+        let odd = json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "a", "function": {"name": "t", "arguments": 7}},
+        ]}}]});
+        assert_eq!(parse_response(&odd).unwrap_err().kind(), ErrorKind::Decode);
+    }
+
+    // Regression: a turn cut at the cap inside a call failed as a `Decode`
+    // error. Now the cut call goes, as in the engine adapter, and the
+    // engine ends the turn as capped.
+    #[test]
+    fn a_capped_turn_drops_a_cut_call() {
+        let body = json!({"choices": [{"finish_reason": "length", "message": {
+        "content": "Running it.",
+        "tool_calls": [
+            {"id": "a", "function": {"name": "now", "arguments": "{}"}},
+            {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
+        ]}}]});
+        let response = parse_response(&body).unwrap();
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert_eq!(
+            response.content,
+            vec![
+                ContentPart::Text("Running it.".into()),
+                ContentPart::ToolCall {
+                    id: "a".into(),
+                    name: "now".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_streamed_object_argument_is_kept() {
+        let piece = json!({"index": 0, "id": "c", "type": "function",
+            "function": {"name": "run_code", "arguments": {"runtime": "bash", "code": "ls"}}});
+        let chunks = [
+            delta(&json!({"tool_calls": [piece]}), None),
+            delta(&json!({}), Some("tool_calls")),
+        ];
+        let (body, _) = streamed_in(&chunks, 7).unwrap();
+        let response = parse_response(&body).unwrap();
+        assert_eq!(
+            response.content,
+            vec![ContentPart::ToolCall {
+                id: "c".into(),
+                name: "run_code".into(),
+                arguments: json!({"runtime": "bash", "code": "ls"}),
+            }]
+        );
     }
 
     #[test]

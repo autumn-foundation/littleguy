@@ -1467,6 +1467,50 @@
       },
       "type": "object"
     },
+    "RawMutants": {
+      "additionalProperties": false,
+      "description": "The `[projects.mutants]` section as the file holds it.",
+      "properties": {
+        "daily_runs": {
+          "description": "The runs that may start in one day, from 1 to 200. It is 10 by\ndefault.",
+          "format": "uint32",
+          "maximum": 200,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_mutants": {
+          "description": "The mutants of one run, from 10 to 2000. Over the bound, a fixed\nsample of the head runs. It is 100 by default.",
+          "format": "uint32",
+          "maximum": 2000,
+          "minimum": 10,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "on": {
+          "description": "Whether a pushed branch that changes a test path runs the mutant\ngate. Off: no run, and `open_pr` works as before. It is on by\ndefault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "description": "The wall clock of one arm in seconds, from 60 to 21600. It is 3600\nby default.",
+          "format": "uint64",
+          "maximum": 21600,
+          "minimum": 60,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawOptimize": {
       "additionalProperties": false,
       "description": "`[refine.optimize]`: the prompt optimizer (ADR\n`a-prompt-edit-proves-itself`).",
@@ -1725,6 +1769,17 @@
             "string",
             "null"
           ]
+        },
+        "mutants": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawMutants"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The mutant gate of a branch that changes tests (ADR\n`a-test-proves-its-kills`)."
         },
         "project": {
           "description": "The projects.",

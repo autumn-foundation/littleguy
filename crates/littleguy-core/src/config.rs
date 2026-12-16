@@ -339,8 +339,8 @@ pub use jobs::{
 };
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
-    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectTools, ProjectsConfig,
-    is_project_name,
+    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
+    ProjectsConfig, is_project_name,
 };
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
 pub use schema::{SCHEMA_FILE, config_schema};
@@ -6823,6 +6823,68 @@ mod tests {
         // The shell mode waits for run_code in a project (#2952).
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
         assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
+    }
+
+    #[test]
+    fn the_mutant_gate_is_on_by_default_and_bounds_each_key() {
+        let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
+                      bearer_env = \"ZERG_MCP_TOKEN\" }\n\
+                      [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
+        let parse =
+            |rest: &str| Config::parse(&format!("owner = \"m\"\n{remote}[projects]\n{rest}"));
+        let plain = parse("").unwrap().projects.unwrap().mutants;
+        assert_eq!(plain, MutantsConfig::default());
+        // An empty section is set, with each default.
+        let empty = parse("[projects.mutants]\n")
+            .unwrap()
+            .projects
+            .unwrap()
+            .mutants;
+        assert!(empty.set);
+        assert_eq!(
+            MutantsConfig {
+                set: false,
+                ..empty
+            },
+            MutantsConfig::default()
+        );
+        assert!(plain.on);
+        assert_eq!(
+            (plain.max_mutants, plain.timeout_secs, plain.daily_runs),
+            (100, 3_600, 10)
+        );
+        let set = parse(
+            "[projects.mutants]\non = false\nmax_mutants = 2000\ntimeout_secs = 60\ndaily_runs = 200\n",
+        )
+        .unwrap()
+        .projects
+        .unwrap()
+        .mutants;
+        assert_eq!(
+            set,
+            MutantsConfig {
+                set: true,
+                on: false,
+                max_mutants: 2_000,
+                timeout_secs: 60,
+                daily_runs: 200,
+            }
+        );
+        for (key, value) in [
+            ("max_mutants", 9),
+            ("max_mutants", 2_001),
+            ("timeout_secs", 59),
+            ("timeout_secs", 21_601),
+            ("daily_runs", 0),
+            ("daily_runs", 201),
+        ] {
+            let parsed = parse(&format!("[projects.mutants]\n{key} = {value}\n"));
+            assert!(
+                matches!(&parsed, Err(ConfigError::Projects(why)) if why.contains(key)),
+                "{key} = {value}: {parsed:?}"
+            );
+        }
+        assert!(parse("[projects.mutants]\nsample = 3\n").is_err());
     }
 
     #[test]

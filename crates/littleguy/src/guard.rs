@@ -70,37 +70,42 @@ pub struct Untrusted {
     preapproved: Arc<Preapproved>,
 }
 
-/// The ids of the code calls that the owner approved ahead of time, with an
+/// The code calls that the owner approved ahead of time, with an
 /// unattended grant (ADR `one-permission-model`).
 ///
-/// The tick rule adds the id of a granted code call before the gate decides
-/// it, and removes it after. The gate then skips only the sandbox question
-/// for that call. The colleague mark and the flow rules still hold.
+/// The tick rule adds a granted code call before the gate decides it, and
+/// removes it after. The gate then skips only the sandbox question for that
+/// call. The colleague mark and the flow rules still hold.
+///
+/// A provider can use one call id in two runs at the same time. So a mark
+/// holds the run and the call id, and a call of another run never finds it.
 #[derive(Debug, Default)]
 pub struct Preapproved {
-    ids: Mutex<BTreeSet<String>>,
+    calls: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl Preapproved {
-    /// Marks the call `id` as approved ahead of time.
-    pub fn grant(&self, id: &str) {
-        if let Ok(mut ids) = self.ids.lock() {
-            ids.insert(id.to_owned());
+    /// Marks the call `id` of the run `run` as approved ahead of time.
+    pub fn grant(&self, run: &str, id: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.insert((run.to_owned(), id.to_owned()));
         }
     }
 
-    /// Removes the mark of the call `id`.
-    pub fn clear(&self, id: &str) {
-        if let Ok(mut ids) = self.ids.lock() {
-            ids.remove(id);
+    /// Removes the mark of the call `id` of the run `run`.
+    pub fn clear(&self, run: &str, id: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.remove(&(run.to_owned(), id.to_owned()));
         }
     }
 
-    /// Whether the call `id` is approved ahead of time. A poisoned lock
-    /// holds no approval, so the call asks.
+    /// Whether the call `id` of the run `run` is approved ahead of time. A
+    /// poisoned lock holds no approval, so the call asks.
     #[must_use]
-    pub fn holds(&self, id: &str) -> bool {
-        self.ids.lock().is_ok_and(|ids| ids.contains(id))
+    pub fn holds(&self, run: &str, id: &str) -> bool {
+        self.calls
+            .lock()
+            .is_ok_and(|calls| calls.contains(&(run.to_owned(), id.to_owned())))
     }
 }
 
@@ -656,9 +661,9 @@ impl ApprovalGate {
         self
     }
 
-    /// Why `call` always waits for a person, or `None`.
-    fn ask_reason(&self, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) && !self.preapproved.holds(&call.id) {
+    /// Why `call` of the run `run` always waits for a person, or `None`.
+    fn ask_reason(&self, run: &str, call: &ToolCall) -> Option<&'static str> {
+        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -713,11 +718,19 @@ impl ApprovalGate {
         }
     }
 
-    /// The decision on `call`. The policy runs inside the model-turn
-    /// activity, and replay reads its answer. So a call is recorded once
-    /// for each attempt of that activity.
+    /// The decision on `call` outside a run: no approval ahead of time
+    /// holds for it.
+    #[cfg(test)]
     #[must_use]
     pub fn decide_call(&self, call: &ToolCall, tool: Option<&dyn Tool>) -> ToolDecision {
+        self.decide_in("", call, tool)
+    }
+
+    /// The decision on `call` of the run `run`. The policy runs inside the
+    /// model-turn activity, and replay reads its answer. So a call is
+    /// recorded once for each attempt of that activity.
+    #[must_use]
+    pub fn decide_in(&self, run: &str, call: &ToolCall, tool: Option<&dyn Tool>) -> ToolDecision {
         let refused = || ToolDecision::Deny {
             reason: String::from("the call could not be recorded for approval, so it did not run"),
         };
@@ -728,7 +741,7 @@ impl ApprovalGate {
         {
             seen.see();
         }
-        if let Some(reason) = self.ask_reason(call) {
+        if let Some(reason) = self.ask_reason(run, call) {
             if !self.record(call, reason) {
                 return refused();
             }
@@ -756,9 +769,13 @@ impl ToolPolicy for ApprovalGate {
         &'a self,
         call: &'a ToolCall,
         tool: Option<&'a dyn Tool>,
-        _info: &'a RunInfo,
+        info: &'a RunInfo,
     ) -> BoxFuture<'a, ToolDecision> {
-        Box::pin(std::future::ready(self.decide_call(call, tool)))
+        Box::pin(std::future::ready(self.decide_in(
+            info.run_id.as_str(),
+            call,
+            tool,
+        )))
     }
 }
 

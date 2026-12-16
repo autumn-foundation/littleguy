@@ -59,7 +59,10 @@ fn editor(
                 return seen;
             };
             if let Piece::EditorCall(call) = piece {
-                assert_eq!(call.tool_call, "t-1");
+                assert_eq!(
+                    call.tool_call, "r:0:t-1",
+                    "the editor call names the shown call"
+                );
                 seen.push(call.op);
                 if let Some(answer) = answers.next() {
                     assert!(live.answer(&call.call, answer));

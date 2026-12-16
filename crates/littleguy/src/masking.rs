@@ -35,13 +35,14 @@
 //! the restored progress notes stay, because the model needs them for the
 //! rest of the window.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
     ContentPart, TokenUsage,
 };
+
+use crate::tool_pairs::Pairs;
 
 /// The tools whose results always stay in full. A skill body is standing
 /// know-how for the whole window. The restored notes are the memory of a
@@ -110,23 +111,13 @@ fn bytes<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
     autumn_harvest_agent::bounds::json_len(value)
 }
 
-/// The name of each tool call in `messages`, by its call id.
-fn call_names(messages: &[ChatMessage]) -> HashMap<&str, &str> {
-    messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolCall { id, name, .. } => Some((id.as_str(), name.as_str())),
-            _ => None,
-        })
-        .collect()
-}
-
-/// `message` with each result of more than `over` characters replaced by
-/// `hide`, or `None` when no result changes.
+/// The message at `index` with each result of more than `over` characters
+/// replaced by `hide`, or `None` when no result changes. `pairs` names the
+/// call of each result.
 fn hidden(
+    index: usize,
     message: &ChatMessage,
-    names: &HashMap<&str, &str>,
+    pairs: &Pairs<'_>,
     over: usize,
     hide: fn(Option<&str>, usize) -> String,
 ) -> Option<ChatMessage> {
@@ -142,7 +133,7 @@ fn hidden(
         else {
             continue;
         };
-        let name = names.get(tool_call_id.as_str()).copied();
+        let name = pairs.answered((index, slot)).map(|call| call.name);
         if name.is_some_and(|name| KEPT_TOOLS.contains(&name)) {
             continue;
         }
@@ -177,7 +168,7 @@ pub fn soft_masked(
     soft: Soft,
 ) -> Option<Vec<ChatMessage>> {
     let start = boundary(messages).map_or(0, |end| end + 1);
-    let names = call_names(messages);
+    let pairs = Pairs::of(messages);
     let mut size = extra.saturating_add(messages[..start].iter().map(bytes).sum::<u64>());
     // The size of each op message as it is sent now.
     let mut sent: Vec<u64> = Vec::with_capacity(messages.len() - start);
@@ -194,7 +185,7 @@ pub fn soft_masked(
         let keep_from =
             recent_start(&messages[cut..=index], &sent[cut - start..], soft.recent) + cut;
         for at in cut..keep_from {
-            let Some(message) = hidden(&messages[at], &names, over, op_placeholder) else {
+            let Some(message) = hidden(at, &messages[at], &pairs, over, op_placeholder) else {
                 continue;
             };
             let now = bytes(&message);
@@ -249,10 +240,10 @@ fn boundary(messages: &[ChatMessage]) -> Option<usize> {
 #[must_use]
 pub fn masked(messages: &[ChatMessage], over: usize) -> Option<Vec<ChatMessage>> {
     let end = boundary(messages)?;
-    let names = call_names(&messages[..end]);
+    let pairs = Pairs::of(&messages[..end]);
     let mut out: Option<Vec<ChatMessage>> = None;
     for (index, message) in messages[..end].iter().enumerate() {
-        if let Some(message) = hidden(message, &names, over, placeholder) {
+        if let Some(message) = hidden(index, message, &pairs, over, placeholder) {
             out.get_or_insert_with(|| messages.to_vec())[index] = message;
         }
     }
@@ -459,6 +450,63 @@ mod tests {
             ChatMessage::text(ChatRole::Assistant, "Done."),
         ];
         assert!(masked(&window, 10).is_none());
+    }
+
+    /// Two ended messages that use one call id: first `first`, then `second`.
+    fn a_reused_id(first: &str, second: &str, body: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text(ChatRole::User, "One."),
+            call("call_0", first),
+            result("call_0", body),
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+            ChatMessage::text(ChatRole::User, "Two."),
+            call("call_0", second),
+            result("call_0", "07:11"),
+            ChatMessage::text(ChatRole::Assistant, "07:11."),
+            ChatMessage::text(ChatRole::User, "Thanks."),
+        ]
+    }
+
+    #[test]
+    fn a_reused_call_id_keeps_the_skill_body() {
+        // Issue #260: a later call with the same id named the result.
+        let body = "x".repeat(2000);
+        let window = a_reused_id(autumn_harvest_agent::skill::LOAD_SKILL_TOOL, "now", &body);
+        let out = masked(&window, 1000).unwrap_or_else(|| window.clone());
+        assert_eq!(text_of_result(&out[2]), body, "a skill body stays in full");
+    }
+
+    #[test]
+    fn a_reused_call_id_names_the_tool_of_its_own_call() {
+        let window = a_reused_id(
+            "web_fetch",
+            autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+            &"x".repeat(2000),
+        );
+        let out = masked(&window, 1000).expect("the page is hidden");
+        assert!(
+            text_of_result(&out[2]).starts_with("[littleguy hid this result of `web_fetch` "),
+            "{}",
+            text_of_result(&out[2])
+        );
+    }
+
+    #[test]
+    fn a_reused_call_id_in_a_long_op_keeps_the_skill_body() {
+        let body = "x".repeat(2000);
+        let mut window = vec![
+            ChatMessage::text(ChatRole::User, "Work."),
+            call("call_0", autumn_harvest_agent::skill::LOAD_SKILL_TOOL),
+            result("call_0", &body),
+        ];
+        for _ in 0..4 {
+            window.push(call("call_0", "web_fetch"));
+            window.push(result("call_0", &"y".repeat(2000)));
+        }
+        let soft = Soft { mark: 1, recent: 0 };
+        let out = soft_masked(&window, 1000, 0, soft).expect("the old pages are hidden");
+        assert_eq!(text_of_result(&out[2]), body, "a skill body stays in full");
+        assert!(text_of_result(&out[4]).contains("`web_fetch`"));
     }
 
     #[test]

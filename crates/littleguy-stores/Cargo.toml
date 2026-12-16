@@ -36,6 +36,9 @@ memory-cleanup = []
 # The patches that the assistant proposes and the owner opens as draft PRs
 # (`patches`, ADR 0042).
 patches = []
+# The runs of the mutant gate of a branch that changes tests
+# (`mutant_runs`, ADR `a-test-proves-its-kills`).
+mutants = []
 # The saved scripts that the assistant proposes and the owner accepts, and
 # their run log (`scripts`, ADR 0046).
 scripts = []
@@ -115,6 +118,10 @@ required-features = ["plans"]
 
 [[test]]
 name = "heartbeat_precheck_reads_little"
+required-features = ["plans"]
+
+[[test]]
+name = "current_plans_skip_the_answered"
 required-features = ["plans"]
 
 [lints]

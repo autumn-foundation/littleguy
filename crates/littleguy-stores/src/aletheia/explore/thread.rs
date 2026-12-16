@@ -14,6 +14,7 @@
 
 use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb;
+use autumn_plugin_aletheiadb::aletheiadb::core::error::StorageError;
 use autumn_plugin_aletheiadb::aletheiadb::core::id::NodeId;
 use autumn_plugin_aletheiadb::aletheiadb::core::vector::ops::cosine_similarity;
 use autumn_plugin_aletheiadb::aletheiadb::semantic_search::horizon::HorizonEngine;
@@ -40,6 +41,10 @@ pub const MAX_THRESHOLD: u64 = 950;
 
 /// The threshold when the call names none, in thousandths.
 pub const DEFAULT_THRESHOLD: u64 = 500;
+
+/// The most seeds that one call tries. An edit can end the seed while the
+/// walk runs, and the next call of `nearest` finds its new version.
+const SEED_TRIES: usize = 3;
 
 /// One `thread` query.
 #[derive(Debug, Clone)]
@@ -88,30 +93,56 @@ impl AletheiaStores {
     pub async fn thread(&self, thread: &Thread) -> Result<Threaded, AgentError> {
         let topic = words(&thread.topic, "topic")?;
         let vector = self.embed_one(&topic).await?;
+        for _ in 0..SEED_TRIES {
+            let Some((seed_id, seed)) = self
+                .nearest(&vector, &thread.scopes, &RecallKind::ALL, 1)
+                .await?
+                .into_iter()
+                .next()
+            else {
+                return Ok(Threaded::default());
+            };
+            if let Some(found) = self.walk(seed_id, seed.score, thread).await? {
+                return Ok(found);
+            }
+        }
+        // Each seed ended under the walk. The memory moves too fast for a
+        // thread now, so it shows none.
+        Ok(Threaded::default())
+    }
+
+    /// The thread from the node `seed_id`, whose closeness to the topic is
+    /// `seed_score`. `None` when the seed is no longer current after the
+    /// walk, since an edit ended it or a clear retracted it.
+    pub(super) async fn walk(
+        &self,
+        seed_id: u64,
+        seed_score: f32,
+        thread: &Thread,
+    ) -> Result<Option<Threaded>, AgentError> {
         let scopes = &thread.scopes;
-        let Some((seed_id, seed)) = self
-            .nearest(&vector, scopes, &RecallKind::ALL, 1)
-            .await?
-            .into_iter()
-            .next()
-        else {
-            return Ok(Threaded::default());
-        };
         let (depth, threshold) = (thread.depth, thread.threshold);
         let reached = self
             .db
             .with_engine("explore_thread", move |engine| {
                 let seed = NodeId::new(seed_id).map_err(aletheiadb::Error::from)?;
-                let found =
-                    HorizonEngine::new(engine).map_horizon(seed, EMBEDDING, threshold, depth)?;
-                let Some(origin) = engine.with_node(seed, |node| {
+                let origin = match engine.with_node(seed, |node| {
                     node.get_property(EMBEDDING)
                         .and_then(|value| value.as_vector())
                         .map(<[f32]>::to_vec)
-                })?
-                else {
-                    return Ok(Vec::new());
+                }) {
+                    Ok(Some(origin)) => origin,
+                    // The seed waits for its vector, so the walk has no
+                    // closeness to measure.
+                    Ok(None) => return Ok(Some(Vec::new())),
+                    // A clear retracted the seed after `nearest` found it.
+                    Err(aletheiadb::Error::Storage(StorageError::NodeNotFound(_))) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
                 };
+                let found =
+                    HorizonEngine::new(engine).map_horizon(seed, EMBEDDING, threshold, depth)?;
                 let mut reached = Vec::new();
                 let sides = [(found.interior, true), (found.horizon, false)];
                 for (ids, inside) in sides {
@@ -134,12 +165,23 @@ impl AletheiaStores {
                         reached.push((id.as_u64(), score, inside));
                     }
                 }
-                Ok::<_, aletheiadb::Error>(reached)
+                Ok::<_, aletheiadb::Error>(Some(reached))
             })
             .await
             .map_err(|e| agent(&e))?;
-        let scored: Vec<(u64, f32)> = reached.iter().map(|(id, score, _)| (*id, *score)).collect();
-        let kept = self.current(&scored, scopes, &RecallKind::ALL).await?;
+        let Some(reached) = reached else {
+            return Ok(None);
+        };
+        // An edit ends a fact but keeps its node and its vector, so the
+        // seed passes `keep` again with the nodes that the walk reached.
+        let scored: Vec<(u64, f32)> = std::iter::once((seed_id, seed_score))
+            .chain(reached.iter().map(|(id, score, _)| (*id, *score)))
+            .collect();
+        let mut kept = self.current(&scored, scopes, &RecallKind::ALL).await?;
+        let seed = match kept.first() {
+            Some((id, _, _)) if *id == seed_id => kept.remove(0).2,
+            _ => return Ok(None),
+        };
         let mut inside = Vec::new();
         let mut edge = Vec::new();
         for (id, _, hit) in kept {
@@ -164,12 +206,12 @@ impl AletheiaStores {
         let more_edge = edge.len().saturating_sub(limit);
         inside.truncate(limit);
         edge.truncate(limit);
-        Ok(Threaded {
+        Ok(Some(Threaded {
             seed: Some(seed),
             inside,
             edge,
             more_inside,
             more_edge,
-        })
+        }))
     }
 }

@@ -75,6 +75,16 @@ impl AletheiaStores {
             .nearest(&vector, &typical.scopes, &RecallKind::ALL, typical.pool)
             .await?;
         let ids: Vec<u64> = pool.iter().map(|(id, _)| *id).collect();
+        self.shape(ids, typical).await
+    }
+
+    /// The shape of the nodes `ids`, scored by Archetype. Only the nodes
+    /// that are current after the scoring are rows.
+    pub(super) async fn shape(
+        &self,
+        ids: Vec<u64>,
+        typical: &Typical,
+    ) -> Result<Shape, AgentError> {
         let scored = self
             .db
             .with_engine("explore_typical", move |engine| {
@@ -104,18 +114,15 @@ impl AletheiaStores {
             })
             .await
             .map_err(|e| agent(&e))?;
-        // The pool passed `keep` already. A node that a clear retracted
-        // since then is gone from `pool`, so it is no row.
-        let ranked: Vec<Recalled> = scored
+        // An edit can end a fact, or a clear can retract a node, after the
+        // pool passed `keep`. The old node keeps its vector, so Archetype
+        // still scores it. Each scored node passes `keep` again here, and
+        // the order of the purity stays.
+        let ranked: Vec<Recalled> = self
+            .current(&scored, &typical.scopes, &RecallKind::ALL)
+            .await?
             .into_iter()
-            .filter_map(|(id, purity)| {
-                pool.iter()
-                    .find(|(at, _)| *at == id)
-                    .map(|(_, hit)| Recalled {
-                        score: purity,
-                        ..hit.clone()
-                    })
-            })
+            .map(|(_, _, hit)| hit)
             .collect();
         let (core, outliers) = split(ranked.len(), typical.limit);
         Ok(Shape {

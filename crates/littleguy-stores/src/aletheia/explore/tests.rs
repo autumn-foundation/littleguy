@@ -50,6 +50,18 @@ fn texts(hits: &[Recalled]) -> Vec<&str> {
     hits.iter().map(|hit| hit.text.as_str()).collect()
 }
 
+/// The id of the current node nearest to `text`, as a view finds it before
+/// an edit can end it.
+async fn id_of(store: &AletheiaStores, text: &str) -> u64 {
+    let vector = store.embed_one(text).await.unwrap();
+    let found = store
+        .nearest(&vector, &scopes(), &RecallKind::ALL, 1)
+        .await
+        .unwrap();
+    assert_eq!(found[0].1.text, text);
+    found[0].0
+}
+
 fn duplicates(topic: Option<&str>) -> Duplicates {
     Duplicates {
         scopes: scopes(),
@@ -214,6 +226,53 @@ async fn typical_of_a_small_pool_splits_it_and_of_nothing_is_empty() {
     assert_eq!((shape.core.len(), shape.outliers.len()), (1, 1));
 }
 
+#[tokio::test]
+async fn typical_scores_the_pool_again_and_leaves_out_a_version_that_ended_under_it() {
+    let store = store().await;
+    facts_in(
+        &store,
+        &scope(),
+        &[
+            "Mark drinks green tea",
+            "Mark drinks green tea at noon",
+            "Mark drinks green tea at night",
+            "Mark drinks green tea with Ruth",
+        ],
+    )
+    .await;
+    let mut ids = Vec::new();
+    for text in [
+        "Mark drinks green tea",
+        "Mark drinks green tea at noon",
+        "Mark drinks green tea at night",
+        "Mark drinks green tea with Ruth",
+    ] {
+        ids.push(id_of(&store, text).await);
+    }
+    // An edit ends the last fact after the pool found it. Its old node
+    // keeps its vector, so Archetype still scores it.
+    store
+        .apply(
+            &scope(),
+            replace(
+                "Mark drinks green tea with Ruth",
+                "Mark drinks black tea with Ruth",
+            ),
+            &EditKey::new("replace-green"),
+        )
+        .await
+        .unwrap();
+    let shape = store
+        .shape(ids, &typical("Mark drinks green tea", 4, 3))
+        .await
+        .unwrap();
+    assert_eq!(shape.pool, 3, "{shape:?}");
+    for hit in shape.core.iter().chain(&shape.outliers) {
+        assert!(hit.current, "{hit:?}");
+        assert_ne!(hit.text, "Mark drinks green tea with Ruth");
+    }
+}
+
 fn thread(topic: &str) -> Thread {
     Thread {
         scopes: scopes(),
@@ -294,6 +353,56 @@ async fn thread_never_shows_an_ended_version_and_an_empty_memory_has_no_seed() {
     // The walk reaches the old version through `REPLACES`, and leaves it out.
     assert_eq!(found.inside, Vec::new());
     assert_eq!(found.edge, Vec::new());
+}
+
+#[tokio::test]
+async fn a_walk_from_a_seed_that_ended_or_went_is_none() {
+    let store = store().await;
+    facts_in(
+        &store,
+        &scope(),
+        &["Mark drinks green tea every morning", "Mark walks to work"],
+    )
+    .await;
+    let green = id_of(&store, "Mark drinks green tea every morning").await;
+    let walk = id_of(&store, "Mark walks to work").await;
+    let query = thread("green tea morning");
+    // A current seed walks.
+    let found = store.walk(green, 0.9, &query).await.unwrap().unwrap();
+    assert_eq!(
+        found.seed.map(|seed| (seed.text, seed.score, seed.current)),
+        Some((
+            String::from("Mark drinks green tea every morning"),
+            0.9,
+            true
+        ))
+    );
+    // An edit ends the seed after `nearest` found it.
+    store
+        .apply(
+            &scope(),
+            replace(
+                "Mark drinks green tea every morning",
+                "Mark drinks green tea every night",
+            ),
+            &EditKey::new("replace-tea"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.walk(green, 0.9, &query).await.unwrap(), None);
+    // The next try of `thread` finds the new version.
+    assert_eq!(
+        store
+            .thread(&query)
+            .await
+            .unwrap()
+            .seed
+            .map(|seed| seed.text),
+        Some(String::from("Mark drinks green tea every night"))
+    );
+    // A clear retracts the seed: the walk is none, not an error.
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert_eq!(store.walk(walk, 0.9, &query).await.unwrap(), None);
 }
 
 #[tokio::test]

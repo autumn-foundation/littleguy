@@ -21,16 +21,28 @@ pub const MAX_JOBS_RUNNING: u32 = 16;
 /// larger one, because it could reach the value that removes the limit.
 pub const MAX_LIMIT_MIB: u64 = 1 << 30;
 
+/// The longest wall clock limit, in seconds: one year, the `MAX_TIMEOUT`
+/// of the engine.
+pub const MAX_LIMIT_TIMEOUT_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// The largest CPU limit, in seconds: `u32::MAX`. The engine refuses a
+/// larger one, because it could reach the value that removes the limit.
+pub const MAX_LIMIT_CPU_SECS: u64 = 0xFFFF_FFFF;
+
+/// The most open files of one process: the Linux default of
+/// `fs.nr_open`. The engine refuses more, because `setrlimit` fails.
+pub const MAX_LIMIT_OPEN_FILES: u32 = 1 << 20;
+
 /// The limits of one sandbox run. Each key is optional.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunLimits {
     /// The wall clock of the run, in seconds.
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = MAX_LIMIT_TIMEOUT_SECS))]
     pub timeout_secs: Option<u64>,
     /// The CPU time of the run, in seconds. With a cgroup, every process of
     /// the run shares it. Without one, each process gets it.
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = MAX_LIMIT_CPU_SECS))]
     pub cpu_secs: Option<u64>,
     /// The memory of the run, in MiB.
     #[schemars(range(min = 1, max = MAX_LIMIT_MIB))]
@@ -42,7 +54,7 @@ pub struct RunLimits {
     #[schemars(range(min = 1))]
     pub processes: Option<u32>,
     /// The open files of one process.
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = MAX_LIMIT_OPEN_FILES))]
     pub open_files: Option<u32>,
     /// The bytes of stdout, and separately of stderr, that the outcome
     /// keeps, in KiB.
@@ -51,31 +63,39 @@ pub struct RunLimits {
 }
 
 impl RunLimits {
-    /// Each key as a name and a value, in one order.
-    fn keys(&self) -> [(&'static str, Option<u64>); 7] {
+    /// Each key as a name, a value and the most that the engine takes, in
+    /// one order. `u64::MAX` is no bound.
+    fn keys(&self) -> [(&'static str, Option<u64>, u64); 7] {
         [
-            ("timeout_secs", self.timeout_secs),
-            ("cpu_secs", self.cpu_secs),
-            ("memory_mib", self.memory_mib),
-            ("file_mib", self.file_mib),
-            ("processes", self.processes.map(u64::from)),
-            ("open_files", self.open_files.map(u64::from)),
-            ("output_kib", self.output_kib),
+            ("timeout_secs", self.timeout_secs, MAX_LIMIT_TIMEOUT_SECS),
+            ("cpu_secs", self.cpu_secs, MAX_LIMIT_CPU_SECS),
+            ("memory_mib", self.memory_mib, MAX_LIMIT_MIB),
+            ("file_mib", self.file_mib, MAX_LIMIT_MIB),
+            ("processes", self.processes.map(u64::from), u64::MAX),
+            (
+                "open_files",
+                self.open_files.map(u64::from),
+                u64::from(MAX_LIMIT_OPEN_FILES),
+            ),
+            ("output_kib", self.output_kib, u64::MAX),
         ]
     }
 
-    /// Checks that no key is zero and no size passes [`MAX_LIMIT_MIB`].
+    /// Checks that each key is from 1 to the most that the engine takes.
     fn check(&self, what: &str) -> Result<(), String> {
-        for (key, value) in self.keys() {
-            if value == Some(0) {
-                return Err(format!(
-                    "{what} {key} is 0; leave it out to keep the default"
-                ));
-            }
-        }
-        for (key, value) in [("memory_mib", self.memory_mib), ("file_mib", self.file_mib)] {
-            if value.is_some_and(|mib| mib > MAX_LIMIT_MIB) {
-                return Err(format!("{what} {key} is above {MAX_LIMIT_MIB} MiB"));
+        for (key, value, max) in self.keys() {
+            match value {
+                Some(0) => {
+                    return Err(format!(
+                        "{what} {key} is 0; leave it out to keep the default"
+                    ));
+                }
+                Some(value) if value > max => {
+                    return Err(format!(
+                        "{what} {key} is {value}, above the engine bound of {max}"
+                    ));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -108,7 +128,8 @@ impl SandboxLimits {
             .check("default")
             .map_err(ConfigError::Sandbox)?;
         self.max.check("max").map_err(ConfigError::Sandbox)?;
-        for ((key, default), (_, max)) in self.default.keys().into_iter().zip(self.max.keys()) {
+        for ((key, default, _), (_, max, _)) in self.default.keys().into_iter().zip(self.max.keys())
+        {
             if let (Some(default), Some(max)) = (default, max)
                 && default > max
             {
@@ -226,6 +247,57 @@ mod tests {
         ))
         .unwrap_err();
         assert!(error.to_string().contains("file_mib"), "{error}");
+    }
+
+    /// Each key with an engine bound, and the bound.
+    const BOUNDS: [(&str, u64); 5] = [
+        ("timeout_secs", 31_536_000),
+        ("cpu_secs", 4_294_967_295),
+        ("memory_mib", 1 << 30),
+        ("file_mib", 1 << 30),
+        ("open_files", 1 << 20),
+    ];
+
+    #[test]
+    fn a_limit_at_its_engine_bound_passes() {
+        for (key, bound) in BOUNDS {
+            for section in [
+                "[sandbox.limits]\nmax",
+                "[sandbox.limits]\ndefault",
+                "[jobs]\nlimits",
+            ] {
+                let text = format!("{SANDBOX}{section} = {{ {key} = {bound} }}\n");
+                assert!(parse(&text).is_ok(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_past_its_engine_bound_fails_and_names_the_key() {
+        for (key, bound) in BOUNDS {
+            for (section, what) in [
+                ("[sandbox.limits]\nmax", "sandbox"),
+                ("[sandbox.limits]\ndefault", "sandbox"),
+                ("[jobs]\nlimits", "jobs"),
+            ] {
+                let text = format!("{SANDBOX}{section} = {{ {key} = {} }}\n", bound + 1);
+                let error = parse(&text).unwrap_err().to_string();
+                assert!(error.contains(what), "{error}");
+                assert!(
+                    error.contains(&format!("{key} is {}", bound + 1)),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_integer_fails_and_does_not_overflow() {
+        for key in ["timeout_secs", "cpu_secs"] {
+            let text = format!("{SANDBOX}[jobs]\nlimits = {{ {key} = {} }}\n", i64::MAX);
+            let error = parse(&text).unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]

@@ -627,6 +627,40 @@ mod tests {
     }
 
     #[test]
+    fn the_config_bounds_are_the_engine_bounds() {
+        use std::time::Duration;
+
+        use autumn_harvest::sandbox::MAX_TIMEOUT;
+        use autumn_harvest::sandbox::policy::{MAX_CPU_SECONDS, MAX_LIMIT_BYTES, MAX_OPEN_FILES};
+        use littleguy_core::config::{
+            MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_TIMEOUT_SECS,
+        };
+        assert_eq!(MAX_LIMIT_CPU_SECS, MAX_CPU_SECONDS);
+        assert_eq!(MAX_LIMIT_MIB << 20, MAX_LIMIT_BYTES);
+        assert_eq!(MAX_LIMIT_OPEN_FILES, MAX_OPEN_FILES);
+        assert_eq!(Duration::from_secs(MAX_LIMIT_TIMEOUT_SECS), MAX_TIMEOUT);
+    }
+
+    #[test]
+    fn the_engine_takes_each_limit_at_its_config_bound() {
+        use littleguy_core::config::{
+            MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_TIMEOUT_SECS,
+        };
+        let at_bound = RunLimits {
+            timeout_secs: Some(MAX_LIMIT_TIMEOUT_SECS),
+            cpu_secs: Some(MAX_LIMIT_CPU_SECS),
+            memory_mib: Some(MAX_LIMIT_MIB),
+            file_mib: Some(MAX_LIMIT_MIB),
+            open_files: Some(MAX_LIMIT_OPEN_FILES),
+            ..RunLimits::default()
+        };
+        let limits = overlay(MAX_LIMITS, &at_bound);
+        let policy = policy_of(&config(littleguy_core::SandboxLimits::default()))
+            .with_limits(limits, limits);
+        assert!(policy.validate().is_ok(), "{:?}", policy.validate());
+    }
+
+    #[test]
     fn the_config_check_refuses_each_env_name_that_the_engine_refuses() {
         use autumn_harvest::sandbox::request::{EXECUTOR_ENV, validate_env_name};
         assert_eq!(littleguy_core::config::EXECUTOR_ENV, EXECUTOR_ENV);

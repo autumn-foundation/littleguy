@@ -50,7 +50,8 @@ it can read files, answer the owner, or wait on purpose.
 
   The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
   `processes`, `open_files` and `output_kib`. A `default` above its `max`
-  fails `lg serve` at start.
+  fails `lg serve` at start. So does a key above its engine bound, and
+  the error names the key.
 
 ### A job runs in the background
 

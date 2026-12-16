@@ -998,7 +998,10 @@ max = { timeout_secs = 600, cpu_secs = 2400 }                    # the most it c
 
 The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
 `processes`, `open_files` and `output_kib`. A missing key keeps the
-engine value.
+engine value. A key above its engine bound fails `lg serve` at start and
+names the key. The bounds are one year for `timeout_secs`, 4294967295
+for `cpu_secs`, 1 PiB for `memory_mib` and `file_mib`, and 1048576 for
+`open_files`.
 
 A build still blocks the turn while it runs. With `[jobs]`, littleguy runs
 it in the background instead:

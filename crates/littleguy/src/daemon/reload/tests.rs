@@ -121,6 +121,55 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
     );
 }
 
+/// Issue 268: a reload keeps the sandbox of the start. A new toolchain on
+/// the host waits for a restart, and the reload names it.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_host_toolchain_waits_for_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]",
+    );
+    let config = Config::load(&file).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let rustup = crate::sandbox::FakeRustup::new(home.path());
+    rustup.set_default("stable");
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None)
+    .with_toolchains(rustup.watch(config.sandbox.as_ref()));
+    let unchanged = Response::Reloaded {
+        applied: Vec::new(),
+        restart: Vec::new(),
+        profile: Vec::new(),
+    };
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+
+    rustup.set_default("1.99.1");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config(), &config);
+
+    // With the toolchain of the start again, nothing waits.
+    rustup.set_default("stable");
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_file_keeps_the_running_config() {
     let dir = tempfile::tempdir().unwrap();

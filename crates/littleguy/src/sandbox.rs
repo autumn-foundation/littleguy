@@ -56,6 +56,18 @@ mod owner_env;
 #[cfg(feature = "sandbox")]
 mod toolchain;
 
+/// The toolchains of `[sandbox]` as the host had them at start.
+#[cfg(feature = "sandbox")]
+pub use toolchain::Watch as ToolchainWatch;
+/// A fake rustup for tests.
+#[cfg(all(test, feature = "sandbox"))]
+pub use toolchain::fake::Rustup as FakeRustup;
+
+/// The part of a reload that waits for a restart because the host gives
+/// another toolchain than at start (issue #268).
+#[cfg(feature = "sandbox")]
+pub const NEW_TOOLCHAIN: &str = "sandbox.toolchains";
+
 /// The name of the tool. The engine names it the same way, and a test
 /// checks that.
 pub const TOOL: &str = "run_code";

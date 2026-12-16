@@ -114,6 +114,58 @@ pub(super) fn resolve(config: &SandboxConfig, host: &Host) -> SandboxConfig {
     config
 }
 
+/// The toolchains of `[sandbox]` as the host had them at start. A reload
+/// finds them again, and names a change as a section that waits for a
+/// restart (issue #268).
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// Where the daemon looks for each toolchain.
+    host: Host,
+    /// The toolchains that `[sandbox]` names.
+    named: Vec<Toolchain>,
+    /// What the host gave for each toolchain at start.
+    started: Vec<Option<Found>>,
+}
+
+impl Watch {
+    /// The toolchains of `config` on the host of this daemon.
+    #[must_use]
+    pub fn start(config: Option<&SandboxConfig>) -> Self {
+        Self::on(config, Host::of_daemon())
+    }
+
+    /// The toolchains of `config` on `host`.
+    fn on(config: Option<&SandboxConfig>, host: Host) -> Self {
+        let named = config
+            .map(|config| config.env.toolchains.clone())
+            .unwrap_or_default();
+        let started = find(&named, &host);
+        Self {
+            host,
+            named,
+            started,
+        }
+    }
+
+    /// Whether the host now gives another toolchain than at start. With no
+    /// toolchain named, it starts no probe.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        !self.named.is_empty() && find(&self.named, &self.host) != self.started
+    }
+}
+
+/// What `host` gives for each of `named`. `None` for a toolchain that the
+/// host does not have.
+fn find(named: &[Toolchain], host: &Host) -> Vec<Option<Found>> {
+    named
+        .iter()
+        .map(|toolchain| match toolchain {
+            Toolchain::Rust => rust(host).ok(),
+        })
+        .collect()
+}
+
 /// Adds `found` to `config`. The owner keeps the last word.
 pub(super) fn merge(config: &mut SandboxConfig, found: Found) {
     if let SandboxFiles::Private { read_only } = &mut config.files {
@@ -314,6 +366,76 @@ pub(super) fn interpreter(head: &[u8]) -> Option<PathBuf> {
     })
 }
 
+/// A fake rustup for tests.
+#[cfg(test)]
+pub mod fake {
+    use std::path::{Path, PathBuf};
+
+    use littleguy_core::SandboxConfig;
+
+    use super::{Host, Watch};
+
+    /// A cargo home with a `rustc` that prints the sysroot of the default
+    /// toolchain. Each toolchain is a folder with `bin/rustc`.
+    #[derive(Debug)]
+    pub struct Rustup {
+        /// The cargo home.
+        home: PathBuf,
+    }
+
+    impl Rustup {
+        /// A rustup in `home` with no default toolchain.
+        ///
+        /// # Panics
+        ///
+        /// When a file does not write.
+        #[must_use]
+        pub fn new(home: &Path) -> Self {
+            let bin = home.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let rustc = bin.join("rustc");
+            std::fs::write(&rustc, "#!/bin/sh\ncat \"$(dirname \"$0\")/../default\"\n").unwrap();
+            std::fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            Self {
+                home: home.to_owned(),
+            }
+        }
+
+        /// Installs `name`, and makes it the default.
+        ///
+        /// # Panics
+        ///
+        /// When a file does not write.
+        pub fn set_default(&self, name: &str) {
+            let sysroot = self.home.join("toolchains").join(name);
+            std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+            std::fs::write(sysroot.join("bin/rustc"), "").unwrap();
+            std::fs::write(self.home.join("default"), sysroot.to_str().unwrap()).unwrap();
+        }
+
+        /// Removes `name`. The default stays.
+        ///
+        /// # Panics
+        ///
+        /// When the folder does not go.
+        pub fn uninstall(&self, name: &str) {
+            std::fs::remove_dir_all(self.home.join("toolchains").join(name)).unwrap();
+        }
+
+        /// A watch of `config` on this rustup.
+        #[must_use]
+        pub fn watch(&self, config: Option<&SandboxConfig>) -> Watch {
+            let host = Host {
+                path: None,
+                cargo_home: Some(self.home.clone()),
+                home: None,
+            };
+            Watch::on(config, host)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +461,47 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// Issue 268: a watch sees a new default, an uninstall and an
+    /// install of the Rust toolchain.
+    #[test]
+    fn a_watch_sees_each_change_of_the_rust_toolchain() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        rustup.set_default("stable");
+        let named = config(
+            SandboxFiles::Shared,
+            RunEnv {
+                toolchains: vec![Toolchain::Rust],
+                ..RunEnv::default()
+            },
+        );
+        let watch = rustup.watch(Some(&named));
+        assert!(!watch.changed(), "the same default");
+        rustup.set_default("1.99.1");
+        assert!(watch.changed(), "a new default");
+        rustup.set_default("stable");
+        assert!(!watch.changed(), "the old default again");
+        rustup.uninstall("stable");
+        assert!(watch.changed(), "the default is gone");
+
+        let none = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(none.path());
+        let watch = rustup.watch(Some(&named));
+        rustup.set_default("stable");
+        assert!(watch.changed(), "a toolchain that the start did not have");
+    }
+
+    #[test]
+    fn a_watch_of_no_toolchain_never_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        rustup.set_default("stable");
+        let watch = rustup.watch(Some(&config(SandboxFiles::Shared, RunEnv::default())));
+        rustup.set_default("1.99.1");
+        assert!(!watch.changed());
+        assert!(!rustup.watch(None).changed());
     }
 
     #[test]

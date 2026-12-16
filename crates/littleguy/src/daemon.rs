@@ -1427,6 +1427,8 @@ impl Daemon {
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
+            #[cfg(feature = "sandbox")]
+            toolchains: crate::sandbox::ToolchainWatch::start(config.sandbox.as_ref()),
             mcp: extras.mcp,
             #[cfg(feature = "google")]
             google: extras.google,

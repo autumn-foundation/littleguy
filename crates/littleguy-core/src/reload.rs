@@ -34,6 +34,20 @@ impl Merge {
     pub const fn is_empty(&self) -> bool {
         self.applied.is_empty() && self.profile.is_empty()
     }
+
+    /// Adds `name` to [`Merge::restart`] in file order, as a part of the
+    /// restart section `section`. The daemon names a change of the host
+    /// this way, such as a new toolchain of `sandbox` (issue #268).
+    pub fn restart_in(&mut self, section: &str, name: &'static str) {
+        let rank = |name: &str| RESTART_SECTIONS.iter().position(|key| *key == name);
+        let after = rank(section);
+        let at = self
+            .restart
+            .iter()
+            .position(|other| rank(other) > after)
+            .unwrap_or(self.restart.len());
+        self.restart.insert(at, name);
+    }
 }
 
 /// Merges `next` into `current`.
@@ -183,6 +197,33 @@ mod tests {
 
     fn parse(text: &str) -> Config {
         Config::parse(&format!("owner = \"mark\"\n{text}")).unwrap()
+    }
+
+    #[test]
+    fn a_part_of_a_restart_section_waits_in_file_order() {
+        let config = parse("");
+        let mut merge = merge(&config, config.clone());
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(merge.restart, ["sandbox.toolchains"]);
+        assert!(merge.is_empty());
+
+        merge.restart = vec!["model", "skills.vet.model", "sandbox", "mcp", "ui"];
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(
+            merge.restart,
+            [
+                "model",
+                "skills.vet.model",
+                "sandbox",
+                "sandbox.toolchains",
+                "mcp",
+                "ui"
+            ]
+        );
+
+        merge.restart = vec!["owner", "jobs"];
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(merge.restart, ["owner", "sandbox.toolchains", "jobs"]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 ## Status
 
 Accepted, 2026-12-08. Amended 2026-12-15: the size of the owner binds.
+Amended 2026-12-16: a twin that leaves is recorded (issue 229).
 
 ## Context
 
@@ -88,9 +89,13 @@ Some facts bind the design:
   it. It keeps the block, the text, the flow labels, the new text of a
   replace, the edit key and the time, in the table `memory_left`. One
   edit takes out one entry at most, so the edit key makes the record
-  once. A failed edit leaves no record, and a record of an entry that is
-  still in the block goes. The record covers each writer: the clean-up,
-  the pass and the assistant.
+  once. A block can hold two copies of one text (a twin). So the wrapper
+  counts the copies of each entry, before and after the edit. When an
+  entry has fewer copies after the edit, it left the block. This is true
+  also when a twin stays. A failed edit leaves no record. A new record
+  goes when the block holds at least as many copies of its entry as
+  before. Then a replay took nothing out. The
+  record covers each writer: the clean-up, the pass and the assistant.
 - **The record is on in each build with the feature**, also with
   `cleanup = false`.
 - **The owner reads the record** on the Memory tab of the Workspace
@@ -141,6 +146,8 @@ sequenceDiagram
 - A concurrent edit between the record and the edit can make the record
   name another entry. The assistant runs one op at a time, so only a
   pass can overlap.
+- The Memory tab can show a record of a text that is still in the block,
+  when a twin of it stays.
 - The table grows with each edit that takes out an entry. The page
   shows the newest 200.
 - The key holds the sizes from 2026-12-15. A block that needs room, and

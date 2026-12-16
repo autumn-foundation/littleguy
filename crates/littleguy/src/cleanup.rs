@@ -14,7 +14,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::model::BoxFuture;
-use littleguy_core::memory_room;
+use littleguy_core::{memory_copies, memory_room};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::memory_left::Left;
 
@@ -228,15 +228,16 @@ impl Recorded {
         Self { inner, log }
     }
 
-    /// The entry that `op` would take out of its block, from the blocks as
-    /// they are now. `None` for an add or an edit that fails.
+    /// The entry that `op` takes out of its block, and its count of copies
+    /// before the edit. `None` for an add, an edit that fails, or an edit
+    /// that takes out no entry.
     async fn leaving(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<Option<Left>, AgentError> {
+    ) -> Result<Option<(Left, usize)>, AgentError> {
         let replaced_by = match op {
             MemoryOp::Add { .. } => return Ok(None),
             MemoryOp::Replace { text, .. } => Some(text.trim().to_owned()),
@@ -252,14 +253,13 @@ impl Recorded {
         let Some(before) = blocks.iter().find(|block| block.label == op.block()) else {
             return Ok(None);
         };
-        let Some(entry) = before
-            .entries
-            .iter()
-            .find(|entry| !after.entries.contains(entry))
+        // A twin that leaves gets a record too. Its text stays in the block.
+        let Some(entry) = memory_copies::taken(&before.entries, &after.entries)
+            .and_then(|at| before.entries.get(at))
         else {
             return Ok(None);
         };
-        Ok(Some(Left {
+        let left = Left {
             scope: scope.as_str().to_owned(),
             block: before.label.clone(),
             entry: entry.clone(),
@@ -271,17 +271,22 @@ impl Recorded {
             replaced_by,
             key: key.as_str().to_owned(),
             at_ms: jiff::Timestamp::now().as_millisecond(),
-        }))
+        };
+        Ok(Some((left, memory_copies::copies(&before.entries, entry))))
     }
 
-    /// Whether the block of `left` holds its entry now.
-    async fn holds(&self, scope: &MemoryScope, left: &Left) -> Result<bool, AgentError> {
-        Ok(self
-            .inner
-            .load(scope)
-            .await?
-            .iter()
-            .any(|block| block.label == left.block && block.entries.contains(&left.entry)))
+    /// Whether the block of `left` now holds `copies_before` copies of its
+    /// entry, or more. Then the edit took no copy out.
+    async fn holds(
+        &self,
+        scope: &MemoryScope,
+        left: &Left,
+        copies_before: usize,
+    ) -> Result<bool, AgentError> {
+        Ok(self.inner.load(scope).await?.iter().any(|block| {
+            block.label == left.block
+                && memory_copies::copies(&block.entries, &left.entry) >= copies_before
+        }))
     }
 
     /// Records the entry that `op` takes out, applies `op`, and forgets a
@@ -297,16 +302,17 @@ impl Recorded {
         // The record comes first. A crash after it leaves a record of an
         // entry that is still in the block, never an entry with no record.
         let fresh = match &left {
-            Some(left) => self.log.record_left(left)?,
+            Some((left, _)) => self.log.record_left(left)?,
             None => false,
         };
         let applied = self.inner.apply_labelled(scope, op, key, labels).await;
         // A failed edit takes nothing out, so its record goes, also the
-        // record of an earlier attempt. A new record of an entry that is
-        // still in the block goes too: a replay took nothing out.
+        // record of an earlier attempt. A new record also goes when the
+        // block holds at least as many copies of its entry as before. Then
+        // a replay took nothing out.
         let false_record = match (&applied, &left) {
             (Err(_), _) => true,
-            (Ok(_), Some(left)) if fresh => self.holds(scope, left).await?,
+            (Ok(_), Some((left, before))) if fresh => self.holds(scope, left, *before).await?,
             (Ok(_), _) => false,
         };
         if false_record {
@@ -809,45 +815,155 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_record_holds_each_entry_that_left_the_block() {
-        // A property in small: after any edits, each entry that was once in
-        // the block is still there or has a record.
+    async fn an_edit_of_a_twin_records_the_entry_that_left() {
+        // Issue 229: a twin stays in the block, but one copy leaves.
         let (store, log) = recorded();
         let scope = MemoryScope::new("s");
+        let replace = |old: &str, text: &str| MemoryOp::Replace {
+            block: String::from("memory"),
+            old: old.to_owned(),
+            text: text.to_owned(),
+        };
+        let ops = [
+            add("tea a"),
+            add("tea b"),
+            replace("tea a", "tea b"),
+            replace("tea b", "tea c"),
+            replace("tea c", "tea b"),
+            remove("tea b"),
+        ];
+        for (n, op) in ops.into_iter().enumerate() {
+            store
+                .apply(&scope, op, &EditKey::new(format!("k{n}")))
+                .await
+                .unwrap();
+        }
+        let kept: Vec<(String, Option<String>, String)> = log
+            .memory_left(10)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|left| (left.entry, left.replaced_by, left.key))
+            .collect();
+        let row = |entry: &str, by: Option<&str>, key: &str| {
+            (entry.to_owned(), by.map(str::to_owned), key.to_owned())
+        };
+        assert_eq!(
+            kept,
+            vec![
+                row("tea a", Some("tea b"), "k2"),
+                row("tea b", Some("tea c"), "k3"),
+                row("tea c", Some("tea b"), "k4"),
+                row("tea b", None, "k5"),
+            ]
+        );
+        assert_eq!(
+            store.load(&scope).await.unwrap()[0].entries,
+            vec![String::from("tea b")]
+        );
+
+        // A replay of the twin remove changes nothing, and adds no record.
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k5"))
+            .await
+            .unwrap();
+        assert_eq!(log.memory_left(10).unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_replay_of_a_twin_remove_keeps_no_record() {
+        // The record of the first run is gone, so the replay records it
+        // again. The store changes nothing, so that record goes too.
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        for (key, text) in [("k1", "tea a"), ("k2", "tea b")] {
+            store
+                .apply(&scope, add(text), &EditKey::new(key))
+                .await
+                .unwrap();
+        }
+        let twin = MemoryOp::Replace {
+            block: String::from("memory"),
+            old: String::from("tea a"),
+            text: String::from("tea b"),
+        };
+        store
+            .apply(&scope, twin, &EditKey::new("k3"))
+            .await
+            .unwrap();
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k4"))
+            .await
+            .unwrap();
+        assert!(log.forget_left("s", "k4").unwrap());
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load(&scope).await.unwrap()[0].entries,
+            vec![String::from("tea b")]
+        );
+        let keys: Vec<String> = log
+            .memory_left(10)
+            .unwrap()
+            .into_iter()
+            .map(|left| left.key)
+            .collect();
+        assert_eq!(keys, vec![String::from("k3")]);
+    }
+
+    #[tokio::test]
+    async fn the_record_holds_each_entry_that_left_the_block() {
+        // A property in small: after any edits, each copy that went into
+        // the block is still there or has a record. A twin counts too.
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        let replace = |old: &str, text: &str| MemoryOp::Replace {
+            block: String::from("memory"),
+            old: old.to_owned(),
+            text: text.to_owned(),
+        };
         let ops = [
             add("a1"),
             add("b2"),
             add("c3"),
             remove("b2"),
-            MemoryOp::Replace {
-                block: String::from("memory"),
-                old: String::from("a1"),
-                text: String::from("a1 and c3"),
-            },
+            replace("a1", "a1 and c3"),
+            remove("a1 and c3"),
+            add("a1"),
+            replace("a1", "c3"),
             remove("c3"),
+            replace("c3", "d4"),
+            remove("d4"),
         ];
-        let mut seen = BTreeSet::new();
+        let mut went_in: Vec<String> = Vec::new();
         for (n, op) in ops.into_iter().enumerate() {
-            if let MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } = &op {
-                seen.insert(text.clone());
-            }
-            let _ = store
+            let text = match &op {
+                MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } => Some(text.clone()),
+                MemoryOp::Remove { .. } => None,
+            };
+            store
                 .apply(&scope, op, &EditKey::new(format!("k{n}")))
-                .await;
+                .await
+                .unwrap();
+            went_in.extend(text);
         }
         let now = store.load(&scope).await.unwrap()[0].entries.clone();
         let left: Vec<String> = log
-            .memory_left(10)
+            .memory_left(20)
             .unwrap()
             .into_iter()
             .map(|left| left.entry)
             .collect();
-        for entry in seen {
+        for entry in &went_in {
+            let kept = memory_copies::copies(&now, entry) + memory_copies::copies(&left, entry);
             assert!(
-                now.contains(&entry) || left.contains(&entry),
-                "{entry} left with no record"
+                kept >= memory_copies::copies(&went_in, entry),
+                "a copy of {entry} left with no record"
             );
         }
+        assert_eq!(now, Vec::<String>::new());
     }
 
     #[test]

@@ -97,8 +97,10 @@ async fn a_drive_that_meets_a_busy_file_runs_again_and_answers() {
     let response = daemon
         .handle_request(UID, request("busy-1", "open the PR"))
         .await;
+    // The message names no field of the response, so no value of it reaches
+    // the test log.
     let Response::Reply { text, .. } = response else {
-        panic!("a busy file lost the answer: {response:?}");
+        panic!("a busy file lost the answer: the response is not a reply");
     };
     assert_eq!(text, ANSWER);
     // The failed write rolled back, so the drive called the model again.

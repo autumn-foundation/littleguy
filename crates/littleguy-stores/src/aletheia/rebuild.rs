@@ -50,10 +50,7 @@ pub(super) fn read_blocks(
     scope: &str,
     template: &[MemoryBlock],
 ) -> Result<Option<Read>, AletheiaDbError> {
-    match find_one(tx, SCOPE, "scope", scope)? {
-        Some(node) => decode(tx, &node, template),
-        None => Ok(None),
-    }
+    find_one(tx, SCOPE, "scope", scope)?.map_or(Ok(None), |node| decode(tx, &node, template))
 }
 
 /// The blocks of the scope node `node`, or `None` when it has no stored

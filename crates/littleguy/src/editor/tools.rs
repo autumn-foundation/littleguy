@@ -7,7 +7,9 @@
 //! as a [`Piece::EditorCall`] on the stream of the editor message. The
 //! bridge does it through the editor and sends an `editor_answer`. The
 //! tool waits for that answer up to [`ANSWER_WAIT`], and an edit up to
-//! [`WRITE_WAIT`], because the owner may take a while to allow it.
+//! [`WRITE_WAIT`], because the owner may take a while to allow it. When
+//! the editor goes, the reader closes and the call ends at once with
+//! [`GONE`].
 //!
 //! Outside the op of an editor message, no reader lends a folder. So a
 //! tick, a reflection or a colleague message never reaches the files of
@@ -57,6 +59,9 @@ pub const MAX_DIFF_CHARS: usize = 20_000;
 /// The error of a call outside an editor op.
 pub const NO_EDITOR: &str = "no editor is attached: the editor tools work only in the op of a \
                              message from an editor";
+
+/// The error of a call whose editor closed.
+pub const GONE: &str = "the editor went away";
 
 /// The prefix that each path of the edit kernel gets. The kernel refuses a
 /// first segment `.github`, which a file of the editor may have.
@@ -257,13 +262,19 @@ async fn ask_within(
     });
     if reader.send(piece).await.is_err() {
         live.drop_call(&call);
-        return Err(refuse("the editor went away"));
+        return Err(refuse(GONE));
     }
-    let answer = tokio::time::timeout(wait, answer).await;
+    // The reader closes when the editor goes. Then no answer comes, so the
+    // call ends at once (issue 317). An answer that came first wins.
+    let answer = tokio::select! {
+        biased;
+        answer = tokio::time::timeout(wait, answer) => answer.map(Result::ok),
+        () = reader.closed() => Ok(None),
+    };
     live.drop_call(&call);
     match answer {
-        Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(_)) => Err(refuse("the editor went away")),
+        Ok(Some(answer)) => Ok(answer),
+        Ok(None) => Err(refuse(GONE)),
         Err(_) => Err(refuse("the editor did not answer")),
     }
 }

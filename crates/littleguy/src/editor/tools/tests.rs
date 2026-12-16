@@ -644,3 +644,87 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
     );
     live.forget("m-1");
 }
+
+/// An editor that answers each call with the next of `answers`. At the
+/// next call it closes, as an editor that its owner closes while a call
+/// waits.
+fn closing(
+    live: &Arc<Live>,
+    mut rx: mpsc::Receiver<Piece>,
+    answers: Vec<EditorAnswer>,
+) -> tokio::task::JoinHandle<()> {
+    let live = Arc::clone(live);
+    tokio::spawn(async move {
+        let mut answers = answers.into_iter();
+        while let Some(piece) = rx.recv().await {
+            if let Piece::EditorCall(call) = piece {
+                let Some(answer) = answers.next() else {
+                    return;
+                };
+                assert!(live.answer(&call.call, answer));
+            }
+        }
+    })
+}
+
+/// Issue 317: the editor closes while a call waits. The call ends at
+/// once, and so does each later call. No call waits for its full wait.
+#[tokio::test(start_paused = true)]
+async fn each_call_ends_at_once_when_the_editor_closes() {
+    let unsaved = || EditorAnswer::Text {
+        text: String::from("x"),
+    };
+    let calls = [
+        ("editor_read", json!({"path": "a.rs"}), vec![]),
+        (
+            "editor_edit",
+            json!({"edits": [{"path": "a.rs", "old": "x", "new": "y"}]}),
+            vec![unsaved()],
+        ),
+        ("editor_run", json!({"command": "ls"}), vec![]),
+    ];
+    for (name, input, answers) in calls {
+        let (live, rx) = attached(Some(folder(true)));
+        let editor = closing(&live, rx, answers);
+        let started = tokio::time::Instant::now();
+        let error = tool(&live, name)
+            .execute(input.clone(), &ctx())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(GONE), "{name}: {error}");
+        let error = tool(&live, name).execute(input, &ctx()).await.unwrap_err();
+        assert!(error.to_string().contains(GONE), "{name}, later: {error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{name} waited {:?}",
+            started.elapsed()
+        );
+        editor.await.unwrap();
+        live.forget("m-1");
+    }
+}
+
+/// An answer that is ready wins over a reader that closes at once after
+/// it.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_came_wins_over_a_reader_that_closed() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let editor = {
+        let live = Arc::clone(&live);
+        tokio::spawn(async move {
+            while let Some(piece) = rx.recv().await {
+                if let Piece::EditorCall(call) = piece {
+                    assert!(live.answer(&call.call, EditorAnswer::Missing));
+                    return;
+                }
+            }
+        })
+    };
+    let error = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no file `a.rs`"), "{error}");
+    editor.await.unwrap();
+    live.forget("m-1");
+}

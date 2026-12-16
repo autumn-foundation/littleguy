@@ -692,3 +692,79 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
         assert!(result.contains("stopped this op"), "{result}");
     }
 }
+
+/// Issue 317: the bridge dies while an editor call waits, as when the
+/// owner closes the editor. Each editor call of the op ends at once, and
+/// the next message of any channel does not wait for the op.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(&line).await.unwrap();
+        // `lg acp` closes its write side after the request. That is no
+        // hang-up: the bridge still reads the stream.
+        drop(write);
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let piece: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if piece["kind"] == "editor_call" {
+                break;
+            }
+        }
+        // The bridge dies with the call open.
+        drop(lines);
+        let ping = Request::Chat {
+            message_id: String::from("probe-1"),
+            text: String::from("ping"),
+        };
+        let answer =
+            tokio::time::timeout(Duration::from_secs(20), crate::client::send(&socket, &ping))
+                .await;
+        stop_tx.send(()).unwrap();
+        answer
+    });
+    run(daemon, listener, Links::default(), None, jobs(uid).1, stop)
+        .await
+        .unwrap();
+    let answer = client
+        .await
+        .unwrap()
+        .expect("the next message waits for no editor")
+        .unwrap();
+    assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
+    let seen = model.seen.lock().unwrap().clone();
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
+    for result in &results {
+        assert!(result.contains(crate::editor::tools::GONE), "{result}");
+    }
+}

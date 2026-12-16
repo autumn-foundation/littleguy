@@ -4897,30 +4897,52 @@ async fn stream_chat(
 /// each piece during the drive, before the owner answers, so the pieces
 /// that still wait then are written first. A reader that goes keeps the op
 /// running to its end.
+///
+/// When the caller hangs up, or a write fails, the pieces stop. The
+/// receiver closes, so each editor call of the op ends at once (issue
+/// 317). The reader stays in the taps until the answer, so a later editor
+/// call reads that the editor went away.
 async fn relay(
     answer: oneshot::Receiver<Response>,
-    mut taken: mpsc::Receiver<live::Piece>,
+    taken: mpsc::Receiver<live::Piece>,
     write: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
+    let mut taken = Some(taken);
+    let mut gone = std::pin::pin!(hangup::hung_up(write.as_ref()));
     let mut written = Ok(());
     let response = loop {
         tokio::select! {
             biased;
-            Some(piece) = taken.recv() => {
-                if let (Ok(()), Some(line)) = (&written, wire_piece(piece)) {
+            Some(piece) = next_piece(&mut taken) => {
+                if let Some(line) = wire_piece(piece) {
                     written = write_line(write, &line).await;
+                    if written.is_err() {
+                        taken = None;
+                    }
                 }
             }
+            () = &mut gone, if taken.is_some() => taken = None,
             response = &mut answer => break response,
         }
     };
-    while let Ok(piece) = taken.try_recv() {
-        if let (Ok(()), Some(line)) = (&written, wire_piece(piece)) {
+    while let Some(piece) = taken.as_mut().and_then(|taken| taken.try_recv().ok()) {
+        if let Some(line) = wire_piece(piece) {
             written = write_line(write, &line).await;
+            if written.is_err() {
+                taken = None;
+            }
         }
     }
     written.and_then(|()| response.context("the daemon dropped the request"))
+}
+
+/// The next piece of `taken`. With no receiver, it never comes.
+async fn next_piece(taken: &mut Option<mpsc::Receiver<live::Piece>>) -> Option<live::Piece> {
+    match taken {
+        Some(taken) => taken.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A live piece as a line of the wire. The answer is the response line,
@@ -5113,6 +5135,7 @@ mod diary;
 mod discord;
 mod disk;
 mod gate;
+mod hangup;
 mod held;
 #[cfg(feature = "history")]
 mod history;

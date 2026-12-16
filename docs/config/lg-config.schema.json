@@ -2593,7 +2593,7 @@
           "description": "The open files of one process.",
           "format": "uint32",
           "maximum": 1048576,
-          "minimum": 1,
+          "minimum": 64,
           "type": [
             "integer",
             "null"
@@ -2602,6 +2602,7 @@
         "output_kib": {
           "description": "The bytes of stdout, and separately of stderr, that the outcome\nkeeps, in KiB.",
           "format": "uint64",
+          "maximum": 1797,
           "minimum": 1,
           "type": [
             "integer",

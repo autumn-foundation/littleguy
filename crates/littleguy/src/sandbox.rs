@@ -236,13 +236,25 @@ pub fn runtime_on(
 ) -> Result<Arc<SandboxRuntime>> {
     let backend = owner_env::OwnerEnv::wrap(backend, &config.env.vars);
     let policy = policy_of(config);
-    let default_limits = overlay(policy.default_limits, &config.limits.default);
-    let max_limits = at_least(
-        overlay(policy.max_limits, &config.limits.max),
-        default_limits,
-        &config.limits.max,
-    );
+    let (default_limits, max_limits) = limits_of(&policy, &config.limits);
     runtime_with(backend, policy.with_limits(default_limits, max_limits))
+}
+
+#[cfg(feature = "sandbox")]
+/// The default and the max limits of `policy` with the owner `limits`. A
+/// key that the owner names in one table moves the other table, unless
+/// the owner names the key there too.
+fn limits_of(
+    policy: &SandboxPolicy,
+    limits: &littleguy_core::SandboxLimits,
+) -> (EngineLimits, EngineLimits) {
+    let default = overlay(policy.default_limits, &limits.default);
+    let max = at_least(
+        overlay(policy.max_limits, &limits.max),
+        default,
+        &limits.max,
+    );
+    (at_most(default, max, &limits.default), max)
 }
 
 #[cfg(feature = "sandbox")]
@@ -421,6 +433,55 @@ pub fn overlay(base: EngineLimits, limits: &littleguy_core::RunLimits) -> Engine
 }
 
 #[cfg(feature = "sandbox")]
+/// `default`, lowered to `max` in each key that `set` leaves out. An owner
+/// who lowers a max and names no default means the max to hold. A key
+/// that `set` names stays as it is, and the config check already refuses
+/// a default above its max.
+#[must_use]
+pub fn at_most(
+    default: EngineLimits,
+    max: EngineLimits,
+    set: &littleguy_core::RunLimits,
+) -> EngineLimits {
+    let pick = |default: u64, max: u64, named: bool| if named { default } else { default.min(max) };
+    let pick32 =
+        |default: u32, max: u32, named: bool| if named { default } else { default.min(max) };
+    EngineLimits {
+        wall_clock_ms: pick(
+            default.wall_clock_ms,
+            max.wall_clock_ms,
+            set.timeout_secs.is_some(),
+        ),
+        cpu_seconds: pick(default.cpu_seconds, max.cpu_seconds, set.cpu_secs.is_some()),
+        memory_bytes: pick(
+            default.memory_bytes,
+            max.memory_bytes,
+            set.memory_mib.is_some(),
+        ),
+        max_processes: pick32(
+            default.max_processes,
+            max.max_processes,
+            set.processes.is_some(),
+        ),
+        max_file_bytes: pick(
+            default.max_file_bytes,
+            max.max_file_bytes,
+            set.file_mib.is_some(),
+        ),
+        max_open_files: pick32(
+            default.max_open_files,
+            max.max_open_files,
+            set.open_files.is_some(),
+        ),
+        max_output_bytes: pick(
+            default.max_output_bytes,
+            max.max_output_bytes,
+            set.output_kib.is_some(),
+        ),
+    }
+}
+
+#[cfg(feature = "sandbox")]
 /// `max`, raised to `default` in each key that `set` leaves out. An owner
 /// who raises a default and names no maximum means the default to hold.
 /// A key that `set` names stays as it is, and the config check already
@@ -561,6 +622,10 @@ fn firecracker(config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 mod tests {
     use autumn_harvest::sandbox::policy::{DEFAULT_LIMITS, MAX_LIMITS};
     use littleguy_core::RunLimits;
+    use littleguy_core::config::{
+        MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_OUTPUT_KIB,
+        MAX_LIMIT_TIMEOUT_SECS, MIN_LIMIT_OPEN_FILES,
+    };
 
     use super::*;
 
@@ -628,36 +693,123 @@ mod tests {
 
     #[test]
     fn the_config_bounds_are_the_engine_bounds() {
-        use std::time::Duration;
-
         use autumn_harvest::sandbox::MAX_TIMEOUT;
-        use autumn_harvest::sandbox::policy::{MAX_CPU_SECONDS, MAX_LIMIT_BYTES, MAX_OPEN_FILES};
-        use littleguy_core::config::{
-            MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_TIMEOUT_SECS,
+        use autumn_harvest::sandbox::policy::{
+            MAX_CPU_SECONDS, MAX_LIMIT_BYTES, MAX_OPEN_FILES, MIN_OPEN_FILES,
         };
         assert_eq!(MAX_LIMIT_CPU_SECS, MAX_CPU_SECONDS);
         assert_eq!(MAX_LIMIT_MIB << 20, MAX_LIMIT_BYTES);
         assert_eq!(MAX_LIMIT_OPEN_FILES, MAX_OPEN_FILES);
-        assert_eq!(Duration::from_secs(MAX_LIMIT_TIMEOUT_SECS), MAX_TIMEOUT);
+        assert_eq!(MIN_LIMIT_OPEN_FILES, MIN_OPEN_FILES);
+        assert_eq!(
+            std::time::Duration::from_secs(MAX_LIMIT_TIMEOUT_SECS),
+            MAX_TIMEOUT
+        );
+    }
+
+    /// Each key with a config bound: the least and the most value that the
+    /// config check accepts.
+    fn bounds() -> [(&'static str, u64, u64); 6] {
+        [
+            ("timeout_secs", 1, MAX_LIMIT_TIMEOUT_SECS),
+            ("cpu_secs", 1, MAX_LIMIT_CPU_SECS),
+            ("memory_mib", 1, MAX_LIMIT_MIB),
+            ("file_mib", 1, MAX_LIMIT_MIB),
+            (
+                "open_files",
+                u64::from(MIN_LIMIT_OPEN_FILES),
+                u64::from(MAX_LIMIT_OPEN_FILES),
+            ),
+            ("output_kib", 1, MAX_LIMIT_OUTPUT_KIB),
+        ]
+    }
+
+    /// Limits with only `key` set to `value`.
+    fn one(key: &str, value: u64) -> RunLimits {
+        let mut limits = RunLimits::default();
+        match key {
+            "timeout_secs" => limits.timeout_secs = Some(value),
+            "cpu_secs" => limits.cpu_secs = Some(value),
+            "memory_mib" => limits.memory_mib = Some(value),
+            "file_mib" => limits.file_mib = Some(value),
+            "open_files" => limits.open_files = Some(u32::try_from(value).unwrap()),
+            "output_kib" => limits.output_kib = Some(value),
+            _ => panic!("no key {key}"),
+        }
+        limits
+    }
+
+    /// The policy that `runtime_on` builds for `limits` on the process
+    /// backend.
+    fn policy_with(limits: littleguy_core::SandboxLimits) -> SandboxPolicy {
+        let policy = policy_of(&config(limits));
+        let (default, max) = limits_of(&policy, &limits);
+        policy.with_limits(default, max)
+    }
+
+    /// The owner limits with `key` set to `value` in `default`, then in
+    /// `max`.
+    fn in_each_table(key: &str, value: u64) -> [littleguy_core::SandboxLimits; 2] {
+        [
+            littleguy_core::SandboxLimits {
+                default: one(key, value),
+                ..littleguy_core::SandboxLimits::default()
+            },
+            littleguy_core::SandboxLimits {
+                max: one(key, value),
+                ..littleguy_core::SandboxLimits::default()
+            },
+        ]
     }
 
     #[test]
-    fn the_engine_takes_each_limit_at_its_config_bound() {
-        use littleguy_core::config::{
-            MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_TIMEOUT_SECS,
+    fn the_engine_takes_each_limit_at_its_config_bounds() {
+        for (key, min, max) in bounds() {
+            for value in [min, max] {
+                for limits in in_each_table(key, value) {
+                    let policy = policy_with(limits);
+                    assert!(
+                        policy.validate().is_ok(),
+                        "{key} = {value}: {:?}",
+                        policy.validate()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_engine_refuses_each_limit_past_its_config_bounds() {
+        for (key, min, max) in bounds() {
+            for value in [min - 1, max + 1] {
+                for limits in in_each_table(key, value) {
+                    assert!(policy_with(limits).validate().is_err(), "{key} = {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lowered_max_lowers_a_default_that_the_owner_left_out() {
+        let limits = littleguy_core::SandboxLimits {
+            max: one("timeout_secs", 10),
+            ..littleguy_core::SandboxLimits::default()
         };
-        let at_bound = RunLimits {
-            timeout_secs: Some(MAX_LIMIT_TIMEOUT_SECS),
-            cpu_secs: Some(MAX_LIMIT_CPU_SECS),
-            memory_mib: Some(MAX_LIMIT_MIB),
-            file_mib: Some(MAX_LIMIT_MIB),
-            open_files: Some(MAX_LIMIT_OPEN_FILES),
-            ..RunLimits::default()
+        let policy = policy_with(limits);
+        assert_eq!(policy.default_limits.wall_clock_ms, 10_000);
+        assert_eq!(
+            policy.default_limits.cpu_seconds,
+            DEFAULT_LIMITS.cpu_seconds
+        );
+        let named = littleguy_core::SandboxLimits {
+            default: one("timeout_secs", 5),
+            ..limits
         };
-        let limits = overlay(MAX_LIMITS, &at_bound);
-        let policy = policy_of(&config(littleguy_core::SandboxLimits::default()))
-            .with_limits(limits, limits);
-        assert!(policy.validate().is_ok(), "{:?}", policy.validate());
+        assert_eq!(
+            policy_with(named).default_limits.wall_clock_ms,
+            5_000,
+            "a named default stays"
+        );
     }
 
     #[test]

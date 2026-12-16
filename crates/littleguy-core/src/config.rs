@@ -336,7 +336,8 @@ pub use editor::EditorConfig;
 pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
     DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB,
-    MAX_LIMIT_OPEN_FILES, MAX_LIMIT_TIMEOUT_SECS, RunLimits, SandboxLimits,
+    MAX_LIMIT_OPEN_FILES, MAX_LIMIT_OUTPUT_KIB, MAX_LIMIT_TIMEOUT_SECS, MIN_LIMIT_OPEN_FILES,
+    RunLimits, SandboxLimits,
 };
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{

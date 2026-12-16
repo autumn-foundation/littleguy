@@ -34,6 +34,14 @@ pub const MAX_LIMIT_CPU_SECS: u64 = 0xFFFF_FFFF;
 /// `fs.nr_open`. The engine refuses more, because `setrlimit` fails.
 pub const MAX_LIMIT_OPEN_FILES: u32 = 1 << 20;
 
+/// The fewest open files of one process. With fewer, a runtime cannot
+/// start, so the engine refuses them.
+pub const MIN_LIMIT_OPEN_FILES: u32 = 64;
+
+/// The most output of each stream, in KiB. The engine refuses more,
+/// because the largest outcome must fit one guest frame of 64 MiB.
+pub const MAX_LIMIT_OUTPUT_KIB: u64 = 1797;
+
 /// The limits of one sandbox run. Each key is optional.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,40 +63,47 @@ pub struct RunLimits {
     #[schemars(range(min = 1))]
     pub processes: Option<u32>,
     /// The open files of one process.
-    #[schemars(range(min = 1, max = MAX_LIMIT_OPEN_FILES))]
+    #[schemars(range(min = MIN_LIMIT_OPEN_FILES, max = MAX_LIMIT_OPEN_FILES))]
     pub open_files: Option<u32>,
     /// The bytes of stdout, and separately of stderr, that the outcome
     /// keeps, in KiB.
-    #[schemars(range(min = 1))]
+    #[schemars(range(min = 1, max = MAX_LIMIT_OUTPUT_KIB))]
     pub output_kib: Option<u64>,
 }
 
 impl RunLimits {
-    /// Each key as a name, a value and the most that the engine accepts, in
-    /// one order. `u64::MAX` means no bound.
-    fn keys(&self) -> [(&'static str, Option<u64>, u64); 7] {
+    /// Each key as a name, a value, and the least and the most that the
+    /// engine accepts, in one order. `u64::MAX` means no upper bound.
+    fn keys(&self) -> [(&'static str, Option<u64>, u64, u64); 7] {
         [
-            ("timeout_secs", self.timeout_secs, MAX_LIMIT_TIMEOUT_SECS),
-            ("cpu_secs", self.cpu_secs, MAX_LIMIT_CPU_SECS),
-            ("memory_mib", self.memory_mib, MAX_LIMIT_MIB),
-            ("file_mib", self.file_mib, MAX_LIMIT_MIB),
-            ("processes", self.processes.map(u64::from), u64::MAX),
+            ("timeout_secs", self.timeout_secs, 1, MAX_LIMIT_TIMEOUT_SECS),
+            ("cpu_secs", self.cpu_secs, 1, MAX_LIMIT_CPU_SECS),
+            ("memory_mib", self.memory_mib, 1, MAX_LIMIT_MIB),
+            ("file_mib", self.file_mib, 1, MAX_LIMIT_MIB),
+            ("processes", self.processes.map(u64::from), 1, u64::MAX),
             (
                 "open_files",
                 self.open_files.map(u64::from),
+                u64::from(MIN_LIMIT_OPEN_FILES),
                 u64::from(MAX_LIMIT_OPEN_FILES),
             ),
-            ("output_kib", self.output_kib, u64::MAX),
+            ("output_kib", self.output_kib, 1, MAX_LIMIT_OUTPUT_KIB),
         ]
     }
 
-    /// Checks that each key is from 1 to the most that the engine accepts.
+    /// Checks that each key is from the least to the most that the engine
+    /// accepts.
     fn check(&self, what: &str) -> Result<(), String> {
-        for (key, value, max) in self.keys() {
+        for (key, value, min, max) in self.keys() {
             match value {
                 Some(0) => {
                     return Err(format!(
                         "{what} {key} is 0; leave it out to keep the default"
+                    ));
+                }
+                Some(value) if value < min => {
+                    return Err(format!(
+                        "{what} {key} is {value}, below the engine bound of {min}"
                     ));
                 }
                 Some(value) if value > max => {
@@ -129,7 +144,8 @@ impl SandboxLimits {
             .check("default")
             .map_err(ConfigError::Sandbox)?;
         self.max.check("max").map_err(ConfigError::Sandbox)?;
-        for ((key, default, _), (_, max, _)) in self.default.keys().into_iter().zip(self.max.keys())
+        for ((key, default, ..), (_, max, ..)) in
+            self.default.keys().into_iter().zip(self.max.keys())
         {
             if let (Some(default), Some(max)) = (default, max)
                 && default > max
@@ -240,62 +256,62 @@ mod tests {
         assert!(error.to_string().contains("max processes is 0"), "{error}");
     }
 
-    #[test]
-    fn a_size_past_the_engine_bound_fails() {
-        let error = parse(&format!(
-            "{SANDBOX}[sandbox.limits]\nmax = {{ file_mib = {} }}\n",
-            MAX_LIMIT_MIB + 1
-        ))
-        .unwrap_err();
-        assert!(error.to_string().contains("file_mib"), "{error}");
-    }
-
-    /// Each key with an engine bound, and the bound.
-    const BOUNDS: [(&str, u64); 5] = [
-        ("timeout_secs", 31_536_000),
-        ("cpu_secs", 4_294_967_295),
-        ("memory_mib", 1 << 30),
-        ("file_mib", 1 << 30),
-        ("open_files", 1 << 20),
+    /// Each section that holds limits: the table, the section of the error
+    /// and the prefix of the key in the error.
+    const SECTIONS: [(&str, &str, &str); 3] = [
+        ("[sandbox.limits]\nmax", "sandbox", "max"),
+        ("[sandbox.limits]\ndefault", "sandbox", "default"),
+        ("[jobs]\nlimits", "jobs", "limits"),
     ];
 
+    /// Each key with an engine bound: the least and the most value that the
+    /// engine accepts.
+    const BOUNDS: [(&str, u64, u64); 6] = [
+        ("timeout_secs", 1, 31_536_000),
+        ("cpu_secs", 1, 4_294_967_295),
+        ("memory_mib", 1, 1 << 30),
+        ("file_mib", 1, 1 << 30),
+        ("open_files", 64, 1 << 20),
+        ("output_kib", 1, 1797),
+    ];
+
+    /// A config with `key` set to `value` in `section`.
+    fn limit(section: &str, key: &str, value: u64) -> String {
+        format!("{SANDBOX}{section} = {{ {key} = {value} }}\n")
+    }
+
     #[test]
-    fn a_limit_at_its_engine_bound_passes() {
-        for (key, bound) in BOUNDS {
-            for section in [
-                "[sandbox.limits]\nmax",
-                "[sandbox.limits]\ndefault",
-                "[jobs]\nlimits",
-            ] {
-                let text = format!("{SANDBOX}{section} = {{ {key} = {bound} }}\n");
-                assert!(parse(&text).is_ok(), "{text}");
+    fn a_limit_at_each_engine_bound_passes() {
+        for (key, min, max) in BOUNDS {
+            for (section, _, _) in SECTIONS {
+                for value in [min, max] {
+                    let text = limit(section, key, value);
+                    assert!(parse(&text).is_ok(), "{text}");
+                }
             }
         }
     }
 
     #[test]
-    fn a_limit_past_its_engine_bound_fails_and_names_the_key() {
-        for (key, bound) in BOUNDS {
-            for (section, what) in [
-                ("[sandbox.limits]\nmax", "sandbox"),
-                ("[sandbox.limits]\ndefault", "sandbox"),
-                ("[jobs]\nlimits", "jobs"),
-            ] {
-                let text = format!("{SANDBOX}{section} = {{ {key} = {} }}\n", bound + 1);
-                let error = parse(&text).unwrap_err().to_string();
-                assert!(error.contains(what), "{error}");
-                assert!(
-                    error.contains(&format!("{key} is {}", bound + 1)),
-                    "{error}"
-                );
+    fn a_limit_past_each_engine_bound_fails_and_names_the_key() {
+        for (key, min, max) in BOUNDS {
+            for (section, what, prefix) in SECTIONS {
+                for value in [min - 1, max + 1] {
+                    let error = parse(&limit(section, key, value)).unwrap_err().to_string();
+                    assert!(error.starts_with(&format!("the {what} section")), "{error}");
+                    assert!(
+                        error.contains(&format!("{prefix} {key} is {value}")),
+                        "{error}"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn the_largest_integer_fails_and_does_not_overflow() {
+    fn an_i64_max_limit_fails() {
         for key in ["timeout_secs", "cpu_secs"] {
-            let text = format!("{SANDBOX}[jobs]\nlimits = {{ {key} = {} }}\n", i64::MAX);
+            let text = limit("[jobs]\nlimits", key, i64::MAX.unsigned_abs());
             let error = parse(&text).unwrap_err().to_string();
             assert!(error.contains(key), "{error}");
         }

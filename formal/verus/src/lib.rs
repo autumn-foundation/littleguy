@@ -50,6 +50,7 @@ pub mod resend;
 pub mod rhythm;
 pub mod route;
 pub mod run_key;
+pub mod scope_rebuild;
 pub mod shelf;
 pub mod script_name;
 pub mod prompt_gate;

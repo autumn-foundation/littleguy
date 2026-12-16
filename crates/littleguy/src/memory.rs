@@ -1501,6 +1501,7 @@ mod tests {
             .await
             .unwrap();
         let versions = stores.health().await.unwrap().versions;
+        assert!(!versions.miscounted, "{versions:?}");
         assert_eq!(
             versions.anchors + versions.deltas,
             versions.node_versions + versions.edge_versions,

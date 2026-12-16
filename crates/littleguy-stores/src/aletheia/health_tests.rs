@@ -205,6 +205,7 @@ async fn a_replace_and_a_full_replay_keep_the_health_whole() {
         .await
         .unwrap();
     let versions = store.health().await.unwrap().versions;
+    assert!(!versions.miscounted, "{versions:?}");
     assert_eq!(
         versions.anchors + versions.deltas,
         versions.node_versions + versions.edge_versions,
@@ -233,20 +234,38 @@ async fn a_replace_and_a_full_replay_keep_the_health_whole() {
     assert_eq!(store.health().await.unwrap().versions, versions);
 }
 
-/// Counters that still disagree give a typed error, never a panic.
+/// Counters that still disagree never fail the health read, and never
+/// panic. The health marks its version counts, and every other count
+/// matches a store whose counters agree (issue #228).
 #[tokio::test]
-async fn a_health_read_on_counters_that_disagree_names_the_cause() {
+async fn a_health_read_on_counters_that_disagree_still_answers() {
     let dir = tempfile::tempdir().unwrap();
     let crashed = crashed_after_a_replace(dir.path(), 0).await;
     // `on_fleet` takes the database as the fleet opened it, with no
     // recount. So the counters of the replay stay.
     let db = open_raw(&crashed, 0).await;
+    assert!(!counters_agree(&db).await.unwrap());
     let store = AletheiaStores::on_fleet(db, &crashed, embedder(), 0, 0)
         .await
         .unwrap();
-    let error = store.health().await.unwrap_err().to_string();
-    assert!(error.contains("issue #228"), "{error}");
-    assert!(!error.contains("panicked"), "{error}");
+    let health = store.health().await.unwrap();
+    assert!(health.versions.miscounted, "{:?}", health.versions);
+
+    // The store that the crash left behind holds the same graph.
+    let intact = AletheiaStores::open(dir.path().join(DIRECTORY), embedder(), 0)
+        .await
+        .unwrap();
+    let whole = intact.health().await.unwrap();
+    assert!(!whole.versions.miscounted, "{:?}", whole.versions);
+    assert_eq!(health.nodes, whole.nodes);
+    assert_eq!(health.edges, whole.edges);
+    assert_eq!(health.vectors, whole.vectors);
+    assert_eq!(health.labels, whole.labels);
+    assert_eq!(health.entities, whole.entities);
+    assert_eq!(health.relations, whole.relations);
+    assert!(health.nodes > 0, "{health:?}");
+    // A second read answers the same: the read changes no state.
+    assert_eq!(store.health().await.unwrap().versions, health.versions);
 }
 
 /// A recount that does not repair the counters warns and keeps the store.

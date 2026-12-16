@@ -287,13 +287,19 @@ impl Live {
     }
 
     /// Marks `message_id` as the message of the drive that starts.
+    ///
+    /// An editor that went while its op waited in the queue found no op to
+    /// stop. So that op starts stopped (issue 317).
     pub(crate) fn begin(&self, message_id: &str) {
         let mut taps = self.taps();
         taps.current = Some(message_id.to_owned());
         taps.run = Run::Unknown;
         #[cfg(feature = "acp")]
         {
-            taps.stopped = false;
+            taps.stopped = taps
+                .readers
+                .get(message_id)
+                .is_some_and(|reader| reader.tools && reader.pieces.is_closed());
         }
     }
 
@@ -422,6 +428,29 @@ mod tests {
         assert!(!live.stopped("r"));
         live.begin("m-1");
         assert!(!live.take_stop(), "a new drive starts clean");
+    }
+
+    /// Issue 317: the editor goes while its op waits in the queue. Then no
+    /// stop finds the op. So the op starts stopped. A text reader that
+    /// goes keeps its op running.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn an_op_whose_editor_went_before_it_began_starts_stopped() {
+        let live = Live::default();
+        let (tx, rx) = mpsc::channel(8);
+        live.watch_tools("m-1", tx, None);
+        assert!(!live.stop("m-1"), "the op does not run yet");
+        drop(rx);
+        live.begin("m-1");
+        live.expect("r");
+        assert!(live.stopped("r"));
+        live.end();
+        let (tx, rx) = mpsc::channel(8);
+        live.watch("m-2", tx);
+        drop(rx);
+        live.begin("m-2");
+        live.expect("r");
+        assert!(!live.stopped("r"), "a text reader that goes stops nothing");
     }
 
     #[test]

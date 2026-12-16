@@ -224,7 +224,8 @@ op and stops the op, as a cancel does (see "Stop"). Each editor call that
 waits fails at once with "the editor went away", and no later tool runs.
 So the loop is free soon. A bridge closes its write half after its
 request, so only a closed socket is a hang-up. Over zerg, the hook does
-the same when its HTTP client disconnects (issue 317).
+the same when its HTTP client disconnects. An op whose editor went while
+the op waited in the queue starts stopped (issue 317).
 
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the

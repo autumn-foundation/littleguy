@@ -3002,6 +3002,12 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
 
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     #[test]

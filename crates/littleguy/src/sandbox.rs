@@ -352,7 +352,9 @@ pub fn arm_runtime(
     dir: PathBuf,
     timeout: std::time::Duration,
 ) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+    // Each arm probes the host toolchains of `config` once, as a runtime
+    // of the daemon does at start (issue #268).
+    let config = &ToolchainWatch::start(Some(config)).apply(config);
     let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
     let limits = littleguy_core::RunLimits {
         timeout_secs: Some(timeout.as_secs().max(1)),

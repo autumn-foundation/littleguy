@@ -109,19 +109,18 @@ impl AletheiaStores {
                 continue;
             }
             let added = int(node, "added_ms");
-            match node
+            let ended = node
                 .properties
                 .get("ended_ms")
-                .and_then(serde_json::Value::as_i64)
-            {
-                Some(ended) => observations.push(Observation::event(micros(ended - added))),
-                None => {
-                    observations.push(Observation::censored(micros(now - added)));
-                    let kinds = [RecallKind::Fact];
-                    if let Some(hit) = keep(node, 1.0, Window::Now, &stale.scopes, &kinds) {
-                        current.push((now - added, hit));
-                    }
-                }
+                .and_then(serde_json::Value::as_i64);
+            if let Some(ended) = ended {
+                observations.push(Observation::event(micros(ended - added)));
+                continue;
+            }
+            observations.push(Observation::censored(micros(now - added)));
+            let kinds = [RecallKind::Fact];
+            if let Some(hit) = keep(node, 1.0, Window::Now, &stale.scopes, &kinds) {
+                current.push((now - added, hit));
             }
         }
         let (stats, curve) = summarize_with_curve(

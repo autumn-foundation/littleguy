@@ -166,7 +166,7 @@ impl AletheiaStores {
                     .then_with(|| b.1.hit.at_ms.cmp(&a.1.hit.at_ms))
             });
         } else {
-            rows.sort_by(|a, b| b.1.hit.at_ms.cmp(&a.1.hit.at_ms));
+            rows.sort_by_key(|row| std::cmp::Reverse(row.1.hit.at_ms));
         }
         more |= rows.len() > limit;
         rows.truncate(limit);

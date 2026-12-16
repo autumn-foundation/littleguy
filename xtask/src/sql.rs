@@ -289,15 +289,22 @@ fn seed(lg_bin: &Path, home: &Path, turns: u32) -> Result<u32> {
             message += 1;
             if message % OTHER_SOURCE_EVERY == 0 {
                 // An op from another source: it is no turn of the history.
-                let id = format!("relay-{message}");
-                lg(
-                    lg_bin,
-                    home,
-                    &["chat", "A note from a chat service.", "--message-id", &id],
+                // `lg chat --message-id` gives a turn key (issue #286), so
+                // the request goes to the socket with the raw key.
+                let answer = ask(
+                    &home.join("lg.sock"),
+                    &serde_json::json!({
+                        "kind": "chat",
+                        "message_id": format!("relay-{message}"),
+                        "text": "A note from a chat service.",
+                    }),
                 )?;
+                if answer.get("kind").and_then(Value::as_str) == Some("error") {
+                    bail!("the relay message failed: {answer}");
+                }
                 continue;
             }
-            let id = format!("cli-seed-{message}");
+            let id = format!("seed-{message}");
             let text = format!(
                 "Turn {sent}: remember that the Lisbon trip is in May, and book the hotel near Alfama."
             );

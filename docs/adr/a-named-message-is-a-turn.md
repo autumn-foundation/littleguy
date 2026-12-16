@@ -35,9 +35,10 @@ So the key is the only mark of the source.
 
 ## Alternatives
 
-- **The daemon adds the prefix to each socket chat.** The live stream
-  watches the id that the client sent, so the stream breaks. The id is
-  also no longer the key of the op.
+- **The daemon adds the prefix to each socket chat.** The web, the editor
+  and the owner hook already send `cli-` keys. A second prefix changes
+  their keys, so a retry runs again. The live stream also watches the id
+  that the client sent, so the stream breaks.
 - **The history counts each key except those of Slack and Discord.**
   Then each new source shows in the history until a rule removes it.
 - **The op payload names the source.** This needs a change in the engine.
@@ -52,6 +53,9 @@ So the key is the only mark of the source.
   holds for a second `lg run` with the same id on the same `--db`.
 - A message that an earlier version sent with `--message-id` stays out of
   the history.
+- `lg chat` refuses a bad id before it connects, with exit status 2. Before,
+  the daemon refused it, with exit status 1. An id of 122 to 128 bytes
+  worked before and is now refused.
 - The owner hook sends the key that its caller gives. A caller that wants
   the history to show its messages uses a key that starts with `cli-`.
   That key must not start with `cli-id-` or `cli-acp-`, or have a digit

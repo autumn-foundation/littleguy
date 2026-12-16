@@ -186,6 +186,7 @@ fn chat_answers_and_a_killed_daemon_resumes_without_paying_twice() -> TestResult
 }
 
 /// The trimmed stdout of `lg history` with `args`.
+#[cfg(feature = "history")]
 fn history(socket: &Path, args: &[&str]) -> TestResult<String> {
     let output = Command::new(LG)
         .arg("--socket")
@@ -202,6 +203,7 @@ fn history(socket: &Path, args: &[&str]) -> TestResult<String> {
 
 /// Issue #286: a message with `--message-id` is a turn of the history.
 /// The list counts it, the find finds it and the view shows it.
+#[cfg(feature = "history")]
 #[test]
 fn a_named_message_is_a_turn_of_the_history() -> TestResult {
     let paths = paths()?;
@@ -233,10 +235,25 @@ fn a_named_message_is_a_turn_of_the_history() -> TestResult {
     #[cfg(feature = "history-find")]
     {
         let found = history(&paths.socket, &["--find", "quokka"])?;
-        assert!(found.contains("quokka"), "{found}");
-        assert!(!found.starts_with("no turn"), "{found}");
+        assert!(found.contains("[quokka]"), "{found}");
+        assert!(found.contains(&format!("#{id}")), "{found}");
     }
     kill(daemon)
+}
+
+/// The client checks a named id before it connects (issue #286).
+#[test]
+fn chat_refuses_a_long_message_id_before_the_socket() -> TestResult {
+    let paths = paths()?;
+    let output = chat(&paths.socket, &"a".repeat(122), "hello")?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = String::from_utf8(output.stderr)?;
+    assert!(
+        text.contains("--message-id is longer than 121 bytes"),
+        "{text}"
+    );
+    assert!(!text.contains("lg.sock"), "{text}");
+    Ok(())
 }
 
 #[test]

@@ -166,6 +166,32 @@ fn a_long_message_id_fails_the_start() -> TestResult {
     Ok(())
 }
 
+/// A second task with the same named id on one database runs nothing.
+/// Both tasks send the same key `cli-id-task-7` (issue #286).
+#[test]
+fn a_named_task_runs_once_on_one_database() -> TestResult {
+    let place = Place::new()?;
+    let db = place.path("kept.db");
+    let task = || {
+        let mut command = place.lg();
+        command
+            .arg("--db")
+            .arg(&db)
+            .args(["--message-id", "task-7", "hello"]);
+        command
+    };
+    let first = task().output()?;
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(stdout(&first)?, "littleguy (offline): you said 'hello'");
+    let second = task().output()?;
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert!(
+        stderr(&second).contains("this --message-id ran before on this database"),
+        "{second:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn an_explicit_database_stays() -> TestResult {
     let place = Place::new()?;

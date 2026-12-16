@@ -79,6 +79,8 @@ pub enum Request {
     /// A message for the assistant, from `lg chat`.
     Chat {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,
@@ -88,6 +90,8 @@ pub enum Request {
     /// each piece, then the response line.
     ChatStream {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,

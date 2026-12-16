@@ -2675,11 +2675,11 @@ mod tests {
     }
 
     proptest::proptest! {
-        /// Two named ids never share a key. A named key never equals a
-        /// fresh key or an editor key, so no message of another source
-        /// takes its place.
+        /// Each valid id up to the limit gives a key. Two named ids never
+        /// share a key. A named key never equals a fresh key or an editor
+        /// key, so no message of another source takes its place.
         #[test]
-        fn named_keys_are_their_own(a in "[!-~]{1,40}", b in "[!-~]{1,40}") {
+        fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
             let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
                 return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
             };
@@ -2688,6 +2688,8 @@ mod tests {
             let after = ka.as_bytes().get(MESSAGE_ID_PREFIX.len()).copied();
             proptest::prop_assert!(!after.is_some_and(|byte| byte.is_ascii_digit()));
             proptest::prop_assert!(!ka.starts_with("cli-acp-"));
+            #[cfg(feature = "acp")]
+            proptest::prop_assert!(!ka.starts_with(littleguy_acp::bridge::MESSAGE_ID_PREFIX));
         }
     }
 

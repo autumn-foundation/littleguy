@@ -1223,12 +1223,14 @@ the op, as the first tick of
   in a private folder (`0700`) under the temp folder, so it starts a new
   conversation. The folder goes at the end, also when the task fails.
   With `--db`, the database stays; a second run with the same
-  `--message-id` on it runs nothing again. `LG_DB` does not apply: only
-  `--db` names a database, so a task never lands in the conversation of
-  `lg serve` by accident.
+  `--message-id` on it runs nothing again. A run of an earlier version
+  does not count: its key had no `cli-id-` prefix. `LG_DB` does not
+  apply: only `--db` names a database, so a task never lands in the
+  conversation of `lg serve` by accident.
 - **Flags of its own.** `--message-id` names the task, and the session of
-  its trajectory. The id takes at most 121 bytes. `--max-steps` caps the tool rounds and wins over
-  `max_steps` of the config. `--timeout <secs>` caps the op, each model
+  its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
+  tool rounds and wins over `max_steps` of the config.
+  `--timeout <secs>` caps the op, each model
   and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
   ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails

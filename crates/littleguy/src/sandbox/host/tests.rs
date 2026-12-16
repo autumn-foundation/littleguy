@@ -227,7 +227,12 @@ async fn the_runtime_withholds_each_variable_that_it_is_given() {
     let settings = config(work.path(), RunLimits::default());
     let shown = format!("echo \"${{{name}-unset}}\"");
     let run = |secrets: Vec<String>| {
-        let runtime = crate::sandbox::runtime(&settings, &secrets, &Default::default()).unwrap();
+        let runtime = crate::sandbox::runtime(
+            &settings,
+            &secrets,
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let shown = shown.clone();
         async move {
             runtime
@@ -517,7 +522,9 @@ async fn a_plan_with_no_network_is_refused() {
 async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
     let work = tempfile::tempdir().unwrap();
     let settings = config(work.path(), RunLimits::default());
-    let runtime = crate::sandbox::runtime(&settings, &[], &Default::default()).unwrap();
+    let runtime =
+        crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+            .unwrap();
     assert_eq!(runtime.isolation(), IsolationLevel::Process);
     assert_eq!(runtime.policy().network, NetworkPolicy::Allow);
     let out = runtime
@@ -532,7 +539,7 @@ async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
         work.path().canonicalize().unwrap().to_str().unwrap()
     );
     let missing = config(&work.path().join("nope"), RunLimits::default());
-    let error = crate::sandbox::runtime(&missing, &[], &Default::default())
+    let error = crate::sandbox::runtime(&missing, &[], &crate::sandbox::ToolchainWatch::default())
         .unwrap_err()
         .to_string();
     assert!(error.contains("not a folder"), "{error}");
@@ -570,14 +577,15 @@ async fn a_job_runs_on_the_host_in_the_work_folder_with_the_job_clock() {
     // `jobs-run-on-the-host`).
     let work = tempfile::tempdir().unwrap();
     let settings = config(work.path(), RunLimits::default());
-    let calls = crate::sandbox::runtime(&settings, &[], &Default::default()).unwrap();
+    let calls = crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+        .unwrap();
     // `HOME` stands in for a secret that the config names.
     let jobs = crate::sandbox::job_runtime(
         &settings,
         &[String::from("HOME")],
         &RunLimits::default(),
         1,
-        &Default::default(),
+        &crate::sandbox::ToolchainWatch::default(),
     )
     .unwrap();
     let clock = jobs.policy().max_limits.wall_clock_ms;

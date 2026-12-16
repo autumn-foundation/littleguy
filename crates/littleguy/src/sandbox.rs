@@ -706,7 +706,7 @@ mod tests {
         let mut settings = config(littleguy_core::SandboxLimits::default());
         settings.env.path = vec!["/opt/rust/bin".into()];
         let engine = SandboxPolicy::for_development().path_env;
-        let path = runtime(&settings, &[], &Default::default())
+        let path = runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
             .unwrap()
             .policy()
             .path_env
@@ -719,7 +719,7 @@ mod tests {
                 &[],
                 &RunLimits::default(),
                 1,
-                &Default::default(),
+                &crate::sandbox::ToolchainWatch::default(),
             )
             .unwrap();
             assert_eq!(job.policy().path_env, path);
@@ -739,7 +739,12 @@ mod tests {
                 ..RunLimits::default()
             },
         };
-        let runtime = runtime(&config(limits), &[], &Default::default()).unwrap();
+        let runtime = runtime(
+            &config(limits),
+            &[],
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let policy = runtime.policy();
         assert_eq!(policy.default_limits.cpu_seconds, 120);
         assert_eq!(policy.default_limits.max_file_bytes, 512 << 20);
@@ -755,7 +760,7 @@ mod tests {
             &[],
             &RunLimits::default(),
             2,
-            &Default::default(),
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         let policy = runtime.policy();
@@ -772,7 +777,7 @@ mod tests {
             &[],
             &raised,
             2,
-            &Default::default(),
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
@@ -791,7 +796,7 @@ mod tests {
             &[],
             &RunLimits::default(),
             1,
-            &Default::default(),
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         let out = runtime
@@ -830,7 +835,7 @@ mod tests {
             &[],
             &RunLimits::default(),
             1,
-            &Default::default(),
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         let out = runtime
@@ -856,7 +861,12 @@ mod tests {
             },
             max: RunLimits::default(),
         };
-        let runtime = runtime(&config(limits), &[], &Default::default()).unwrap();
+        let runtime = runtime(
+            &config(limits),
+            &[],
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
@@ -909,7 +919,7 @@ mod tests {
                     env: littleguy_core::RunEnv::default(),
                 },
                 &[],
-                &Default::default(),
+                &crate::sandbox::ToolchainWatch::default(),
             )
             .unwrap();
             let out = runtime
@@ -978,7 +988,9 @@ mod tests {
                     toolchains: Vec::new(),
                 },
             };
-            let runtime = super::super::runtime(&settings, &[], &Default::default()).unwrap();
+            let runtime =
+                super::super::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+                    .unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", "greet; echo \"$PATH\""),

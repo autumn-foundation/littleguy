@@ -90,6 +90,9 @@ impl Tool for HostCode {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
+            if let Some(why) = empty_call(&input, &self.runtime) {
+                return Err(AgentError::new(ErrorKind::Tool, why));
+            }
             let request: SandboxRequest = serde_json::from_value(input).map_err(|e| {
                 AgentError::new(
                     ErrorKind::Tool,
@@ -125,6 +128,41 @@ impl Tool for HostCode {
     fn effect(&self) -> ToolEffect {
         ToolEffect::External
     }
+}
+
+/// Why `input` cannot run, when it has no `runtime` or no `code`.
+///
+/// A turn cut at the output cap or at the context window can leave a call
+/// with no input. A model then tends to send the same empty call again,
+/// and a plain parse error does not stop it. So the error names what the
+/// call needs, the likely cause and what to send instead.
+fn empty_call(input: &Value, runtime: &SandboxRuntime) -> Option<String> {
+    let given = |key: &str| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    let missing = match (given("runtime"), given("code")) {
+        (true, true) => return None,
+        (false, false) => "`runtime` and `code`",
+        (false, true) => "`runtime`",
+        (true, false) => "`code`",
+    };
+    let runtimes: Vec<&str> = runtime
+        .policy()
+        .runtimes
+        .keys()
+        .map(String::as_str)
+        .collect();
+    Some(format!(
+        "run_code got no {missing}, so nothing ran. Each call needs `runtime`, one of {}, \
+         and `code`, the program to run. A call with no input usually means that a limit \
+         cut the turn while it wrote the code. Do not send this call again as it is. Send \
+         a shorter program. Or write a long program in parts: each short call appends \
+         one part to a file in the work folder, and a last call runs the file.",
+        runtimes.join(", "),
+    ))
 }
 
 /// The view of `outcome` that the model reads: each stream and each text

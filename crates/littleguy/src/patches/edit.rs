@@ -129,40 +129,6 @@ pub enum EditError {
     NoChange,
 }
 
-// Only the editor tools give the kernel paths with a prefix.
-#[cfg(feature = "acp")]
-impl EditError {
-    /// This error, with `f` applied to each path that it names.
-    #[must_use]
-    pub fn map_path(self, f: impl FnOnce(&str) -> String) -> Self {
-        match self {
-            Self::Path { index, path } => Self::Path {
-                index,
-                path: f(&path),
-            },
-            Self::Missing { index, path } => Self::Missing {
-                index,
-                path: f(&path),
-            },
-            Self::Exists { index, path } => Self::Exists {
-                index,
-                path: f(&path),
-            },
-            Self::Binary { index, path } => Self::Binary {
-                index,
-                path: f(&path),
-            },
-            Self::Matches { index, path, found } => Self::Matches {
-                index,
-                path: f(&path),
-                found,
-            },
-            other
-            @ (Self::Empty | Self::Delete { .. } | Self::EmptyOld { .. } | Self::NoChange) => other,
-        }
-    }
-}
-
 /// A file at the base: its text, or `None` when it does not exist. A file
 /// that is not UTF-8 text is `Some(Err(()))`.
 pub type BaseFile = Option<Result<String, ()>>;
@@ -351,6 +317,7 @@ pub fn digest(title: &str, body: &str, base: &str, diff: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use proptest::prelude::*;
 
     fn base(files: &[(&str, &str)]) -> BTreeMap<String, BaseFile> {
@@ -583,48 +550,6 @@ mod tests {
             let refused = apply(&files, &[replace("f", &old, "n")]).unwrap_err();
             let is_matches = matches!(refused, EditError::Matches { found: 2, .. });
             prop_assert!(is_matches);
-        }
-    }
-
-    /// Each path of an error maps, and an error with no path stays.
-    #[cfg(feature = "acp")]
-    #[test]
-    fn map_path_maps_the_path_of_each_error() {
-        let path = || String::from("f/a.rs");
-        let unprefix = |p: &str| p.trim_start_matches("f/").to_owned();
-        for error in [
-            EditError::Path {
-                index: 1,
-                path: path(),
-            },
-            EditError::Missing {
-                index: 1,
-                path: path(),
-            },
-            EditError::Exists {
-                index: 1,
-                path: path(),
-            },
-            EditError::Binary {
-                index: 1,
-                path: path(),
-            },
-            EditError::Matches {
-                index: 1,
-                path: path(),
-                found: 2,
-            },
-        ] {
-            let text = error.map_path(unprefix).to_string();
-            assert!(text.contains("`a.rs`") && !text.contains("f/"), "{text}");
-        }
-        for same in [
-            EditError::Empty,
-            EditError::NoChange,
-            EditError::Delete { index: 1 },
-            EditError::EmptyOld { index: 1 },
-        ] {
-            assert_eq!(same.clone().map_path(unprefix), same);
         }
     }
 }

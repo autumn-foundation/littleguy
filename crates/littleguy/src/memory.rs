@@ -245,7 +245,11 @@ pub fn harness(
 #[cfg(feature = "held-memory")]
 #[must_use]
 pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
-    crate::tidy::wrap(below_hold(stores, zone))
+    crate::tidy::wrap(match stores {
+        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
+    })
 }
 
 /// The memory and the episode stores of the harness. The hold wraps the
@@ -259,23 +263,24 @@ fn stack(
     Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
     Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
 ) {
-    let memory = below_hold(&stores, zone);
-    let episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore> = match stores {
-        Stores::Sqlite(stores) => stores,
+    // Each arm builds both stores. A build without `aletheia` has one arm,
+    // and a match that only takes the stores out fails clippy there.
+    let (memory, episodes): (
+        Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+        Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    ) = match stores {
+        Stores::Sqlite(stores) => (
+            superseding(recorded(stores.clone(), &stores), &stores, zone),
+            stores,
+        ),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, _) => stores,
+        Stores::Aletheia(stores, log) => (
+            superseding(recorded(stores.clone(), &log), &log, zone),
+            stores,
+        ),
     };
     let (memory, episodes) = holding(memory, episodes, held);
     (crate::tidy::wrap(memory), episodes)
-}
-
-/// The memory store below the hold: the record and the newer fact.
-fn below_hold(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
-    match stores {
-        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
-        #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
-    }
 }
 
 /// `memory` and `episodes` with each write from outside text held apart

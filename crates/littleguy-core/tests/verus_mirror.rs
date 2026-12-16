@@ -97,6 +97,14 @@ fn the_compaction_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_scope_rebuild_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/scope_rebuild.rs",
+        "formal/verus/src/scope_rebuild.rs",
+    )
+}
+
+#[test]
 fn the_script_name_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/script_name.rs",

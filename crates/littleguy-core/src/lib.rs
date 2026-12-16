@@ -54,6 +54,7 @@ pub mod resend;
 pub mod rhythm;
 pub mod route;
 pub mod run_key;
+pub mod scope_rebuild;
 pub mod script_name;
 pub mod script_usage;
 pub mod sensitive_ops;

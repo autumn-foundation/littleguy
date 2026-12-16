@@ -51,6 +51,7 @@ mod log;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
+mod rebuild;
 mod recall;
 mod recount;
 pub mod reembed;
@@ -89,6 +90,7 @@ use self::graph::{
 pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
+use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::recount::{counters_agree, open_counted};
 pub use self::research::{Grade, Learned, Unchecked};
@@ -659,6 +661,7 @@ impl AletheiaStores {
             &mut self.template.lock().unwrap_or_else(PoisonError::into_inner),
             false,
         );
+        let template = self.template();
         let _writer = self.writer.lock().await;
         let unread = self
             .db
@@ -669,20 +672,22 @@ impl AletheiaStores {
                     let Some(stored) = text(&node, "blocks") else {
                         continue;
                     };
-                    // One scope that does not decode does not stop the
-                    // resize of the others (AletheiaDB#4021 could swap a
-                    // stored string for another one).
-                    let mut blocks: Vec<MemoryBlock> = match serde_json::from_str(&stored) {
-                        Ok(blocks) => blocks,
-                        Err(error) => {
-                            let scope = text(&node, "scope").unwrap_or_default();
-                            unread.push((scope, node.id, error.to_string()));
-                            continue;
-                        }
-                    };
+                    // The resize writes a rebuilt scope, so the repair
+                    // lasts. A scope that cannot be rebuilt does not stop
+                    // the resize of the others.
+                    let (mut blocks, rebuilt) =
+                        match rebuild::decode(tx, &node, &stored, &template)? {
+                            Read::Stored(blocks) => (blocks, false),
+                            Read::Rebuilt(blocks) => (blocks, true),
+                            Read::Broken(error) => {
+                                let scope = text(&node, "scope").unwrap_or_default();
+                                unread.push((scope, node.id, error));
+                                continue;
+                            }
+                        };
                     let before = blocks.clone();
                     resize(&mut blocks, true);
-                    if blocks == before {
+                    if blocks == before && !rebuilt {
                         continue;
                     }
                     let encoded = serde_json::to_string(&blocks).map_err(decode_in_tx)?;
@@ -703,14 +708,6 @@ impl AletheiaStores {
         let Some((scope, node, error)) = unread.first() else {
             return Ok(());
         };
-        for (scope, node, error) in &unread {
-            tracing::warn!(
-                scope,
-                node,
-                error,
-                "the stored blocks of a scope do not decode"
-            );
-        }
         let error = undecodable(format!(
             "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
             unread.len()
@@ -785,20 +782,18 @@ impl AletheiaStores {
         let _writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
         let key_id = join(&[&scope, key.as_str()]);
+        let template = self.template();
         let (stored, before) = {
             let scope = scope.clone();
             let key_id = key_id.clone();
             self.db
                 .read(move |tx| {
                     let stored = find_one(tx, EDIT_KEY, "id", &key_id)?.map(|n| text(&n, "error"));
-                    Ok((stored, stored_blocks(tx, &scope)?))
+                    let before = scope_blocks(tx, &scope, &template)?;
+                    Ok((stored, before.unwrap_or(template)))
                 })
                 .await
                 .map_err(|e| agent(&e))?
-        };
-        let before = match before {
-            Some(text) => serde_json::from_str(&text).map_err(undecodable)?,
-            None => self.template(),
         };
         if let Some(stored) = stored {
             // An edit fails only by the rules of `apply_op`, and each such
@@ -936,9 +931,20 @@ impl AletheiaStores {
     }
 }
 
-/// The blocks that `scope` stores, as JSON, or `None` for a new scope.
-fn stored_blocks(tx: &impl Reads, scope: &str) -> Result<Option<String>, AletheiaDbError> {
-    Ok(find_one(tx, SCOPE, "scope", scope)?.and_then(|node| text(&node, "blocks")))
+/// The blocks of `scope`, or `None` for a new scope. Blocks that do not
+/// decode come back from the live facts (issue 239).
+fn scope_blocks(
+    tx: &impl Reads,
+    scope: &str,
+    template: &[MemoryBlock],
+) -> Result<Option<Vec<MemoryBlock>>, AletheiaDbError> {
+    match rebuild::read_blocks(tx, scope, template)? {
+        None => Ok(None),
+        Some(Read::Stored(blocks) | Read::Rebuilt(blocks)) => Ok(Some(blocks)),
+        Some(Read::Broken(error)) => Err(decode_in_tx(format!(
+            "the blocks of scope {scope:?}: {error}"
+        ))),
+    }
 }
 
 /// Records the mention layout `version` in the `Meta` node (ADR
@@ -1428,15 +1434,11 @@ impl MemoryStore for AletheiaStores {
     ) -> BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
         Box::pin(async move {
             let scope = scope.as_str().to_owned();
-            let stored = self
-                .db
-                .read(move |tx| stored_blocks(tx, &scope))
+            let template = self.template();
+            self.db
+                .read(move |tx| Ok(scope_blocks(tx, &scope, &template)?.unwrap_or(template)))
                 .await
-                .map_err(|e| agent(&e))?;
-            stored.map_or_else(
-                || Ok(self.template()),
-                |text| serde_json::from_str(&text).map_err(undecodable),
-            )
+                .map_err(|e| agent(&e))
         })
     }
 
@@ -1796,6 +1798,8 @@ mod import_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 mod reembed_tests;
 #[cfg(test)]

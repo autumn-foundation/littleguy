@@ -352,7 +352,6 @@ pub fn arm_runtime(
     dir: PathBuf,
     timeout: std::time::Duration,
 ) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
     let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
     let limits = littleguy_core::RunLimits {
         timeout_secs: Some(timeout.as_secs().max(1)),

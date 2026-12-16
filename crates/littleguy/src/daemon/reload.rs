@@ -655,7 +655,7 @@ impl Kit {
                     settings = Some(crate::mutants::Settings {
                         projects: Arc::clone(&projects),
                         tool: Arc::new(crate::mutants::CargoMutants {
-                            sandbox: sandbox.clone(),
+                            sandbox: self.toolchains.apply(sandbox),
                             secrets: config.secret_vars(),
                         }),
                     });

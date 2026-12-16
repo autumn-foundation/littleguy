@@ -360,14 +360,16 @@ async fn an_agent_opens_a_signed_issue() {
 async fn an_issue_with_a_house_key_or_a_bad_title_is_refused() {
     let rig = rig();
     let open = |title: &str, body: &str| json!({"action": "open", "project": "app", "title": title, "body": body});
+    // The refusals stay out of the assert messages: they derive from a
+    // test key, and a message is a log.
     let secret = rig
         .refused("issues", open("Crash", &format!("The key is {SECRET}")))
         .await;
-    assert!(secret.contains("house key"), "{secret}");
+    assert!(secret.contains("house key"));
     let token = rig
         .refused("issues", open(&format!("Token {TOKEN}"), "x"))
         .await;
-    assert!(token.contains("house key"), "{token}");
+    assert!(token.contains("house key"));
     let lines = rig.refused("issues", open("two\nlines", "x")).await;
     assert!(lines.contains("one line"), "{lines}");
     let empty = rig.refused("issues", open("Crash", "  ")).await;
@@ -534,4 +536,49 @@ async fn a_refused_write_says_why() {
         )
         .await;
     assert!(why.contains("status 403"), "{why}");
+}
+
+/// Codex review on littleguy#440: a house key that straddles the cut of a
+/// body, and a key in a label or a milestone title, never reach the model.
+#[tokio::test]
+async fn a_house_key_never_shows_in_a_cut_body_a_label_or_a_milestone() {
+    let rig = rig();
+    let mut found = issue(9, &[]);
+    // The key starts 4 characters before the cut of 12,000.
+    let body = format!(
+        "{}{SECRET} tail",
+        "x".repeat(super::MAX_ISSUE_BODY_CHARS - 4)
+    );
+    found["body"] = json!(body);
+    found["labels"] = json!([{"name": format!("leak-{SECRET}")}]);
+    found["milestone"] = json!({"number": 1, "title": format!("v1 {SECRET}")});
+    rig.api
+        .answer("GET", "/repos/acme/app/issues/9", 200, found);
+    rig.api
+        .answer("GET", "/repos/acme/app/issues/9/comments", 200, json!([]));
+    let read = rig
+        .ok("read_issues", json!({"project": "app", "number": 9}))
+        .await;
+    let text = read.to_string();
+    let prefix = &SECRET[..4];
+    assert!(!text.contains(SECRET));
+    // Cut first, the body would keep the first 4 characters of the key.
+    assert!(
+        !read["body"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{prefix}\n[cut"))
+    );
+    assert_eq!(read["labels"], json!(["leak-<secret>"]));
+    assert_eq!(read["milestone"]["title"], "v1 <secret>");
+    rig.api.answer(
+        "GET",
+        "/repos/acme/app/labels",
+        200,
+        json!([{"name": format!("x-{SECRET}"), "description": null}]),
+    );
+    let labels = rig
+        .ok("read_issues", json!({"project": "app", "view": "labels"}))
+        .await;
+    assert_eq!(labels["labels"][0]["name"], "x-<secret>");
 }

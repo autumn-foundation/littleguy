@@ -176,16 +176,34 @@ fn label_names(issue: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The milestone of an issue, as its number and title.
-fn milestone(issue: &Value) -> Value {
+/// The milestone of an issue, as its number and its title with no house
+/// key.
+fn milestone(projects: &Projects, issue: &Value) -> Value {
     if issue["milestone"].is_null() {
         Value::Null
     } else {
         json!({
             "number": issue["milestone"]["number"],
-            "title": issue["milestone"]["title"],
+            "title": shown(projects, issue["milestone"]["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS),
         })
     }
+}
+
+/// The label names of an issue, as the model sees them: with no house
+/// key. A triage computes the new list from [`label_names`], so it never
+/// writes the redacted name back.
+fn shown_labels(projects: &Projects, issue: &Value) -> Vec<String> {
+    label_names(issue)
+        .iter()
+        .map(|name| redact(projects, name))
+        .collect()
+}
+
+/// `text` as the model sees it: the house keys taken out first, then cut
+/// to `max` characters. A key that straddles the cut is still whole when
+/// the redaction looks for it.
+fn shown(projects: &Projects, text: &str, max: usize) -> String {
+    cut(&redact(projects, text), max)
 }
 
 /// Why GitHub refused a call.
@@ -349,10 +367,10 @@ async fn list_issues(
         .map(|item| {
             json!({
                 "number": item["number"],
-                "title": redact(projects, &cut(item["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS)),
+                "title": shown(projects, item["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS),
                 "state": item["state"],
-                "labels": label_names(item),
-                "milestone": milestone(item),
+                "labels": shown_labels(projects, item),
+                "milestone": milestone(projects, item),
                 "author": login(&item["user"]),
                 "comments": item["comments"],
                 "updated_at": item["updated_at"],
@@ -400,7 +418,7 @@ async fn one_issue(
             json!({
                 "author": login(&comment["user"]),
                 "created_at": comment["created_at"],
-                "body": redact(projects, &cut(comment["body"].as_str().unwrap_or_default(), MAX_COMMENT_CHARS)),
+                "body": shown(projects, comment["body"].as_str().unwrap_or_default(), MAX_COMMENT_CHARS),
             })
         })
         .collect();
@@ -408,16 +426,16 @@ async fn one_issue(
         "project": project.name,
         "number": issue["number"],
         "pull_request": issue.get("pull_request").is_some(),
-        "title": redact(projects, &cut(issue["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS)),
+        "title": shown(projects, issue["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS),
         "state": issue["state"],
         "state_reason": issue["state_reason"],
-        "labels": label_names(&issue),
-        "milestone": milestone(&issue),
+        "labels": shown_labels(projects, &issue),
+        "milestone": milestone(projects, &issue),
         "author": login(&issue["user"]),
         "created_at": issue["created_at"],
         "updated_at": issue["updated_at"],
         "url": issue["html_url"],
-        "body": redact(projects, &cut(issue["body"].as_str().unwrap_or_default(), MAX_ISSUE_BODY_CHARS)),
+        "body": shown(projects, issue["body"].as_str().unwrap_or_default(), MAX_ISSUE_BODY_CHARS),
         "comments_total": issue["comments"],
         "comments_page": page.parse::<u64>().unwrap_or(1),
         "comments": comments,
@@ -443,8 +461,8 @@ async fn repo_labels(
         .iter()
         .map(|label| {
             json!({
-                "name": label["name"],
-                "description": redact(projects, &cut(label["description"].as_str().unwrap_or_default(), MAX_TITLE_CHARS)),
+                "name": redact(projects, label["name"].as_str().unwrap_or_default()),
+                "description": shown(projects, label["description"].as_str().unwrap_or_default(), MAX_TITLE_CHARS),
             })
         })
         .collect();
@@ -474,7 +492,7 @@ async fn repo_milestones(
         .map(|m| {
             json!({
                 "number": m["number"],
-                "title": redact(projects, &cut(m["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS)),
+                "title": shown(projects, m["title"].as_str().unwrap_or_default(), MAX_TITLE_CHARS),
                 "due_on": m["due_on"],
                 "open_issues": m["open_issues"],
                 "closed_issues": m["closed_issues"],
@@ -628,7 +646,7 @@ async fn open(projects: &Projects, project: &Project, input: &Value) -> Result<V
         "action": "open",
         "number": doc["number"],
         "url": doc["html_url"],
-        "labels": label_names(&doc),
+        "labels": shown_labels(projects, &doc),
     }))
 }
 
@@ -739,8 +757,8 @@ async fn triage(
         "number": number,
         "state": after["state"],
         "state_reason": after["state_reason"],
-        "labels": label_names(&after),
-        "milestone": milestone(&after),
+        "labels": shown_labels(projects, &after),
+        "milestone": milestone(projects, &after),
         "url": after["html_url"],
         "comment_url": comment_url,
     }))

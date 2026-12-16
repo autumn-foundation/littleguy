@@ -433,6 +433,14 @@ fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
 }
 
 #[test]
+fn the_tag_end_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tag_end.rs",
+        "formal/verus/src/tag_end.rs",
+    )
+}
+
+#[test]
 fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/byte_cut.rs",

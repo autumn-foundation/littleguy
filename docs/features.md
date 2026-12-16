@@ -85,6 +85,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `mcp` | yes | The tools of each `[[mcp.server]]`. | `rmcp`, `rustls`, `tracing`, `webpki-roots` |
 | `memory-cleanup` | yes | `[memory] cleanup`: a full memory block makes room. A clean-up tick merges and shortens its entries, and the Memory tab of the Workspace page shows each entry that left a block (ADR `memory-makes-room`). | none |
 | `mimalloc` | yes | `lg` allocates with mimalloc, not the allocator of the C library. Each thread keeps its own free lists, so the many small JSON values of a replay cost about a third fewer instructions, for about 36 MB more peak memory after 200 messages (ADR `lg-allocates-with-mimalloc`). | `mimalloc` |
+| `mutants` | no | `[projects.mutants]`: a pushed branch that changes tests runs the mutant gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`). The runner runs `cargo mutants` on the `host` backend. Needs `projects`. | `async-trait`, `axum`, `base64`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `tokio-util`, `url`, `uuid`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
 | `notes` | yes | `note` and `read_note`: notes in memory.db that a tick can write too (ADR 0029). | `littleguy-core` |
 | `oauth` | no | `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On `[durability]`, the connections live in the tenant database (ADR 0052). | `async-trait`, `axum`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `op-plan` | yes | `update_plan`: an op keeps one plan, shown at the tail of each request, and a context reset keeps it (ADR `the-harness-fits-the-model`). | none |
@@ -156,6 +157,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `history` | no | The past conversations of the assistant, read from the runtime database (`conversations`, ADR 0039). | none |
 | `history-find` | no | Find a phrase in the turns of the past conversations (`conversations::find`, ADR `the-owner-finds-a-past-conversation`). | none |
 | `memory-cleanup` | no | The entries that left a memory block (`memory_left`, ADR `memory-makes-room`). | none |
+| `mutants` | no | The runs of the mutant gate of a branch that changes tests (`mutant_runs`, ADR `a-test-proves-its-kills`). | none |
 | `notes` | no | The notes of the assistant (`notes`, ADR 0029). | `littleguy-core` |
 | `oauth` | no | The San Mateo store of the OAuth connections, with a connection per call in a tenant database (`san_mateo`, ADR 0052). | `async-trait`, `chrono`, `san-mateo`, `san-mateo-sqlite`, `tokio`, `uuid` |
 | `patches` | no | The patches that the assistant proposes and the owner opens as draft PRs (`patches`, ADR 0042). | none |

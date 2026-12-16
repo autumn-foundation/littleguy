@@ -1441,6 +1441,10 @@ impl Daemon {
             projects_base: None,
             #[cfg(feature = "projects")]
             projects_dir: crate::projects::Dir::default(),
+            #[cfg(feature = "mutants")]
+            projects: None,
+            #[cfg(feature = "mutants")]
+            mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
             #[cfg(feature = "scripts")]
@@ -1984,6 +1988,13 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
+                #[cfg(feature = "mutants")]
+                let response = self.mutants_request(request).await;
+                #[cfg(not(feature = "mutants"))]
+                let response = Ok(mutants::off(&request));
+                response
+            }
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -4585,6 +4596,8 @@ async fn serve(
     tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "prompt-optimizer")]
     tasks.extend(daemon.start_prompt_evals());
+    #[cfg(feature = "mutants")]
+    tasks.extend(daemon.start_mutants());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -5124,6 +5137,7 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+mod mutants;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
@@ -11753,6 +11767,8 @@ mod tests {
     // follow-ups.
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
+    #[cfg(feature = "mutants")]
+    mod mutants;
     mod one_shot;
     #[cfg(feature = "patches")]
     mod patches;

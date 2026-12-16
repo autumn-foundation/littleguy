@@ -1,0 +1,321 @@
+//! The plan and the read of a mutant run (ADR `a-test-proves-its-kills`).
+//!
+//! This module names the test paths of the `rust` toolchain, picks the
+//! source files to mutate, takes a fixed sample of the mutants, and reads
+//! the output of `cargo mutants`. [`crate::mutant_gate`] decides the
+//! verdict from what it reads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::mutant_gate::{self, Judgement, Outcome};
+
+/// The most survivors that a verdict lists.
+pub const MAX_SURVIVORS: usize = 20;
+
+/// The most characters of a mutant name. The parsers drop a longer name.
+pub const MAX_NAME_CHARS: usize = 500;
+
+/// Whether `path` is a test path of the `rust` toolchain: `**/tests/**`,
+/// `**/benches/**`, `**/tests.rs` or `**/*_tests.rs`.
+#[must_use]
+pub fn is_test_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let Some((file, folders)) = parts.split_last() else {
+        return false;
+    };
+    folders.contains(&"benches")
+        || folders.contains(&"tests")
+        || *file == "tests.rs"
+        || file.ends_with("_tests.rs")
+}
+
+/// Whether a range that changes `paths` changes a test path.
+#[must_use]
+pub fn changes_tests(paths: &[&str]) -> bool {
+    paths.iter().any(|path| is_test_path(path))
+}
+
+/// Whether `path` is a Rust source file that is not a test path.
+fn is_source(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| ext == "rs") && !is_test_path(path)
+}
+
+/// The folder of `path`, with a `/` at its end, or empty at the root.
+fn folder_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |at| &path[..=at])
+}
+
+/// The module files of the folder `module`, such as `src/calc`: `src/calc.rs`
+/// and `src/calc/mod.rs`. The `src` folder of a crate gives its roots,
+/// `src/lib.rs` and `src/main.rs`.
+fn module_files(module: &str) -> [String; 2] {
+    if module == "src" || module.ends_with("/src") {
+        return [format!("{module}/lib.rs"), format!("{module}/main.rs")];
+    }
+    [format!("{module}.rs"), format!("{module}/mod.rs")]
+}
+
+/// The source files that a changed test path names.
+fn sources_of_test(path: &str, files: &BTreeSet<String>) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    // An integration test: `tests/**` of a crate mutates its `src/`.
+    if let Some(at) = parts.iter().position(|part| *part == "tests") {
+        let root = parts[..at].join("/");
+        let prefix = if root.is_empty() {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        if files.contains(&format!("{prefix}Cargo.toml")) {
+            let src = format!("{prefix}src/");
+            return files
+                .iter()
+                .filter(|file| file.starts_with(&src) && is_source(file))
+                .cloned()
+                .collect();
+        }
+        // A test folder inside a module: `a/b/tests/x.rs` names `a/b`.
+        if !root.is_empty() {
+            return module_files(&root).into();
+        }
+        return Vec::new();
+    }
+    let file = parts.last().copied().unwrap_or_default();
+    if file == "tests.rs" {
+        // `a/b/tests.rs` names the module `a/b`.
+        let folder = folder_of(path).trim_end_matches('/');
+        if folder.is_empty() {
+            return Vec::new();
+        }
+        return module_files(folder).into();
+    }
+    if let Some(stem) = path.strip_suffix("_tests.rs") {
+        // `a/b_tests.rs` names `a/b.rs`.
+        return vec![format!("{stem}.rs")];
+    }
+    Vec::new()
+}
+
+/// The source files that a run mutates, sorted: each changed source file,
+/// and the source files that each changed test path names. Only the files
+/// of `files`, the tree of the head, stay.
+#[must_use]
+pub fn mutate_set(changed: &[&str], files: &BTreeSet<String>) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for path in changed {
+        if is_test_path(path) {
+            set.extend(sources_of_test(path, files));
+        } else {
+            set.insert((*path).to_owned());
+        }
+    }
+    set.into_iter()
+        .filter(|file| files.contains(file) && is_source(file))
+        .collect()
+}
+
+/// The key of `name` in the sample of `head`.
+fn sample_key(head: &str, name: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(head.as_bytes());
+    hash.update([0]);
+    hash.update(name.as_bytes());
+    hash.finalize().into()
+}
+
+/// At most `max` of `names`, with no copy, sorted by name.
+///
+/// Over the bound, the names sort by the SHA-256 of `head` and the name,
+/// and the first `max` stay. So the same head always gives the same sample.
+#[must_use]
+pub fn sample(head: &str, names: Vec<String>, max: usize) -> Vec<String> {
+    let unique: BTreeSet<String> = names.into_iter().collect();
+    let mut picked: Vec<String> = if unique.len() <= max {
+        unique.into_iter().collect()
+    } else {
+        let mut keyed: Vec<([u8; 32], String)> = unique
+            .into_iter()
+            .map(|name| (sample_key(head, &name), name))
+            .collect();
+        keyed.sort();
+        keyed.into_iter().take(max).map(|(_, name)| name).collect()
+    };
+    picked.sort();
+    picked
+}
+
+/// An output of `cargo mutants` that does not read.
+#[derive(Debug, thiserror::Error)]
+#[error("the mutant tool wrote output that does not read: {0}")]
+pub struct ReadError(String);
+
+/// Whether `name` is a name that a run keeps.
+fn fits(name: &str) -> bool {
+    !name.is_empty() && name.chars().count() <= MAX_NAME_CHARS
+}
+
+/// The mutant names of `cargo mutants --list --json`.
+///
+/// # Errors
+///
+/// Returns an error when `text` is not a JSON list.
+pub fn parse_list(text: &str) -> Result<Vec<String>, ReadError> {
+    let doc: Value = serde_json::from_str(text).map_err(|e| ReadError(e.to_string()))?;
+    let items = doc
+        .as_array()
+        .ok_or_else(|| ReadError(String::from("the list is not an array")))?;
+    Ok(items
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .filter(|name| fits(name))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether `path` matches only itself as a glob of the mutant tool. A run
+/// drops a path with a glob character, a backslash or a leading `!`.
+#[must_use]
+pub fn is_plain_glob(path: &str) -> bool {
+    !path.starts_with('!') && !path.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
+/// The files of `files` that go to the mutant tool: each plain path in a
+/// folder. The tool matches a glob with no `/` in each folder, so a root
+/// file would widen the run.
+#[must_use]
+pub fn examinable(files: &[String]) -> Vec<String> {
+    files
+        .iter()
+        .filter(|file| file.contains('/') && is_plain_glob(file))
+        .cloned()
+        .collect()
+}
+
+/// The config file of `cargo mutants` for a run.
+///
+/// It examines each file of [`examinable`], and, with `names`, only the
+/// mutants of those exact names. A run passes it with `--config`, so the
+/// tool does not read the config of the repository.
+#[must_use]
+pub fn tool_config(files: &[String], names: Option<&[String]>) -> String {
+    let mut doc = toml::Table::new();
+    let globs: Vec<toml::Value> = examinable(files)
+        .into_iter()
+        .map(toml::Value::String)
+        .collect();
+    doc.insert(String::from("examine_globs"), toml::Value::Array(globs));
+    if let Some(names) = names {
+        let exact: Vec<toml::Value> = names
+            .iter()
+            .map(|name| toml::Value::String(format!("^{}$", regex::escape(name))))
+            .collect();
+        doc.insert(String::from("examine_re"), toml::Value::Array(exact));
+    }
+    toml::to_string(&doc).unwrap_or_default()
+}
+
+/// What one arm did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArmReport {
+    /// Whether the tests passed on the code with no mutant.
+    pub baseline_ok: bool,
+    /// The outcome of each mutant, by name.
+    pub mutants: BTreeMap<String, Outcome>,
+}
+
+/// The outcome of a summary of `cargo mutants`, or `None` for another one.
+fn outcome_of(summary: &str) -> Option<Outcome> {
+    match summary {
+        "CaughtMutant" => Some(Outcome::Caught),
+        "MissedMutant" => Some(Outcome::Missed),
+        "Timeout" => Some(Outcome::Timeout),
+        "Unviable" => Some(Outcome::Unviable),
+        _ => None,
+    }
+}
+
+/// The report of `mutants.out/outcomes.json`. A file with no baseline, or
+/// a baseline that did not succeed, has a failed baseline. The report
+/// drops a mutant with another summary.
+///
+/// # Errors
+///
+/// Returns an error when `text` is not the JSON of an outcome file.
+pub fn parse_outcomes(text: &str) -> Result<ArmReport, ReadError> {
+    let doc: Value = serde_json::from_str(text).map_err(|e| ReadError(e.to_string()))?;
+    let items = doc["outcomes"]
+        .as_array()
+        .ok_or_else(|| ReadError(String::from("the file has no outcomes")))?;
+    let mut report = ArmReport::default();
+    for item in items {
+        let summary = item["summary"].as_str().unwrap_or_default();
+        if item["scenario"].as_str() == Some("Baseline") {
+            report.baseline_ok = summary == "Success";
+            continue;
+        }
+        let name = item["scenario"]["Mutant"]["name"]
+            .as_str()
+            .unwrap_or_default();
+        if let (true, Some(outcome)) = (fits(name), outcome_of(summary)) {
+            report.mutants.insert(name.to_owned(), outcome);
+        }
+    }
+    Ok(report)
+}
+
+/// What the gate makes of two arms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comparison {
+    /// The verdict and the counts.
+    pub judgement: Judgement,
+    /// The counted mutants that the new arm missed, at most
+    /// [`MAX_SURVIVORS`], by name.
+    pub survivors: Vec<String>,
+    /// All the counted mutants that the new arm missed.
+    pub missed: u32,
+}
+
+/// Pairs the mutants of the two arms by name, and judges them.
+///
+/// The gate leaves out a mutant that only one arm has. A failed baseline
+/// of either arm gives `unmeasured`. The branch can make the old arm fail
+/// on purpose, so a failed old arm must not count as a gain.
+#[must_use]
+pub fn compare(old: &ArmReport, new: &ArmReport) -> Comparison {
+    if !old.baseline_ok {
+        return Comparison {
+            judgement: mutant_gate::judge(false, &[], &[]),
+            survivors: Vec::new(),
+            missed: 0,
+        };
+    }
+    let mut olds = Vec::new();
+    let mut news = Vec::new();
+    let mut survivors = Vec::new();
+    let mut missed = 0_u32;
+    for (name, new_outcome) in &new.mutants {
+        let Some(&old_outcome) = old.mutants.get(name) else {
+            continue;
+        };
+        if mutant_gate::counts(old_outcome, *new_outcome) && *new_outcome == Outcome::Missed {
+            missed = missed.saturating_add(1);
+            if survivors.len() < MAX_SURVIVORS {
+                survivors.push(name.clone());
+            }
+        }
+        olds.push(old_outcome);
+        news.push(*new_outcome);
+    }
+    Comparison {
+        judgement: mutant_gate::judge(new.baseline_ok, &olds, &news),
+        survivors,
+        missed,
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -67,6 +67,8 @@ pub mod memory_health;
 pub mod memory_left;
 #[cfg(feature = "skills")]
 pub mod metaskill_edits;
+#[cfg(feature = "mutants")]
+pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -104,7 +106,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -453,6 +455,34 @@ CREATE TABLE IF NOT EXISTS patches (
     updated_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS mutant_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project    TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    head       TEXT NOT NULL,
+    fork       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    verdict    TEXT,
+    reason     TEXT NOT NULL DEFAULT '',
+    counted    INTEGER NOT NULL DEFAULT 0,
+    lost       INTEGER NOT NULL DEFAULT 0,
+    gained     INTEGER NOT NULL DEFAULT 0,
+    missed     INTEGER NOT NULL DEFAULT 0,
+    survivors  TEXT NOT NULL DEFAULT '[]',
+    files      TEXT NOT NULL DEFAULT '[]',
+    tests      TEXT NOT NULL DEFAULT '[]',
+    note       TEXT NOT NULL DEFAULT '',
+    queued_ms  INTEGER NOT NULL,
+    started_ms INTEGER,
+    ended_ms   INTEGER,
+    pr_url     TEXT,
+    opened_by  TEXT,
+    tries      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_gate_fired (
+    project    TEXT PRIMARY KEY,
+    fired      INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
@@ -622,6 +652,9 @@ CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
+CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
+CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
+CREATE INDEX IF NOT EXISTS mutant_runs_started ON mutant_runs (started_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;

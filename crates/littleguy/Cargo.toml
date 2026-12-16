@@ -83,7 +83,7 @@ disk = []
 # and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -348,6 +348,10 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # pushes `lg/<agent>/` branches and opens draft PRs (ADR
 # `coding-in-a-project`). Needs `patches` for its edit kernel.
 projects = ["patches"]
+# `[projects.mutants]`: a pushed branch that changes tests runs the mutant
+# gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
+# The runner runs `cargo mutants` on the `host` backend. Needs `projects`.
+mutants = ["projects", "jobs", "host-code", "littleguy-stores/mutants"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes

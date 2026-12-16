@@ -600,6 +600,7 @@ mod tests {
             unattended,
         };
         ProjectTicks::of(&littleguy_core::ProjectsConfig {
+            mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example/git"),
             tools: littleguy_core::ProjectTools::Typed,

@@ -28,6 +28,9 @@ runs, and nothing marked where one ended.
   web and the CLI. A Slack or Discord message shares the transcript, so a
   clear ends the conversation for it too. But it is no turn here, and a
   stretch with no web turn is not listed.
+  A message that the owner names with `--message-id` gets the key
+  `cli-id-<id>`, so it is a turn too
+  ([ADR](a-named-message-is-a-turn.md)).
 - **The turns of an op come from the snapshot after it.** The snapshot
   holds the transcript. The page takes it from the user message of the
   op to its end. So each text of the assistant shows, and each tool call

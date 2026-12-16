@@ -1423,6 +1423,8 @@ async fn the_brief_wait_page_answers_the_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
+    // The reset clears the profile that the busy test of the daemon reads.
+    let _profile = crate::SQL_PROFILE_TESTS.lock().await;
     let rig = rig(&config(false)).await;
     rig.client.get("/sql").send().await.assert_status(401);
     let token = sign_in(&rig).await;

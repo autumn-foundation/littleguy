@@ -1146,6 +1146,7 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
@@ -2868,7 +2869,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await
@@ -3034,6 +3035,12 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
+
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {

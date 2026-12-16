@@ -32,6 +32,35 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
+/// The prefix of the key of a message that the owner names with
+/// `--message-id` (issue #286). It starts with [`MESSAGE_ID_PREFIX`], so the
+/// history counts the message. A digit follows the prefix of a fresh id, and
+/// `acp-` follows it in an editor id. So a named key never equals those keys.
+pub const NAMED_PREFIX: &str = "cli-id-";
+
+/// The op key of a message from `lg chat` or `lg run`: [`NAMED_PREFIX`] and
+/// the id that the owner names, or else a fresh id.
+///
+/// # Errors
+///
+/// Returns an error that names `--message-id` when the id is not a valid
+/// id, or the key is longer than [`littleguy_core::ids::MAX_ID_BYTES`].
+pub fn message_key(named: Option<String>) -> Result<String> {
+    use littleguy_core::ids::MAX_ID_BYTES;
+    let Some(named) = named else {
+        return Ok(fresh_message_id());
+    };
+    let key = format!("{NAMED_PREFIX}{named}");
+    if key.len() > MAX_ID_BYTES {
+        bail!(
+            "--message-id is longer than {} bytes",
+            MAX_ID_BYTES - NAMED_PREFIX.len()
+        );
+    }
+    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
+    Ok(key)
+}
+
 /// How long a client waits for a daemon that is starting. `lg serve &`
 /// opens its socket a few hundred milliseconds after it starts, and a
 /// command right after it must not fail.
@@ -2757,6 +2786,66 @@ mod tests {
         let b = fresh_message_id();
         assert_ne!(a, b);
         assert!(littleguy_core::MessageId::new(a).is_ok());
+    }
+
+    /// Issue #286: a named id counts as a turn of the history.
+    #[test]
+    fn a_named_id_is_a_turn_key() -> Result<()> {
+        assert_eq!(message_key(Some(String::from("task-7")))?, "cli-id-task-7");
+        assert!(message_key(None)?.starts_with(MESSAGE_ID_PREFIX));
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_id_has_a_byte_limit() -> Result<()> {
+        let limit = littleguy_core::ids::MAX_ID_BYTES - NAMED_PREFIX.len();
+        let longest = message_key(Some("a".repeat(limit)))?;
+        assert_eq!(longest.len(), littleguy_core::ids::MAX_ID_BYTES);
+        for long in [limit + 1, 200] {
+            let error = message_key(Some("a".repeat(long)))
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("--message-id is longer than 121 bytes"),
+                "{long} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_named_id_names_the_flag() {
+        for bad in ["", "tab\there", "é"] {
+            let error = message_key(Some(bad.to_owned()))
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("--message-id")),
+                "{bad:?}: {error:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Each valid id up to the limit gives a key. Two named ids never
+        /// share a key. A named key never equals a fresh key or an editor
+        /// key, so no message of another source takes its place.
+        #[test]
+        fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
+            let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
+                return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
+            };
+            proptest::prop_assert_eq!(ka == kb, a == b);
+            proptest::prop_assert!(ka.starts_with(MESSAGE_ID_PREFIX));
+            let after = ka.as_bytes().get(MESSAGE_ID_PREFIX.len()).copied();
+            proptest::prop_assert!(!after.is_some_and(|byte| byte.is_ascii_digit()));
+            proptest::prop_assert!(!ka.starts_with("cli-acp-"));
+            #[cfg(feature = "acp")]
+            proptest::prop_assert!(!ka.starts_with(littleguy_acp::bridge::MESSAGE_ID_PREFIX));
+        }
     }
 
     #[test]

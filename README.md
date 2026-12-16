@@ -1235,12 +1235,14 @@ the op, as the first tick of
   in a private folder (`0700`) under the temp folder, so it starts a new
   conversation. The folder goes at the end, also when the task fails.
   With `--db`, the database stays; a second run with the same
-  `--message-id` on it runs nothing again. `LG_DB` does not apply: only
-  `--db` names a database, so a task never lands in the conversation of
-  `lg serve` by accident.
+  `--message-id` on it runs nothing again. A run of an earlier version
+  does not count: its key had no `cli-id-` prefix. `LG_DB` does not
+  apply: only `--db` names a database, so a task never lands in the
+  conversation of `lg serve` by accident.
 - **Flags of its own.** `--message-id` names the task, and the session of
-  its trajectory. `--max-steps` caps the tool rounds and wins over
-  `max_steps` of the config. `--timeout <secs>` caps the op, each model
+  its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
+  tool rounds and wins over `max_steps` of the config.
+  `--timeout <secs>` caps the op, each model
   and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
   ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails
@@ -1777,7 +1779,9 @@ place at the end. Claude, OpenAI and OpenRouter stream. The workspace page
 lists the files that the assistant keeps with its file tools, and opens
 each one: Markdown renders, and other text shows as it is. The history
 page lists the past conversations of the web and the CLI, newest first, and
-opens each one read only, with its tool calls folded away. A Slack or
+opens each one read only, with its tool calls folded away. A message that
+`lg chat` sends with `--message-id` is in it too
+([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
 lists them too, and `lg history <id>` prints one

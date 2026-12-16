@@ -72,7 +72,7 @@ async fn the_owner_reads_the_no_gain_log() {
         .handle_request(UID, Request::MutantRuns { project: None })
         .await;
     let Response::MutantRuns { runs, fired } = &listing else {
-        panic!("no log: {listing:?}");
+        panic!("the request gave no log");
     };
     assert_eq!(*fired, 1);
     assert_eq!(runs.len(), 2);
@@ -80,8 +80,8 @@ async fn the_owner_reads_the_no_gain_log() {
     assert_eq!(entry.verdict.as_deref(), Some("no_gain"));
     assert_eq!((entry.lost, entry.missed), (1, 2));
     let (text, _) = crate::client::render(&listing);
-    assert!(text.contains("no gain 1 times"), "{text}");
-    assert!(text.contains("survives: src/calc.rs:1:37"), "{text}");
+    assert!(text.contains("no gain 1 times"));
+    assert!(text.contains("survives: src/calc.rs:1:37"));
 
     // Another project has no runs.
     let other = daemon
@@ -94,7 +94,7 @@ async fn the_owner_reads_the_no_gain_log() {
         .await;
     assert!(
         matches!(&other, Response::MutantRuns { runs, fired: 0 } if runs.is_empty()),
-        "{other:?}"
+        "another project shows runs"
     );
 
     // With no gate, an open fails and says why.
@@ -102,15 +102,18 @@ async fn the_owner_reads_the_no_gain_log() {
         .handle_request(UID, Request::OpenMutantBranch { id: lost })
         .await;
     let Response::Error { message } = &open else {
-        panic!("an open with no gate went on: {open:?}");
+        panic!("an open with no gate went on");
     };
-    assert!(message.contains("host backend"), "{message}");
+    assert!(message.contains("host backend"));
 
     // Only the owner reads the log.
     let refused = daemon
         .handle_request(UID + 1, Request::MutantRuns { project: None })
         .await;
-    assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+    assert!(
+        matches!(refused, Response::Error { .. }),
+        "a stranger read the log"
+    );
 }
 
 #[test]

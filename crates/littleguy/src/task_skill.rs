@@ -266,11 +266,15 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
         move |input, ctx| {
             let writer = writer.clone();
             async move {
-                let task = input["task"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|task| !task.is_empty())
-                    .ok_or_else(|| AgentError::new(ErrorKind::Tool, "`task` must be text"))?;
+                let task = littleguy_core::tool_args::text(&input, "task")
+                    .map_err(|problem| AgentError::new(ErrorKind::Tool, problem))?
+                    .trim();
+                if task.is_empty() {
+                    return Err(AgentError::new(
+                        ErrorKind::Tool,
+                        "`task` is empty: name the task",
+                    ));
+                }
                 let key = littleguy_core::call_key(&ctx);
                 let at_ms = jiff::Timestamp::now().as_millisecond();
                 let text = writer

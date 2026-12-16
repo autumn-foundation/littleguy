@@ -1265,3 +1265,49 @@ async fn a_slow_renewal_counts_as_awake_time() {
     }
     assert!(let_go, "five slow polls pass the cap of two minutes");
 }
+
+/// A ship that checkpointed names what it did. A ship that only uploaded
+/// frames held no lock of the file, so it names nothing.
+#[test]
+fn a_ship_names_its_checkpoint_or_snapshot() {
+    let mut report = TickReport::default();
+    assert_eq!(ship_kind(&report), None);
+    report.segments = 1;
+    assert_eq!(ship_kind(&report), None);
+    report.checkpointed = true;
+    assert_eq!(ship_kind(&report), Some(ShipKind::Checkpoint));
+    report.snapshot_taken = true;
+    assert_eq!(ship_kind(&report), Some(ShipKind::Snapshot));
+}
+
+/// A slow ship that checkpointed goes on the slow page, so a busy drive of
+/// the engine can be set beside it.
+#[test]
+fn a_slow_checkpoint_goes_on_the_slow_page() {
+    use littleguy_stores::sql_profile::{DbName, SlowKind, global};
+    let owner = OwnerName::new("mark").unwrap();
+    let report = TickReport {
+        checkpointed: true,
+        ..TickReport::default()
+    };
+    let took = global().slow() + Duration::from_secs(7);
+    note_ship(&owner, &report, took);
+    // The profiler serves the whole test process, so count only this ship.
+    let ours = || {
+        global()
+            .snapshot()
+            .slow_list
+            .iter()
+            .filter(|slow| {
+                slow.kind == SlowKind::Checkpoint
+                    && slow.db == DbName::Runtime
+                    && slow.took == took
+                    && slow.site.as_deref() == Some("replicator checkpoint")
+            })
+            .count()
+    };
+    assert_eq!(ours(), 1);
+    // A ship that did not checkpoint adds nothing.
+    note_ship(&owner, &TickReport::default(), took);
+    assert_eq!(ours(), 1);
+}

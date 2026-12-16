@@ -286,21 +286,35 @@ async fn tree_holds_secret(
 
 /// The text field `name` of `input`.
 fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
-    input[name]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{name}` is a string")))
+    littleguy_core::tool_args::text(input, name).map_err(refuse)
 }
 
-/// The topic of `input`, checked.
+/// The refusal of `topic`, which is not a topic.
+fn not_a_topic(topic: &str) -> AgentError {
+    refuse(format!(
+        "`{topic}` is not a topic. Use only ASCII letters, digits, `-`, `_`, `.` and `/`, \
+         {MAX_TOPIC} characters at most. Do not put a `.` or `/` first, last or next to a \
+         `.` or `/`. No part between `/` can end with `.lock`, in any case."
+    ))
+}
+
+/// The topic of `input`, checked, when it has one.
 fn topic_of(input: &Value) -> Result<Option<&str>, AgentError> {
     match input.get("topic").and_then(Value::as_str) {
         None => Ok(None),
         Some(topic) if is_topic(topic) => Ok(Some(topic)),
-        Some(topic) => Err(refuse(format!(
-            "`{topic}` is not a topic. Use only ASCII letters, digits, `-`, `_`, `.` and `/`, \
-             {MAX_TOPIC} characters at most. Do not put a `.` or `/` first, last or next to a \
-             `.` or `/`. No part between `/` can end with `.lock`, in any case."
-        ))),
+        Some(topic) => Err(not_a_topic(topic)),
+    }
+}
+
+/// The topic of `input`, checked, for a tool that needs one. A missing
+/// topic says so.
+fn needed_topic(input: &Value) -> Result<&str, AgentError> {
+    let topic = text(input, "topic")?;
+    if is_topic(topic) {
+        Ok(topic)
+    } else {
+        Err(not_a_topic(topic))
     }
 }
 
@@ -665,7 +679,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
-                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
+                let topic = needed_topic(&input)?;
                 let message = clean_message(text(&input, "message")?);
                 if message.is_empty() {
                     return Err(refuse("`message` is the commit message"));
@@ -918,7 +932,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
-                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
+                let topic = needed_topic(&input)?;
                 let title = text(&input, "title")?.trim();
                 if title.is_empty() || title.contains('\n') {
                     return Err(refuse("`title` is one line of text"));
@@ -1037,7 +1051,7 @@ fn project_checks(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
-                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
+                let topic = needed_topic(&input)?;
                 checks(&projects, &project, topic).await
             }
         },

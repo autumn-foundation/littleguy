@@ -11,6 +11,7 @@ pub mod ahead;
 pub mod answer_retry;
 pub mod argv;
 pub mod build_sweep;
+pub mod busy_drive;
 pub mod as_of;
 pub mod batch_wait;
 pub mod branch_topic;

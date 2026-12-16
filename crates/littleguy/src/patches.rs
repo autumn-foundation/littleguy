@@ -580,10 +580,9 @@ fn pr_body(patch: &Patch) -> String {
 /// The proposal in the input of `propose_patch`.
 fn proposal_of(input: &Value) -> Result<Proposal, AgentError> {
     let text = |name: &str| {
-        input[name]
-            .as_str()
+        littleguy_core::tool_args::text(input, name)
             .map(str::to_owned)
-            .ok_or_else(|| refuse(format!("`{name}` must be text")))
+            .map_err(refuse)
     };
     let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).map_err(|e| {
         refuse(format!(

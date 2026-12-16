@@ -12,6 +12,7 @@ pub mod batch_wait;
 pub mod branch_topic;
 pub mod brief_wait;
 pub mod build_sweep;
+pub mod busy_drive;
 pub mod byte_cut;
 pub mod catalog;
 pub mod clock;
@@ -66,6 +67,7 @@ pub mod tenant_name;
 pub mod tick_calls;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
+pub mod tool_args;
 pub mod trace_context;
 pub mod unread;
 pub mod vet_verdict;

@@ -1350,6 +1350,18 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 /// How long a call waits for the lock of another writer.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether `error` is a busy file: a lock of the file did not come within
+/// the busy timeout of the connection. A later try can succeed (ADR
+/// `a-busy-runtime-drives-again`).
+#[must_use]
+pub fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
 /// Opens one connection to the file at `path`. Another connection of the
 /// app keeps the file open in WAL mode and checkpoints it. The tenant
 /// database of a fleet is such a file (ADR 0017).

@@ -84,7 +84,6 @@ pub(super) struct Kit {
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
     /// The host toolchains of `[sandbox]` at start. A reload compares
     /// them with the host now (issue #268).
-    #[cfg(feature = "sandbox")]
     pub(super) toolchains: crate::sandbox::ToolchainWatch,
     /// The tools of the MCP servers, started at start.
     pub(super) mcp: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
@@ -269,7 +268,6 @@ impl Kit {
     /// gives a different toolchain from the one at start. The sandbox
     /// keeps the toolchains of the start (ADR 0018), so the owner must
     /// restart (issue #268).
-    #[cfg(feature = "sandbox")]
     fn with_new_toolchain(&self, mut merge: Merge) -> Merge {
         if self.toolchains.changed() {
             merge.restart_in("sandbox", crate::sandbox::NEW_TOOLCHAIN);
@@ -1166,7 +1164,7 @@ impl Daemon {
     }
 
     /// Sets the host toolchains of the start, for a test.
-    #[cfg(all(test, feature = "sandbox"))]
+    #[cfg(all(test, feature = "sandbox", target_os = "linux"))]
     #[must_use]
     pub fn with_toolchains(mut self, toolchains: crate::sandbox::ToolchainWatch) -> Self {
         self.kit.toolchains = toolchains;
@@ -1255,7 +1253,6 @@ impl Daemon {
     /// brief schedule. Nothing changes then.
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
-        #[cfg(feature = "sandbox")]
         let merge = self.kit.with_new_toolchain(merge);
         if merge.is_empty() {
             if !merge.restart.is_empty() {

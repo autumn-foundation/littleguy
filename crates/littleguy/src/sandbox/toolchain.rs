@@ -1,13 +1,13 @@
 //! The toolchains of `[sandbox] toolchains` (ADR `sandbox-toolchains`).
 //!
-//! `lg serve` finds each toolchain on its host when it builds a sandbox
-//! runtime. It adds the folders and the variables of the toolchain to
+//! `lg serve` finds each toolchain on its host once, at start. Each
+//! sandbox runtime gets it ([`Watch`]). It adds the folders and the variables of the toolchain to
 //! the owner env, and its files to `read_only` with `files = "private"`.
 //! The owner keeps the last word: a folder of `path` comes first, and a
 //! variable of `[sandbox.env]` wins.
 //!
-//! A reload does not find them again for the sandbox. It only compares
-//! them with the start ([`Watch`]).
+//! A reload does not give the sandbox a new toolchain. It only compares
+//! the sysroots with the start ([`Watch::changed`]).
 //!
 //! A private root has no `/proc` in engine 0.11 (autumn-harvest #3082).
 //! So the rustup proxies and the `$ORIGIN` lookup of `rustc` fail there.
@@ -35,6 +35,11 @@ use littleguy_core::{SandboxConfig, SandboxFiles, Toolchain};
 /// fetch a toolchain must not hold the start of the daemon.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the probe of a reload may run. A reload holds the job loop, so
+/// its limit is shorter. A `rustc` that does not answer in time counts as
+/// gone, and the reload asks for a restart.
+pub const RELOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The flag that turns off the `lld` wrapper of a new Rust toolchain.
 const NO_LLD: &str = "-Clinker-features=-lld";
 
@@ -49,8 +54,10 @@ const CARGO_HOME_PARTS: [&str; 4] = ["registry", "git", "config.toml", "config"]
 const ELF_HEAD_BYTES: u64 = 64 * 1024;
 
 /// What a toolchain adds to a sandbox.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Found {
+    /// The sysroot of the toolchain. A reload compares it with the host.
+    pub sysroot: PathBuf,
     /// Folders that the code reads with `files = "private"`.
     pub read_only: Vec<PathBuf>,
     /// Folders after the `path` of the owner.
@@ -90,44 +97,18 @@ impl Host {
     }
 }
 
-/// `config` with each toolchain of `config.env.toolchains` that `host`
-/// holds. A missing toolchain logs a warning.
-pub(super) fn resolve(config: &SandboxConfig, host: &Host) -> SandboxConfig {
-    let mut config = config.clone();
-    for toolchain in config.env.toolchains.clone() {
-        let found = match toolchain {
-            Toolchain::Rust => rust(host),
-        };
-        match found {
-            Ok(found) => {
-                tracing::info!(
-                    toolchain = toolchain.name(),
-                    path = ?found.path,
-                    "the sandbox gets a toolchain of the host"
-                );
-                merge(&mut config, found);
-            }
-            Err(reason) => tracing::warn!(
-                toolchain = toolchain.name(),
-                %reason,
-                "the sandbox gets no toolchain: it is not on the host"
-            ),
-        }
-    }
-    config
-}
-
-/// The toolchains of `[sandbox]` as the host had them at start. A reload
-/// compares them with the host now. When they differ, the reload names
-/// `sandbox.toolchains` as a part that waits for a restart (issue #268).
+/// The toolchains of `[sandbox]` as the host gave them at start. The start
+/// probes the host once, and each sandbox runtime gets what it found
+/// ([`Watch::apply`]). A reload compares the sysroots with the host now.
+/// When they differ, the reload names `sandbox.toolchains` as a part that
+/// waits for a restart (issue #268).
 #[derive(Debug, Default)]
 pub struct Watch {
     /// Where the daemon looks for each toolchain.
     host: Host,
-    /// The toolchains that `[sandbox]` names.
-    named: Vec<Toolchain>,
-    /// What the host gave for each toolchain at start.
-    started: Vec<Option<Found>>,
+    /// Each toolchain that `[sandbox]` names, and what the host gave for
+    /// it at start, or why it gave nothing.
+    started: Vec<(Toolchain, Result<Found, String>)>,
 }
 
 impl Watch {
@@ -139,34 +120,59 @@ impl Watch {
 
     /// The toolchains of `config` on `host`.
     fn on(config: Option<&SandboxConfig>, host: Host) -> Self {
-        let named = config
+        let started = config
             .map(|config| config.env.toolchains.clone())
-            .unwrap_or_default();
-        let started = find(&named, &host);
-        Self {
-            host,
-            named,
-            started,
+            .unwrap_or_default()
+            .into_iter()
+            .map(|toolchain| {
+                let found = match toolchain {
+                    Toolchain::Rust => rust(&host),
+                };
+                (toolchain, found)
+            })
+            .collect();
+        Self { host, started }
+    }
+
+    /// `config` with each toolchain that the host gave at start. A missing
+    /// toolchain logs a warning.
+    #[must_use]
+    pub fn apply(&self, config: &SandboxConfig) -> SandboxConfig {
+        let mut config = config.clone();
+        for (toolchain, found) in &self.started {
+            match found {
+                Ok(found) => {
+                    tracing::info!(
+                        toolchain = toolchain.name(),
+                        path = ?found.path,
+                        "the sandbox gets a toolchain of the host"
+                    );
+                    merge(&mut config, found.clone());
+                }
+                Err(reason) => tracing::warn!(
+                    toolchain = toolchain.name(),
+                    %reason,
+                    "the sandbox gets no toolchain: it is not on the host"
+                ),
+            }
         }
+        config
     }
 
     /// Whether the host now gives a different toolchain from the one at
-    /// start. With no toolchain named, it runs no probe.
+    /// start. It compares only the sysroots, so a new folder of the cargo
+    /// home is no change. Each toolchain costs one probe of at most
+    /// [`RELOAD_PROBE_TIMEOUT`]. With no toolchain named, it runs no probe.
     #[must_use]
     pub fn changed(&self) -> bool {
-        !self.named.is_empty() && find(&self.named, &self.host) != self.started
-    }
-}
-
-/// What `host` gives for each of `named`. `None` for a toolchain that the
-/// host does not have.
-fn find(named: &[Toolchain], host: &Host) -> Vec<Option<Found>> {
-    named
-        .iter()
-        .map(|toolchain| match toolchain {
-            Toolchain::Rust => rust(host).ok(),
+        self.started.iter().any(|(toolchain, found)| {
+            let then = found.as_ref().ok().map(|found| &found.sysroot);
+            let now = match toolchain {
+                Toolchain::Rust => rust_sysroot(&self.host),
+            };
+            now.as_ref() != then
         })
-        .collect()
+    }
 }
 
 /// Adds `found` to `config`. The owner keeps the last word.
@@ -201,7 +207,8 @@ pub(super) fn rust(host: &Host) -> Result<Found, String> {
         ));
     }
     let mut found = Found {
-        read_only: vec![sysroot],
+        read_only: vec![sysroot.clone()],
+        sysroot,
         path: vec![bin],
         vars: BTreeMap::new(),
     };
@@ -260,13 +267,21 @@ fn rustc_of(host: &Host) -> Option<PathBuf> {
     on_path.chain(in_home).find(|path| path.is_file())
 }
 
+/// The sysroot of the default Rust toolchain of `host` now, in one probe
+/// of at most [`RELOAD_PROBE_TIMEOUT`]. `None` when the host has none.
+fn rust_sysroot(host: &Host) -> Option<PathBuf> {
+    let rustc = rustc_of(host)?;
+    let out = probe(&rustc, &["--print", "sysroot"], RELOAD_PROBE_TIMEOUT).ok()?;
+    sysroot_of(&out).ok()
+}
+
 /// The sysroot of `rustc`, and whether it takes [`NO_LLD`]. An older
 /// `rustc` refuses the flag, and links with `cc` already.
 fn sysroot(rustc: &Path) -> Result<(PathBuf, bool), String> {
-    if let Ok(out) = probe(rustc, &[NO_LLD, "--print", "sysroot"]) {
+    if let Ok(out) = probe(rustc, &[NO_LLD, "--print", "sysroot"], PROBE_TIMEOUT) {
         return Ok((sysroot_of(&out)?, true));
     }
-    let out = probe(rustc, &["--print", "sysroot"])?;
+    let out = probe(rustc, &["--print", "sysroot"], PROBE_TIMEOUT)?;
     Ok((sysroot_of(&out)?, false))
 }
 
@@ -280,8 +295,8 @@ fn sysroot_of(out: &str) -> Result<PathBuf, String> {
         .map_err(|error| format!("the sysroot `{}`: {error}", path.display()))
 }
 
-/// The stdout of `program args` when it exits with 0 in [`PROBE_TIMEOUT`].
-fn probe(program: &Path, args: &[&str]) -> Result<String, String> {
+/// The stdout of `program args` when it exits with 0 in `limit`.
+fn probe(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)
         .current_dir("/")
@@ -295,7 +310,7 @@ fn probe(program: &Path, args: &[&str]) -> Result<String, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < PROBE_TIMEOUT => {
+            Ok(None) if start.elapsed() < limit => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
@@ -305,7 +320,7 @@ fn probe(program: &Path, args: &[&str]) -> Result<String, String> {
                 return Err(format!(
                     "`{}` runs for more than {} s",
                     program.display(),
-                    PROBE_TIMEOUT.as_secs()
+                    limit.as_secs()
                 ));
             }
             Err(error) => return Err(format!("`{}`: {error}", program.display())),
@@ -400,6 +415,16 @@ pub mod fake {
             std::fs::write(&rustc, "#!/bin/sh\ncat \"$(dirname \"$0\")/../default\"\n").unwrap();
             std::fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
+            // A child that another test forks can hold the file open for a
+            // short time. Then exec fails with ETXTBSY, so wait for it.
+            for _ in 0..100 {
+                match std::process::Command::new(&rustc).output() {
+                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    _ => break,
+                }
+            }
             Self {
                 home: home.to_owned(),
             }
@@ -497,6 +522,33 @@ mod tests {
     }
 
     #[test]
+    fn a_new_folder_of_the_cargo_home_is_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        rustup.set_default("stable");
+        let named = config(
+            SandboxFiles::Private {
+                read_only: Vec::new(),
+            },
+            RunEnv {
+                toolchains: vec![Toolchain::Rust],
+                ..RunEnv::default()
+            },
+        );
+        let watch = rustup.watch(Some(&named));
+        std::fs::create_dir(dir.path().join("git")).unwrap();
+        assert!(!watch.changed());
+        let applied = watch.apply(&named);
+        assert_eq!(
+            applied.env.path,
+            [dir.path()
+                .join("toolchains/stable/bin")
+                .canonicalize()
+                .unwrap()]
+        );
+    }
+
+    #[test]
     fn a_watch_of_no_toolchain_never_changes() {
         let dir = tempfile::tempdir().unwrap();
         let rustup = fake::Rustup::new(dir.path());
@@ -522,6 +574,7 @@ mod tests {
         merge(
             &mut config,
             Found {
+                sysroot: PathBuf::from("/opt/rust"),
                 read_only: vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/rust")],
                 path: vec![PathBuf::from("/opt/rust/bin"), PathBuf::from("/opt/a/bin")],
                 vars: [
@@ -551,6 +604,7 @@ mod tests {
         merge(
             &mut config,
             Found {
+                sysroot: PathBuf::from("/opt/rust"),
                 read_only: vec![PathBuf::from("/opt/rust")],
                 path: vec![PathBuf::from("/opt/rust/bin")],
                 vars: BTreeMap::new(),
@@ -578,7 +632,7 @@ mod tests {
                 ..RunEnv::default()
             },
         );
-        assert_eq!(resolve(&config, &host), config);
+        assert_eq!(Watch::on(Some(&config), host).apply(&config), config);
     }
 
     #[test]

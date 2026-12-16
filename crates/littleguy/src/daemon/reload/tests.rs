@@ -165,6 +165,23 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
     );
     assert_eq!(daemon.config(), &config);
 
+    // A live section applies at once, and the new toolchain still waits.
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]\n\
+         [approvals]\ntimeout_secs = 120",
+    );
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: vec![String::from("approvals")],
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config().approvals.timeout_secs, 120);
+
     // With the toolchain of the start again, nothing waits.
     rustup.set_default("stable");
     assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);

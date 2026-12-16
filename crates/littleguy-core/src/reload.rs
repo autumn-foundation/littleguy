@@ -46,6 +46,7 @@ impl Merge {
     pub fn restart_in(&mut self, section: &str, name: &'static str) {
         let rank = |name: &str| RESTART_SECTIONS.iter().position(|key| *key == name);
         let after = rank(section);
+        debug_assert!(after.is_some(), "`{section}` is no restart section");
         let at = self
             .restart
             .iter()
@@ -229,6 +230,14 @@ mod tests {
         merge.restart = vec!["owner", "jobs"];
         merge.restart_in("sandbox", "sandbox.toolchains");
         assert_eq!(merge.restart, ["owner", "sandbox.toolchains", "jobs"]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is no restart section")]
+    fn a_part_of_a_live_section_is_refused() {
+        let config = parse("");
+        merge(&config, config.clone()).restart_in("memory", "memory.x");
     }
 
     #[test]

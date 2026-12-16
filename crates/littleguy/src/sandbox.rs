@@ -56,16 +56,36 @@ mod owner_env;
 #[cfg(feature = "sandbox")]
 mod toolchain;
 
-/// The toolchains of `[sandbox]` as the host had them at start.
+/// The toolchains of `[sandbox]` as the host gave them at start.
 #[cfg(feature = "sandbox")]
 pub use toolchain::Watch as ToolchainWatch;
 /// A fake rustup for tests.
-#[cfg(all(test, feature = "sandbox"))]
+#[cfg(all(test, feature = "sandbox", target_os = "linux"))]
 pub use toolchain::fake::Rustup as FakeRustup;
+
+/// The toolchains of `[sandbox]`. This build has no sandbox, so it finds
+/// none.
+#[cfg(not(feature = "sandbox"))]
+#[derive(Debug, Default)]
+pub struct ToolchainWatch;
+
+#[cfg(not(feature = "sandbox"))]
+impl ToolchainWatch {
+    /// No toolchain, because this build has no sandbox.
+    #[must_use]
+    pub const fn start(_config: Option<&SandboxConfig>) -> Self {
+        Self
+    }
+
+    /// Never, because this build has no sandbox.
+    #[must_use]
+    pub const fn changed(&self) -> bool {
+        false
+    }
+}
 
 /// The part of a reload that waits for a restart because the host gives
 /// a different toolchain from the one at start (issue #268).
-#[cfg(feature = "sandbox")]
 pub const NEW_TOOLCHAIN: &str = "sandbox.toolchains";
 
 /// The name of the tool. The engine names it the same way, and a test
@@ -177,20 +197,28 @@ pub const fn give(
 ///
 /// Always.
 #[cfg(not(feature = "sandbox"))]
-pub fn runtime(_config: &SandboxConfig, _secrets: &[String]) -> Result<Runtime> {
+pub fn runtime(
+    _config: &SandboxConfig,
+    _secrets: &[String],
+    _toolchains: &ToolchainWatch,
+) -> Result<Runtime> {
     anyhow::bail!(crate::features::missing("[sandbox]", "sandbox"))
 }
 
 #[cfg(feature = "sandbox")]
-/// Builds the runtime of `config`, with each toolchain of the host that it
-/// names (ADR `sandbox-toolchains`).
+/// Builds the runtime of `config`, with each toolchain of `toolchains`
+/// (ADR `sandbox-toolchains`).
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start, for example a missing
 /// Firecracker binary or image, or when the backend cannot meet the policy.
-pub fn runtime(config: &SandboxConfig, secrets: &[String]) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+pub fn runtime(
+    config: &SandboxConfig,
+    secrets: &[String],
+    toolchains: &ToolchainWatch,
+) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchains.apply(config);
     if config.approve == SandboxApprove::Dangerous {
         tracing::warn!(
             "approve = \"dangerous\": each run_code call runs at once, with no wait and no review, even after outside text such as a web page; use it only on a machine or container that is thrown away after the task"
@@ -310,10 +338,10 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// The runtime of the jobs: the backend and the network of `config`, and
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
-/// It gets each toolchain of the host that `config` names, as `run_code`
-/// does. On the host backend, a job runs in the work folder, so a build
-/// in a checkout keeps its target folder (ADR `jobs-run-on-the-host`). It
-/// never gets the variables of `secrets`.
+/// It gets each toolchain of `toolchains`, as `run_code` does. On the host
+/// backend, a job runs in the work folder, so a build in a checkout keeps
+/// its target folder (ADR `jobs-run-on-the-host`). It never gets the
+/// variables of `secrets`.
 ///
 /// # Errors
 ///
@@ -324,8 +352,9 @@ pub fn job_runtime(
     secrets: &[String],
     limits: &littleguy_core::RunLimits,
     running: u32,
+    toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+    let config = &toolchains.apply(config);
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
@@ -677,11 +706,22 @@ mod tests {
         let mut settings = config(littleguy_core::SandboxLimits::default());
         settings.env.path = vec!["/opt/rust/bin".into()];
         let engine = SandboxPolicy::for_development().path_env;
-        let path = runtime(&settings, &[]).unwrap().policy().path_env.clone();
+        let path = runtime(&settings, &[], &Default::default())
+            .unwrap()
+            .policy()
+            .path_env
+            .clone();
         assert_eq!(path, format!("/opt/rust/bin:{engine}"));
         #[cfg(feature = "jobs")]
         {
-            let job = job_runtime(&settings, &[], &RunLimits::default(), 1).unwrap();
+            let job = job_runtime(
+                &settings,
+                &[],
+                &RunLimits::default(),
+                1,
+                &Default::default(),
+            )
+            .unwrap();
             assert_eq!(job.policy().path_env, path);
         }
     }
@@ -699,7 +739,7 @@ mod tests {
                 ..RunLimits::default()
             },
         };
-        let runtime = runtime(&config(limits), &[]).unwrap();
+        let runtime = runtime(&config(limits), &[], &Default::default()).unwrap();
         let policy = runtime.policy();
         assert_eq!(policy.default_limits.cpu_seconds, 120);
         assert_eq!(policy.default_limits.max_file_bytes, 512 << 20);
@@ -715,6 +755,7 @@ mod tests {
             &[],
             &RunLimits::default(),
             2,
+            &Default::default(),
         )
         .unwrap();
         let policy = runtime.policy();
@@ -731,6 +772,7 @@ mod tests {
             &[],
             &raised,
             2,
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
@@ -749,6 +791,7 @@ mod tests {
             &[],
             &RunLimits::default(),
             1,
+            &Default::default(),
         )
         .unwrap();
         let out = runtime
@@ -782,7 +825,14 @@ mod tests {
             .env
             .vars
             .insert(String::from("CARGO_HOME"), String::from("/opt/cargo"));
-        let runtime = job_runtime(&settings, &[], &RunLimits::default(), 1).unwrap();
+        let runtime = job_runtime(
+            &settings,
+            &[],
+            &RunLimits::default(),
+            1,
+            &Default::default(),
+        )
+        .unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "echo \"$CARGO_HOME\""),
@@ -806,7 +856,7 @@ mod tests {
             },
             max: RunLimits::default(),
         };
-        let runtime = runtime(&config(limits), &[]).unwrap();
+        let runtime = runtime(&config(limits), &[], &Default::default()).unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
@@ -859,6 +909,7 @@ mod tests {
                     env: littleguy_core::RunEnv::default(),
                 },
                 &[],
+                &Default::default(),
             )
             .unwrap();
             let out = runtime
@@ -927,7 +978,7 @@ mod tests {
                     toolchains: Vec::new(),
                 },
             };
-            let runtime = super::super::runtime(&settings, &[]).unwrap();
+            let runtime = super::super::runtime(&settings, &[], &Default::default()).unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", "greet; echo \"$PATH\""),
@@ -983,7 +1034,12 @@ cargo build --offline -q 2>&1 && ./target/debug/hi"#;
                     ..littleguy_core::RunEnv::default()
                 },
             };
-            let runtime = super::super::runtime(&settings, &[]).unwrap();
+            let runtime = super::super::runtime(
+                &settings,
+                &[],
+                &super::super::ToolchainWatch::start(Some(&settings)),
+            )
+            .unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", HELLO_CRATE),

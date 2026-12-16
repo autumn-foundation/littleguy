@@ -1117,6 +1117,7 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The history shows the message as a turn. At most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
@@ -2835,7 +2836,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await

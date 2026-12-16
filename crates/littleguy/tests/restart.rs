@@ -185,6 +185,60 @@ fn chat_answers_and_a_killed_daemon_resumes_without_paying_twice() -> TestResult
     kill(second)
 }
 
+/// The trimmed stdout of `lg history` with `args`.
+fn history(socket: &Path, args: &[&str]) -> TestResult<String> {
+    let output = Command::new(LG)
+        .arg("--socket")
+        .arg(socket)
+        .arg("history")
+        .args(args)
+        .env("LG_LOG", "warn")
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("lg history failed: {output:?}").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Issue #286: a message with `--message-id` is a turn of the history.
+/// The list counts it, the find finds it and the view shows it.
+#[test]
+fn a_named_message_is_a_turn_of_the_history() -> TestResult {
+    let paths = paths()?;
+    let daemon = serve(&paths)?;
+    let fresh = |text: &str| -> TestResult<Output> {
+        Ok(Command::new(LG)
+            .arg("--socket")
+            .arg(&paths.socket)
+            .args(["chat", text])
+            .env("LG_LOG", "warn")
+            .output()?)
+    };
+    answer(&fresh("alpha turn")?)?;
+    answer(&chat(&paths.socket, "task-7", "quokka turn")?)?;
+    answer(&fresh("omega turn")?)?;
+    // A retry with the same id still delivers the message once.
+    let again = answer(&chat(&paths.socket, "task-7", "quokka turn")?)?;
+    assert!(again.starts_with("(already delivered)"), "{again}");
+
+    let listed = history(&paths.socket, &[])?;
+    assert!(listed.contains(" 3 turns: alpha turn"), "{listed}");
+    let id = listed
+        .lines()
+        .find_map(|line| line.strip_prefix('#'))
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("no conversation id")?;
+    let shown = history(&paths.socket, &[id])?;
+    assert_eq!(shown.matches("quokka").count(), 2, "{shown}");
+    #[cfg(feature = "history-find")]
+    {
+        let found = history(&paths.socket, &["--find", "quokka"])?;
+        assert!(found.contains("quokka"), "{found}");
+        assert!(!found.starts_with("no turn"), "{found}");
+    }
+    kill(daemon)
+}
+
 #[test]
 fn chat_without_a_daemon_fails_and_names_the_socket() -> TestResult {
     let paths = paths()?;

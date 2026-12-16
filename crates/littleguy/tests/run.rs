@@ -150,6 +150,22 @@ fn a_bad_message_id_fails_the_start() -> TestResult {
     Ok(())
 }
 
+/// The key of a named task is `cli-id-` and the id (issue #286). So the
+/// id takes at most 121 bytes, and a longer id fails the start.
+#[test]
+fn a_long_message_id_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let id = "a".repeat(122);
+    let output = place.lg().args(["--message-id", &id, "hello"]).output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        stderr(&output).contains("--message-id is longer than 121 bytes"),
+        "{output:?}"
+    );
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn an_explicit_database_stays() -> TestResult {
     let place = Place::new()?;

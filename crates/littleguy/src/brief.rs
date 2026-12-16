@@ -182,6 +182,7 @@ mod tests {
             ended_by: String::from("mark | lives in | Rome"),
             at_ms: 1,
             restored_ms: restored.then_some(2),
+            attempt: None,
         }
     }
 

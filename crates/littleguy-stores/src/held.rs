@@ -190,6 +190,9 @@ pub struct HeldEntry {
     pub state: HeldState,
     /// When the owner or the expiry decided it.
     pub decided_ms: Option<i64>,
+    /// The block state of the last keep attempt, unless the store refused
+    /// it. A retry uses it again (`littleguy_core::edit_attempt`).
+    pub attempt: Option<u64>,
 }
 
 /// How the held edits of a time went.
@@ -205,8 +208,8 @@ pub struct HeldStats {
     pub expired: u32,
 }
 
-const COLUMNS: &str =
-    "id, scope, block, op, old, text, labels, source, edit_key, at_ms, state, decided_ms";
+const COLUMNS: &str = "id, scope, block, op, old, text, labels, source, edit_key, at_ms, state, \
+     decided_ms, attempt";
 
 fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldEntry> {
     let op: String = row.get(3)?;
@@ -224,6 +227,7 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldEntry> {
         at_ms: row.get(9)?,
         state: HeldState::parse(&state),
         decided_ms: row.get(11)?,
+        attempt: row.get::<_, Option<i64>>(12)?.map(i64::cast_unsigned),
     })
 }
 
@@ -348,6 +352,22 @@ impl SqliteStores {
                     entry,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Saves `attempt`, the block state of a keep, on the held edit `id`
+    /// while it waits. `None` clears the attempt. Returns false when the
+    /// edit is decided or not there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn save_held_attempt(&self, id: i64, attempt: Option<u64>) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE held_entries SET attempt = ?2 WHERE id = ?1 AND state = 'waiting'",
+                params![id, attempt.map(u64::cast_signed)],
+            )? > 0)
         })
     }
 

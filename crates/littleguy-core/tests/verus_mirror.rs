@@ -463,3 +463,11 @@ fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/byte_cut.rs",
     )
 }
+
+#[test]
+fn the_edit_attempt_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/edit_attempt.rs",
+        "formal/verus/src/edit_attempt.rs",
+    )
+}

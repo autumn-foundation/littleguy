@@ -47,6 +47,9 @@ pub struct FactEnd {
     pub at_ms: i64,
     /// When the owner restored it, if the owner did.
     pub restored_ms: Option<i64>,
+    /// The block state of the last restore attempt, unless the store
+    /// refused it. A retry uses it again (`littleguy_core::edit_attempt`).
+    pub attempt: Option<u64>,
 }
 
 fn check(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactCheck> {
@@ -69,10 +72,11 @@ fn end(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactEnd> {
         ended_by: row.get(4)?,
         at_ms: row.get(5)?,
         restored_ms: row.get(6)?,
+        attempt: row.get::<_, Option<i64>>(7)?.map(i64::cast_unsigned),
     })
 }
 
-const END_COLUMNS: &str = "id, scope, block, entry, ended_by, at_ms, restored_ms";
+const END_COLUMNS: &str = "id, scope, block, entry, ended_by, at_ms, restored_ms, attempt";
 
 impl SqliteStores {
     /// Puts `fact` of `block` in `scope` in the backlog, once.
@@ -229,6 +233,22 @@ impl SqliteStores {
                     end,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Saves `attempt`, the block state of a restore, on the end `id`
+    /// while it waits. `None` clears the attempt. Returns false when the
+    /// end is restored or not there.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn save_end_attempt(&self, id: i64, attempt: Option<u64>) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE fact_ends SET attempt = ?2 WHERE id = ?1 AND restored_ms IS NULL",
+                params![id, attempt.map(u64::cast_signed)],
+            )? > 0)
         })
     }
 

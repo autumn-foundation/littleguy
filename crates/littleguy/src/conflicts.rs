@@ -420,5 +420,43 @@ async fn meaning(
         .collect()
 }
 
+/// Writes the ended entry `id` into its block again, in `store`, the
+/// memory store below the hold. Returns the end.
+///
+/// # Errors
+///
+/// Returns a message for the owner when the end is not there, is
+/// restored already, or the edit fails.
+pub async fn restore(
+    record: &SqliteStores,
+    store: &dyn MemoryStore,
+    id: i64,
+) -> Result<littleguy_stores::conflict::FactEnd, String> {
+    let end = match record.fact_end(id).map_err(|error| error.to_string())? {
+        Some(end) if end.restored_ms.is_none() => end,
+        Some(_) => return Err(format!("end {id} is restored already")),
+        None => return Err(format!("{id} is not an end of a fact")),
+    };
+    let add = MemoryOp::Add {
+        block: end.block.clone(),
+        text: conflict::without_date(&end.entry),
+    };
+    let scope = MemoryScope::new(end.scope.clone());
+    crate::held::apply_once(
+        store,
+        &scope,
+        add,
+        &format!("restore:{id}"),
+        end.attempt,
+        |state| record.save_end_attempt(id, state),
+    )
+    .await
+    .map_err(|error| format!("end {id} did not restore: {error}"))?;
+    record
+        .restore_end(id, jiff::Timestamp::now().as_millisecond())
+        .map_err(|error| error.to_string())?;
+    Ok(end)
+}
+
 #[cfg(test)]
 mod tests;

@@ -58,6 +58,10 @@ semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
 # objects, `recall` follows the links, and `connect` finds paths
 # (`entity-graph`, ADR `memory-is-an-entity-graph`).
 entity-graph = ["aletheia"]
+# `explore`: read-only views of the memory through more engines of
+# AletheiaDB: Horizon, Archetype, the half-life curve, the filtered vector
+# search and the hybrid query (`explore`, ADR `explore-the-memory`).
+explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
 oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio", "dep:uuid"]

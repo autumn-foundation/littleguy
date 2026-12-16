@@ -71,7 +71,7 @@ pub(super) fn answer(
             spends: None,
         }));
         {
-            let plans = stores.plans()?;
+            let plans = stores.current_plans()?;
             ideas = !plans.ideas.is_empty();
             for goal in plans.goals {
                 let (GoalStatus::Active, Some(at_ms)) = (goal.status, goal.next_check_ms) else {

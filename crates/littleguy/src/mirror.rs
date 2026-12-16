@@ -114,7 +114,7 @@ impl KnowledgeMirror {
         let mut wrote = 0;
         #[cfg(feature = "plans")]
         {
-            let plans = self.record.plans()?;
+            let plans = self.record.current_plans()?;
             let ideas: BTreeMap<String, String> = plans
                 .ideas
                 .iter()

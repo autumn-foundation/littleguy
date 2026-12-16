@@ -135,10 +135,14 @@ impl SqliteStores {
 
     /// Claims the record of the wait on `signal` for the call `call_id`.
     ///
-    /// The record that holds `signal` comes first. Otherwise the newest
+    /// The open record that holds `signal` comes first. Otherwise the newest
     /// unclaimed record of the call takes `signal` and `requester`. The
     /// policy records a call just before its wait starts, so that record is
     /// the one that waits. Returns `None` when no record fits.
+    ///
+    /// Each op starts its rounds at 0. So when a provider uses a call id
+    /// again, a later op can wait on the signal of a closed record. The
+    /// closed record then lets go of the signal.
     ///
     /// # Errors
     ///
@@ -151,6 +155,10 @@ impl SqliteStores {
         requester: Option<&str>,
     ) -> Result<Option<Claim>, AgentError> {
         self.write(|tx| {
+            tx.execute(
+                "UPDATE approvals SET signal = NULL WHERE signal = ?1 AND closed = 1",
+                params![signal],
+            )?;
             let held = tx
                 .query_row(
                     &format!("SELECT {COLUMNS} FROM approvals WHERE signal = ?1"),

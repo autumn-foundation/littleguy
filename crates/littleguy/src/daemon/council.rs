@@ -134,7 +134,10 @@ fn brief(charter: &str, open: &str, proposal: &Proposal) -> String {
 
 /// The open goals and the skills of the agent, one per line.
 fn open_work(stores: &SqliteStores, skills: &[(String, String)]) -> String {
-    let goals = stores.plans().map(|plans| plans.goals).unwrap_or_default();
+    let goals = stores
+        .current_plans()
+        .map(|plans| plans.goals)
+        .unwrap_or_default();
     let mut lines: Vec<String> = goals
         .iter()
         .filter(|goal| goal.status.as_str() == "active")

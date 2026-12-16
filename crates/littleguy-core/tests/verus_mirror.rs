@@ -65,6 +65,14 @@ fn the_pairing_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_call_answer_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/call_answer.rs",
+        "formal/verus/src/call_answer.rs",
+    )
+}
+
+#[test]
 fn the_address_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/addr.rs",

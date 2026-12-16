@@ -347,7 +347,9 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # `[projects]`: checkouts that littleguy codes in. The daemon clones and
 # pushes through the git proxy of zerg, the model reads and edits the files,
 # pushes `lg/<agent>/` branches and opens draft PRs (ADR
-# `coding-in-a-project`). Needs `patches` for its edit kernel.
+# `coding-in-a-project`). It reads, opens, comments on and triages the
+# issues of each project (ADR `an-agent-files-issues`). Needs `patches`
+# for its edit kernel.
 projects = ["patches"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships

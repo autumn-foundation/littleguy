@@ -2906,12 +2906,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
         Command::Sources { days } => ask(&socket, &Request::Sources { days: Some(days) }).await,
-        Command::Spend { days } => {
-            let request = Request::Spend {
-                since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
-            };
-            ask(&socket, &request).await
-        }
+        Command::Spend { days } => ask(&socket, &spend_request(days)).await,
         Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
@@ -3037,6 +3032,13 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
         (_, Some(words)) => Request::FindPast { words },
         (Some(id), None) => Request::Conversation { id },
         (None, None) => Request::Conversations,
+    }
+}
+
+/// The spend of the last `days` days, up to now.
+fn spend_request(days: u32) -> Request {
+    Request::Spend {
+        since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
     }
 }
 

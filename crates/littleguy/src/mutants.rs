@@ -227,9 +227,7 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
         Measured::Ended(ending) => ending,
         Measured::Superseded => return Ok(Pass::Superseded),
     };
-    if ending.verdict == Verdict::Unmeasured.label() {
-        tracing::warn!(run = run.id, reason = %ending.reason, "a mutant run is unmeasured");
-    }
+    // Redact first. The log, the store and the pull request get the same clean text.
     let ending = MutantEnding {
         reason: short_reason(&settings.projects.redact_text(&ending.reason)),
         survivors: ending
@@ -239,6 +237,9 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
             .collect(),
         ..ending
     };
+    if ending.verdict == Verdict::Unmeasured.label() {
+        tracing::warn!(run = run.id, reason = %ending.reason, "a mutant run is unmeasured");
+    }
     if stores.finish_mutant_run(run.id, &ending, now_ms().max(now))? {
         Ok(Pass::Ended)
     } else {

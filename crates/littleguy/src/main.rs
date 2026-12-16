@@ -615,7 +615,7 @@ impl RefineCommand {
                 CaseCommand::List => Request::PromptCases,
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
-            Self::Optimize => Request::PromptOptimize,
+            Self::Optimize => Request::PromptOptimize { key: None },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -3392,7 +3392,10 @@ mod tests {
                     id: String::from("case-1"),
                 },
             ),
-            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (
+                vec!["lg", "refine", "optimize"],
+                Request::PromptOptimize { key: None },
+            ),
             (vec!["lg", "refine", "runs"], Request::PromptCases),
             (
                 vec!["lg", "refine", "run", "4"],

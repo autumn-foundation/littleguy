@@ -505,6 +505,33 @@ It only reads, and it shows current facts and episodes only. The
 and turns on the `semantic-reasoning` cohort of AletheiaDB.
 [ADR 0049](docs/adr/0049-connect-by-meaning.md) explains the design.
 
+### Explore the memory
+
+`explore` looks at the memory in ways that `recall` and `connect` cannot.
+Each call picks one `view`, and each view runs an engine of AletheiaDB:
+
+| View | Engine | What it answers |
+|---|---|---|
+| `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
+| `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
+| `duplicates` | The filtered vector search | Which current facts say the same thing twice |
+| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+
+```text
+explore {"view": "thread", "topic": "the trip to Lisbon"}
+explore {"view": "about", "entity": "zerg", "topic": "deploys"}
+explore {"view": "duplicates"}
+```
+
+It only reads, and it shows current entries of your own memory only. A
+search that runs inside the index filters by scope, so the memory of
+another tenant never takes a place. The `explore` feature holds it, on by
+default. It needs `aletheia` and turns on the `semantic-search` and
+`semantic-characterization` cohorts. The `about` view needs
+`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
+explains which engines fit and why the others wait.
+
 ## Morning brief
 
 A `[brief]` section turns on a short brief on weekday mornings. At each

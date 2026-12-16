@@ -76,7 +76,16 @@ async fn a_fresh_assistant_answers_and_its_folder_goes_with_it() {
     let folder = first.folder().to_path_buf();
     assert!(folder.join("lg.db").exists());
     drop(first);
-    assert!(!folder.exists());
+    // The loop can still write a file while it stops. The task of the loop
+    // removes the folder again when the loop ends, so the folder goes soon.
+    let gone = async {
+        while folder.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), gone)
+        .await
+        .expect("the folder goes with the session");
     let answer = second.call(ask()).await.unwrap();
     assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");
 }

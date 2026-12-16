@@ -430,3 +430,43 @@ fn the_bridge_and_the_daemon_have_one_answer_limit() {
         littleguy_core::request_size::MAX_ANSWER_BYTES
     );
 }
+
+/// Issue #305: an older daemon refuses an answer over 64 KiB and closes
+/// before it reads the rest. The socket still returns its refusal, as
+/// `client::exchange` does (issue #126), so the bridge can send a failure.
+#[tokio::test]
+async fn a_refusal_comes_back_when_the_daemon_closes_early() {
+    use littleguy_acp::Daemon as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let old = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut head = Vec::new();
+        read.take(u64::try_from(crate::protocol::MAX_REQUEST_BYTES).unwrap() + 1)
+            .read_to_end(&mut head)
+            .await
+            .unwrap();
+        let refused = serde_json::json!({"kind": "error", "message": crate::protocol::too_long()});
+        write
+            .write_all(format!("{refused}\n").as_bytes())
+            .await
+            .unwrap();
+    });
+    let request = littleguy_acp::wire::Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: littleguy_acp::wire::EditorAnswer::Text {
+            text: "x".repeat(4 << 20),
+        },
+    };
+    let answer = super::Socket::new(path).call(request).await;
+    old.await.unwrap();
+    assert_eq!(
+        answer,
+        Ok(littleguy_acp::wire::Response::Error {
+            message: crate::protocol::too_long()
+        })
+    );
+}

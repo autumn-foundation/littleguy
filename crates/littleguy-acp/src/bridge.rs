@@ -90,6 +90,9 @@ impl<D: std::fmt::Debug> std::fmt::Debug for Source<D> {
 /// assistant stalls.
 pub const STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// The most characters of a refusal that a failure answer repeats.
+const MAX_REASON_CHARS: usize = 1_000;
+
 /// One session of the editor.
 #[derive(Debug)]
 struct Session<D> {
@@ -532,9 +535,10 @@ impl<D: Daemon> Bridge<D> {
             .map_err(|e| daemon_error(&e))
     }
 
-    /// Sends `answer` to the editor call `call`. When the assistant refuses
-    /// it, the call gets one failure with the reason, so the tool does not
-    /// wait to its limit (issue #305).
+    /// Sends `answer` to the editor call `call`. If the assistant refuses
+    /// the answer, or the send fails, the bridge sends one failure with the
+    /// reason. It does not send a refused failure again. Thus the tool fails
+    /// at once and does not wait 60 seconds (issue #305).
     async fn give(
         &self,
         session: &Session<D>,
@@ -549,18 +553,23 @@ impl<D: Daemon> Bridge<D> {
                 ..
             }
         );
-        let Response::Error { message } = self.call(session, request).await? else {
-            return Ok(());
+        let reason = match self.call(session, request).await {
+            Ok(Response::Error { message }) => message,
+            Ok(_) => return Ok(()),
+            Err(error) if !failed => error.message,
+            Err(error) => return Err(error),
         };
-        tracing::warn!(%message, "the assistant did not take an editor answer");
+        tracing::warn!(message = %reason, "the assistant did not take an editor answer");
         if failed {
             return Ok(());
         }
+        // A relay can give a whole error page, so the reason is cut.
+        let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
         let answer = EditorAnswer::Failed {
-            message: format!("the assistant did not take the answer of the editor: {message}"),
+            message: format!("the assistant did not take the answer of the editor: {reason}"),
         };
         if let Response::Error { message } = self
-            .call(session, Request::EditorAnswer { call, answer })
+            .call(session, Request::editor_answer(call, answer))
             .await?
         {
             tracing::warn!(%message, "the assistant did not take the failure either");

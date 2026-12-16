@@ -199,7 +199,7 @@ fn an_answer_at_the_limit_goes_whole_and_one_byte_more_fails() {
 }
 
 #[test]
-fn a_long_output_that_does_not_fit_fails_as_an_answer() {
+fn a_long_output_that_does_not_fit_goes_as_a_failure() {
     let ran = Request::EditorAnswer {
         call: String::from("e-0"),
         answer: EditorAnswer::Ran {
@@ -214,4 +214,23 @@ fn a_long_output_that_does_not_fit_fails_as_an_answer() {
         sent(ran),
         EditorAnswer::Failed { message } if message.starts_with("the answer of the editor is too large")
     ));
+}
+
+/// The terminal output of the editor is at most `OUTPUT_LIMIT` bytes. Its
+/// line always fits, even when each byte escapes to six (issue #305).
+#[test]
+fn the_longest_output_of_a_terminal_fits() {
+    let limit = usize::try_from(crate::files::OUTPUT_LIMIT).unwrap();
+    let answer = EditorAnswer::Ran {
+        output: "\u{1}".repeat(limit),
+        truncated: true,
+        exit_code: Some(1),
+        signal: None,
+        timed_out: false,
+    };
+    let request = Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: answer.clone(),
+    };
+    assert_eq!(sent(request), answer);
 }

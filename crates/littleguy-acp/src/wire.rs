@@ -9,8 +9,9 @@
 use serde::{Deserialize, Serialize};
 
 /// The largest `editor_answer` line, in bytes, with its newline. The
-/// daemon has the same limit (`littleguy_core::request_size`). A test of
-/// the `littleguy` crate checks that the two are equal.
+/// daemon has the same limit (`littleguy_core::request_size`). The test
+/// `the_bridge_and_the_daemon_have_one_answer_limit` of the `littleguy`
+/// crate checks that the two are equal.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// One request of the bridge to the assistant.
@@ -77,9 +78,10 @@ pub enum Request {
 }
 
 impl Request {
-    /// The `editor_answer` of `call` with `answer`. An answer whose line
-    /// is over [`MAX_ANSWER_BYTES`] goes as a failure that says so, so the
-    /// tool does not wait to its limit (issue #305).
+    /// Makes the `editor_answer` of `call`. If its line is longer than
+    /// [`MAX_ANSWER_BYTES`], the answer changes to a failure that gives
+    /// the size. Thus the tool fails at once and does not wait 60 seconds
+    /// (issue #305).
     #[must_use]
     pub fn editor_answer(call: String, answer: EditorAnswer) -> Self {
         let request = Self::EditorAnswer { call, answer };
@@ -106,7 +108,7 @@ impl Request {
     }
 }
 
-/// The bytes of the line of `request`, with its newline.
+/// The number of bytes in the line of `request`, with its newline.
 fn line_bytes(request: &Request) -> usize {
     /// A writer that only counts the bytes.
     struct Count(usize);

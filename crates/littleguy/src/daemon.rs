@@ -51,7 +51,9 @@ use crate::chats::Chats;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
-use crate::protocol::{PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long};
+use crate::protocol::{
+    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long, too_long_for,
+};
 use crate::wake::Wake;
 
 /// The channel id of the local socket.
@@ -4996,8 +4998,8 @@ async fn serve_connection(
     }
     // Only the owner sends an editor answer, which can hold a whole file
     // (issue #305). So only the owner gets the larger read limit.
-    let answers = cfg!(feature = "acp") && reads.owner_uid() == Some(uid);
-    let limit = request_size::read_limit(answers);
+    let owner = sends_answers(reads, uid);
+    let limit = request_size::read_limit(owner);
     let mut reader = BufReader::new(read.take(u64::try_from(limit).unwrap_or(u64::MAX) + 1));
     // The line is bytes, not text. The cap can cut a character in two, and
     // a caller can send bytes that are not UTF-8. Each one gets an answer.
@@ -5010,7 +5012,7 @@ async fn serve_connection(
     let parsed = (line.len() <= limit).then(|| serde_json::from_slice::<Request>(&line));
     let answer = matches!(parsed, Some(Ok(ref request)) if is_editor_answer(request));
     let response = match parsed {
-        Some(parsed) if request_size::admits(line.len(), answers, answer) => match parsed {
+        Some(parsed) if request_size::admits(line.len(), owner, answer) => match parsed {
             Ok(Request::ChatStream { message_id, text }) => {
                 let request = Request::Chat {
                     message_id: message_id.clone(),
@@ -5078,11 +5080,28 @@ async fn serve_connection(
                 message: format!("the request is not valid: {error}"),
             },
         },
-        _ => Response::Error {
+        // The text gives the limit that the line broke.
+        None => Response::Error {
+            message: too_long_for(limit),
+        },
+        Some(_) => Response::Error {
             message: too_long(),
         },
     };
     write_line(&mut write, &response).await
+}
+
+/// Whether `uid` may send an `editor_answer`: the owner. Before the first
+/// view, no caller may.
+#[cfg(feature = "acp")]
+fn sends_answers(reads: &Reads, uid: u32) -> bool {
+    reads.owner_uid() == Some(uid)
+}
+
+/// A build without `acp` takes no `editor_answer`.
+#[cfg(not(feature = "acp"))]
+const fn sends_answers(_reads: &Reads, _uid: u32) -> bool {
+    false
 }
 
 /// Whether `request` is an `editor_answer`, which may pass the small
@@ -6266,7 +6285,9 @@ mod tests {
             let wait = crate::client::DAEMON_START_WAIT;
             // Issue #126: the daemon answers and closes before it reads a
             // large line. The client still gets the reason.
-            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20], wait).await;
+            // The line passes the read limit of the owner too (issue #305).
+            let huge_len = littleguy_core::request_size::MAX_ANSWER_BYTES + (1 << 20);
+            let huge = crate::client::exchange(&socket, &vec![b'x'; huge_len], wait).await;
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
@@ -6300,7 +6321,14 @@ mod tests {
             "{too_long:?}"
         );
         let too_long = Ok(too_long);
-        assert_eq!(huge.map_err(|e| format!("{e:#}")), too_long, "a huge line");
+        let above_read = Ok(Response::Error {
+            message: crate::protocol::too_long_for(littleguy_core::request_size::MAX_ANSWER_BYTES),
+        });
+        assert_eq!(
+            huge.map_err(|e| format!("{e:#}")),
+            above_read,
+            "a huge line"
+        );
         assert_eq!(
             cut.map_err(|e| format!("{e:#}")),
             too_long,

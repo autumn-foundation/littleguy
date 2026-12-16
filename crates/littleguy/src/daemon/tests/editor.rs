@@ -793,7 +793,8 @@ async fn through_the_editor(
     client.await.unwrap()
 }
 
-/// A text of more than 64 KiB, the old limit of a request line.
+/// A text over 64 KiB, the limit of a request line that is not an
+/// editor answer.
 fn big_text() -> String {
     format!("{}\nneedle\n", "x".repeat(70 * 1024))
 }
@@ -817,7 +818,7 @@ async fn an_editor_read_of_a_file_over_64_kib_gives_its_text() {
     let ended = updates(&seen.before, "tool_call_update");
     assert_eq!(ended.len(), 1, "{:?}", seen.before);
     assert_eq!(ended[0]["status"], "completed", "{}", ended[0]);
-    // The editor shows a short preview. The model gets the whole text.
+    // The model gets the whole text, with the line at its end.
     let result = model.result.lock().unwrap().clone().unwrap_or_default();
     assert!(result.contains("needle"), "the model got no whole text");
 }
@@ -855,7 +856,15 @@ async fn an_editor_edit_of_a_file_over_64_kib_writes_it() {
         .iter()
         .filter(|asked| asked["method"] == "fs/write_text_file")
         .collect();
-    assert_eq!(written.len(), 1, "{:?}", seen.asked.len());
+    assert_eq!(
+        written.len(),
+        1,
+        "{:?}",
+        seen.asked
+            .iter()
+            .map(|asked| &asked["method"])
+            .collect::<Vec<_>>()
+    );
     let expected = big_text().replace("needle", "thread");
     assert!(
         written[0]["params"]["content"] == serde_json::json!(expected),
@@ -926,10 +935,17 @@ async fn only_an_editor_answer_of_the_owner_passes_over_64_kib() {
     let waits = |response: &Response| matches!(response, Response::Error { message } if message.contains("no editor call"));
     assert!(waits(&big), "{big:?}");
     assert!(waits(&at), "{at:?}");
+    // Each error gives the limit that the line broke.
+    let above_limit = crate::protocol::too_long_for(littleguy_core::request_size::MAX_ANSWER_BYTES);
+    assert_eq!(
+        above,
+        Response::Error {
+            message: above_limit
+        }
+    );
     let too_long = Response::Error {
         message: crate::protocol::too_long(),
     };
-    assert_eq!(above, too_long);
     assert_eq!(chat, too_long);
 }
 
@@ -944,4 +960,106 @@ async fn a_caller_that_is_not_the_owner_keeps_the_small_limit() {
     for answer in big_lines(stranger).await {
         assert_eq!(answer, too_long);
     }
+}
+
+/// Issue #305: a file over the answer limit fails the tool at once, with a
+/// clear message. The tool does not wait 60 seconds: `through_the_editor`
+/// fails after 30 seconds of quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_read_over_the_answer_limit_fails_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new("editor_read", serde_json::json!({"path": "big.txt"}));
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let seen = through_the_editor(shared, folder.path().display().to_string(), |_| {
+        serde_json::json!({"content": "x".repeat(littleguy_core::request_size::MAX_ANSWER_BYTES)})
+    })
+    .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    let ended = updates(&seen.before, "tool_call_update");
+    assert_eq!(ended[0]["status"], "failed", "{}", ended[0]);
+    let result = model.result.lock().unwrap().clone().unwrap_or_default();
+    assert!(
+        result.contains("the file is too large for the editor link"),
+        "{result}"
+    );
+}
+
+/// Issue #305: an edit of a file over the answer limit fails at once, and
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_edit_over_the_answer_limit_fails_and_writes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new(
+        "editor_edit",
+        serde_json::json!({"edits": [{"path": "big.txt", "old": "x", "new": "y"}]}),
+    );
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let seen = through_the_editor(shared, folder.path().display().to_string(), |asked| {
+        assert_eq!(asked["method"], "fs/read_text_file", "{asked}");
+        serde_json::json!({"content": "x".repeat(littleguy_core::request_size::MAX_ANSWER_BYTES)})
+    })
+    .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    assert_eq!(seen.asked.len(), 1, "only the read reaches the editor");
+    let result = model.result.lock().unwrap().clone().unwrap_or_default();
+    assert!(
+        result.contains("reading `big.txt`: the file is too large for the editor link"),
+        "{result}"
+    );
+}
+
+/// Issue #305: a caller that is not the owner gets an answer after 64 KiB
+/// of a line, while its write side stays open. So the daemon reads no more
+/// of its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let stranger = rustix::process::getuid().as_raw().wrapping_add(1);
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon =
+        Daemon::open(&dir.path().join("lg.db"), &config(), model, stranger, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = async {
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write
+            .write_all(&vec![b'x'; MAX_REQUEST_BYTES + 1])
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(read).read_line(&mut answer),
+        )
+        .await;
+        drop(write);
+        stop_tx.send(()).unwrap();
+        (got.is_ok(), answer)
+    };
+    let (served, (in_time, answer)) = tokio::join!(
+        run(daemon, listener, Links::default(), None, jobs(UID).1, stop),
+        client
+    );
+    served.unwrap();
+    assert!(in_time, "the daemon waits for more of the line");
+    let answer: Response = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        answer,
+        Response::Error {
+            message: crate::protocol::too_long()
+        }
+    );
 }

@@ -19,7 +19,7 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// newline.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
-/// The most bytes of a line that the daemon reads from a caller.
+/// The longest line, in bytes, that the daemon reads whole from a caller.
 #[must_use]
 pub const fn read_limit(owner: bool) -> usize {
     // mirror-begin read_limit
@@ -31,7 +31,7 @@ pub const fn read_limit(owner: bool) -> usize {
     // mirror-end read_limit
 }
 
-/// Whether the daemon takes a line of `len` bytes.
+/// Whether a line of `len` bytes passes.
 #[must_use]
 pub const fn admits(len: usize, owner: bool, answer: bool) -> bool {
     // mirror-begin admits
@@ -76,6 +76,8 @@ mod tests {
     }
 
     proptest! {
+        /// A line that passes fits the read limit. Above 64 KiB, only an
+        /// answer of the owner passes.
         #[test]
         fn a_line_that_passes_fits_its_read_limit(
             len in 0..=MAX_ANSWER_BYTES + 2,

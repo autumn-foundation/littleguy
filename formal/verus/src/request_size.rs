@@ -10,7 +10,8 @@ verus! {
 /// The largest request line, in bytes, with its newline.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-/// The largest `editor_answer` line of the owner, in bytes.
+/// The largest `editor_answer` line of the owner, in bytes, with its
+/// newline.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// The read limit, as the kernel computes it.

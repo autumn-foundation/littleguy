@@ -19,15 +19,21 @@ pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
-/// refuses a longer line and does not read the rest. An `editor_answer`
-/// of the owner has a larger limit (`littleguy_core::request_size`).
+/// refuses a longer line. An `editor_answer` of the owner may be longer,
+/// up to `littleguy_core::request_size::MAX_ANSWER_BYTES`.
 pub use littleguy_core::request_size::MAX_REQUEST_BYTES;
 
 /// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
 /// daemon and the client give the same text.
 #[must_use]
 pub fn too_long() -> String {
-    format!("the request is longer than {MAX_REQUEST_BYTES} bytes")
+    too_long_for(MAX_REQUEST_BYTES)
+}
+
+/// The error text for a request line above `limit` bytes.
+#[must_use]
+pub fn too_long_for(limit: usize) -> String {
+    format!("the request is longer than {limit} bytes")
 }
 
 /// A chat with the id `message_id` whose request line, with its newline,

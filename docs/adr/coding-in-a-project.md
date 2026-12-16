@@ -238,9 +238,13 @@ PR is not a destructive action."
   `ci-wakes-its-agent`). A CI wake from zerg names it. `project_sync`, `project_edit` and `project_drop` write.
   `propose_branch` and `open_pr` are external. `propose_branch` pushes
   with force, since the branch belongs to the agent, and refuses a range
-  that changes `.github/` or holds a house key. Before it commits, it
-  refuses a topic that clashes with a branch of the remote, such as the
-  topic `a/b` when the branch of `a` exists. After a push, it removes
+  that changes `.github/`, adds a submodule or holds a house key. It
+  writes the index as a tree and checks each file that the tree changes
+  from the fork point, with no cut. It reads each blob by its id. Then
+  it commits that tree and pushes that commit, so a later change to the
+  checkout is not pushed. The result lists at most 200 files. Before it
+  commits, it refuses a topic that clashes with a branch of the remote,
+  such as the topic `a/b` when the branch of `a` exists. After a push, it removes
   each local tracking ref that clashes with the branch. The remote
   accepted the push, so the remote has no such branch now. The local ref
   is old, and git cannot write the new ref while the old ref exists

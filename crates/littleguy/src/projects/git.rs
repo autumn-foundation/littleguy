@@ -88,7 +88,9 @@ impl Git {
     }
 
     /// Runs `git` with `args`. With `remote`, the call carries the token
-    /// and may reach the proxy.
+    /// and may reach the proxy. It keeps at most [`MAX_OUTPUT`] bytes of
+    /// each stream, replaces the token and changes bad UTF-8. Do not use
+    /// its output for a check. Use [`Git::bytes`].
     ///
     /// # Errors
     ///
@@ -107,7 +109,7 @@ impl Git {
     }
 
     /// The whole stdout of a local `git` call, as bytes: no cut and no
-    /// redaction. The secret scan reads it, so it must see every byte.
+    /// redaction. Each check reads it, so it must see every byte.
     ///
     /// # Errors
     ///
@@ -202,7 +204,8 @@ impl Git {
     }
 
     /// Runs `git` with `args`, and returns its stdout, or its stderr as the
-    /// error.
+    /// error. The stdout is the cut text of [`Git::run`], so do not use it
+    /// for a check.
     ///
     /// # Errors
     ///

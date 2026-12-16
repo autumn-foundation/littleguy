@@ -281,6 +281,14 @@ fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_recount_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/recount.rs",
+        "formal/verus/src/recount.rs",
+    )
+}
+
+#[test]
 fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/find.rs",
@@ -429,6 +437,14 @@ fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/shelf.rs",
         "formal/verus/src/shelf.rs",
+    )
+}
+
+#[test]
+fn the_tag_end_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tag_end.rs",
+        "formal/verus/src/tag_end.rs",
     )
 }
 

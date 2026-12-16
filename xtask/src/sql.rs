@@ -258,7 +258,8 @@ fn lg(lg: &Path, home: &Path, args: &[&str]) -> Result<()> {
         .arg("--socket")
         .arg(home.join("lg.sock"))
         .args(args)
-        // A clean environment: `LG_TENANT` would send it to another socket.
+        // A clean environment: no variable of the caller, such as an old
+        // `LG_TENANT`, changes the call.
         .env_clear()
         .envs(path_env())
         .env("HOME", home)

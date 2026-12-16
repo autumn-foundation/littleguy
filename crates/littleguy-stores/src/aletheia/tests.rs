@@ -37,7 +37,7 @@ pub(super) fn add(text: &str) -> MemoryOp {
     }
 }
 
-fn replace(old: &str, text: &str) -> MemoryOp {
+pub(super) fn replace(old: &str, text: &str) -> MemoryOp {
     MemoryOp::Replace {
         block: String::from("memory"),
         old: String::from(old),

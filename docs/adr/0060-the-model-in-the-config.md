@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-05. Milestone M5.15. Mark asked for a model for each
 agent on 2026-12-05.
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 

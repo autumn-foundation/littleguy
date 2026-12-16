@@ -602,16 +602,27 @@ async fn open_on_fleet(
         Err(error) if data.exists() => {
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
-            durability.open_memory(template).await?
+            durability.open_memory(template.clone()).await?
         }
         Err(error) => return Err(error),
     };
+    // A full replay of the log sometimes counts a version two times (issue
+    // #228). The recount persists the indexes, then closes the memory and
+    // opens it again. The close also ships one generation.
+    let started = std::time::Instant::now();
+    let db = aletheia::open_counted(opened.db, |db| async {
+        drop(db);
+        durability.close_memory().await;
+        anyhow::Ok(durability.open_memory(template.clone()).await?.db)
+    })
+    .await?;
+    let recount_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(AletheiaStores::on_fleet(
-        opened.db,
+        db,
         &opened.data,
         Arc::clone(embedder),
         history,
-        opened.open_millis,
+        opened.open_millis.saturating_add(recount_millis),
     )
     .await)
 }
@@ -1390,6 +1401,104 @@ mod tests {
             vec![String::from("Mark drinks tea")]
         );
         drop((stores, rows));
+        durability.close().await;
+    }
+
+    /// Appends the episode `id` of one chat of Mark.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    async fn chat(stores: &littleguy_stores::aletheia::AletheiaStores, id: &str) {
+        use autumn_harvest_agent::episode::{Episode, EpisodeStore};
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope};
+        let episode = Episode {
+            id: id.into(),
+            text: "a chat".into(),
+            stop: autumn_harvest_agent::AgentStop::Completed,
+            at_ms: 1_700_000_000_000,
+            labels: std::collections::BTreeSet::new(),
+        };
+        stores
+            .append(
+                &MemoryScope::new("agent:assistant/mark:episodes"),
+                &EditKey::new(format!("episode:{id}")),
+                episode,
+                100,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Issue #228: a crash leaves a durable memory with its WAL alone. The
+    /// open replays it in full and recounts, so the health answers.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_recounts_after_a_full_replay() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        // Each chat writes its fact, then its episode, as the daemon does.
+        add_fact(&*stores, "Mark drinks tea").await;
+        chat(&stores, "e1").await;
+        let replace = MemoryOp::Replace {
+            block: "memory".into(),
+            old: "tea".into(),
+            text: "Mark drinks coffee".into(),
+        };
+        stores
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                replace,
+                &EditKey::new("replace"),
+            )
+            .await
+            .unwrap();
+        chat(&stores, "e2").await;
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        // The WAL alone, as a crash before a persist leaves it.
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).unwrap();
+        for file in std::fs::read_dir(data.join("wal")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), wal.join(file.file_name())).unwrap();
+        }
+        drop(stores);
+        durability.close_memory().await;
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::rename(&wal, data.join("wal")).unwrap();
+        // The replay counts a version two times. So the test shows the bug.
+        let template = littleguy_stores::aletheia::fleet_template(16, 0);
+        let opened = durability.open_memory(template).await.unwrap();
+        assert!(
+            !littleguy_stores::aletheia::counters_agree(&opened.db)
+                .await
+                .unwrap()
+        );
+        drop(opened);
+        durability.close_memory().await;
+        std::fs::remove_dir_all(data.join("indexes")).unwrap();
+
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        let versions = stores.health().await.unwrap().versions;
+        assert_eq!(
+            versions.anchors + versions.deltas,
+            versions.node_versions + versions.edge_versions,
+            "{versions:?}"
+        );
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks coffee")]
+        );
+        drop(stores);
         durability.close().await;
     }
 

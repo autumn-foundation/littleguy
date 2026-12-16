@@ -44,6 +44,7 @@ pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;
 pub mod recall_window;
+pub mod recount;
 pub mod reembed;
 pub mod reload;
 pub mod resend;

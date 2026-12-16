@@ -48,6 +48,7 @@ pub mod health;
 mod log;
 mod mirror;
 mod recall;
+mod recount;
 pub mod reembed;
 mod research;
 
@@ -83,6 +84,7 @@ pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled};
+pub use self::recount::{counters_agree, open_counted};
 pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
@@ -382,9 +384,20 @@ impl AletheiaStores {
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                AletheiaDb::open(config).await?
+                AletheiaDb::open(config.clone()).await?
             }
             opened => opened?,
+        };
+        // A full replay of the log sometimes counts a version two times
+        // (issue #228). A store in memory never replays a log.
+        let db = if on_disk {
+            open_counted(db, |db| {
+                drop(db);
+                AletheiaDb::open(config.clone())
+            })
+            .await?
+        } else {
+            db
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");

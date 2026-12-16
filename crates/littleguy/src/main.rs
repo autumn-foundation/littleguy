@@ -70,6 +70,8 @@ mod durability;
 #[cfg(feature = "acp")]
 mod editor;
 mod empty_vars;
+#[cfg(feature = "explore")]
+mod explore;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;

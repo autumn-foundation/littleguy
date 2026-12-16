@@ -351,7 +351,7 @@ impl AletheiaStores {
     /// The node ids and hits of the `limit` current nodes closest to
     /// `embedding` that fit the scopes of `recall` and one of `kinds`.
     /// It searches now, so it ignores `recall.window`.
-    #[cfg(feature = "semantic-reasoning")]
+    #[cfg(any(feature = "semantic-reasoning", feature = "explore"))]
     pub(super) async fn nearest(
         &self,
         embedding: &[f32],

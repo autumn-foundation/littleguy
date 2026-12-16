@@ -1325,7 +1325,9 @@ impl Daemon {
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out
         // does not go out again. A plan that went away turns the timer off.
-        if config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat {
+        let plan_changed =
+            config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat;
+        if plan_changed {
             // A reflection that did not run yet survives the new plan, also
             // when it is armed.
             #[cfg(feature = "reflection")]
@@ -1336,8 +1338,12 @@ impl Daemon {
                 self.plan(planned);
             }
             self.disarm = self.wake.is_none();
-            // The new plan reads the booked wakes again.
-            #[cfg(feature = "followups")]
+        }
+        // A new plan reads the booked wakes again. A change to `[tools]
+        // plans` also reads them, because the plan holds a booked wake
+        // only with plans on.
+        #[cfg(feature = "followups")]
+        if plan_changed || config.tools.plans != self.kit.config.tools.plans {
             self.kit
                 .wake_links
                 .changed

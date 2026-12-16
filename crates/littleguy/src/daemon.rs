@@ -2838,7 +2838,7 @@ impl Daemon {
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]
-        if let Some((due, kind)) = wake.ran(now, ticks)
+        if let Some((due, kind, booked)) = wake.ran(now, ticks)
             && let Some(stores) = self.kit.stores.as_ref()
         {
             // The reflection ran, so its pass waits no more. The precheck
@@ -2847,15 +2847,26 @@ impl Daemon {
             if kind == crate::wake::Kind::Reflection {
                 self.kit.pending_pass.take();
             }
+            // A tick ends the booked wakes only when its arm held one. A
+            // reload can change `[tools] plans` while the tick runs, so the
+            // arm decides, not the config.
             #[cfg(feature = "followups")]
-            let finished = {
-                let finished = stores.finish_wakes(due.as_millisecond())?;
-                wake.set_followup(next_wake(stores)?, now);
-                finished
+            let finished = if booked {
+                stores.finish_wakes(due.as_millisecond())?
+            } else {
+                0
             };
+            // The plan holds a booked wake only with plans on.
+            #[cfg(feature = "followups")]
+            if self.kit.config.tools.plans {
+                wake.set_followup(next_wake(stores)?, now);
+            }
             // With no booked wakes, a tick ends none.
             #[cfg(not(feature = "followups"))]
-            let finished = 0;
+            let finished = {
+                let _ = booked;
+                0
+            };
             #[cfg(feature = "self-debug")]
             {
                 #[cfg(feature = "heartbeat")]
@@ -2954,6 +2965,8 @@ impl Daemon {
 
     /// Reads the next booked wake into the plan, when a wake tool changed
     /// the wakes, a reload made a new plan, or the daemon just started.
+    /// With `[tools] plans` off, the plan holds no booked wake. The wakes
+    /// stay in the store until the owner turns plans on again.
     ///
     /// # Errors
     ///
@@ -2967,15 +2980,15 @@ impl Daemon {
         {
             return Ok(());
         }
-        let Some(stores) = self
+        let next = match self
             .kit
             .stores
             .as_ref()
             .filter(|_| self.kit.config.tools.plans)
-        else {
-            return Ok(());
+        {
+            Some(stores) => next_wake(stores)?,
+            None => None,
         };
-        let next = next_wake(stores)?;
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }

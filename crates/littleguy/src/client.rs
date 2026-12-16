@@ -1286,6 +1286,15 @@ fn render_brief_wait(
     lines.join("\n")
 }
 
+/// `text` on one line, with a mark for each character that does not show.
+/// The model writes the text of a wake, so a line feed or a tab also gets
+/// a mark. Then the text cannot add a line to the list.
+fn one_line(text: &str) -> String {
+    code_text::text(text)
+        .replace('\n', &code_text::mark('\n'))
+        .replace('\t', &code_text::mark('\t'))
+}
+
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
 /// setting, then one line for each wake, the soonest first.
 fn render_ahead(
@@ -1330,7 +1339,7 @@ fn render_ahead(
             let _ = write!(line, " {id}");
         }
         if !entry.about.is_empty() {
-            let _ = write!(line, ": {}", entry.about);
+            let _ = write!(line, ": {}", one_line(&entry.about));
         }
         if let Some(forecast) = entry.forecast() {
             let _ = write!(line, " ({forecast})");
@@ -2080,6 +2089,48 @@ mod tests {
              engine timer: 2026-11-09 07:00 UTC (in 1 h)\n\
              2026-11-09 07:00 UTC  in 1 h         heartbeat (skips, with no model call)\n\
              2026-11-09 09:00 UTC  in 3 h         booked wake 4: the deploy"
+        );
+    }
+
+    /// Issue 237: the model writes the text of a booked wake. A bidi
+    /// override in it shows as a mark, so it cannot reverse the line.
+    #[test]
+    fn the_look_ahead_list_marks_each_hidden_character_of_a_wake() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("check \u{202e}ih\u{200b}"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert!(
+            text.ends_with("booked wake 1: check <U+202E>ih<U+200B>"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text}");
+    }
+
+    /// Issue 237: a line feed in the text of a wake cannot add a line,
+    /// such as a fake heartbeat, to the list.
+    #[test]
+    fn a_line_break_in_a_wake_stays_on_its_line() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("a\nb\tc\rd"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.ends_with("booked wake 1: a<U+000A>b<U+0009>c<U+000D>d"),
+            "{text}"
         );
     }
 

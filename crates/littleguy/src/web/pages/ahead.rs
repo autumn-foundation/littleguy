@@ -14,7 +14,7 @@ use autumn_web::session::Session;
 use littleguy_core::ahead::{DEFAULT_HOURS, Entry, MAX_HOURS, until};
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread, when};
+use super::{Answer, Request, ask, bar, marked, note, page, signed, unread, when};
 use crate::protocol::AheadBeat;
 
 /// The windows that the page offers, in hours.
@@ -23,8 +23,22 @@ const WINDOWS: [u32; 4] = [6, 24, DEFAULT_HOURS, MAX_HOURS];
 /// The query of the page.
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
-    /// The window in hours.
+    /// The window in hours. An empty value gives the default window.
+    #[serde(default, deserialize_with = "hours_or_default")]
     hours: Option<u32>,
+}
+
+/// Reads `hours`. An empty value gives `None`, so the daemon applies the
+/// default window. Text that is not a number fails the request.
+fn hours_or_default<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 /// What wakes the assistant next.
@@ -114,7 +128,8 @@ fn ahead_body(
                 div {
                     h1 { "Ahead" }
                     p {
-                        "What wakes littleguy on its own in the next " (hours) " hours, "
+                        "What wakes littleguy on its own in the next " (hours)
+                        @if hours == 1 { " hour, " } @else { " hours, " }
                         "the soonest first. A heartbeat skips with no model call when no goal "
                         "is due and no idea waits."
                     }
@@ -164,7 +179,14 @@ fn ahead_body(
                                         (entry.reason.label())
                                         @if let Some(id) = entry.id { " " (id) }
                                     }
-                                    td { (entry.about) }
+                                    // The model writes the text of a wake. A
+                                    // hidden character shows as a mark, and
+                                    // `bdi` isolates the direction of the text.
+                                    td {
+                                        @if !entry.about.is_empty() {
+                                            bdi { (marked(&entry.about)) }
+                                        }
+                                    }
                                     td { @if let Some(forecast) = entry.forecast() { (forecast) } }
                                 }
                             }
@@ -173,5 +195,46 @@ fn ahead_body(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use littleguy_core::ahead::Reason;
+
+    use super::*;
+
+    /// 2026-11-09T06:00:00Z.
+    const NOW: i64 = 1_794_204_000_000;
+
+    /// Issue 237: the model writes the text of a booked wake. A bidi
+    /// override in it shows as a mark, and the text stays in its cell.
+    #[test]
+    fn a_hidden_character_of_a_wake_shows_as_a_mark() {
+        let entries = [Entry {
+            at_ms: NOW + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("check \u{202e}ih"),
+            spends: None,
+        }];
+        let html = ahead_body(NOW, 48, None, None, &entries).into_string();
+        assert!(!html.contains('\u{202e}'), "{html}");
+        assert!(
+            html.contains("<td><bdi>check <span class=\"hidden-char\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;U+202E&gt;</span>ih</bdi></td>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn one_hour_is_one_hour() {
+        let one = ahead_body(NOW, 1, None, None, &[]).into_string();
+        assert!(one.contains("in the next 1 hour,"), "{one}");
+        let two = ahead_body(NOW, 2, None, None, &[]).into_string();
+        assert!(two.contains("in the next 2 hours,"), "{two}");
     }
 }

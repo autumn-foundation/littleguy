@@ -136,8 +136,9 @@ Built 2026-12-12, after the design merged.
   history. So with the plan on, the engine gets a smaller cap. The
   difference has two parts: 5% of the model cap for the blocks, and the
   room for the largest save hint. The blocks of one request stop at that
-  5%. So the hint fits after them on each cap above about 4.5 KiB
-  (issue 326). A plan that a block showed in full shows again in one
+  5%. So the hint fits after them (issue 326). A cap under about
+  9.4 KB gets the share alone, so the engine keeps at least half of
+  each cap. A plan that a block showed in full shows again in one
   short line, until it changes. A long op then spends a few dozen bytes
   a round, and a request with its blocks and its hint stays under the
   cap of the model.

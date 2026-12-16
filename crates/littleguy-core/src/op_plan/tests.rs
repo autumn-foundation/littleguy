@@ -169,11 +169,26 @@ fn the_budget_is_the_share_and_the_hint_room() {
     // The blocks keep the whole share, and the hint gets its own room.
     assert_eq!(budget(600_000), 30_000 + SAVE_HINT_ROOM);
     assert_eq!(block_room(budget(600_000)), share(600_000));
-    // The budget never passes the cap.
-    assert_eq!(budget(0), 0);
-    assert_eq!(budget(100), 100);
-    assert_eq!(budget(SAVE_HINT_ROOM), SAVE_HINT_ROOM);
     assert_eq!(budget(u64::MAX), share(u64::MAX) + SAVE_HINT_ROOM);
+    // A small cap keeps the share alone, so the engine keeps most of it.
+    assert_eq!(budget(0), 0);
+    assert_eq!(budget(100), share(100));
+    assert_eq!(budget(4_000), share(4_000));
+    assert_eq!(budget(SAVE_HINT_ROOM), share(SAVE_HINT_ROOM));
+    // The room comes in at the first cap that keeps half for the engine.
+    assert_eq!(budget(9_375), share(9_375));
+    assert_eq!(budget(9_376), share(9_376) + SAVE_HINT_ROOM);
+}
+
+proptest! {
+    /// The engine keeps at least half of each cap, and a cap of one byte
+    /// or more never becomes a cap of zero.
+    #[test]
+    fn the_engine_keeps_half_of_the_cap(cap in prop_oneof![0..40_000u64, any::<u64>()]) {
+        let budget = budget(cap);
+        prop_assert!(budget == share(cap) || budget == share(cap) + SAVE_HINT_ROOM);
+        prop_assert!(budget <= cap / 2);
+    }
 }
 
 #[test]
@@ -197,24 +212,32 @@ fn a_text_fits_only_inside_its_room() {
 }
 
 proptest! {
-    /// Blocks that take only from the block room leave the hint room free:
-    /// a hint of at most that room always fits after them.
+    /// Blocks that [`take`] spends leave the hint room free: a hint of at
+    /// most that room always fits after them.
     #[test]
     fn a_hint_always_fits_after_the_blocks(
-        budget in 0..20_000u64,
+        budget in prop_oneof![0..SAVE_HINT_ROOM, 0..20_000u64],
         blocks in proptest::collection::vec(0..3_000u64, 0..40),
         hint in 0..=SAVE_HINT_ROOM,
     ) {
         let mut spent = 0;
         for len in blocks {
-            if fits(spent, len, block_room(budget)) {
-                spent += len;
-            }
+            spent = take(spent, len, budget, false).unwrap_or(spent);
         }
         prop_assert!(spent <= block_room(budget));
         let hint = hint.min(budget - block_room(budget));
-        prop_assert!(fits(spent, hint, budget));
+        prop_assert_eq!(take(spent, hint, budget, true), Some(spent + hint));
     }
+}
+
+#[test]
+fn a_take_adds_the_text_or_refuses_it() {
+    let budget = SAVE_HINT_ROOM + 10;
+    assert_eq!(take(0, 10, budget, false), Some(10));
+    assert_eq!(take(0, 11, budget, false), None);
+    assert_eq!(take(10, SAVE_HINT_ROOM, budget, true), Some(budget));
+    assert_eq!(take(10, SAVE_HINT_ROOM + 1, budget, true), None);
+    assert_eq!(take(u64::MAX, u64::MAX, u64::MAX, true), None);
 }
 
 #[test]

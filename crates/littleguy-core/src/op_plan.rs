@@ -50,19 +50,27 @@ pub const SAVE_HINT_ROOM: u64 =
 /// The block share of the request cap `cap`: [`BUDGET_PERCENT`] of it.
 #[must_use]
 pub const fn share(cap: u64) -> u64 {
+    // mirror-begin share
     cap / 100 * BUDGET_PERCENT + cap % 100 * BUDGET_PERCENT / 100
+    // mirror-end share
 }
 
 /// The bytes that the plan blocks and the save hint of one request may
-/// take under the request cap `cap`: the [`share`] and [`SAVE_HINT_ROOM`].
-/// It never passes `cap`.
+/// take under the request cap `cap`.
 ///
-/// The hint has a room of its own, so the blocks of a long op cannot
-/// spend it (issue 326).
+/// It is the [`share`] and [`SAVE_HINT_ROOM`], so the blocks of a long op
+/// cannot spend the room of the hint (issue 326). The engine keeps at
+/// least half of `cap`. A cap too small for that gets the share alone.
 #[must_use]
 pub const fn budget(cap: u64) -> u64 {
-    let total = share(cap).saturating_add(SAVE_HINT_ROOM);
-    if total < cap { total } else { cap }
+    // mirror-begin budget
+    let share = share(cap);
+    if SAVE_HINT_ROOM <= cap / 2 - share {
+        share + SAVE_HINT_ROOM
+    } else {
+        share
+    }
+    // mirror-end budget
 }
 
 /// The bytes of `budget` that the plan blocks may take: all but
@@ -81,6 +89,21 @@ pub const fn fits(spent: u64, len: u64, room: u64) -> bool {
     // mirror-begin fits
     spent <= room && len <= room - spent
     // mirror-end fits
+}
+
+/// The bytes spent after a text of `len` bytes, or `None` when the text
+/// does not fit. A block (`hint` is false) takes from the
+/// [`block_room`] of `budget`. A save hint takes from all of `budget`.
+#[must_use]
+pub const fn take(spent: u64, len: u64, budget: u64, hint: bool) -> Option<u64> {
+    // mirror-begin take
+    let room = if hint { budget } else { block_room(budget) };
+    if fits(spent, len, room) {
+        Some(spent + len)
+    } else {
+        None
+    }
+    // mirror-end take
 }
 
 /// The state of one step.

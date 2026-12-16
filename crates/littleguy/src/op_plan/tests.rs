@@ -398,8 +398,8 @@ proptest::proptest! {
     /// newest plan when the hint fits in the room that the blocks leave.
     #[test]
     fn the_save_hint_survives_any_op(
-        lens in proptest::collection::vec(1..4_000usize, 1..60),
-        cap in 0..400_000u64,
+        lens in proptest::collection::vec(1..=4_086usize, 1..60),
+        cap in proptest::prop_oneof![0..12_000u64, 0..400_000u64],
     ) {
         let mut history = vec![ChatMessage::text(ChatRole::User, "fix the bug")];
         for (round, len) in lens.iter().enumerate() {
@@ -416,8 +416,8 @@ proptest::proptest! {
             .and_then(|out| out.messages.last().and_then(|notice| notice.content.get(1).cloned()));
         let fits = u64::try_from(hint.len()).unwrap() <= room;
         proptest::prop_assert_eq!(shown, fits.then_some(ContentPart::Text(hint)));
-        // On a cap with room for the share and the hint, it always fits.
-        if cap >= op_plan::share(cap) + op_plan::SAVE_HINT_ROOM {
+        // On a cap that holds twice the share and the hint, it always fits.
+        if cap / 2 >= op_plan::share(cap) + op_plan::SAVE_HINT_ROOM {
             proptest::prop_assert!(fits);
         }
     }

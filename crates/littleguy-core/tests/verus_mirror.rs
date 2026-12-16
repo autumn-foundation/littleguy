@@ -177,6 +177,17 @@ fn the_plan_spend_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
+    let proof = std::fs::read_to_string(root().join("formal/verus/src/op_plan.rs"))?;
+    let line = format!(
+        "pub const SAVE_HINT_ROOM: u64 = {};",
+        littleguy_core::op_plan::SAVE_HINT_ROOM
+    );
+    assert!(proof.contains(&line), "update SAVE_HINT_ROOM in the proof");
+    Ok(())
+}
+
+#[test]
 fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/quiet.rs",

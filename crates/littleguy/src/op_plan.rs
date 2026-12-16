@@ -189,18 +189,17 @@ impl Spend {
         }
     }
 
-    /// Takes `text` when it fits in the first `room` bytes of the budget.
-    fn take(&mut self, text: String, room: u64) -> Option<String> {
+    /// Takes `text` when it fits: a save hint (`hint`) in the budget, a
+    /// block in the block room of the budget.
+    fn take(&mut self, text: String, hint: bool) -> Option<String> {
         let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
-        op_plan::fits(self.spent, len, room).then(|| {
-            self.spent += len;
-            text
-        })
+        self.spent = op_plan::take(self.spent, len, self.budget, hint)?;
+        Some(text)
     }
 
-    /// Takes the save hint of `plan`. The hint may take the whole budget.
+    /// Takes the save hint of `plan`.
     fn hint(&mut self, plan: &Plan) -> Option<String> {
-        self.take(op_plan::save_hint(plan), self.budget)
+        self.take(op_plan::save_hint(plan), true)
     }
 
     /// The block that goes before the next answer of `op`, or `None` when
@@ -214,7 +213,7 @@ impl Spend {
             Some(plan) if !full => op_plan::unchanged(plan),
             plan => op_plan::block(plan.as_ref()),
         };
-        let text = self.take(text, op_plan::block_room(self.budget))?;
+        let text = self.take(text, false)?;
         if full {
             self.shown.clone_from(&op.plan);
         }

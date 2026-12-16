@@ -7,11 +7,11 @@
 //! - removes a list marker from a new entry, so `- x` does not show as
 //!   `- - x`;
 //! - finds the entry that `old` means when the engine cannot. The engine
-//!   trims `old`, so a trailing space that tells two entries apart goes. A
-//!   model also copies the shown `- x` into `old`.
+//!   trims `old`, and so removes a trailing space that makes `old` unique.
+//!   A model also copies the shown line `- x` into `old`.
 //!
-//! The kernel is `littleguy_core::list_marker`. An edit key goes on as it
-//! came, so a retried call stays one edit.
+//! The kernel is `littleguy_core::list_marker`. The wrapper sends each edit
+//! key with no change. Thus a retried call is one edit.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -260,18 +260,53 @@ mod tests {
 
     #[tokio::test]
     async fn a_retried_call_is_one_edit() {
-        let store = store(&["fact 1 a", "fact 10 b"]).await;
-        let key = EditKey::new("r");
+        let store = store(&["fact 1 a", "fact 10 b", "fact 1x"]).await;
+        let key = EditKey::new("x");
         let first = store
-            .apply(&scope(), replace("fact 1 ", "fact 1 z"), &key)
+            .apply(&scope(), remove("fact 1 "), &key)
             .await
             .unwrap();
-        // The retry finds no entry with `fact 1 ` now, and changes nothing.
+        // `fact 1 ` names no entry now, so a new key gets the engine error.
+        // The same key gets the first result, and nothing changes.
         let again = store
-            .apply(&scope(), replace("fact 1 ", "fact 1 z"), &key)
+            .apply(&scope(), remove("fact 1 "), &key)
             .await
             .unwrap();
         assert_eq!(first, again);
-        assert_eq!(entries(store.as_ref()).await, ["fact 1 z", "fact 10 b"]);
+        assert_eq!(entries(store.as_ref()).await, ["fact 10 b", "fact 1x"]);
+        assert!(
+            store
+                .apply(&scope(), remove("fact 1 "), &EditKey::new("y"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_keeps_the_flow_labels_of_its_run() {
+        let store = store(&[]).await;
+        let labels = BTreeSet::from([String::from("outside")]);
+        let block = store
+            .apply_labelled(
+                &scope(),
+                add("- from a web page"),
+                &EditKey::new("a"),
+                &labels,
+            )
+            .await
+            .unwrap();
+        assert_eq!(block.entries, ["from a web page"]);
+        assert_eq!(block.labels.get("from a web page"), Some(&labels));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_block_keeps_the_engine_error() {
+        let store = store(&["prefers tea"]).await;
+        let op = MemoryOp::Remove {
+            block: "nope".into(),
+            old: "- prefers tea".into(),
+        };
+        assert!(store.apply(&scope(), op, &EditKey::new("x")).await.is_err());
+        assert_eq!(entries(store.as_ref()).await, ["prefers tea"]);
     }
 }

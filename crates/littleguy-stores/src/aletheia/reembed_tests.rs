@@ -550,8 +550,8 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
 }
 
 /// Issue #241: a node with no vector waits for the fill too, so the
-/// journal counts it. An embedder that answered vectors of another length
-/// leaves such nodes.
+/// journal counts it. Such nodes stay when an embedder returns vectors of
+/// another length.
 #[tokio::test]
 async fn a_node_with_no_vector_counts_as_waiting() {
     let root = tempfile::tempdir().unwrap();

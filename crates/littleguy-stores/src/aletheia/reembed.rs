@@ -402,6 +402,7 @@ async fn copy(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Move
     journal.source = source;
     journal.total = total;
     journal.done = 0;
+    journal.waiting = None;
     journal.phase = Phase::Embedding;
     journal.error = None;
     tracing::info!(total, "the memory move copied the directory");

@@ -813,15 +813,26 @@ mod tests {
     /// keep a list item with no dash, and find the entry of a padded `old`.
     #[tokio::test]
     async fn the_memory_stack_tidies_each_edit() {
-        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        async fn memory(store: &dyn MemoryStore, scope: &MemoryScope) -> Vec<String> {
+            store
+                .load(scope)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|block| block.label == "memory")
+                .unwrap()
+                .entries
+        }
         let scope = MemoryScope::new("agent:assistant/mark");
         let sqlite = Stores::Sqlite(Arc::new(SqliteStores::open_in_memory().unwrap()));
-        #[cfg_attr(not(feature = "held-memory"), expect(unused_mut, reason = "one store"))]
-        let mut stores = vec![stack(sqlite.clone(), None, "UTC").0];
+        let mut stores = Vec::new();
         // The store that an owner keep writes to.
         #[cfg(feature = "held-memory")]
         stores.push(written(&sqlite, "UTC"));
+        stores.push(stack(sqlite, None, "UTC").0);
         for (n, store) in (1..).zip(stores) {
+            // With `fact-conflicts`, each entry ends with its date.
             let entry = format!("fact {n} a");
             for (key, text) in [("a", format!("- {entry}")), ("b", format!("fact {n}0 b"))] {
                 let op = MemoryOp::Add {
@@ -833,6 +844,9 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let held = memory(store.as_ref(), &scope).await;
+            assert!(held.iter().any(|e| e.starts_with(&entry)), "{held:?}");
+            assert!(held.iter().all(|e| !e.starts_with('-')), "{held:?}");
             let op = MemoryOp::Remove {
                 block: "memory".into(),
                 old: format!("fact {n} "),
@@ -841,15 +855,9 @@ mod tests {
                 .apply(&scope, op, &EditKey::new(format!("{n}r")))
                 .await
                 .unwrap();
-            let block = store
-                .load(&scope)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|block| block.label == "memory")
-                .unwrap();
-            assert!(!block.entries.contains(&entry), "{:?}", block.entries);
-            assert!(block.entries.iter().all(|e| !e.starts_with('-')));
+            let held = memory(store.as_ref(), &scope).await;
+            assert!(!held.iter().any(|e| e.starts_with(&entry)), "{held:?}");
+            assert!(held.iter().any(|e| e.starts_with(&format!("fact {n}0 b"))));
         }
     }
 
@@ -1284,7 +1292,16 @@ mod tests {
         write(&journal);
         let text = move_status(&dir, false).unwrap();
         assert!(text.contains("memory.aletheia.backup-256-1"), "{text}");
-        // A journal from before the count shows the vectors that came off.
+        // A journal from before the count has no `waiting` key. It shows
+        // the vectors that came off.
+        let mut old = serde_json::to_value(&journal).unwrap();
+        old.as_object_mut().unwrap().remove("waiting");
+        std::fs::write(
+            reembed::journal_path(&dir),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let text = move_status(&dir, false).unwrap();
         assert!(text.contains("done: 3 nodes wait"), "{text}");
         // Issue #241: the count of the nodes that wait, with no vector too.
         journal.waiting = Some(7);

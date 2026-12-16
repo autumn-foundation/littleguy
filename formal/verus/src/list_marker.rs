@@ -64,6 +64,18 @@ fn marker_at(t: &[u8], i: usize) -> (r: usize)
     // mirror-end marker_at
 }
 
+// mirror: crates/littleguy-core/src/list_marker.rs in_lead
+fn in_lead(t: &[u8], i: usize) -> (r: bool)
+    requires
+        i < t@.len(),
+    ensures
+        r == (blank(t@[i as int]) || marker(t@, i as int) > 0),
+{
+    // mirror-begin in_lead
+    is_blank(t[i]) || marker_at(t, i) > 0
+    // mirror-end in_lead
+}
+
 // mirror: crates/littleguy-core/src/list_marker.rs lead_end
 pub fn lead_end(t: &[u8]) -> (r: usize)
     ensures
@@ -72,6 +84,9 @@ pub fn lead_end(t: &[u8]) -> (r: usize)
         // It falls at the start or after a blank, so it never splits a
         // character.
         r == 0 || blank(t@[r - 1]),
+        // A cut ends after a whole marker and its blank. So 0 means that
+        // no marker starts the text.
+        r == 0 || marker(t@, r - 2) == 2 || marker(t@, r - 4) == 4,
         // It removes only blanks and the bytes of markers. No word goes.
         forall|k: int| 0 <= k < r ==> blank(#[trigger] t@[k]) || marker_byte(t@[k]),
         // It removes every marker at the start: after the cut, blanks
@@ -84,11 +99,12 @@ pub fn lead_end(t: &[u8]) -> (r: usize)
     let mut i = 0;
     let mut end = 0;
     // mirror-end lead_start
-    while i < t.len() && (is_blank(t[i]) || marker_at(t, i) > 0)
+    while i < t.len() && in_lead(t, i)
         invariant
             i <= t@.len(),
             end <= i,
             end == 0 || blank(t@[end - 1]),
+            end == 0 || marker(t@, end - 2) == 2 || marker(t@, end - 4) == 4,
             forall|k: int| 0 <= k < i ==> blank(#[trigger] t@[k]) || marker_byte(t@[k]),
             forall|k: int| end <= k < i ==> blank(#[trigger] t@[k]),
         decreases t@.len() - i,

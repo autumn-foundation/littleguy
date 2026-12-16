@@ -32,13 +32,17 @@ rule of this repository is to work around a missing engine piece here.
     in `-5 °C`, stays.
   - When the engine cannot find one entry for `old`, the wrapper tries
     `old` as given, then `old` with no marker, then that text trimmed.
-    The first text that one entry alone holds names that entry. The
-    wrapper sends the full text of that entry as `old`.
+    The first text that only one entry holds identifies that entry. A
+    text after a marker is a copy of a shown line, so the entry must
+    start with it. The wrapper sends the full text of that entry as
+    `old`.
   - The wrapper reads the block only when `old` has white space at an
     end or a marker at its start.
 - **The full text of an entry is a safe `old`.** An entry that holds the
-  full text of entry E also holds each part of E. So the engine edits E
-  and no other entry. A property test checks this.
+  full text of entry E also holds the matched text. Only E holds that
+  text. Thus the engine edits E and no other entry. The wrapper also
+  checks that the trimmed full text matches only E, because the engine
+  trims it. A property test checks this.
 - **The edit key does not change.** A retried call finds the key in the
   store, and the store changes nothing.
 - **The move records the nodes that wait.** After the strip, the journal
@@ -56,6 +60,11 @@ marker after blanks alone.
 ## Consequences
 
 - Fewer memory edits fail, and the prompt shows one dash for each entry.
-- An entry cannot start with a list marker and a blank.
+- A new entry from the memory tool does not start with a list marker and
+  a blank. So `- 5 °C` becomes `5 °C`, and `+ 1 for this` becomes
+  `1 for this`. `-5 °C` stays.
+- A trailing space in `old` now selects an entry where the engine asked
+  for more text. With `fact 1 a` and `my fact 1`, `old: "fact 1 "` edits
+  `fact 1 a`. The model wrote the space, so this is the entry it means.
 - `lg embeddings` shows the count that the fill embeds.
 - When the engine adopts these rules, remove the wrapper.

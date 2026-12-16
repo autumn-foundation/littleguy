@@ -3,9 +3,9 @@
 //!
 //! The assistant wakes on its own for four reasons: a wake that it booked
 //! with `wake`, a slot of the morning brief, the nightly memory pass and
-//! the heartbeat. A goal check comes due between them, and the next
-//! heartbeat runs it. Each lives in its own store or config section. The
-//! owner sees them on one list here, the soonest first.
+//! the heartbeat. A goal check comes due between them. The next heartbeat
+//! runs it. Each lives in its own store or config
+//! section. The owner sees them on one list here, the soonest first.
 //!
 //! The heartbeat precheck skips a tick with no model call when no goal is
 //! due and no idea waits for research. So the list also says, for the next

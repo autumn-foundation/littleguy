@@ -386,6 +386,10 @@ struct Armed {
     at: Timestamp,
     kind: Kind,
     ticks: u64,
+    /// Whether the plan held a booked wake at the arm. Only then does the
+    /// tick end the booked wakes up to its time.
+    #[cfg(feature = "followups")]
+    booked: bool,
 }
 
 /// The daily window with no heartbeat, as two cron times.
@@ -474,8 +478,8 @@ pub struct Wake {
     followup: Option<Timestamp>,
     armed: Option<Armed>,
     /// Whether a change to the booked wakes replaced the armed wake. The
-    /// next [`arm`](Self::arm) arms again, or stops the timer when nothing
-    /// else is planned.
+    /// next call to [`arm`](Self::arm) arms again. It stops the timer when
+    /// the plan holds nothing else.
     #[cfg(feature = "followups")]
     replaced: bool,
     /// Whether a brief is armed now. The brief delivery reads it, so a
@@ -690,10 +694,18 @@ impl Wake {
         }
         self.followup = next;
         let replace = self.armed.is_some_and(|armed| {
-            armed.at > now && (armed.kind == Kind::Followup || next.is_some_and(|at| at < armed.at))
+            // A reflection comes at the soonest time, so no wake comes
+            // before it. Its arm stays.
+            #[cfg(feature = "reflection")]
+            let reflection = armed.kind == Kind::Reflection;
+            #[cfg(not(feature = "reflection"))]
+            let reflection = false;
+            armed.at > now
+                && !reflection
+                && (armed.kind == Kind::Followup || next.is_some_and(|at| at < armed.at))
         });
-        // The arm stays until the next `arm`, so that call can stop the
-        // timer when nothing else is planned.
+        // The armed wake stays until the next call to `arm`. That call
+        // stops the timer when the plan holds nothing else.
         self.replaced |= replace;
     }
 
@@ -706,14 +718,21 @@ impl Wake {
         self.armed
     }
 
-    /// The time of the armed wake, when its tick ran: it passed, and the
-    /// tick count moved since the arm.
+    /// The time and the kind of the armed wake, when its tick ran: it
+    /// passed, and the tick count moved since the arm. The flag is true
+    /// when the plan held a booked wake at the arm.
     #[cfg(any(feature = "followups", feature = "self-debug"))]
     #[must_use]
-    pub fn ran(&self, now: Timestamp, ticks: u64) -> Option<(Timestamp, Kind)> {
+    pub fn ran(&self, now: Timestamp, ticks: u64) -> Option<(Timestamp, Kind, bool)> {
         self.armed
             .filter(|armed| armed.at <= now && ticks > armed.ticks)
-            .map(|armed| (armed.at, armed.kind))
+            .map(|armed| {
+                #[cfg(feature = "followups")]
+                let booked = armed.booked;
+                #[cfg(not(feature = "followups"))]
+                let booked = false;
+                (armed.at, armed.kind, booked)
+            })
     }
 
     /// The pass whose reflection is planned but not armed yet, and its
@@ -815,11 +834,17 @@ impl Wake {
             self.replaced = false;
         }
         let Some((at, kind)) = next else {
-            // A wake ran or went away, and nothing else is planned: stop
-            // the timer once.
+            // A wake ran or the owner cancelled it, and the plan holds
+            // nothing else: stop the timer once.
             return self.armed.take().map(|_| off(now));
         };
-        self.armed = Some(Armed { at, kind, ticks });
+        self.armed = Some(Armed {
+            at,
+            kind,
+            ticks,
+            #[cfg(feature = "followups")]
+            booked: self.followup.is_some(),
+        });
         self.brief_armed
             .store(kind == Kind::Brief, Ordering::SeqCst);
         Some(self.build(kind, at, now))
@@ -1555,7 +1580,7 @@ pub mod tests {
         assert_eq!(wake.ran(after, 0), None, "the tick has not run");
         assert_eq!(
             wake.ran(after, 1),
-            Some((at("2026-11-14T12:20:00Z"), Kind::Followup))
+            Some((at("2026-11-14T12:20:00Z"), Kind::Followup, true))
         );
         // The daemon marks it done; no wake is left, so the beat is next.
         wake.set_followup(None, after);
@@ -1563,8 +1588,8 @@ pub mod tests {
         assert_eq!(base(&arm.key), "heartbeat:2026-11-14T13:20:30+00:00");
     }
 
-    /// Issue 237: a booked wake that goes away with nothing else planned
-    /// stops the timer. Before, the timer still fired at its time.
+    /// Issue 237: a booked wake that the owner cancels, with nothing else in
+    /// the plan, stops the timer. Before, the timer still fired at its time.
     #[cfg(feature = "followups")]
     #[test]
     fn a_dropped_wake_with_nothing_else_planned_stops_the_timer() {
@@ -1578,6 +1603,43 @@ pub mod tests {
         assert!(arm.key.starts_with(OFF_KEY), "{}", arm.key);
         assert_eq!(wake.armed_at(), None);
         assert_eq!(wake.arm(later, 0), None, "the timer stops once");
+    }
+
+    /// A tick ends the booked wakes only when the plan held one at its arm.
+    /// So a reload that changes `[tools] plans` during the tick ends no
+    /// wake that did not run, and a wake that ran ends.
+    #[cfg(all(feature = "followups", feature = "heartbeat"))]
+    #[test]
+    fn a_tick_ends_booked_wakes_only_when_its_arm_held_one() {
+        let now = at("2026-11-14T12:00:00Z");
+        let mut wake = plan(None, Some(&beat(60, None)), now);
+        wake.arm(now, 0).unwrap();
+        let after = at("2026-11-14T13:00:30Z");
+        // Plans came on during the beat: a wake is due, but it did not run.
+        wake.set_followup(Some(at("2026-11-14T12:50:00Z")), after);
+        assert_eq!(
+            wake.ran(after, 1),
+            Some((at("2026-11-14T13:00:00Z"), Kind::Heartbeat, false))
+        );
+    }
+
+    /// A sooner booked wake does not replace an armed reflection. The
+    /// reflection comes at the soonest time, and the wake comes next.
+    #[cfg(all(feature = "followups", feature = "reflection"))]
+    #[test]
+    fn a_due_wake_keeps_the_armed_reflection() {
+        let now = at("2026-11-14T12:00:00Z");
+        let pending = PendingPass::default();
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.reflect("pass-1", "Reflect.", &pending);
+        let first = wake.arm(now, 0).unwrap();
+        assert!(first.key.starts_with(REFLECT_KEY), "{}", first.key);
+        wake.set_followup(Some(at("2026-11-14T11:00:00Z")), now);
+        assert_eq!(wake.arm(now, 0), None, "the reflection stays armed");
+        assert_eq!(
+            wake.armed_at().map(|(_, kind)| kind),
+            Some(Kind::Reflection)
+        );
     }
 
     #[cfg(feature = "followups")]

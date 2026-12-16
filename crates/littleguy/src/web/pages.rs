@@ -1034,7 +1034,7 @@ async fn past(
 /// (issue 119). A mark is a `span.hidden-char` with the text of
 /// `lg script show`. Its box makes it different from text that only looks
 /// like a mark.
-pub(super) fn marked(text: &str) -> Markup {
+fn marked(text: &str) -> Markup {
     html! {
         @for piece in code_text::pieces(text) {
             @match piece {

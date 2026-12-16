@@ -152,9 +152,10 @@ memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # too, dropped after the task (ADR `a-metaskill-writes-the-skill`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
-# next, the booked wakes, the goal checks, the brief slots and the armed
-# heartbeat, and whether that heartbeat spends a model call (ADR
-# `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`.
+# next, the booked wakes, the goal checks, the brief slots, the memory pass
+# and the armed heartbeat, and whether that heartbeat spends a model call
+# (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and
+# `followups`.
 ahead = ["plans", "followups"]
 # `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list
 # as an iCalendar file, one event for each wake, so a calendar shows what

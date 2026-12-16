@@ -819,7 +819,11 @@ async fn a_server_tool_leaves_the_tool_list_as_it_is() {
 /// reload that turns plans off takes the wake off the timer, and a
 /// heartbeat does not mark it done. The wake stays pending, and a reload
 /// that turns plans on arms it again.
-#[cfg(all(feature = "followups", feature = "heartbeat"))]
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    any(feature = "discord", feature = "sandbox", feature = "clock")
+))]
 #[tokio::test(flavor = "multi_thread")]
 async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -877,13 +881,59 @@ async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
         model.systems.lock().unwrap().len() > before,
         "no heartbeat ran"
     );
-    daemon.tick().await.unwrap();
+    // The daemon sees that the beat ran, and arms the next beat.
+    let next_beat = |daemon: &Daemon| armed(daemon).is_some_and(|(at, _)| at > beat_at);
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if next_beat(&daemon) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(next_beat(&daemon), "the daemon did not see the beat run");
     let pending = stores.pending_wakes().unwrap();
     assert_eq!(pending.len(), 1, "a heartbeat with plans off ends no wake");
 
     // Plans on again: the wake that waits arms the timer.
     write(&file, beat);
-    daemon.handle_request(UID, Request::Reload).await;
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
     daemon.tick().await.unwrap();
     assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+}
+
+/// Issue 237: with no brief and no heartbeat, a booked wake alone sets the
+/// engine timer. A reload that turns plans off stops the timer.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_with_nothing_else_planned_stops_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let quiet = "[memory]\nenabled = false\n";
+    write(&file, quiet);
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    let now = Timestamp::now().as_millisecond();
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    stores
+        .add_wake("w-1", now + 600_000, "check the deploy", now)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    assert!(daemon.next_wake_ms().is_some(), "the wake sets the timer");
+
+    write(&file, &format!("{quiet}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.wake.as_ref().and_then(Wake::armed_at), None);
+    assert_eq!(daemon.next_wake_ms(), None, "the timer stops");
+    assert_eq!(stores.pending_wakes().unwrap().len(), 1, "the wake stays");
 }

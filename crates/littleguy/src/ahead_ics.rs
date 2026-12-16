@@ -1,16 +1,15 @@
 //! The Ahead list as a calendar (ADR `the-owner-adds-ahead-to-a-calendar`).
 //!
 //! `lg ahead --ics` and `/ahead.ics` turn the look-ahead list into an
-//! iCalendar file (RFC 5545). Each entry becomes one event at its time,
-//! so the owner sees the booked wakes, the goal checks, the brief, the
-//! memory pass and the heartbeat beside the meetings of the day.
+//! iCalendar file (RFC 5545). Each entry becomes one event at its time.
+//! The owner sees these events beside the meetings of the day.
 //!
 //! - **One moment each.** An event has a start and no end, so it lasts
 //!   no time. It is transparent, so it never marks the owner busy.
 //! - **Stable ids.** A booked wake and a goal keep their number as the
 //!   `UID` of their event. A brief slot, a memory pass and a heartbeat
-//!   take their time. So a calendar that imports the file again updates
-//!   each event in place.
+//!   use their time in the `UID`. So a calendar that imports the file
+//!   again updates each event in place.
 //! - **No private notes.** The file holds what the Ahead page shows and
 //!   nothing more: the text of a wake, the title of a goal, the forecast.
 //!   A hidden character of a text shows as a `<U+XXXX>` mark, as on the

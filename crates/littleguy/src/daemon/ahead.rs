@@ -1,10 +1,10 @@
 //! The look-ahead list of the owner (ADR `the-owner-looks-ahead`).
 //!
-//! The assistant wakes on its own for five reasons, and each lives in its
-//! own place: the booked wakes and the goals in the stores, the brief and
-//! the heartbeat in the config and the wake plan, and the nightly memory
-//! pass in an engine schedule. This read puts them on one list, the
-//! soonest first, and changes nothing.
+//! The assistant wakes on its own for four reasons, and a goal check comes
+//! due between them. Each lives in its own place. The stores hold the
+//! booked wakes and the goals. The config and the wake plan hold the brief
+//! and the heartbeat. An engine schedule holds the nightly memory pass.
+//! This read puts them on one list, the soonest first, and changes nothing.
 //!
 //! A goal check wakes nothing itself. The list shows the time that it
 //! comes due, and the next heartbeat after that time runs it. With no
@@ -105,7 +105,7 @@ pub(super) fn answer(
         ));
     }
     // The memory pass is an engine schedule, so it sets the engine timer
-    // too. It shows, so the list explains each time of that timer.
+    // too. The list shows it, so each time of that timer has an entry.
     if config.memory.enabled {
         entries.extend(slots(
             &config.memory.consolidate,
@@ -398,13 +398,9 @@ mod tests {
 
     #[test]
     fn a_brief_of_every_minute_fills_no_more_than_its_share() {
-        let slots = slots("* * * * *", "UTC", Reason::Brief, NOW, NOW + 24 * HOUR);
-        assert_eq!(slots.len(), MAX_SLOTS);
-        assert_eq!(slots_of_brief("not cron", NOW, NOW + HOUR), []);
-    }
-
-    fn slots_of_brief(schedule: &str, now_ms: i64, until_ms: i64) -> Vec<Entry> {
-        slots(schedule, "UTC", Reason::Brief, now_ms, until_ms)
+        let filled = slots("* * * * *", "UTC", Reason::Brief, NOW, NOW + 24 * HOUR);
+        assert_eq!(filled.len(), MAX_SLOTS);
+        assert_eq!(slots("not cron", "UTC", Reason::Brief, NOW, NOW + HOUR), []);
     }
 
     /// Issue 237: the engine timer aims at the nightly memory pass, so the

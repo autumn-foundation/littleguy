@@ -1264,8 +1264,9 @@ impl Daemon {
             }
             self.disarm = self.wake.is_none();
         }
-        // A new plan reads the booked wakes again. So does a change to
-        // `[tools] plans`, as the plan holds a booked wake only with plans.
+        // A new plan reads the booked wakes again. A change to `[tools]
+        // plans` also reads them, because the plan holds a booked wake
+        // only with plans on.
         #[cfg(feature = "followups")]
         if plan_changed || config.tools.plans != self.kit.config.tools.plans {
             self.kit

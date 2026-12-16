@@ -29,7 +29,7 @@ plain text, so it needs no new crate.
   marks the owner busy. `CATEGORIES` holds the reason.
 - **Stable ids.** A booked wake is `booked-<id>@littleguy` and a goal is
   `goal-<id>@littleguy`. A brief slot, a memory pass and a heartbeat
-  take their time. A calendar that imports the file again updates each
+  use their time in the `UID`. A calendar that imports the file again updates each
   event in place, and a goal that comes due again moves its one event.
 - **Two doors.** `lg ahead --ics [--hours N]` prints the file, and a
   refusal of the daemon goes to the error stream. `GET /ahead.ics?hours=N`

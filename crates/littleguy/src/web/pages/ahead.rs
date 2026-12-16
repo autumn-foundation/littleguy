@@ -23,7 +23,7 @@ const WINDOWS: [u32; 4] = [6, 24, DEFAULT_HOURS, MAX_HOURS];
 /// The query of the page.
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
-    /// The window in hours. An empty value is the default window.
+    /// The window in hours. An empty value gives the default window.
     #[serde(default, deserialize_with = "hours_or_default")]
     hours: Option<u32>,
 }
@@ -181,7 +181,7 @@ fn ahead_body(
                                     }
                                     // The model writes the text of a wake. A
                                     // hidden character shows as a mark, and
-                                    // `bdi` keeps its direction in the cell.
+                                    // `bdi` isolates the direction of the text.
                                     td {
                                         @if !entry.about.is_empty() {
                                             bdi { (marked(&entry.about)) }
@@ -208,7 +208,7 @@ mod tests {
     const NOW: i64 = 1_794_204_000_000;
 
     /// Issue 237: the model writes the text of a booked wake. A bidi
-    /// override in it shows as a mark, and it stays in its cell.
+    /// override in it shows as a mark, and the text stays in its cell.
     #[test]
     fn a_hidden_character_of_a_wake_shows_as_a_mark() {
         let entries = [Entry {

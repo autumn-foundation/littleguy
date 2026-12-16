@@ -25,6 +25,7 @@ pub mod compaction;
 pub mod conflict_gate;
 pub mod diary;
 pub mod entity;
+pub mod explore;
 pub mod fact_key;
 pub mod find;
 pub mod folder_path;

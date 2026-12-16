@@ -1759,11 +1759,9 @@ that hold them, `[runs] keep_days`, and the page says so. `lg history`
 lists them too, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
 page and `lg history --find WORDS` find a phrase in the turns that you
-wrote. Letters match in either case, and the phrase also matches inside
-a word
-([ADR: the owner finds a past conversation](docs/adr/the-owner-finds-a-past-conversation.md)).
-The pages answer while
-the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
+wrote. Letters match in either case, and the phrase also matches inside a
+word ([ADR: the owner finds a past conversation](docs/adr/the-owner-finds-a-past-conversation.md)).
+The pages answer while the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
 News that littleguy sends on its own puts a badge on **Chat** and a
 `(n)` prefix on the tab title. Opening the chat clears both. While the
 chat is open, it polls each minute and adds each new turn to the thread.

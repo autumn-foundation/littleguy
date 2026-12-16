@@ -1495,7 +1495,8 @@ fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) ->
 }
 
 /// The first pair of [`MARKS`] that `snippet` does not hold, so the mark
-/// is clear. The first pair when the snippet holds each pair.
+/// is clear. The first pair when the snippet holds a character of each
+/// pair.
 fn marks(snippet: &littleguy_core::find::Snippet) -> (char, char) {
     let held = |c: char| {
         [&snippet.before, &snippet.hit, &snippet.after]
@@ -2020,6 +2021,18 @@ mod tests {
         assert_eq!(
             render_found("littleguy clock", &[hit("the ", " line")], false),
             "2026-11-09 06:00 UTC  #4  the [littleguy clock] line"
+        );
+        // When the snippet holds each pair, the mark is the first pair.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[⟦«", "»⟧]")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦«[littleguy clock]»⟧]"
+        );
+        // A bracket in the hit counts too.
+        let mut inside = hit("", "");
+        inside.snippet.hit = String::from("a]b");
+        assert_eq!(
+            render_found("a]b", &[inside], false),
+            "2026-11-09 06:00 UTC  #4  ⟦a]b⟧"
         );
     }
 

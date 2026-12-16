@@ -888,7 +888,8 @@ async fn files_view(web: &Owner, path: Option<&str>) -> Markup {
 struct HistoryQuery {
     /// The words to find (ADR `the-owner-finds-a-past-conversation`). A
     /// repeated `find` is no error: the first value that is not blank
-    /// counts (issue #287). The find only reads, so no value can do harm.
+    /// counts (issue #287). The find only reads, so the page can ignore the
+    /// other values.
     #[serde(default)]
     find: Vec<String>,
 }

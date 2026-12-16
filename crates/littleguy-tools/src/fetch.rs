@@ -260,11 +260,18 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(String, bool), 
         let room = MAX_BODY_BYTES - bytes.len();
         if chunk.len() >= room {
             bytes.extend_from_slice(&chunk[..room]);
-            return Ok((String::from_utf8_lossy(&bytes).into_owned(), true));
+            return Ok((decode(&bytes), true));
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), false))
+    Ok((decode(&bytes), false))
+}
+
+/// The text of `bytes`. A byte order mark marks the encoding, so the text
+/// does not start with it.
+fn decode(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 impl Tool for FetchTool {

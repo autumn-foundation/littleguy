@@ -431,3 +431,11 @@ fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
         "formal/verus/src/shelf.rs",
     )
 }
+
+#[test]
+fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/byte_cut.rs",
+        "formal/verus/src/byte_cut.rs",
+    )
+}

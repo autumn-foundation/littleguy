@@ -299,7 +299,7 @@
         "max_chars": {
           "description": "The most characters of one answer, or no bound. An owner sets it.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -323,7 +323,7 @@
           "default": 3600,
           "description": "How long a call waits for a decision. A call with no decision is\ndenied.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -411,7 +411,8 @@
           "default": 120,
           "description": "How long the route waits for the answer, in seconds.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 3600,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -488,7 +489,8 @@
           "default": 60,
           "description": "How long a call waits for the steps, in seconds.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 600,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -525,10 +527,10 @@
       "properties": {
         "at_percent": {
           "default": 80,
-          "description": "A request that reaches this percent of the request cap makes a reset\ndue. From 1 to 100.",
+          "description": "A request that reaches this percent of the request cap makes a reset\ndue. From 1 to 100. At 100 the notes have no room, so 100 needs\n`enabled = false`.",
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
+          "maximum": 100,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -545,7 +547,7 @@
         "max_resets": {
           "description": "The most resets of one op. When unset, it sets no bound (ADR 0034).",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -555,7 +557,7 @@
           "default": 8192,
           "description": "The bound on the progress notes, in bytes.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -565,7 +567,7 @@
           "default": 60,
           "description": "A request that reaches this percent of the request cap moves the\nmask of old tool results inside the op. 60 by default. 0 turns it\noff. Under `at_percent`.",
           "format": "uint8",
-          "maximum": 255,
+          "maximum": 99,
           "minimum": 0,
           "type": [
             "integer",
@@ -604,7 +606,7 @@
           "default": 3,
           "description": "The independent model calls for each proposal. More than half must\naccept.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -667,8 +669,8 @@
           "default": 25,
           "description": "The free percent at which that sweep stops, from `low_free_percent`\nto 95.",
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
+          "maximum": 95,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -678,8 +680,8 @@
           "default": 15,
           "description": "The free percent of the disk under which a sweep also removes the\nleast recently used builds, from 1 to 90.",
           "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
+          "maximum": 90,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -697,7 +699,8 @@
           "default": 7,
           "description": "The days after which a build folder that nobody used goes, from 1\nto 366.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 366,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -759,7 +762,7 @@
           "default": 30,
           "description": "How much time of writes a lost volume can lose, in seconds.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -789,7 +792,8 @@
         "dimensions": {
           "description": "The length of each vector that the model returns.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 65536,
+          "minimum": 1,
           "type": "integer"
         },
         "key_env": {
@@ -898,8 +902,9 @@
       "properties": {
         "at_least": {
           "default": 0,
-          "description": "Always suggest at least this many of the best-scoring skills, and\nof tools, even when none clears the threshold. The default, 0,\nsuggests only the ones that clear it.",
+          "description": "Always suggest at least this many of the best-scoring skills, and\nof tools, even when none clears the threshold. The default, 0,\nsuggests only the ones that clear it. It must not pass `max`.",
           "format": "uint",
+          "maximum": 16,
           "minimum": 0,
           "type": [
             "integer",
@@ -944,7 +949,8 @@
           "default": 4,
           "description": "The most skills, and the most tools, that one message can suggest,\nfrom 1 to 16. The default is 4.",
           "format": "uint",
-          "minimum": 0,
+          "maximum": 16,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -962,6 +968,8 @@
           "default": 0.5,
           "description": "How sure the gate must be that a skill or tool fits the message\nbefore it suggests it, from 0 (always) to 1 (only when certain).\nThe default is 0.5.",
           "format": "double",
+          "maximum": 1.0,
+          "minimum": 0.0,
           "type": [
             "number",
             "null"
@@ -971,7 +979,8 @@
           "default": 2000,
           "description": "How long a message waits for the gate, in milliseconds, up to\n30000. The default is 2000. When the gate is late, the message\ngoes on with no suggestions.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 30000,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1037,7 +1046,7 @@
           "default": 60,
           "description": "The time between two ticks, in minutes.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1166,7 +1175,8 @@
           "default": 2,
           "description": "The most jobs that run at once, from 1 to 16.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 16,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1270,7 +1280,7 @@
           "default": 60,
           "description": "How long one call may take, in seconds.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1325,7 +1335,7 @@
         "conflict_checks": {
           "description": "The most new facts that the check after one consolidation pass\nreads. The rest wait for the next pass. When unset, 20.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1334,6 +1344,8 @@
         "conflict_floor": {
           "description": "The similarity floor, from 0 to 1, of an older entry that a new\nfact may make false (ADR `a-fact-ends-what-it-makes-false`). The\ncheck asks a model only about an entry over it. When unset, 0.55.",
           "format": "double",
+          "maximum": 1.0,
+          "minimum": 0.0,
           "type": [
             "number",
             "null"
@@ -1380,7 +1392,7 @@
           "default": 16000,
           "description": "The size of the `memory` block, in characters. It goes into every\nmodel call, so it costs about a token for each four characters.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1401,7 +1413,7 @@
           "default": 8,
           "description": "The most episodes that one consolidation pass reads. Its reply has a\nfixed output cap in the engine, so a smaller batch fits a reply that\na large one would cut off (ADR 0030).",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1410,7 +1422,7 @@
         "pass_tokens": {
           "description": "The output cap of the model call of a consolidation pass. When unset, it\nsends no cap, so the limit of the provider applies. It replaces the\nfixed cap of the engine, which a model that reasons fills before it\nwrites the reply (ADR 0034).",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1419,6 +1431,8 @@
         "recall_floor": {
           "description": "The similarity that a `recall` hit needs, from 0 to 1. A hit under\nit drops. When unset, no hit drops on its score. Scores of the\nhashing embedder and of a model embedder do not compare, so pick it\nfor the embedder in use.",
           "format": "double",
+          "maximum": 1.0,
+          "minimum": 0.0,
           "type": [
             "number",
             "null"
@@ -1444,7 +1458,7 @@
           "default": 4000,
           "description": "The size of the `user` block, in characters.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1460,7 +1474,8 @@
         "k": {
           "description": "The candidate overlays that one run writes, one per diagnosed cause,\nfrom 1 to 5. 3 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 5,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1469,6 +1484,7 @@
         "margin_percent": {
           "description": "How far a case mean must move to count as fixed or broken, in\npercent of a full score, from 0 to 100. 10 by default.",
           "format": "uint32",
+          "maximum": 100,
           "minimum": 0,
           "type": [
             "integer",
@@ -1478,7 +1494,7 @@
         "max_steps": {
           "description": "The tool rounds of one trial. 20 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1487,7 +1503,7 @@
         "max_trials": {
           "description": "The most trials of one run. No bound by default.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1503,7 +1519,7 @@
         "timeout_secs": {
           "description": "The cap of one trial, in seconds. 300 by default.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1512,7 +1528,8 @@
         "trials": {
           "description": "Trials per arm per case, from 5 to 20. 5 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 20,
+          "minimum": 5,
           "type": [
             "integer",
             "null"
@@ -1533,7 +1550,8 @@
           "default": 3600,
           "description": "The slot lease, in seconds: 3 to 3600.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 3600,
+          "minimum": 3,
           "type": [
             "integer",
             "null"
@@ -1592,7 +1610,8 @@
         "caps": {
           "additionalProperties": {
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 1000,
+            "minimum": 1,
             "type": "integer"
           },
           "description": "Optional daily caps on the unattended calls of a tool, such as\n`board__board_post = 10`. There is no cap unless the owner sets one.",
@@ -1748,7 +1767,7 @@
           "default": 40,
           "description": "The last transcript messages that a proposal reads.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1828,7 +1847,8 @@
           "default": 1,
           "description": "The source runs at the same time. 1 by default, as in the engine.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 16,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1844,7 +1864,8 @@
         "max_items": {
           "description": "The most sources of one call. When unset, it keeps the engine bound.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 1000,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1853,7 +1874,7 @@
         "max_steps_per_item": {
           "description": "The most tool rounds of one source run. When unset, it sets no bound.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1862,7 +1883,7 @@
         "max_tokens_per_call": {
           "description": "The token ceiling of one `sweep` call, over every source it reads.\nWhen unset, it sets no ceiling.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1871,7 +1892,7 @@
         "max_tokens_per_item": {
           "description": "The token cap of one source run. When unset, it sets no cap of its own.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -1894,7 +1915,7 @@
         "warm_wait_secs": {
           "description": "The longest time, in seconds, that a source run waits for the first\ncall of its wave. When unset, it is 120.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2137,6 +2158,7 @@
         "cluster_at": {
           "description": "The overlap, from 0 to 1000, at or above which two skills link\ninto one cluster. It is 450 by default.",
           "format": "uint32",
+          "maximum": 1000,
           "minimum": 0,
           "type": [
             "integer",
@@ -2146,7 +2168,8 @@
         "cluster_min": {
           "description": "The members, from 2 to 10, that a cluster needs before a merge is\nproposed. It is 3 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 10,
+          "minimum": 2,
           "type": [
             "integer",
             "null"
@@ -2155,6 +2178,7 @@
         "distinct_below": {
           "description": "The overlap of the tools of two skills, from 0 to 1000, at or above\nwhich a draft is a variant of a kept skill. It is 600 by default.",
           "format": "uint32",
+          "maximum": 1000,
           "minimum": 0,
           "type": [
             "integer",
@@ -2171,7 +2195,8 @@
         "per_category": {
           "description": "The kept skills of one category, from 1 to 32, before the tab warns\nand the next merge of that category goes first. It is 5 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 32,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2187,7 +2212,8 @@
         "daily_trials": {
           "description": "The trials that may start in one day, from 10 to 2000. The trials\ncost the model calls of this agent. It is 100 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 2000,
+          "minimum": 10,
           "type": [
             "integer",
             "null"
@@ -2196,6 +2222,7 @@
         "margin_percent": {
           "description": "How far one trial with the skill may fall below the mean without it,\nin percent of a full score, from 0 to 100. It is 20 by default.",
           "format": "uint32",
+          "maximum": 100,
           "minimum": 0,
           "type": [
             "integer",
@@ -2205,7 +2232,8 @@
         "max_steps": {
           "description": "The tool rounds of one trial, from 1 to 200. It is 20 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 200,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2221,7 +2249,8 @@
         "timeout_secs": {
           "description": "The cap of one trial in seconds, from 10 to 3600. It is 300 by\ndefault.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 3600,
+          "minimum": 10,
           "type": [
             "integer",
             "null"
@@ -2230,7 +2259,8 @@
         "trials": {
           "description": "Trials per arm per case, from 5 to 20. It is 5 by default.",
           "format": "uint32",
-          "minimum": 0,
+          "maximum": 20,
+          "minimum": 5,
           "type": [
             "integer",
             "null"
@@ -2361,7 +2391,7 @@
         "metrics_secs": {
           "description": "The seconds between two metric exports, at least 5. The default\nis 60.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 5,
           "type": [
             "integer",
             "null"
@@ -2370,7 +2400,7 @@
         "sample_percent": {
           "description": "The percent of new traces to keep, from 0 to 100. A span with a\nparent follows the choice of its parent. The default is 100.",
           "format": "uint8",
-          "maximum": 255,
+          "maximum": 100,
           "minimum": 0,
           "type": [
             "integer",
@@ -2423,7 +2453,7 @@
           "default": 20000,
           "description": "The most characters of one fetched page.",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2532,7 +2562,7 @@
         "cpu_secs": {
           "description": "The CPU time of the run, in seconds. With a cgroup, every process of\nthe run shares it. Without one, each process gets it.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2541,7 +2571,8 @@
         "file_mib": {
           "description": "The size of one file that the code writes, in MiB.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 1073741824,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2550,7 +2581,8 @@
         "memory_mib": {
           "description": "The memory of the run, in MiB.",
           "format": "uint64",
-          "minimum": 0,
+          "maximum": 1073741824,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2559,7 +2591,7 @@
         "open_files": {
           "description": "The open files of one process.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2568,7 +2600,7 @@
         "output_kib": {
           "description": "The bytes of stdout, and separately of stderr, that the outcome\nkeeps, in KiB.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2577,7 +2609,7 @@
         "processes": {
           "description": "The processes and threads that the code can have at one time.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2586,7 +2618,7 @@
         "timeout_secs": {
           "description": "The wall clock of the run, in seconds.",
           "format": "uint64",
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -2848,7 +2880,7 @@
     "max_request_bytes": {
       "description": "The cap of one model request, in bytes. When unset, it keeps the engine cap\nof 2 MiB. A request\nover the cap is not sent, and the op stops.",
       "format": "uint64",
-      "minimum": 0,
+      "minimum": 1,
       "type": [
         "integer",
         "null"
@@ -2857,7 +2889,7 @@
     "max_steps": {
       "description": "The most tool rounds of one op, a message or a tick. An op that\nneeds more stops and says so. When unset, it sets no bound: the op runs\nuntil the model answers (ADR 0034).",
       "format": "uint32",
-      "minimum": 0,
+      "minimum": 1,
       "type": [
         "integer",
         "null"
@@ -3042,7 +3074,7 @@
       "default": 80,
       "description": "The transcript bound of the assistant, in messages.",
       "format": "uint32",
-      "minimum": 0,
+      "minimum": 1,
       "type": [
         "integer",
         "null"

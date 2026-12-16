@@ -27,6 +27,20 @@ fn a_fresh_assistant_takes_no_database() {
     assert!(format!("{error:#}").contains("no --db"), "{error:#}");
 }
 
+/// The removal of a session folder takes each file in it, and a folder
+/// that is gone is not an error.
+#[test]
+fn a_session_folder_goes_with_its_files_and_twice_is_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("session");
+    std::fs::create_dir_all(folder.join("memory")).unwrap();
+    std::fs::write(folder.join("lg.db"), b"db").unwrap();
+    std::fs::write(folder.join("memory").join("index"), b"i").unwrap();
+    remove_folder(&folder).unwrap();
+    assert!(!folder.exists());
+    remove_folder(&folder).unwrap();
+}
+
 /// A config with a section that `lg run` never starts fails at the start.
 #[test]
 fn a_section_that_a_fresh_assistant_does_not_start_fails_the_start() {

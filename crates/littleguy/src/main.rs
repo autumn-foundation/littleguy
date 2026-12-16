@@ -69,6 +69,7 @@ mod disk;
 mod durability;
 #[cfg(feature = "acp")]
 mod editor;
+mod empty_vars;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -1064,7 +1065,7 @@ struct ServeArgs {
     council_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
-    #[arg(long, env = "LG_BASE_URL")]
+    #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
     base_url: Option<String>,
     /// How hard a reasoning model thinks before it answers, for
     /// `--model openai` and `openrouter`. Hidden reasoning is output, so
@@ -1077,7 +1078,7 @@ struct ServeArgs {
     #[arg(long, env = "LG_PREFIX_CACHE_TTL", value_enum)]
     prefix_cache_ttl: Option<CacheTtlChoice>,
     /// The Messages API endpoint. For tests.
-    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true)]
+    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true, value_parser = empty_vars::key_route)]
     claude_endpoint: Option<String>,
     /// The Discord REST base URL. For tests.
     #[arg(long, env = "LG_DISCORD_API", hide = true)]
@@ -1184,7 +1185,9 @@ fn build_bare_model(
     let key_of = |var: &str, model: &str| {
         key(var)
             .filter(|key| !key.trim().is_empty())
-            .with_context(|| format!("set {var} to run --model {model}"))
+            .with_context(|| {
+                format!("set {var} to use provider {model} ([model] provider, --model or LG_MODEL)")
+            })
     };
     #[cfg(not(any(feature = "claude", feature = "openai")))]
     let _ = (&key, db);
@@ -1194,7 +1197,10 @@ fn build_bare_model(
     if args.reasoning.is_some()
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
-        anyhow::bail!("--reasoning works with --model openai and --model openrouter only");
+        anyhow::bail!(
+            "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
+             openai or openrouter"
+        );
     }
     Ok(match args.model {
         ModelChoice::Offline => Arc::new(
@@ -1203,12 +1209,21 @@ fn build_bare_model(
                 .map_or_else(OfflineModel::new, OfflineModel::with_call_log),
         ),
         #[cfg(not(feature = "claude"))]
-        ModelChoice::Claude => anyhow::bail!(features::missing("--model claude", "claude")),
+        ModelChoice::Claude => anyhow::bail!(features::missing(
+            "provider claude ([model] provider, --model or LG_MODEL)",
+            "claude"
+        )),
         #[cfg(not(feature = "openai"))]
-        ModelChoice::OpenAi => anyhow::bail!(features::missing("--model openai", "openai")),
+        ModelChoice::OpenAi => anyhow::bail!(features::missing(
+            "provider openai ([model] provider, --model or LG_MODEL)",
+            "openai"
+        )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenRouter => {
-            anyhow::bail!(features::missing("--model openrouter", "openai"))
+            anyhow::bail!(features::missing(
+                "provider openrouter ([model] provider, --model or LG_MODEL)",
+                "openai"
+            ))
         }
         #[cfg(feature = "claude")]
         ModelChoice::Claude => {
@@ -1226,16 +1241,18 @@ fn build_bare_model(
         }
         #[cfg(feature = "openai")]
         ModelChoice::OpenAi | ModelChoice::OpenRouter => {
-            let (provider, flag) = if args.model == ModelChoice::OpenAi {
+            let (provider, label) = if args.model == ModelChoice::OpenAi {
                 (Provider::OpenAi, "openai")
             } else {
                 (Provider::OpenRouter, "openrouter")
             };
-            let api_key = key_of(provider.key_var(), flag)?;
-            let name = args
-                .model_name
-                .as_deref()
-                .with_context(|| format!("--model {flag} needs --model-name"))?;
+            let api_key = key_of(provider.key_var(), label)?;
+            let name = args.model_name.as_deref().with_context(|| {
+                format!(
+                    "provider {label} needs a model name: set [model] name, --model-name or \
+                     LG_MODEL_NAME"
+                )
+            })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
             if provider == Provider::OpenRouter
@@ -1266,7 +1283,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 }
 
 /// The model `name`, when set: the provider of the assistant with another
-/// model name. `flag` names the setting in an error.
+/// model name. `setting` names the setting in an error.
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
@@ -1276,7 +1293,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
-    flag: &'static str,
+    setting: &'static str,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
@@ -1290,7 +1307,7 @@ fn build_side_model(
         reasoning: None,
         ..args.clone()
     };
-    build_model(&side, db, key).map(Some).context(flag)
+    build_model(&side, db, key).map(Some).context(setting)
 }
 
 /// The model of the reviewer, when `args` names one (ADR 0037).
@@ -1303,7 +1320,7 @@ fn build_reviewer(
     build_side_model(
         args,
         args.reviewer_model_name.as_ref(),
-        "--reviewer-model-name",
+        "[model] reviewer_name or --reviewer-model-name",
         db,
         key,
     )
@@ -1319,7 +1336,7 @@ fn build_council(
     build_side_model(
         args,
         args.council_model_name.as_ref(),
-        "--council-model-name",
+        "[model] council_name or --council-model-name",
         db,
         key,
     )
@@ -2558,15 +2575,33 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
     .await
 }
 
+/// Logs the owner, the database, the socket and the model of `lg serve`.
+/// The owner can come from USER (issue 123), and an empty variable gives
+/// a default (issue #164). So the log names each value, and a change that
+/// nobody wanted is easy to see.
+fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
+    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
+    let model = with_model(args, &config.model);
+    let provider = model
+        .model
+        .to_possible_value()
+        .map(|value| value.get_name().to_owned())
+        .unwrap_or_default();
+    tracing::info!(
+        db = %db.display(),
+        socket = %socket.display(),
+        model = provider,
+        model_name = model.model_name.as_deref().unwrap_or("default"),
+        "lg serve uses this database, socket and model"
+    );
+}
+
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
-    // The owner can come from USER (issue 123). The log names it, so a
-    // change of USER is easy to see.
-    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -2579,6 +2614,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         None => env.db()?,
     };
     let file = config_file(args.config.as_deref(), env, &db);
+    log_start(&args, &config, &db, &socket);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2923,7 +2959,7 @@ async fn main() -> ExitCode {
     if let Some(late) = late {
         let _ = LATE.set(late);
     }
-    match Box::pin(run(Cli::parse())).await {
+    match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
@@ -3366,7 +3402,9 @@ mod tests {
         let reviewer = build_reviewer(&args, db, key).unwrap().unwrap();
         assert_eq!(reviewer.model_id(), Some("openrouter:typesafe/jev-router"));
         let error = build_reviewer(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--reviewer-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--reviewer-model-name"), "{error}");
+        assert!(error.contains("[model] reviewer_name"), "{error}");
     }
 
     #[cfg(all(feature = "council", feature = "openai"))]
@@ -3399,7 +3437,9 @@ mod tests {
         let council = build_council(&args, db, key).unwrap().unwrap();
         assert_eq!(council.model_id(), Some("openrouter:small/voter"));
         let error = build_council(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--council-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--council-model-name"), "{error}");
+        assert!(error.contains("[model] council_name"), "{error}");
     }
 
     #[cfg(feature = "openai")]
@@ -3561,6 +3601,34 @@ mod tests {
         assert!(error.to_string().contains("--model-name"));
     }
 
+    /// A model error names the `[model]` key beside the flag. An owner
+    /// who sets only the config then knows what to change (issue 171).
+    #[cfg(feature = "openai")]
+    #[test]
+    fn a_model_error_names_the_config_key_and_the_flag() {
+        let args = serve_args(&["lg", "serve", "--model", "offline"]);
+        let db = Path::new("/d/lg.db");
+        let pick = |text: &str| {
+            let config =
+                littleguy_core::Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"))
+                    .unwrap();
+            with_model(&args, &config.model)
+        };
+        let fail = |args: &ServeArgs, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            format!(
+                "{:#}",
+                build_model(args, db, |_| key.clone()).err().unwrap()
+            )
+        };
+        let nameless = fail(&pick("provider = \"openai\""), Some("k"));
+        assert!(nameless.contains("[model] name"), "{nameless}");
+        assert!(nameless.contains("--model-name"), "{nameless}");
+        let keyless = fail(&pick("provider = \"openai\"\nname = \"gpt-x\""), None);
+        assert!(keyless.contains("OPENAI_API_KEY"), "{keyless}");
+        assert!(keyless.contains("[model] provider"), "{keyless}");
+    }
+
     #[test]
     fn the_prefix_cache_ttl_flag_takes_an_hour_or_five_minutes() {
         let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "5m"]);
@@ -3586,7 +3654,8 @@ mod tests {
         let error = build_model(&args, Path::new("/d/lg.db"), |_| None)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("--model openai"), "{error}");
+        assert!(error.to_string().contains("provider openai"), "{error}");
+        assert!(error.to_string().contains("[model] reasoning"), "{error}");
         assert!(Cli::try_parse_from(["lg", "serve", "--reasoning", "lots"]).is_err());
         #[cfg(feature = "openai")]
         {

@@ -4967,10 +4967,16 @@ async fn stream_chat(
     result
 }
 
-/// Writes each piece as it comes, until the answer comes. The sink sends
-/// each piece during the drive, before the owner answers, so the pieces
-/// that still wait then are written first. A reader that goes keeps the op
-/// running to its end.
+/// How often a relay checks that its client is still connected.
+const HANG_UP_CHECK: Duration = Duration::from_secs(1);
+
+/// Writes each piece as it comes, until the answer comes.
+///
+/// The sink sends each piece during the drive, before the owner answers,
+/// so the pieces that still wait then are written first. When the reader
+/// goes, the op runs to its end. The relay then closes the pieces of the
+/// op. So each editor call of the op ends at once, and does not wait for
+/// its limit (issue 317).
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
@@ -4978,6 +4984,7 @@ async fn relay(
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
     let mut written = Ok(());
+    let mut gone = false;
     let response = loop {
         tokio::select! {
             biased;
@@ -4985,6 +4992,14 @@ async fn relay(
                 if let (Ok(()), Some(line)) = (&written, wire_piece(piece)) {
                     written = write_line(write, &line).await;
                 }
+                if written.is_err() && !gone {
+                    gone = true;
+                    taken.close();
+                }
+            }
+            () = hung_up(write), if !gone => {
+                gone = true;
+                taken.close();
             }
             response = &mut answer => break response,
         }
@@ -4995,6 +5010,19 @@ async fn relay(
         }
     }
     written.and_then(|()| response.context("the daemon dropped the request"))
+}
+
+/// Ends when the peer of `write` closes the whole stream.
+///
+/// The bridge closes its write side after it sends its request. So an end
+/// of file on the read side is not a hang-up.
+async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
+    loop {
+        match write.ready(tokio::io::Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HANG_UP_CHECK).await,
+            _ => return,
+        }
+    }
 }
 
 /// A live piece as a line of the wire. The answer is the response line,

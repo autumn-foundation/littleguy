@@ -4625,6 +4625,22 @@ fn queue(
     (task, rx)
 }
 
+/// Aborts each task of the loop and waits for each one to end.
+///
+/// An abort takes effect at the next poll of a task. The tasks hold the
+/// memory, and the last holder writes its index files when it drops it.
+/// So the stop waits for each task, and the memory closes before `run`
+/// returns. A caller that then removes the folder of the database finds no
+/// late write (`lg acp --run`).
+async fn end_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -4730,9 +4746,7 @@ async fn serve(
         // Each job may change what a read sees: a pair, a reload, a skill.
         daemon.publish();
     }
-    for task in tasks {
-        task.abort();
-    }
+    end_tasks(tasks).await;
     // No job runs now. A reply route that waits fails at once.
     drop(rx);
     #[cfg(feature = "camel")]

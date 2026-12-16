@@ -76,6 +76,13 @@ async fn a_fresh_assistant_answers_and_its_folder_goes_with_it() {
     let folder = first.folder().to_path_buf();
     assert!(folder.join("lg.db").exists());
     drop(first);
+    // The drop removes the folder and stops the loop. The loop removes the
+    // folder again once it ends and its memory has closed, so the folder
+    // goes within a short wait.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while folder.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(!folder.exists());
     let answer = second.call(ask()).await.unwrap();
     assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");

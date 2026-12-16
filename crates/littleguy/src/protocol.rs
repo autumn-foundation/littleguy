@@ -19,8 +19,9 @@ pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
-/// refuses a longer line and does not read the rest.
-pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// refuses a longer line and does not read the rest. An `editor_answer`
+/// of the owner has a larger limit (`littleguy_core::request_size`).
+pub use littleguy_core::request_size::MAX_REQUEST_BYTES;
 
 /// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
 /// daemon and the client give the same text.

@@ -219,6 +219,16 @@ stream. The bridge does it and sends the result back with a new
 seconds, then fails with "the editor did not answer". Each tool result is
 a durable step of the engine, so a replay never calls the editor again.
 
+An `editor_answer` can hold a whole file, so it has a larger limit than
+other request lines (issue #305). The daemon takes an `editor_answer` of
+the owner up to 8 MiB. Each other line, and each line of another user,
+keeps the 64 KiB limit. The kernel `littleguy-core::request_size` holds
+this rule, and Verus proves it. The bridge checks the size before it
+sends. A larger answer goes as a failure: "the file is too large for the
+editor link". When the daemon refuses an answer, the bridge sends one
+failure with the reason. So the tool fails at once, and does not wait 60
+seconds.
+
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So

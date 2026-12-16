@@ -8,6 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The largest `editor_answer` line, in bytes, with its newline. The
+/// daemon has the same limit (`littleguy_core::request_size`). A test of
+/// the `littleguy` crate checks that the two are equal.
+pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+
 /// One request of the bridge to the assistant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -69,6 +74,54 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+impl Request {
+    /// The `editor_answer` of `call` with `answer`. An answer whose line
+    /// is over [`MAX_ANSWER_BYTES`] goes as a failure that says so, so the
+    /// tool does not wait to its limit (issue #305).
+    #[must_use]
+    pub fn editor_answer(call: String, answer: EditorAnswer) -> Self {
+        let request = Self::EditorAnswer { call, answer };
+        let bytes = line_bytes(&request);
+        if bytes <= MAX_ANSWER_BYTES {
+            return request;
+        }
+        let Self::EditorAnswer { call, answer } = request else {
+            return request;
+        };
+        let what = match answer {
+            EditorAnswer::Text { .. } => "the file",
+            _ => "the answer of the editor",
+        };
+        Self::EditorAnswer {
+            call,
+            answer: EditorAnswer::Failed {
+                message: format!(
+                    "{what} is too large for the editor link: {bytes} bytes, over \
+                     {MAX_ANSWER_BYTES}"
+                ),
+            },
+        }
+    }
+}
+
+/// The bytes of the line of `request`, with its newline.
+fn line_bytes(request: &Request) -> usize {
+    /// A writer that only counts the bytes.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A request that does not serialize cannot go, so it counts as too large.
+    serde_json::to_writer(&mut count, request).map_or(usize::MAX, |()| count.0 + 1)
 }
 
 /// The folder that an editor lends to an op.

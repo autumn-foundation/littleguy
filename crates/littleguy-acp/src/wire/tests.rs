@@ -157,3 +157,61 @@ fn a_bad_line_prints_its_cause_once() {
     );
     assert_eq!(text, error.to_string());
 }
+
+/// An `editor_answer` with a text whose line has `bytes` bytes.
+fn text_answer(bytes: usize) -> Request {
+    let request = |text: String| Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: EditorAnswer::Text { text },
+    };
+    let empty = serde_json::to_vec(&request(String::new())).unwrap().len() + 1;
+    request("x".repeat(bytes - empty))
+}
+
+/// The answer that `editor_answer` sends for `request`.
+fn sent(request: Request) -> EditorAnswer {
+    let Request::EditorAnswer { call, answer } = request else {
+        panic!("not an answer");
+    };
+    match Request::editor_answer(call, answer) {
+        Request::EditorAnswer { answer, .. } => answer,
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_at_the_limit_goes_whole_and_one_byte_more_fails() {
+    let at = text_answer(MAX_ANSWER_BYTES);
+    let Request::EditorAnswer { answer, .. } = at.clone() else {
+        panic!("not an answer");
+    };
+    assert_eq!(sent(at), answer);
+    match sent(text_answer(MAX_ANSWER_BYTES + 1)) {
+        EditorAnswer::Failed { message } => {
+            assert!(message.starts_with("the file is too large for the editor link"));
+            assert!(
+                message.contains(&(MAX_ANSWER_BYTES + 1).to_string()),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_long_output_that_does_not_fit_fails_as_an_answer() {
+    let ran = Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: EditorAnswer::Ran {
+            output: "x".repeat(MAX_ANSWER_BYTES),
+            truncated: false,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        },
+    };
+    assert!(matches!(
+        sent(ran),
+        EditorAnswer::Failed { message } if message.starts_with("the answer of the editor is too large")
+    ));
+}

@@ -1278,3 +1278,76 @@ async fn a_stalled_stop_does_not_hold_the_cancel() {
     assert_eq!(done["result"]["stopReason"], "cancelled");
     assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }
+
+/// Issue #305: an answer too large for the link fails with a clear message,
+/// and the tool does not wait for its time limit.
+#[tokio::test]
+async fn an_answer_too_large_for_the_link_goes_as_a_failure() {
+    use crate::wire::{EditorAnswer, EditorOp, MAX_ANSWER_BYTES};
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("big.txt"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Too big.")),
+        ])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read big.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    let text = "x".repeat(MAX_ANSWER_BYTES);
+    editor.answer(&read, json!({"content": text})).await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("too large for the editor link")),
+        "{answers:?}"
+    );
+}
+
+/// Issue #305: when the assistant refuses an answer, the call gets one
+/// failure with the reason. A refused failure gets no second try.
+#[tokio::test]
+async fn a_refused_answer_fails_the_call_once_with_the_reason() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    let refused = || Response::Error {
+        message: String::from("the request is longer than 65536 bytes"),
+    };
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("a.txt"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Refused.")),
+        ])
+        .call(refused())
+        .call(refused());
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor.answer(&read, json!({"content": "text"})).await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(
+        answers[0],
+        EditorAnswer::Text {
+            text: String::from("text")
+        }
+    );
+    assert!(
+        matches!(&answers[1], EditorAnswer::Failed { message } if message.contains("the request is longer than 65536 bytes")),
+        "{answers:?}"
+    );
+}

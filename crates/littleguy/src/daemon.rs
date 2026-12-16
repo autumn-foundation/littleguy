@@ -35,8 +35,8 @@ use jiff::Timestamp;
 use littleguy_channels::{DmMessage, Service};
 use littleguy_core::{
     ASSISTANT_KIND, ChannelId, ChannelRule, Config, Inbound, MessageId, PairingCode, Pending,
-    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS, route,
-    slack_sender,
+    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS,
+    request_size, route, slack_sender,
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -51,9 +51,7 @@ use crate::chats::Chats;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
-use crate::protocol::{
-    MAX_REQUEST_BYTES, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
-};
+use crate::protocol::{PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long};
 use crate::wake::Wake;
 
 /// The channel id of the local socket.
@@ -4996,8 +4994,11 @@ async fn serve_connection(
         };
         return write_line(&mut write, &refused).await;
     }
-    let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(read.take(limit + 1));
+    // Only the owner sends an editor answer, which can hold a whole file
+    // (issue #305). So only the owner gets the larger read limit.
+    let answers = cfg!(feature = "acp") && reads.owner_uid() == Some(uid);
+    let limit = request_size::read_limit(answers);
+    let mut reader = BufReader::new(read.take(u64::try_from(limit).unwrap_or(u64::MAX) + 1));
     // The line is bytes, not text. The cap can cut a character in two, and
     // a caller can send bytes that are not UTF-8. Each one gets an answer.
     let mut line = Vec::new();
@@ -5005,12 +5006,11 @@ async fn serve_connection(
         .read_until(b'\n', &mut line)
         .await
         .context("reading the request")?;
-    let response = if line.len() > MAX_REQUEST_BYTES {
-        Response::Error {
-            message: too_long(),
-        }
-    } else {
-        match serde_json::from_slice::<Request>(&line) {
+    // A line above the read limit is cut, so it is not parsed.
+    let parsed = (line.len() <= limit).then(|| serde_json::from_slice::<Request>(&line));
+    let answer = matches!(parsed, Some(Ok(ref request)) if is_editor_answer(request));
+    let response = match parsed {
+        Some(parsed) if request_size::admits(line.len(), answers, answer) => match parsed {
             Ok(Request::ChatStream { message_id, text }) => {
                 let request = Request::Chat {
                     message_id: message_id.clone(),
@@ -5077,9 +5077,26 @@ async fn serve_connection(
             Err(error) => Response::Error {
                 message: format!("the request is not valid: {error}"),
             },
-        }
+        },
+        _ => Response::Error {
+            message: too_long(),
+        },
     };
     write_line(&mut write, &response).await
+}
+
+/// Whether `request` is an `editor_answer`, which may pass the small
+/// limit of a request line.
+const fn is_editor_answer(request: &Request) -> bool {
+    #[cfg(feature = "acp")]
+    {
+        matches!(request, Request::EditorAnswer { .. })
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        let _ = request;
+        false
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5286,6 +5303,7 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+    use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;
 

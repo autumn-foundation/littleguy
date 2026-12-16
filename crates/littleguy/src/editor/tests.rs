@@ -420,3 +420,13 @@ fn each_editor_call_of_the_daemon_reads_in_the_bridge() {
         }
     }
 }
+
+/// The bridge and the daemon have one limit for an editor answer
+/// (issue #305).
+#[test]
+fn the_bridge_and_the_daemon_have_one_answer_limit() {
+    assert_eq!(
+        littleguy_acp::wire::MAX_ANSWER_BYTES,
+        littleguy_core::request_size::MAX_ANSWER_BYTES
+    );
+}

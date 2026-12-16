@@ -532,7 +532,42 @@ impl<D: Daemon> Bridge<D> {
             .map_err(|e| daemon_error(&e))
     }
 
-    /// Streams `request`, and returns the response that ends it.
+    /// Sends `answer` to the editor call `call`. When the assistant refuses
+    /// it, the call gets one failure with the reason, so the tool does not
+    /// wait to its limit (issue #305).
+    async fn give(
+        &self,
+        session: &Session<D>,
+        call: String,
+        answer: EditorAnswer,
+    ) -> Result<(), RpcError> {
+        let request = Request::editor_answer(call.clone(), answer);
+        let failed = matches!(
+            request,
+            Request::EditorAnswer {
+                answer: EditorAnswer::Failed { .. },
+                ..
+            }
+        );
+        let Response::Error { message } = self.call(session, request).await? else {
+            return Ok(());
+        };
+        tracing::warn!(%message, "the assistant did not take an editor answer");
+        if failed {
+            return Ok(());
+        }
+        let answer = EditorAnswer::Failed {
+            message: format!("the assistant did not take the answer of the editor: {message}"),
+        };
+        if let Response::Error { message } = self
+            .call(session, Request::EditorAnswer { call, answer })
+            .await?
+        {
+            tracing::warn!(%message, "the assistant did not take the failure either");
+        }
+        Ok(())
+    }
+
     /// Stops the op of `message_id`. An assistant that cannot stop it
     /// leaves it running, as before, so a failure only logs.
     async fn stop(&self, session: &Session<D>, message_id: String) {
@@ -551,6 +586,7 @@ impl<D: Daemon> Bridge<D> {
         }
     }
 
+    /// Streams `request`, and returns the response that ends it.
     async fn streamed(
         &self,
         peer: &Peer,
@@ -612,12 +648,7 @@ impl<D: Daemon> Bridge<D> {
                     *calling() = Some(name.clone());
                     let answer = files::run(peer, id, &cwd, session.mode(), call).await;
                     calling().take();
-                    let sent = self
-                        .call(session, Request::EditorAnswer { call: name, answer })
-                        .await?;
-                    if let Response::Error { message } = sent {
-                        tracing::warn!(%message, "the assistant did not take an editor answer");
-                    }
+                    self.give(session, name, answer).await?;
                 }
                 Line::Response(Response::Reply { text }) => {
                     if let Some(rest) = answer.missing(&text) {

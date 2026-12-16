@@ -286,7 +286,7 @@ fn a_plan_that_did_not_change_shows_in_one_line() {
 }
 
 #[test]
-fn the_blocks_stop_at_the_budget() {
+fn the_blocks_stop_at_the_block_room() {
     let mut history = vec![ChatMessage::text(ChatRole::User, "fix the bug")];
     for round in 0..200 {
         let id = format!("c{round}");
@@ -294,19 +294,23 @@ fn the_blocks_stop_at_the_budget() {
         history.push(call(&id, UPDATE_PLAN_TOOL, steps("fix", status)));
         history.push(result(&id));
     }
-    let budget = 2_000;
-    let out = planned(&request(history.clone()), PlanOps::All, budget).unwrap();
-    let spent: usize = out
-        .messages
-        .iter()
-        .filter(|message| op_plan::is_block_message(message))
-        .filter_map(first_text)
-        .map(str::len)
-        .sum();
-    assert!(spent > 0);
-    assert!(u64::try_from(spent).unwrap() <= budget);
-    // With no room at all, the request stays as it is.
-    assert_eq!(planned(&request(history), PlanOps::All, 0), None);
+    let spent = |budget| {
+        planned(&request(history.clone()), PlanOps::All, budget).map_or(0, |out| {
+            out.messages
+                .iter()
+                .filter(|message| op_plan::is_block_message(message))
+                .filter_map(first_text)
+                .map(str::len)
+                .sum::<usize>()
+        })
+    };
+    // The blocks take 2,000 bytes at most, and leave the hint room free.
+    let budget = op_plan::SAVE_HINT_ROOM + 2_000;
+    assert!(spent(budget) > 0);
+    assert!(u64::try_from(spent(budget)).unwrap() <= op_plan::block_room(budget));
+    // A budget within the hint room leaves no room for a block.
+    assert_eq!(spent(op_plan::SAVE_HINT_ROOM), 0);
+    assert_eq!(planned(&request(history.clone()), PlanOps::All, 0), None);
 }
 
 #[test]
@@ -347,4 +351,74 @@ fn a_project_tool_without_the_prefix_counts_as_project_work() {
         assert!(planned(&behind, PlanOps::Project, BIG).is_some(), "{name}");
     }
     assert!(!is_project_tool("read_file"));
+}
+
+/// An op of `rounds` plan updates. Each update changes the plan, so each
+/// block shows the plan in full.
+fn long_op(rounds: usize, text: &str) -> Vec<ChatMessage> {
+    let mut history = vec![ChatMessage::text(ChatRole::User, "fix the bug")];
+    for round in 0..rounds {
+        let id = format!("c{round}");
+        let status = if round % 2 == 0 { "todo" } else { "doing" };
+        history.push(call(&id, UPDATE_PLAN_TOOL, steps(text, status)));
+        history.push(result(&id));
+    }
+    history
+}
+
+#[test]
+fn a_long_op_still_gets_the_save_hint() {
+    // Issue 326: the earlier blocks spend the block share, but the save
+    // hint of the newest plan still fits.
+    let text = "x".repeat(1_000);
+    let history = long_op(200, &text);
+    let budget = op_plan::budget(200_000);
+    let prior = planned(&request(history.clone()), PlanOps::All, budget).unwrap();
+    let blocks = prior
+        .messages
+        .iter()
+        .filter(|message| op_plan::is_block_message(message))
+        .count();
+    assert!(blocks < 200, "the blocks run out");
+    let mut saving = history;
+    saving.push(ChatMessage::text(ChatRole::User, RESET_NOTICE));
+    let save = planned(&request(saving), PlanOps::All, budget).unwrap();
+    let newest = Plan::from_input(&steps(&text, "doing")).unwrap();
+    let (notice, before) = save.messages.split_last().unwrap();
+    assert_eq!(
+        notice.content.get(1),
+        Some(&ContentPart::Text(op_plan::save_hint(&newest)))
+    );
+    // The save turn keeps the exact bytes of the request before it.
+    assert_eq!(before, op_plan::before_tail(&prior.messages));
+}
+
+proptest::proptest! {
+    /// Whatever the earlier blocks spent, a save turn gets the hint of the
+    /// newest plan when the hint fits in the room that the blocks leave.
+    #[test]
+    fn the_save_hint_survives_any_op(
+        lens in proptest::collection::vec(1..4_000usize, 1..60),
+        cap in 0..400_000u64,
+    ) {
+        let mut history = vec![ChatMessage::text(ChatRole::User, "fix the bug")];
+        for (round, len) in lens.iter().enumerate() {
+            let id = format!("c{round}");
+            history.push(call(&id, UPDATE_PLAN_TOOL, steps(&"x".repeat(*len), "doing")));
+            history.push(result(&id));
+        }
+        history.push(ChatMessage::text(ChatRole::User, RESET_NOTICE));
+        let budget = op_plan::budget(cap);
+        let newest = Plan::from_input(&steps(&"x".repeat(*lens.last().unwrap()), "doing")).unwrap();
+        let hint = op_plan::save_hint(&newest);
+        let room = budget - op_plan::block_room(budget);
+        let shown = planned(&request(history), PlanOps::All, budget)
+            .and_then(|out| out.messages.last().and_then(|notice| notice.content.get(1).cloned()));
+        let fits = u64::try_from(hint.len()).unwrap() <= room;
+        proptest::prop_assert_eq!(shown, fits.then_some(ContentPart::Text(hint)));
+        // On a cap with room for the share and the hint, it always fits.
+        if cap >= op_plan::share(cap) + op_plan::SAVE_HINT_ROOM {
+            proptest::prop_assert!(fits);
+        }
+    }
 }

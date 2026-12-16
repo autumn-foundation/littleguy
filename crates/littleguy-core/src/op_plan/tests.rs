@@ -138,14 +138,83 @@ fn without_blocks_drops_every_block() {
 }
 
 #[test]
-fn the_budget_is_a_share_of_the_cap() {
-    assert_eq!(budget(0), 0);
-    assert_eq!(budget(100), BUDGET_PERCENT);
-    assert_eq!(budget(600_000), 30_000);
+fn the_share_is_a_percent_of_the_cap() {
+    assert_eq!(share(0), 0);
+    assert_eq!(share(100), BUDGET_PERCENT);
+    assert_eq!(share(600_000), 30_000);
     assert_eq!(
-        budget(u64::MAX),
+        share(u64::MAX),
         u64::MAX / 100 * BUDGET_PERCENT + 15 * BUDGET_PERCENT / 100
     );
+}
+
+/// A plan whose lines take exactly [`MAX_PLAN_BYTES`].
+fn largest_plan() -> Plan {
+    let text = "a".repeat(MAX_PLAN_BYTES - "- [todo] ".len());
+    let plan = Plan::new(vec![step(&text, Status::Todo)]).unwrap();
+    assert_eq!(plan.lines().len(), MAX_PLAN_BYTES);
+    plan
+}
+
+#[test]
+fn the_save_hint_room_holds_the_largest_hint() {
+    let room = usize::try_from(SAVE_HINT_ROOM).unwrap();
+    assert_eq!(save_hint(&largest_plan()).len(), room);
+    let small = Plan::new(vec![step("a", Status::Todo)]).unwrap();
+    assert!(save_hint(&small).len() < room);
+}
+
+#[test]
+fn the_budget_is_the_share_and_the_hint_room() {
+    // The blocks keep the whole share, and the hint gets its own room.
+    assert_eq!(budget(600_000), 30_000 + SAVE_HINT_ROOM);
+    assert_eq!(block_room(budget(600_000)), share(600_000));
+    // The budget never passes the cap.
+    assert_eq!(budget(0), 0);
+    assert_eq!(budget(100), 100);
+    assert_eq!(budget(SAVE_HINT_ROOM), SAVE_HINT_ROOM);
+    assert_eq!(budget(u64::MAX), share(u64::MAX) + SAVE_HINT_ROOM);
+}
+
+#[test]
+fn the_blocks_leave_the_hint_room_free() {
+    assert_eq!(block_room(0), 0);
+    assert_eq!(block_room(SAVE_HINT_ROOM - 1), 0);
+    assert_eq!(block_room(SAVE_HINT_ROOM), 0);
+    assert_eq!(block_room(SAVE_HINT_ROOM + 7), 7);
+    assert_eq!(block_room(u64::MAX), u64::MAX - SAVE_HINT_ROOM);
+}
+
+#[test]
+fn a_text_fits_only_inside_its_room() {
+    assert!(fits(0, 0, 0));
+    assert!(fits(3, 7, 10));
+    assert!(!fits(3, 8, 10));
+    // Spent past the room: nothing fits, and nothing overflows.
+    assert!(!fits(11, 0, 10));
+    assert!(!fits(1, u64::MAX, u64::MAX));
+    assert!(fits(0, u64::MAX, u64::MAX));
+}
+
+proptest! {
+    /// Blocks that take only from the block room leave the hint room free:
+    /// a hint of at most that room always fits after them.
+    #[test]
+    fn a_hint_always_fits_after_the_blocks(
+        budget in 0..20_000u64,
+        blocks in proptest::collection::vec(0..3_000u64, 0..40),
+        hint in 0..=SAVE_HINT_ROOM,
+    ) {
+        let mut spent = 0;
+        for len in blocks {
+            if fits(spent, len, block_room(budget)) {
+                spent += len;
+            }
+        }
+        prop_assert!(spent <= block_room(budget));
+        let hint = hint.min(budget - block_room(budget));
+        prop_assert!(fits(spent, hint, budget));
+    }
 }
 
 #[test]

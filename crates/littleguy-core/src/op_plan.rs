@@ -31,16 +31,56 @@ pub const MAX_PLAN_BYTES: usize = 4096;
 /// take, in percent.
 ///
 /// The blocks never enter the history, so the engine does not count them
-/// against its cap. The daemon gives the engine a cap smaller by this
-/// share, and the blocks of one request stop at it. So a request with its
-/// blocks stays under the cap of the model.
+/// against its cap. The daemon gives the engine a cap smaller by
+/// [`budget`], and the blocks of one request stop at this share. So a
+/// request with its blocks stays under the cap of the model.
 pub const BUDGET_PERCENT: u64 = 5;
 
-/// The bytes that the plan blocks of one request may take under the
-/// request cap `cap`.
+/// The text of the save hint before the plan section.
+const SAVE_HINT_HEAD: &str = "End your notes with your plan, exactly as below, so that it \
+                              outlives the reset. Mark a step done if it is.";
+
+/// The bytes that the save hint of the largest plan takes: the hint text,
+/// [`PLAN_MARK`] and [`MAX_PLAN_BYTES`] of steps, with a line break after
+/// the text and the mark.
+// A `usize` has at most 64 bits, so the cast keeps each bit.
+pub const SAVE_HINT_ROOM: u64 =
+    (SAVE_HINT_HEAD.len() + PLAN_MARK.len() + MAX_PLAN_BYTES + 2) as u64;
+
+/// The block share of the request cap `cap`: [`BUDGET_PERCENT`] of it.
+#[must_use]
+pub const fn share(cap: u64) -> u64 {
+    cap / 100 * BUDGET_PERCENT + cap % 100 * BUDGET_PERCENT / 100
+}
+
+/// The bytes that the plan blocks and the save hint of one request may
+/// take under the request cap `cap`: the [`share`] and [`SAVE_HINT_ROOM`].
+/// It never passes `cap`.
+///
+/// The hint has a room of its own, so the blocks of a long op cannot
+/// spend it (issue 326).
 #[must_use]
 pub const fn budget(cap: u64) -> u64 {
-    cap / 100 * BUDGET_PERCENT + cap % 100 * BUDGET_PERCENT / 100
+    let total = share(cap).saturating_add(SAVE_HINT_ROOM);
+    if total < cap { total } else { cap }
+}
+
+/// The bytes of `budget` that the plan blocks may take: all but
+/// [`SAVE_HINT_ROOM`]. Only a save hint takes that room.
+#[must_use]
+pub const fn block_room(budget: u64) -> u64 {
+    // mirror-begin block_room
+    budget.saturating_sub(SAVE_HINT_ROOM)
+    // mirror-end block_room
+}
+
+/// Whether `len` more bytes fit in `room` bytes, after `spent` bytes. It
+/// never overflows.
+#[must_use]
+pub const fn fits(spent: u64, len: u64, room: u64) -> bool {
+    // mirror-begin fits
+    spent <= room && len <= room - spent
+    // mirror-end fits
 }
 
 /// The state of one step.
@@ -267,11 +307,7 @@ pub fn unchanged(plan: &Plan) -> String {
 /// the notes with the plan, so that the plan outlives the reset.
 #[must_use]
 pub fn save_hint(plan: &Plan) -> String {
-    format!(
-        "End your notes with your plan, exactly as below, so that it outlives the \
-         reset. Mark a step done if it is.\n{PLAN_MARK}\n{}",
-        plan.lines()
-    )
+    format!("{SAVE_HINT_HEAD}\n{PLAN_MARK}\n{}", plan.lines())
 }
 
 /// Whether `text` is a plan block.

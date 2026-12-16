@@ -5560,6 +5560,46 @@ mod tests {
 
     #[cfg(feature = "history-find")]
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_find_folds_the_letters_of_each_script_through_the_sift() {
+        // Issue #287. SQLite `lower` folds only ASCII, so the sift must not
+        // drop these rows.
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon
+            .handle_request(UID, request("cli-1-1", "ÉCOLE de musique"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "un cafe\u{301} au \u{212A}iosk"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-3-1", "日本語"))
+            .await;
+        let cases: [(&str, &[&str]); 5] = [
+            ("école", &["ÉCOLE"]),
+            ("caf\u{e9}", &["caf\u{e9}"]),
+            ("cafe", &[]),
+            ("kiosk", &["Kiosk"]),
+            ("日本", &["日本"]),
+        ];
+        for (words, want) in cases {
+            let Response::FoundPast { hits, .. } = daemon
+                .handle_request(
+                    UID,
+                    Request::FindPast {
+                        words: words.to_owned(),
+                    },
+                )
+                .await
+            else {
+                panic!("a find");
+            };
+            let got: Vec<&str> = hits.iter().map(|hit| hit.snippet.hit.as_str()).collect();
+            assert_eq!(got, want, "{words}");
+        }
+    }
+
+    #[cfg(feature = "history-find")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_find_names_the_conversation_of_each_turn_that_holds_the_words() {
         let dir = tempfile::tempdir().unwrap();
         let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));

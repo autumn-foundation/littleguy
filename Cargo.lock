@@ -4404,6 +4404,7 @@ dependencies = [
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "unicode-normalization",
  "url",
  "webpki-roots 1.0.11",
 ]

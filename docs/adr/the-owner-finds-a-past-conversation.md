@@ -4,6 +4,9 @@
 
 Proposed, 2026-12-11, by the Nova persona run. It waits for Mark.
 
+Amended, 2026-12-16, for issue #287: letters of each script fold, text
+is in NFC, a hit keeps its marks, and the CLI mark is always clear.
+
 ## Context
 
 The History page (ADR 0039) lists the past conversations of the web and
@@ -30,14 +33,22 @@ no store of its own. A find can read the same rows.
   which is much larger than a turn. That is a later step.
 - **A plain phrase.** Each run of white space counts as one space, in the
   words and in the turn. So a phrase finds a line that the turn broke in
-  two. ASCII letters match in either case, and every other code point
-  matches only itself. No pattern, no stemming, no index.
+  two. The phrase also matches inside a word: `number 1` finds
+  `number 19`. No pattern, no stemming, no index.
+- **Letters in either case.** The words and the turn are in NFC first, so
+  a composed `é` and an `e` with a mark match. ASCII letters fold with
+  ASCII letters only. Other letters fold with other letters by their
+  lower case, so `école` finds `ÉCOLE`. A hit never ends before a
+  combining mark, so `cafe` does not find `café`.
 - **SQLite sifts, Rust decides.** The store sifts the turns by the
-  longest word of the phrase with `instr(lower(text), lower(word))`, and
-  the daemon decides each row that is left. SQLite `lower` folds the same
-  ASCII letters, so the sift never drops a row that the phrase holds. A
-  row that the daemon refuses costs one call, and the read stops at the
-  cap.
+  probe with `instr(lower(text), lower(probe))`, and the daemon decides
+  each row that is left. SQLite `lower` folds only ASCII. So the probe is
+  the longest run of ASCII in the phrase that no other code point becomes
+  in NFC: never `K`, `k`, `;` or a grave accent (U+212A, U+037E and
+  U+1FEF become them). A test checks each code point, and a property test
+  checks that the sift never drops a hit. A phrase with no such ASCII has
+  an empty probe, and the sift keeps each row. A row that the daemon
+  refuses costs one call, and the read stops at the cap.
 - **A proved snippet.** Each hit shows at most 160 code points around the
   first hit, as near the middle as the text allows. `littleguy-core::find`
   holds `window`, and `formal/verus/src/find.rs` proves that the snippet
@@ -45,10 +56,13 @@ no store of its own. A find can read the same rows.
   width or the hit alone, and gets the full width when the text is longer.
 - **Two surfaces.** `lg history --find WORDS` prints one line for each
   hit, with the id of its conversation for `lg history <id>`, and the hit
-  in brackets. The History page gets a find box. A find is a plain GET
-  form, `/history?find=words`, so it has its own URL, and each hit links
-  to its conversation, or to the chat when it goes on now. It is a maud
-  page on autumn-web, on loopback only, as each page.
+  in brackets. When the snippet holds a bracket, the mark is the first of
+  `⟦ ⟧` and `« »` that it does not hold. The History page gets a find
+  box. A find is a plain GET form, `/history?find=words`, so it has its
+  own URL, and each hit links to its conversation, or to the chat when it
+  goes on now. A repeated `find` is no error: the first value that is not
+  blank counts. It is a maud page on autumn-web, on loopback only, as each
+  page.
 - **A cargo feature.** `history-find`, on by default, needs `history`
   (ADR 0026). A build without it answers the read with `off`, and the
   History page shows no box.

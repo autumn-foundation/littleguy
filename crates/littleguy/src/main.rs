@@ -309,10 +309,11 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
-        /// Find the turns that you wrote that hold these words, newest
+        /// Find the turns that you wrote that hold this phrase, newest
         /// first, each with the id of its conversation (ADR
-        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
-        /// either case.
+        /// `the-owner-finds-a-past-conversation`). Letters match in either
+        /// case. The phrase also matches inside a word, so `number 1`
+        /// finds `number 19`.
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },

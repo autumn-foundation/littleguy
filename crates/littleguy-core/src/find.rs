@@ -7,10 +7,16 @@
 //!
 //! - **The phrase.** Each run of white space in the words of the owner and
 //!   in the text of a turn counts as one space. So a phrase finds a line
-//!   that a turn broke in two.
-//! - **The case.** ASCII letters match in either case, and every other
-//!   code point matches only itself. `lower` of SQLite folds the same
-//!   letters, so the store can sift the rows with it first.
+//!   that a turn broke in two. Both sides are in NFC first, so a composed
+//!   letter and a letter with a mark match.
+//! - **The case.** ASCII letters fold with ASCII letters only. Other
+//!   letters fold with other letters by their lower case. So `école` finds
+//!   `ÉCOLE`, and `i` never finds `İ`.
+//! - **The marks.** A hit never ends before a combining mark. So `cafe`
+//!   does not find `café`, and the mark stays in the hit.
+//! - **The probe.** The store sifts rows with SQLite `lower`, which folds
+//!   only ASCII. So the probe holds only ASCII that no other code point
+//!   becomes in NFC. A test checks each code point.
 //! - **The snippet.** At most [`SNIPPET_CHARS`] code points, with the hit
 //!   whole in it, as near the middle as the text allows.
 //!
@@ -18,6 +24,8 @@
 //! mirror markers matches the proof. `verus_mirror` fails when they drift.
 
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// The most hits that one find returns, the newest first.
 pub const MAX_HITS: usize = 50;
@@ -61,21 +69,23 @@ pub struct Hit {
     pub snippet: Snippet,
 }
 
-/// The words of the owner as a phrase: each run of white space as one
-/// space, with none at either end. `None` when no word is left.
+/// The words of the owner as a phrase: in NFC, each run of white space as
+/// one space, with none at either end. `None` when no word is left.
 #[must_use]
 pub fn phrase(words: &str) -> Option<String> {
     let phrase = flat(words);
     (!phrase.is_empty()).then_some(phrase)
 }
 
-/// The longest word of `phrase`, the first of equal ones. A row that
-/// holds the phrase holds this word too, so the store sifts rows by it.
+/// The longest run of probe letters in `phrase`, the first of equal ones.
+/// A row that holds the phrase holds this run too, in some ASCII case, so
+/// the store sifts rows by it. It is empty when `phrase` has no probe
+/// letter, and then the sift keeps each row.
 #[must_use]
 pub fn probe(phrase: &str) -> &str {
-    phrase.split(' ').fold(
+    phrase.split(|c| !sifts(c)).fold(
         "",
-        |best, word| if word.len() > best.len() { word } else { best },
+        |best, run| if run.len() > best.len() { run } else { best },
     )
 }
 
@@ -84,7 +94,7 @@ pub fn probe(phrase: &str) -> &str {
 #[must_use]
 pub fn snippet(text: &str, phrase: &str) -> Option<Snippet> {
     let text: Vec<char> = flat(text).chars().collect();
-    let phrase: Vec<char> = phrase.chars().collect();
+    let phrase: Vec<char> = phrase.nfc().collect();
     let at = position(&text, &phrase)?;
     let (start, end) = window(text.len(), at, phrase.len(), SNIPPET_CHARS);
     let cut = |from: usize, to: usize| text[from..to].iter().collect::<String>();
@@ -97,22 +107,43 @@ pub fn snippet(text: &str, phrase: &str) -> Option<Snippet> {
     })
 }
 
-/// `text` with each run of white space as one space, trimmed.
+/// Whether `c` is a probe letter: ASCII that SQLite `lower` folds as
+/// [`same`] does. NFC turns U+212A into `K`, U+037E into `;` and U+1FEF
+/// into a grave accent, so these never sift.
+const fn sifts(c: char) -> bool {
+    c.is_ascii_graphic() && !matches!(c, 'K' | 'k' | ';' | '`')
+}
+
+/// `text` in NFC, with each run of white space as one space, trimmed.
 fn flat(text: &str) -> String {
+    let text: String = text.nfc().collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The first index of `needle` in `hay`, with ASCII letters in either
-/// case. `None` for an empty needle.
+/// Whether the code points `a` and `b` match. ASCII folds only with
+/// ASCII. Other code points fold by their lower case.
+fn same(a: char, b: char) -> bool {
+    if a.is_ascii() || b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b || a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+/// The first index of `needle` in `hay` by [`same`], where no combining
+/// mark follows the hit. `None` for an empty needle.
 fn position(hay: &[char], needle: &[char]) -> Option<usize> {
     if needle.is_empty() {
         return None;
     }
-    hay.windows(needle.len()).position(|part| {
-        part.iter()
-            .zip(needle)
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
+    hay.windows(needle.len())
+        .enumerate()
+        .find_map(|(at, part)| {
+            let whole = hay
+                .get(at + needle.len())
+                .is_none_or(|next| !is_combining_mark(*next));
+            (whole && part.iter().zip(needle).all(|(a, b)| same(*a, *b))).then_some(at)
+        })
 }
 
 /// The bounds of the snippet in a text of `len` code points, for a hit of
@@ -145,8 +176,21 @@ pub const fn window(len: usize, at: usize, hit: usize, width: usize) -> (usize, 
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use unicode_normalization::UnicodeNormalization;
 
     use super::*;
+
+    /// Text from a small set of hard code points: ASCII, letters with
+    /// marks in both forms, U+212A, the NFC singletons of `;` and a grave
+    /// accent, and white space.
+    fn hard_text(max: usize) -> impl Strategy<Value = String> {
+        let pool = prop::sample::select(vec![
+            "a", "A", "e", "E", "k", "K", "\u{212A}", ";", "\u{37E}", "`", "\u{1FEF}", "\u{e9}",
+            "\u{c9}", "e\u{301}", "\u{301}", "\u{338}", "\u{130}", "i", "ß", "\u{3a3}", "\u{3c3}",
+            " ", "\n", "\t",
+        ]);
+        prop::collection::vec(pool, 0..max).prop_map(|parts| parts.concat())
+    }
 
     #[test]
     fn a_phrase_folds_its_white_space() {
@@ -159,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_is_the_longest_word() {
+    fn the_probe_is_the_longest_run() {
         assert_eq!(probe("call the dentist"), "dentist");
         assert_eq!(probe("ab cd"), "ab");
         assert_eq!(probe(""), "");
@@ -187,10 +231,66 @@ mod tests {
     }
 
     #[test]
-    fn only_ascii_letters_fold() {
-        assert!(snippet("ÉCOLE", "école").is_none());
-        assert!(snippet("école", "école").is_some());
-        assert!(snippet("ÉCOLE", "ÉCole").is_some());
+    fn the_letters_of_each_script_fold() {
+        // Issue #287: `école` did not find `ÉCOLE`.
+        assert_eq!(snippet("ÉCOLE", "école").unwrap().hit, "ÉCOLE");
+        assert!(snippet("ΟΔΟΣ", "οδοσ").is_some());
+        assert!(snippet("école", "ecole").is_none(), "a mark is no case");
+    }
+
+    #[test]
+    fn ascii_and_other_letters_never_fold_together() {
+        // U+0130 folds to `i` and a dot. It is no ASCII `i`.
+        assert!(snippet("\u{130}", "i").is_none());
+        assert!(snippet("i", "\u{130}").is_none());
+    }
+
+    #[test]
+    fn composed_and_decomposed_text_match() {
+        // Issue #287: an NFC `café` did not find an NFD `café`.
+        let found = snippet("un cafe\u{301} noir", "caf\u{e9}").unwrap();
+        assert_eq!(found.hit, "caf\u{e9}");
+        assert!(snippet("un caf\u{e9} noir", "cafe\u{301}").is_some());
+        assert_eq!(phrase("cafe\u{301}"), Some(String::from("caf\u{e9}")));
+    }
+
+    #[test]
+    fn a_hit_never_splits_a_letter_from_its_mark() {
+        // Issue #287: `cafe` found an NFD `café`, and the accent fell
+        // outside the mark.
+        assert!(snippet("cafe\u{301}", "cafe").is_none());
+        // U+0338 composes with no `e`, so it stays a mark after NFC.
+        assert!(snippet("cafe\u{338} au lait", "cafe").is_none());
+        assert!(snippet("cafe\u{338} au lait", "cafe\u{338}").is_some());
+        assert!(snippet("cafe au lait", "cafe").is_some());
+    }
+
+    #[test]
+    fn the_probe_keeps_only_letters_that_sqlite_folds_the_same() {
+        assert_eq!(probe("call the dentist"), "dentist");
+        assert_eq!(probe("école"), "cole");
+        assert_eq!(probe("日本"), "");
+        // NFC turns U+212A into `K`, so `k` never sifts.
+        assert_eq!(probe("bookkeeper"), "eeper");
+        assert_eq!(probe("a;b`c"), "a");
+    }
+
+    #[test]
+    fn no_other_code_point_becomes_a_probe_letter() {
+        // NFC of one code point that is not ASCII must hold no letter of a
+        // probe, in either case. Else SQLite `lower` misses a row.
+        for code in 0x80..=0x0010_FFFF_u32 {
+            let Some(other) = char::from_u32(code) else {
+                continue;
+            };
+            let nfc: String = std::iter::once(other).nfc().collect();
+            for c in nfc.chars() {
+                assert!(
+                    !sifts(c.to_ascii_lowercase()) && !sifts(c.to_ascii_uppercase()),
+                    "U+{code:04X} gives {c:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -258,6 +358,29 @@ mod tests {
                 found.before.chars().count() + found.hit.chars().count()
                     + found.after.chars().count() <= SNIPPET_CHARS.max(word.len())
             );
+        }
+
+        #[test]
+        fn the_sift_never_drops_a_hit(
+            before in hard_text(8),
+            words in hard_text(6),
+            after in hard_text(8),
+            other in hard_text(12),
+        ) {
+            // SQLite sifts with `instr(lower(text), lower(probe))`, and
+            // `lower` folds only ASCII.
+            let Some(phrase) = phrase(&words) else {
+                return Ok(());
+            };
+            let probe = probe(&phrase).to_ascii_lowercase();
+            for text in [format!("{before}{words}{after}"), other] {
+                if snippet(&text, &phrase).is_some() {
+                    prop_assert!(
+                        text.to_ascii_lowercase().contains(&probe),
+                        "{text:?} holds {phrase:?}, and the sift drops it by {probe:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -47,6 +47,14 @@ async fn site() -> SocketAddr {
         )
         .route("/plain", get(|| async { "just text" }))
         .route(
+            "/bom-html",
+            get(|| async { html("\u{feff}<!doctype html><p>Tea</p>") }),
+        )
+        .route(
+            "/bom-plain",
+            get(|| async { ([(header::CONTENT_TYPE, "text/plain")], "\u{feff}just text") }),
+        )
+        .route(
             "/plain-html",
             get(|| async {
                 (
@@ -187,6 +195,26 @@ async fn an_html_body_sent_as_plain_text_becomes_text() {
         .unwrap();
     assert_eq!(page["content_type"], "text/plain");
     assert_eq!(page["text"], "日本語\nTea");
+}
+
+/// A byte order mark marks the encoding. The tool does not return it as
+/// text, from an HTML page or from a plain page.
+#[tokio::test]
+async fn a_leading_byte_order_mark_is_not_text() {
+    let addr = site().await;
+    let tool = local_fetch(1000);
+    let page = tool
+        .fetch(&format!("http://{addr}/bom-html"))
+        .await
+        .unwrap();
+    assert_eq!(page["text"], "Tea");
+    assert_eq!(page["length"], 3);
+    let plain = tool
+        .fetch(&format!("http://{addr}/bom-plain"))
+        .await
+        .unwrap();
+    assert_eq!(plain["text"], "just text");
+    assert_eq!(plain["length"], 9);
 }
 
 #[tokio::test]

@@ -53,7 +53,8 @@ const ROWS: [&str; 5] = ["table", "tr", "ul", "td", "th"];
 #[must_use]
 pub fn to_text(html: &str) -> String {
     let mut raw = String::with_capacity(html.len() / 2);
-    let mut rest = html;
+    // A byte order mark marks the encoding. It is not text.
+    let mut rest = html.strip_prefix('\u{feff}').unwrap_or(html);
     while let Some(open) = rest.find('<') {
         decode_into(&mut raw, &rest[..open]);
         rest = &rest[open..];
@@ -207,6 +208,14 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// A byte order mark marks the encoding. It is not text.
+    #[test]
+    fn a_leading_byte_order_mark_is_not_text() {
+        assert_eq!(to_text("\u{feff}<p>Tea</p>"), "Tea");
+        assert_eq!(to_text("\u{feff}Tea"), "Tea");
+        assert_eq!(to_text("<p>Tea\u{feff}cake</p>"), "Tea\u{feff}cake");
+    }
 
     #[test]
     fn a_page_becomes_lines_of_text() {

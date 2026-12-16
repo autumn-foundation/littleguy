@@ -4625,6 +4625,33 @@ fn queue(
     (task, rx)
 }
 
+/// How long the loop waits for its aborted tasks. A task in a blocking
+/// call, such as a model call of an eval, stops only when the call ends.
+/// The loop does not wait that long.
+const TASKS_STOP: Duration = Duration::from_secs(5);
+
+/// Aborts each task beside the loop, and waits for it for at most
+/// [`TASKS_STOP`]. An aborted task stops only at its next await. So the
+/// loop waits, and no task holds a store when the loop ends. A late write
+/// then puts no file back in a folder that a fresh session removed.
+async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    let joined = async {
+        for task in tasks {
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                tracing::warn!(%error, "a task beside the loop panicked");
+            }
+        }
+    };
+    if tokio::time::timeout(TASKS_STOP, joined).await.is_err() {
+        tracing::warn!("a task beside the loop did not stop in time");
+    }
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -4730,9 +4757,7 @@ async fn serve(
         // Each job may change what a read sees: a pair, a reload, a skill.
         daemon.publish();
     }
-    for task in tasks {
-        task.abort();
-    }
+    stop_tasks(tasks).await;
     // No job runs now. A reply route that waits fails at once.
     drop(rx);
     #[cfg(feature = "camel")]

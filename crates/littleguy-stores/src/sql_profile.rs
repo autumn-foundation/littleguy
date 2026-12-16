@@ -390,6 +390,8 @@ pub struct Profiler {
     book: Mutex<Book>,
     slow_us: AtomicU64,
     watch: Mutex<pause::Watch>,
+    /// The busy drives since the start. A reset does not clear it.
+    busy: AtomicU64,
 }
 
 /// The profiler of the process. A thread notes the time for its
@@ -497,6 +499,7 @@ impl Profiler {
             book: Mutex::new(Book::default()),
             slow_us: AtomicU64::new(0),
             watch: Mutex::new(pause::Watch::new(Instant::now())),
+            busy: AtomicU64::new(0),
         };
         profiler.set_slow(slow);
         profiler.reset();
@@ -535,6 +538,14 @@ impl Profiler {
     pub fn set_slow(&self, slow: Duration) {
         let micros = u64::try_from(slow.as_micros()).unwrap_or(u64::MAX);
         self.slow_us.store(micros, Ordering::Relaxed);
+    }
+
+    /// How many busy drives the process noted since it started. The slow
+    /// list keeps only the last [`RECENT_SLOW`], and a reset clears it.
+    /// This count only grows.
+    #[must_use]
+    pub fn busy_drives(&self) -> u64 {
+        self.busy.load(Ordering::Relaxed)
     }
 
     /// The slow threshold.
@@ -683,6 +694,9 @@ impl Profiler {
     /// replicator. Each one goes on the list, whatever the threshold. The
     /// caller decides what is slow.
     pub fn note(&self, db: DbName, kind: SlowKind, took: Duration, site: Option<String>) {
+        if kind == SlowKind::Busy {
+            self.busy.fetch_add(1, Ordering::Relaxed);
+        }
         let paused = self.paused_before(Instant::now(), took);
         self.book().push_slow(Slow {
             at_ms: now_ms(),

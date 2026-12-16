@@ -1506,19 +1506,23 @@ fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: 
     lines.join("\n")
 }
 
+/// The pairs that mark a hit in a line of `lg history --find`, in order.
+const MARKS: [(char, char); 3] = [('[', ']'), ('⟦', '⟧'), ('«', '»')];
+
 /// The turns that hold a phrase, one line each, the newest first (ADR
 /// `the-owner-finds-a-past-conversation`). Each line names its
 /// conversation, so `lg history <id>` opens it, and marks the hit.
 fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) -> String {
     if hits.is_empty() {
-        return format!("no turn of a past conversation holds \"{phrase}\"");
+        return format!("no turn that you wrote holds \"{phrase}\"");
     }
     let mut lines: Vec<String> = hits
         .iter()
         .map(|hit| {
             let snippet = &hit.snippet;
+            let (open, close) = marks(snippet);
             format!(
-                "{}  #{}{}  {}{}[{}]{}{}",
+                "{}  #{}{}  {}{}{open}{}{close}{}{}",
                 ahead_time(hit.at_ms),
                 hit.conversation,
                 if hit.live { " (now)" } else { "" },
@@ -1537,6 +1541,21 @@ fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) ->
         ));
     }
     lines.join("\n")
+}
+
+/// The first pair of [`MARKS`] that `snippet` does not hold, so the mark
+/// is clear. The first pair when the snippet holds a character of each
+/// pair.
+fn marks(snippet: &littleguy_core::find::Snippet) -> (char, char) {
+    let held = |c: char| {
+        [&snippet.before, &snippet.hit, &snippet.after]
+            .iter()
+            .any(|part| part.contains(c))
+    };
+    MARKS
+        .into_iter()
+        .find(|(open, close)| !held(*open) && !held(*close))
+        .unwrap_or(MARKS[0])
 }
 
 /// The sentence that says how long a past conversation stays.
@@ -1980,9 +1999,10 @@ mod tests {
     #[test]
     fn a_find_marks_each_hit_and_names_its_conversation() {
         use littleguy_core::find::{Hit, Snippet};
+        // Issue #287: the CLI says what the web says.
         assert_eq!(
             render_found("tea", &[], false),
-            "no turn of a past conversation holds \"tea\""
+            "no turn that you wrote holds \"tea\""
         );
         let hits = [
             Hit {
@@ -2018,6 +2038,50 @@ mod tests {
             "2026-11-09 06:00 UTC  #9 (now)  …green [Tea] please\n\
              2026-11-09 05:00 UTC  #3  [tea] time…\n\
              older turns hold it too; the newest 2 show"
+        );
+    }
+
+    #[test]
+    fn a_find_marks_the_hit_with_a_pair_that_the_snippet_does_not_hold() {
+        use littleguy_core::find::{Hit, Snippet};
+        let hit = |before: &str, after: &str| Hit {
+            conversation: 4,
+            seq: 4,
+            // 2026-11-09T06:00:00Z.
+            at_ms: 1_794_204_000_000,
+            live: false,
+            snippet: Snippet {
+                before: before.to_owned(),
+                hit: String::from("littleguy clock"),
+                after: after.to_owned(),
+                cut_before: false,
+                cut_after: false,
+            },
+        };
+        // Issue #287: brackets in the turn gave `[[littleguy clock]]`.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[", "] 9:00")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦littleguy clock⟧] 9:00"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("⟦[", "]⟧")], false),
+            "2026-11-09 06:00 UTC  #4  ⟦[«littleguy clock»]⟧"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("the ", " line")], false),
+            "2026-11-09 06:00 UTC  #4  the [littleguy clock] line"
+        );
+        // When the snippet holds each pair, the mark is the first pair.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[⟦«", "»⟧]")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦«[littleguy clock]»⟧]"
+        );
+        // A bracket in the hit counts too.
+        let mut inside = hit("", "");
+        inside.snippet.hit = String::from("a]b");
+        assert_eq!(
+            render_found("a]b", &[inside], false),
+            "2026-11-09 06:00 UTC  #4  ⟦a]b⟧"
         );
     }
 

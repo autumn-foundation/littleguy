@@ -18,6 +18,7 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 url = "2"
 regex = "1"
+unicode-normalization = "0.1.26"
 rustls = { version = "0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tracing = { workspace = true, optional = true }
 webpki-roots = { version = "1.0.11", optional = true }

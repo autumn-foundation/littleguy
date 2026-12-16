@@ -2796,6 +2796,20 @@ async fn the_history_finds_the_turns_that_hold_some_words() {
     // Blank words list the conversations.
     let blank = rig.client.get("/history?find=+").send().await;
     assert_eq!(blank.selector_count("ul.conversations li"), 2);
+    // Issue #287: a repeated `find` gave a raw 400. The first value
+    // that is not blank counts.
+    let twice = rig
+        .client
+        .get("/history?find=+&find=TEA&find=x")
+        .send()
+        .await;
+    twice.assert_status(200);
+    assert_eq!(twice.selector_count("ul.found li"), 2);
+    assert_eq!(
+        twice.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box shows the value that counts"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

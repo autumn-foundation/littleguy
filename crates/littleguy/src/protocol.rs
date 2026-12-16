@@ -322,7 +322,8 @@ pub enum Request {
     /// owner may.
     FindPast {
         /// The phrase to find. Each run of white space counts as one
-        /// space, and ASCII letters match in either case.
+        /// space, and letters match in either case. It also matches
+        /// inside a word.
         words: String,
     },
     /// When in the week the owner wrote in the last `days` days, by local

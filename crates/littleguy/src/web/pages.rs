@@ -886,8 +886,12 @@ async fn files_view(web: &Owner, path: Option<&str>) -> Markup {
 /// The query of the History page.
 #[derive(Debug, Deserialize)]
 struct HistoryQuery {
-    /// The words to find (ADR `the-owner-finds-a-past-conversation`).
-    find: Option<String>,
+    /// The words to find (ADR `the-owner-finds-a-past-conversation`). A
+    /// repeated `find` is no error: the first value that is not blank
+    /// counts (issue #287). The find only reads, so the page can ignore the
+    /// other values.
+    #[serde(default)]
+    find: Vec<String>,
 }
 
 /// The past conversations of the web and the CLI, newest first (ADR
@@ -905,7 +909,10 @@ async fn history(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let words = query.find.filter(|words| !words.trim().is_empty());
+    let words = query
+        .find
+        .into_iter()
+        .find(|words| !words.trim().is_empty());
     let count = unread::count(&web).await;
     if let Some(found) = found_past(&web, words.as_deref()).await {
         let body = html! {

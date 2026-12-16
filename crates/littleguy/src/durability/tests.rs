@@ -1030,8 +1030,34 @@ fn logged_runtime(captured: &Captured) -> (tokio::runtime::Runtime, tracing::Dis
     (runtime, dispatch)
 }
 
+/// The engine line when the close cannot take the volume lock alone.
+const VOLUME_BUSY: &str = "another process on this volume serves; not released";
+
+/// The tries of [`a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on`].
+const LEASE_TRIES: usize = 3;
+
 #[test]
 fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
+    // The engine releases the slots only when it takes the volume lock
+    // alone, and it tries once. Another test of this binary can start a
+    // process at that moment. The child holds a copy of the lock until it
+    // starts its program, so the try fails. Only that cause gets another
+    // try. Each other cause fails the test at once.
+    for attempt in 1..=LEASE_TRIES {
+        let (live, log) = lease_lapses_in_a_pause();
+        if live.is_empty() {
+            return;
+        }
+        assert!(
+            log.contains(VOLUME_BUSY) && attempt < LEASE_TRIES,
+            "try {attempt}: {live:?}\n{log}"
+        );
+    }
+}
+
+/// A host whose lease lapses in a pause renews and serves on. It returns
+/// the hosts that still hold slots after the close, and the log.
+fn lease_lapses_in_a_pause() -> (Vec<String>, String) {
     let captured = Captured::default();
     let (runtime, dispatch) = logged_runtime(&captured);
     // The close runs on this thread, so its log goes to `captured` too.
@@ -1062,7 +1088,7 @@ fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
     drop(runtime);
     // A host that served on releases its slots at close. The log says why
     // a close let the lease lapse instead.
-    assert!(live.is_empty(), "{live:?}\n{}", captured.text());
+    (live, captured.text())
 }
 
 #[tokio::test(flavor = "multi_thread")]

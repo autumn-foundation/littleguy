@@ -7,7 +7,9 @@
 //! old value until the next start, and the reload names them.
 //!
 //! The kernel is pure: [`merge`] compares two configs and returns the one
-//! to run, with the names of the sections that changed.
+//! to run, with the names of the sections that changed. The daemon can
+//! add a part of a restart section that changed on the host
+//! ([`Merge::restart_in`]).
 
 use crate::Config;
 
@@ -20,6 +22,8 @@ pub struct Merge {
     /// The sections that changed and apply now, in file order.
     pub applied: Vec<&'static str>,
     /// The sections that changed and wait for a restart, in file order.
+    /// A part of a section that changed on the host waits too. Its name is
+    /// `<section>.<part>`, such as `sandbox.toolchains`.
     pub restart: Vec<&'static str>,
     /// The sections that changed and shape the agent profile, in file
     /// order. autumn-harvest reads the profile once per run (autumn-harvest
@@ -36,8 +40,9 @@ impl Merge {
     }
 
     /// Adds `name` to [`Merge::restart`] in file order, as a part of the
-    /// restart section `section`. The daemon names a change of the host
-    /// this way, such as a new toolchain of `sandbox` (issue #268).
+    /// restart section `section`. `section` is one of
+    /// [`RESTART_SECTIONS`]. The daemon names a change on the host this
+    /// way, such as a new toolchain of `sandbox` (issue #268).
     pub fn restart_in(&mut self, section: &str, name: &'static str) {
         let rank = |name: &str| RESTART_SECTIONS.iter().position(|key| *key == name);
         let after = rank(section);

@@ -1048,8 +1048,8 @@ folder of the sysroot, the variables below, and the sysroot and the
 `path` comes first, and a variable of `[sandbox.env]` wins. A host with
 no Rust logs a warning, and the rest of the sandbox still runs.
 A new toolchain on the host, such as after `rustup default`, reaches the
-sandbox at the next start. `lg reload` names it `sandbox.toolchains`
-until then.
+sandbox at the next start. A reload keeps the toolchain of the start,
+and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
 The long form names each path itself. With `files = "private"`,

@@ -266,9 +266,9 @@ impl Kit {
     }
 
     /// `merge`, with [`crate::sandbox::NEW_TOOLCHAIN`] when the host now
-    /// gives another toolchain than at start. The sandbox keeps the
-    /// toolchains of the start (ADR 0018), so the owner must restart
-    /// (issue #268).
+    /// gives a different toolchain from the one at start. The sandbox
+    /// keeps the toolchains of the start (ADR 0018), so the owner must
+    /// restart (issue #268).
     #[cfg(feature = "sandbox")]
     fn with_new_toolchain(&self, mut merge: Merge) -> Merge {
         if self.toolchains.changed() {
@@ -1259,7 +1259,7 @@ impl Daemon {
         let merge = self.kit.with_new_toolchain(merge);
         if merge.is_empty() {
             if !merge.restart.is_empty() {
-                tracing::warn!(restart = ?merge.restart, "these sections apply at the next start");
+                tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");
             }
             return Ok(merge);
         }

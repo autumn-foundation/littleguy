@@ -6,6 +6,9 @@
 //! The owner keeps the last word: a folder of `path` comes first, and a
 //! variable of `[sandbox.env]` wins.
 //!
+//! A reload does not find them again for the sandbox. It only compares
+//! them with the start ([`Watch`]).
+//!
 //! A private root has no `/proc` in engine 0.11 (autumn-harvest #3082).
 //! So the rustup proxies and the `$ORIGIN` lookup of `rustc` fail there.
 //! The Rust toolchain goes round both: it names the `rustc` of the
@@ -115,8 +118,8 @@ pub(super) fn resolve(config: &SandboxConfig, host: &Host) -> SandboxConfig {
 }
 
 /// The toolchains of `[sandbox]` as the host had them at start. A reload
-/// finds them again, and names a change as a section that waits for a
-/// restart (issue #268).
+/// compares them with the host now. When they differ, the reload names
+/// `sandbox.toolchains` as a part that waits for a restart (issue #268).
 #[derive(Debug, Default)]
 pub struct Watch {
     /// Where the daemon looks for each toolchain.
@@ -147,8 +150,8 @@ impl Watch {
         }
     }
 
-    /// Whether the host now gives another toolchain than at start. With no
-    /// toolchain named, it starts no probe.
+    /// Whether the host now gives a different toolchain from the one at
+    /// start. With no toolchain named, it runs no probe.
     #[must_use]
     pub fn changed(&self) -> bool {
         !self.named.is_empty() && find(&self.named, &self.host) != self.started

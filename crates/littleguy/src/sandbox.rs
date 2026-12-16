@@ -64,7 +64,7 @@ pub use toolchain::Watch as ToolchainWatch;
 pub use toolchain::fake::Rustup as FakeRustup;
 
 /// The part of a reload that waits for a restart because the host gives
-/// another toolchain than at start (issue #268).
+/// a different toolchain from the one at start (issue #268).
 #[cfg(feature = "sandbox")]
 pub const NEW_TOOLCHAIN: &str = "sandbox.toolchains";
 

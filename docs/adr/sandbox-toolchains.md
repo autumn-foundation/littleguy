@@ -70,7 +70,7 @@ agent, and a Sprite with no Rust still serves.
   `RUSTC_WORKSPACE_WRAPPER="$(dirname "$RUSTC")/clippy-driver" cargo check`.
 - A new toolchain on the host reaches the sandbox at the next start.
   A reload keeps the toolchains of the start, as it keeps all of
-  `[sandbox]` (ADR 0018). When the host gives another toolchain, the
+  `[sandbox]` (ADR 0018). When the host gives a different toolchain, the
   reload names `sandbox.toolchains` as a part that waits for the next
   start (issue #268). The reload runs `rustc` again only when
   `[sandbox]` names a toolchain.

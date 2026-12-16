@@ -182,7 +182,7 @@ async fn drive(
 }
 
 fn optimize(stores: &SqliteStores) -> i64 {
-    queue(stores, &OptimizeConfig::default(), OPTIMIZE, OWNER, 1)
+    queue(stores, &OptimizeConfig::default(), OPTIMIZE, OWNER, None, 1)
         .unwrap()
         .unwrap()
 }
@@ -417,9 +417,16 @@ async fn a_model_change_measures_the_active_edit_again() {
 async fn a_check_with_no_prompt_edit_is_unmeasured() {
     let stores = SqliteStores::open_in_memory().unwrap();
     add_cases(&stores, 3, 3);
-    queue(&stores, &OptimizeConfig::default(), CHECK, MODEL_CHANGED, 1)
-        .unwrap()
-        .unwrap();
+    queue(
+        &stores,
+        &OptimizeConfig::default(),
+        CHECK,
+        MODEL_CHANGED,
+        None,
+        1,
+    )
+    .unwrap()
+    .unwrap();
     let mind = Mind::new("{}", RULE, &[]);
     let run = drive(&stores, &settings(), Some(&mind), &Fake::new("good")).await;
     assert_eq!(run.note.as_deref(), Some("no prompt edit is active"));

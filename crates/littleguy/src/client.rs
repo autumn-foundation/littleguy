@@ -32,6 +32,35 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
+/// The prefix of the key of a message that the owner names with
+/// `--message-id` (issue #286). It starts with [`MESSAGE_ID_PREFIX`], so the
+/// history counts the message. A digit follows the prefix of a fresh id, and
+/// `acp-` follows it in an editor id. So a named key never equals those keys.
+pub const NAMED_PREFIX: &str = "cli-id-";
+
+/// The op key of a message from `lg chat` or `lg run`: [`NAMED_PREFIX`] and
+/// the id that the owner names, or else a fresh id.
+///
+/// # Errors
+///
+/// Returns an error that names `--message-id` when the id is not a valid
+/// id, or the key is longer than [`littleguy_core::ids::MAX_ID_BYTES`].
+pub fn message_key(named: Option<String>) -> Result<String> {
+    use littleguy_core::ids::MAX_ID_BYTES;
+    let Some(named) = named else {
+        return Ok(fresh_message_id());
+    };
+    let key = format!("{NAMED_PREFIX}{named}");
+    if key.len() > MAX_ID_BYTES {
+        bail!(
+            "--message-id is longer than {} bytes",
+            MAX_ID_BYTES - NAMED_PREFIX.len()
+        );
+    }
+    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
+    Ok(key)
+}
+
 /// How long a client waits for a daemon that is starting. `lg serve &`
 /// opens its socket a few hundred milliseconds after it starts, and a
 /// command right after it must not fail.
@@ -1506,19 +1535,23 @@ fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: 
     lines.join("\n")
 }
 
+/// The pairs that mark a hit in a line of `lg history --find`, in order.
+const MARKS: [(char, char); 3] = [('[', ']'), ('⟦', '⟧'), ('«', '»')];
+
 /// The turns that hold a phrase, one line each, the newest first (ADR
 /// `the-owner-finds-a-past-conversation`). Each line names its
 /// conversation, so `lg history <id>` opens it, and marks the hit.
 fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) -> String {
     if hits.is_empty() {
-        return format!("no turn of a past conversation holds \"{phrase}\"");
+        return format!("no turn that you wrote holds \"{phrase}\"");
     }
     let mut lines: Vec<String> = hits
         .iter()
         .map(|hit| {
             let snippet = &hit.snippet;
+            let (open, close) = marks(snippet);
             format!(
-                "{}  #{}{}  {}{}[{}]{}{}",
+                "{}  #{}{}  {}{}{open}{}{close}{}{}",
                 ahead_time(hit.at_ms),
                 hit.conversation,
                 if hit.live { " (now)" } else { "" },
@@ -1537,6 +1570,21 @@ fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) ->
         ));
     }
     lines.join("\n")
+}
+
+/// The first pair of [`MARKS`] that `snippet` does not hold, so the mark
+/// is clear. The first pair when the snippet holds a character of each
+/// pair.
+fn marks(snippet: &littleguy_core::find::Snippet) -> (char, char) {
+    let held = |c: char| {
+        [&snippet.before, &snippet.hit, &snippet.after]
+            .iter()
+            .any(|part| part.contains(c))
+    };
+    MARKS
+        .into_iter()
+        .find(|(open, close)| !held(*open) && !held(*close))
+        .unwrap_or(MARKS[0])
 }
 
 /// The sentence that says how long a past conversation stays.
@@ -1980,9 +2028,10 @@ mod tests {
     #[test]
     fn a_find_marks_each_hit_and_names_its_conversation() {
         use littleguy_core::find::{Hit, Snippet};
+        // Issue #287: the CLI says what the web says.
         assert_eq!(
             render_found("tea", &[], false),
-            "no turn of a past conversation holds \"tea\""
+            "no turn that you wrote holds \"tea\""
         );
         let hits = [
             Hit {
@@ -2018,6 +2067,50 @@ mod tests {
             "2026-11-09 06:00 UTC  #9 (now)  …green [Tea] please\n\
              2026-11-09 05:00 UTC  #3  [tea] time…\n\
              older turns hold it too; the newest 2 show"
+        );
+    }
+
+    #[test]
+    fn a_find_marks_the_hit_with_a_pair_that_the_snippet_does_not_hold() {
+        use littleguy_core::find::{Hit, Snippet};
+        let hit = |before: &str, after: &str| Hit {
+            conversation: 4,
+            seq: 4,
+            // 2026-11-09T06:00:00Z.
+            at_ms: 1_794_204_000_000,
+            live: false,
+            snippet: Snippet {
+                before: before.to_owned(),
+                hit: String::from("littleguy clock"),
+                after: after.to_owned(),
+                cut_before: false,
+                cut_after: false,
+            },
+        };
+        // Issue #287: brackets in the turn gave `[[littleguy clock]]`.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[", "] 9:00")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦littleguy clock⟧] 9:00"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("⟦[", "]⟧")], false),
+            "2026-11-09 06:00 UTC  #4  ⟦[«littleguy clock»]⟧"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("the ", " line")], false),
+            "2026-11-09 06:00 UTC  #4  the [littleguy clock] line"
+        );
+        // When the snippet holds each pair, the mark is the first pair.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[⟦«", "»⟧]")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦«[littleguy clock]»⟧]"
+        );
+        // A bracket in the hit counts too.
+        let mut inside = hit("", "");
+        inside.snippet.hit = String::from("a]b");
+        assert_eq!(
+            render_found("a]b", &[inside], false),
+            "2026-11-09 06:00 UTC  #4  ⟦a]b⟧"
         );
     }
 
@@ -2693,6 +2786,66 @@ mod tests {
         let b = fresh_message_id();
         assert_ne!(a, b);
         assert!(littleguy_core::MessageId::new(a).is_ok());
+    }
+
+    /// Issue #286: a named id counts as a turn of the history.
+    #[test]
+    fn a_named_id_is_a_turn_key() -> Result<()> {
+        assert_eq!(message_key(Some(String::from("task-7")))?, "cli-id-task-7");
+        assert!(message_key(None)?.starts_with(MESSAGE_ID_PREFIX));
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_id_has_a_byte_limit() -> Result<()> {
+        let limit = littleguy_core::ids::MAX_ID_BYTES - NAMED_PREFIX.len();
+        let longest = message_key(Some("a".repeat(limit)))?;
+        assert_eq!(longest.len(), littleguy_core::ids::MAX_ID_BYTES);
+        for long in [limit + 1, 200] {
+            let error = message_key(Some("a".repeat(long)))
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("--message-id is longer than 121 bytes"),
+                "{long} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_named_id_names_the_flag() {
+        for bad in ["", "tab\there", "é"] {
+            let error = message_key(Some(bad.to_owned()))
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("--message-id")),
+                "{bad:?}: {error:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Each valid id up to the limit gives a key. Two named ids never
+        /// share a key. A named key never equals a fresh key or an editor
+        /// key, so no message of another source takes its place.
+        #[test]
+        fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
+            let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
+                return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
+            };
+            proptest::prop_assert_eq!(ka == kb, a == b);
+            proptest::prop_assert!(ka.starts_with(MESSAGE_ID_PREFIX));
+            let after = ka.as_bytes().get(MESSAGE_ID_PREFIX.len()).copied();
+            proptest::prop_assert!(!after.is_some_and(|byte| byte.is_ascii_digit()));
+            proptest::prop_assert!(!ka.starts_with("cli-acp-"));
+            #[cfg(feature = "acp")]
+            proptest::prop_assert!(!ka.starts_with(littleguy_acp::bridge::MESSAGE_ID_PREFIX));
+        }
     }
 
     #[test]

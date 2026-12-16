@@ -625,3 +625,101 @@ async fn a_smaller_size_after_an_idle_clean_up_asks_again() {
     let prompt = model.prompt.lock().unwrap().clone();
     assert!(prompt.contains("holds 156 of 160 characters"), "{prompt}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_below_the_entries_after_an_idle_clean_up_asks_again() {
+    // Issue 229: the owner shrinks the block below what it holds, as with
+    // `memory_chars` 300 to 100 at 277 used.
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        idle: true,
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 1).await;
+
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 100;
+    daemon.reload(smaller).unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 156, "no entry drops");
+    for minute in 2..7 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "one more clean-up");
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(
+        prompt.contains("holds 156 of 100 characters (156%). The owner set a smaller size."),
+        "{prompt}"
+    );
+
+    // The second clean-up also frees nothing. No third one follows.
+    for minute in 7..13 {
+        clock.set(&format!("2026-11-14T12:{minute:02}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "no third clean-up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_tick_survives_a_reload_while_it_waits() {
+    // Issue 229: a reflection and a clean-up share one tick, and a reload
+    // comes before the tick runs.
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        block: "user",
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.user_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "user").await;
+    daemon.tick().await.unwrap();
+    daemon
+        .handle_request(UID, request("r-1", "I like tea"))
+        .await;
+    pass(&mut daemon).await;
+    daemon.passes_seen = None;
+    daemon.notice_passes().await.unwrap();
+    daemon.arm_wake().await.unwrap();
+    daemon.rt.run_until_idle().await.unwrap();
+
+    let mut briefed = sized.clone();
+    briefed.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 7 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from("the day ahead"),
+        to: None,
+    });
+    // The reload keeps the shared plan. The next arm books it again.
+    daemon.reload(briefed).unwrap();
+    let (_, planned) = daemon
+        .wake
+        .as_ref()
+        .and_then(Wake::pending_reflection)
+        .unwrap();
+    assert!(planned.contains(crate::wake::REFLECT_PROMPT), "{planned}");
+    assert!(planned.contains("Your memory needs room."), "{planned}");
+    daemon.tick().await.unwrap();
+
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(prompt.contains(crate::wake::REFLECT_PROMPT), "{prompt}");
+    assert_eq!(
+        named(&stores, "user").await.entries,
+        vec![String::from(PETS)]
+    );
+    for minute in 2..5 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "one clean-up");
+}

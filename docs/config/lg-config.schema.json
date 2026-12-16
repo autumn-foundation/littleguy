@@ -2617,6 +2617,7 @@
         "cpu_secs": {
           "description": "The CPU time of the run, in seconds. With a cgroup, every process of\nthe run shares it. Without one, each process gets it.",
           "format": "uint64",
+          "maximum": 4294967295,
           "minimum": 1,
           "type": [
             "integer",
@@ -2646,7 +2647,8 @@
         "open_files": {
           "description": "The open files of one process.",
           "format": "uint32",
-          "minimum": 1,
+          "maximum": 1048576,
+          "minimum": 64,
           "type": [
             "integer",
             "null"
@@ -2655,6 +2657,7 @@
         "output_kib": {
           "description": "The bytes of stdout, and separately of stderr, that the outcome\nkeeps, in KiB.",
           "format": "uint64",
+          "maximum": 1797,
           "minimum": 1,
           "type": [
             "integer",
@@ -2673,6 +2676,7 @@
         "timeout_secs": {
           "description": "The wall clock of the run, in seconds.",
           "format": "uint64",
+          "maximum": 31536000,
           "minimum": 1,
           "type": [
             "integer",

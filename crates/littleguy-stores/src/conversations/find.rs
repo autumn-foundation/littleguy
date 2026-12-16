@@ -1,9 +1,10 @@
 //! Find the turns of the past conversations that hold some words (ADR
 //! `the-owner-finds-a-past-conversation`).
 //!
-//! SQLite sifts the turns by one word, with `instr` over `lower`, and the
-//! caller decides each row that is left. So SQLite never needs the rule of
-//! the phrase, and a row that the caller refuses costs one call.
+//! SQLite sifts the turns by the probe, a run of ASCII, with `instr` over
+//! `lower`, and the caller decides each row that is left. So SQLite never
+//! needs the rule of the phrase, and a row that the caller refuses costs
+//! one call.
 //!
 //! The read walks the ops newest first, in `signal_seq` order, and stops
 //! once it knows the answer. A hit waits for the id of its conversation
@@ -63,6 +64,8 @@ pub struct Found<T> {
 /// The turns of `agent` in `db` whose text holds `probe` (ASCII letters in
 /// either case) and that `keep` turns into a hit, newest first, at most
 /// `cap`. A file with no run has none.
+///
+/// An empty probe keeps each turn for `keep`.
 ///
 /// # Errors
 ///
@@ -330,6 +333,19 @@ mod tests {
         let exact = find(&db, AGENT, "tea", 5, holds("tea")).unwrap();
         assert_eq!(exact.hits.len(), 5);
         assert!(!exact.more, "the cap holds every hit");
+    }
+
+    #[test]
+    fn an_empty_probe_keeps_each_turn_for_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        say(&conn, "cli-1", "book the dentist", 10);
+        say(&conn, "cli-2", "and a table", 20);
+        say(&conn, "cli-3", "the Dentist again", 30);
+        let empty = find(&db, AGENT, "", 10, holds("dentist")).unwrap();
+        let probed = find(&db, AGENT, "dentist", 10, holds("dentist")).unwrap();
+        assert_eq!(empty.hits.len(), 2);
+        assert_eq!(empty, probed);
     }
 
     #[test]

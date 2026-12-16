@@ -4415,9 +4415,15 @@ name = "littleguy-models"
 version = "0.1.0"
 dependencies = [
  "autumn-harvest-agent",
+ "base64 0.23.1",
+ "form_urlencoded",
+ "getrandom 0.4.3",
+ "jsonwebtoken",
  "littleguy-core",
  "proptest",
  "reqwest 0.13.5",
+ "rustix",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
@@ -4425,6 +4431,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

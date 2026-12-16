@@ -78,10 +78,22 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 
 ```toml
 [model]
-provider = "openrouter"       # offline, claude, openai or openrouter
+provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
 reasoning = "low"             # openai and openrouter only
 ```
+
+### Use a ChatGPT plan
+
+On Unix, `lg chatgpt-login` prints a local-browser sign-in link.
+Allow ChatGPT plan usage, run `lg chatgpt-models`, then try one task:
+
+```sh
+lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan works."
+```
+
+This opt-in route uses your eligible ChatGPT plan allowance and does not
+fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
 
 ## Build features
 

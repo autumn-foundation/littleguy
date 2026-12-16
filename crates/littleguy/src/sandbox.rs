@@ -79,6 +79,10 @@ impl ToolchainWatch {
 
     /// Never, because this build has no sandbox.
     #[must_use]
+    #[expect(
+        clippy::unused_self,
+        reason = "the method matches the watch of a build with the sandbox"
+    )]
     pub const fn changed(&self) -> bool {
         false
     }

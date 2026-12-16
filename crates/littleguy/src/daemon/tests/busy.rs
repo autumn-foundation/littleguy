@@ -94,6 +94,10 @@ async fn a_drive_that_meets_a_busy_file_runs_again_and_answers() {
         false,
     )
     .unwrap();
+    // The profile is one for the process. Other tests reset its slow list
+    // and fill it, so the test reads the count of busy drives.
+    let profile = littleguy_stores::sql_profile::global();
+    let busy_before = profile.busy_drives();
     let response = daemon
         .handle_request(UID, request("busy-1", "open the PR"))
         .await;
@@ -105,11 +109,9 @@ async fn a_drive_that_meets_a_busy_file_runs_again_and_answers() {
     assert_eq!(text, ANSWER);
     // The failed write rolled back, so the drive called the model again.
     assert!(model.calls.load(Ordering::SeqCst) >= 1);
-    // The slow page shows the busy drive.
-    let slow = littleguy_stores::sql_profile::global().snapshot().slow_list;
+    // The profile noted the busy drive.
     assert!(
-        slow.iter()
-            .any(|slow| slow.kind == littleguy_stores::sql_profile::SlowKind::Busy),
-        "no busy drive on the slow page: {slow:?}"
+        profile.busy_drives() > busy_before,
+        "the profile noted no busy drive"
     );
 }

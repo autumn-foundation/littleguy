@@ -154,6 +154,34 @@ fn a_noted_event_goes_on_the_slow_list_whatever_the_threshold() {
     assert_eq!(slow[1].site.as_deref(), Some("drive 1, WAL 4096 bytes"));
 }
 
+/// The count of busy drives only grows. A reset of the page and a full
+/// slow list do not change it, so a reader in a busy process can trust it.
+#[test]
+fn the_busy_count_survives_a_reset_and_a_full_slow_list() {
+    let profiler = Profiler::new(Duration::ZERO);
+    assert_eq!(profiler.busy_drives(), 0);
+    profiler.note(
+        DbName::Runtime,
+        SlowKind::Busy,
+        Duration::from_secs(5),
+        None,
+    );
+    profiler.note(DbName::Runtime, SlowKind::Checkpoint, Duration::ZERO, None);
+    assert_eq!(profiler.busy_drives(), 1, "only a busy note counts");
+    profiler.reset();
+    for _ in 0..=RECENT_SLOW {
+        profiler.note(DbName::Runtime, SlowKind::Call, Duration::ZERO, None);
+    }
+    assert!(
+        profiler
+            .snapshot()
+            .slow_list
+            .iter()
+            .all(|slow| slow.kind != SlowKind::Busy)
+    );
+    assert_eq!(profiler.busy_drives(), 1);
+}
+
 #[test]
 fn the_slow_list_keeps_the_last_ones() {
     let profiler = Profiler::new(Duration::ZERO);
